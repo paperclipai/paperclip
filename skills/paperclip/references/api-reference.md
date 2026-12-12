@@ -1805,10 +1805,118 @@ For sandbox run inspection, see [Run diagnostics from a sandbox](run-diagnostics
 
 The queue and HTTP/2 callback bridges admit company skill detail and file reads,
 `GET /api/assets/{assetId}/content`, `GET /api/issues/{id}/diagnostics/wakes`,
-and `POST /api/issues/{id}/monitor/check-now`. Use the asset URL embedded in the
-task to read its screenshot. Use the skill files route with a `path` query
+`POST /api/issues/{id}/monitor/check-now`, and Record Databases routes
+(`/api/companies/{companyId}/record-databases*`, `/api/companies/{companyId}/records*`,
+and `GET /api/issues/{id}/records`). Use the asset URL embedded in the
+task or record to read its file content. Use the skill files route with a `path` query
 parameter to read a referenced script or instruction file.
 
 Bridge admission does not grant resource access. The controller rechecks company,
 task and skill visibility, and monitor-management permission. Asset mutations,
 skill-file mutations and recovery-action resolution remain restricted.
+
+**Record Databases.**
+
+Paperclip Record Databases store persistent, company-scoped domain nouns (competitors, search queries, blog posts, candidates, leads, backlinks) inside lazy slash-path folders (`aeo/competitors`, `hiring/candidates`) — never confuse them with application PostgreSQL databases (`pnpm db:*`). Every record combines live-evolving typed columns (`text`, `number`, `boolean`, `select`, `multi_select`, `status`, `date`, `url`, `email`, `user`, `agent`, `relation` with automatic paired reverse columns, `files` backed by `assets`, `json`), idempotent `upsert` (`recordKey`, `externalRef`, or `naturalKeyColumns`), `expectedGeneration` Compare-And-Swap (`409 record_generation_conflict`), linked tasks, and a lazy-allocated revisioned Markdown page body ("Row = Page").
+
+All Record Databases REST routes, Native Runner `search_api` / `call_api` operations, and `npx paperclipai records` (`pc records`) CLI commands are **always active for agents** even when the `enableRecords` experimental Web UI toggle is off (`enableRecords` only gates the browser `/<prefix>/records/*` pages). In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` whenever a database lives under a nested slash-path (`aeo/competitors`); direct HTTP/CLI callers may pass either the UUID or URL-encoded slash-path (`aeo%2Fcompetitors`).
+
+| Method | Path | Description |
+| ------ | ---- | ----------- |
+| GET    | `/api/companies/:companyId/record-databases` | List readable record databases and derived folder trees (`?prefix=aeo/` filters to a folder subtree; `?includeArchived=true` includes archived databases) |
+| POST   | `/api/companies/:companyId/record-databases` | Create a record database at `path` (lazily establishing folder prefixes, initial `columns`, optional `naturalKeyColumns`, `instructions`, `accessMode`, and default Table/Board views) |
+| POST   | `/api/companies/:companyId/record-databases/folders/rename` | Atomically move/rename all databases under `{ fromPrefix, toPrefix }` without changing database UUIDs |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef` | Inspect a record database's columns, views, permissions summary, and `derivedJsonSchema` |
+| PATCH  | `/api/companies/:companyId/record-databases/:dbRef` | Update database metadata, move `path`, change `naturalKeyColumns` or `instructions`, or archive/unarchive |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/columns` | Add a typed column; `kind: "relation"` with `relationTargetDatabase` automatically creates the paired reverse column on the target database |
+| PATCH  | `/api/companies/:companyId/record-databases/:dbRef/columns/:colRef` | Rename column `key`/`name`, update options/config, reorder, or soft-archive/restore without rewriting existing rows |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/views` | List saved Table and Board views for a database |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/views` | Create a saved Table or Board view (`layout`: `"table"` or `"board"`, `groupByColumn`, `filters`, `sorts`, `settings`) |
+| PATCH  | `/api/companies/:companyId/record-databases/:dbRef/views/:viewId` | Update a saved view's layout, filters, sorts, visible columns, or card preview settings |
+| DELETE | `/api/companies/:companyId/record-databases/:dbRef/views/:viewId` | Delete a non-last saved view |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/permissions` | Read database `accessMode` (`company_open` vs `restricted`) and per-principal user/agent/role grants |
+| PUT    | `/api/companies/:companyId/record-databases/:dbRef/permissions` | Update `accessMode` and replace explicit per-principal grants (`canRead`, `canCreate`, `canUpdate`, `canDelete`, `canManageSchema`) |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/records` | List records with simple filters (`?q=`, `?status=`, `?includeBody=true`, `?limit=50`, `?cursor=`) |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/records/query` | Structured server-side filter, multi-column sort, search, and cursor-paginated record query |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/records` | Create a record (`title`, `properties` keyed by column key or UUID, optional `recordKey`, `body`, `externalRef`, `issueIds`) |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/records/upsert` | Idempotently create or merge a record matched by `id`, `recordKey`, `externalRef`, or database natural key (`201` created, `200` updated) |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/records/:recordRef` | Get full record detail by `recordKey` or record UUID within `:dbRef` |
+| GET    | `/api/companies/:companyId/records/:recordId` | Get full record detail (properties, Markdown `body` + document revision metadata, hydrated relations, attachments, linked tasks) |
+| PATCH  | `/api/companies/:companyId/records/:recordId` | Partial update of `title`, `properties`, `recordKey`, `body`, or `archived` with optional `expectedGeneration` CAS |
+| PUT    | `/api/companies/:companyId/records/:recordId/document` | Create or update the record's revisioned Markdown page body (`{ body, expectedGeneration? }`) |
+| POST   | `/api/companies/:companyId/records/:recordId/relations` | Add bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`) |
+| DELETE | `/api/companies/:companyId/records/:recordId/relations` | Remove bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`) |
+| POST   | `/api/companies/:companyId/records/:recordId/issues` | Link a Paperclip task (`{ issueId, relationship?: "related" or "work" or "origin" or "output", note? }`) |
+| DELETE | `/api/companies/:companyId/records/:recordId/issues/:issueId` | Unlink a Paperclip task from a record |
+| POST   | `/api/companies/:companyId/records/:recordId/attachments` | Multipart upload (`file`, optional `column` for a `files` property or omit for inline Markdown page attachment, optional `expectedGeneration`) |
+| DELETE | `/api/companies/:companyId/records/:recordId/attachments/:assetId` | Remove an uploaded asset attachment (`?column=` optional, `?expectedGeneration=` optional) |
+| GET    | `/api/issues/:issueId/records` | List readable records linked to a task (accepts task UUID or identifier like `PAP-142`) |
+
+Create a record database with natural-key deduplication:
+
+```json
+POST /api/companies/:companyId/record-databases
+{
+  "path": "aeo/search-queries",
+  "name": "Search Queries",
+  "useTitleInNaturalKey": true,
+  "instructions": "Deduplicate queries by normalized lowercase phrase and update volume monthly.",
+  "columns": [
+    { "key": "volume", "name": "Monthly Volume", "kind": "number", "config": { "format": "integer" } },
+    {
+      "key": "status",
+      "name": "Status",
+      "kind": "status",
+      "config": {
+        "options": [
+          { "key": "candidate", "label": "Candidate", "group": "not_started" },
+          { "key": "tracking", "label": "Tracking", "group": "active" },
+          { "key": "won", "label": "Won", "group": "done" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Idempotent record upsert with properties, Markdown body, and linked task:
+
+```json
+POST /api/companies/:companyId/record-databases/:dbRef/records/upsert
+{
+  "recordKey": "open-source-agent-orchestration",
+  "title": "open source AI agent orchestration",
+  "properties": {
+    "volume": 2400,
+    "status": "tracking"
+  },
+  "body": "## SERP Notes\n\nHigh commercial and developer-tool intent.",
+  "issueIds": ["PAP-142"]
+}
+```
+
+Structured filter and sort query:
+
+```json
+POST /api/companies/:companyId/record-databases/:dbRef/records/query
+{
+  "filters": [
+    { "field": "status", "operator": "eq", "value": "tracking" },
+    { "field": "volume", "operator": "gte", "value": 1000 }
+  ],
+  "sorts": [
+    { "field": "volume", "direction": "desc" }
+  ],
+  "limit": 50
+}
+```
+
+Update a record's revisioned Markdown page body with generation CAS:
+
+```json
+PUT /api/companies/:companyId/records/:recordId/document
+{
+  "body": "# Updated Brief\n\nLatest benchmark findings and citations.",
+  "expectedGeneration": 2
+}
+```
