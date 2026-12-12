@@ -1413,7 +1413,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           recovery.publication = publication;
         },
       });
-      if (recovery.publication) publishActivity(recovery.publication);
+      if (recovery.publication) publishCommittedActivity(recovery.publication);
       const { idempotencyKey, expectedVersionId, ...input } = req.body;
       const installed = await svc.getById(companyId, skillId);
       if (installed?.sourceType === "managed") {
