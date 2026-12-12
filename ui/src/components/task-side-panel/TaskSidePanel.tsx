@@ -16,6 +16,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type UIEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -101,6 +102,8 @@ import { TaskDocumentPanel, TaskDocumentSourceLink } from "./TaskDocumentPanel";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
 import { TaskSkillPanel } from "./TaskSkillPanel";
+
+const SCROLL_PERSIST_DELAY_MS = 150;
 
 export interface TaskSidePanelProps {
   issue: Issue;
@@ -305,7 +308,7 @@ function TaskSidePanelForScope({
   onSkillOpened,
 }: TaskSidePanelProps) {
   const location = useLocation();
-  const handleScroll = useScrollbarWhileScrolling();
+  const showScrollbar = useScrollbarWhileScrolling();
   // Agent Chat: agent chats swap the conversation issue's own panels for
   // agent-scoped ones — the agent's tasks lead, and Artifacts lists the
   // agent's output. With the flag off a chat keeps the issue's own panels.
@@ -331,7 +334,9 @@ function TaskSidePanelForScope({
   const [launcherOpen, setLauncherOpen] = useState(restoredRef.current?.launcherOpen ?? false);
   const [paneHeaderSlot, setPaneHeaderSlot] = useState<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const scrollPositionsRef = useRef(new Map<string, number>());
+  const scrollPositionsRef = useRef(new Map(Object.entries(restoredRef.current?.scroll ?? {})));
+  const pendingScrollRef = useRef<(() => void) | null>(null);
+  const scrollTimerRef = useRef<number | undefined>(undefined);
   const userInteractedRef = useRef(restoredRef.current?.userInteracted ?? false);
   const autoPlanHandledRef = useRef(restoredRef.current?.autoPlanHandled ?? false);
   const handledArtifactsRequestRef = useRef<number | undefined>(undefined);
@@ -373,15 +378,29 @@ function TaskSidePanelForScope({
   }, []);
 
   const persist = useCallback((state: { tabs: SidePanelTabRecord<TaskSidePanelTabPayload>[]; activeTabId: string | null }) => {
+    const scroll = Object.fromEntries(state.tabs.flatMap(({ id, contentMode }) => {
+      const top = scrollPositionsRef.current.get(id);
+      return contentMode !== "full-bleed" && top ? [[id, top]] : [];
+    }));
+    window.clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = undefined;
     writeTaskSidePanelState(accountScope, issue.companyId, issue.id, {
       state,
+      ...(Object.keys(scroll).length ? { scroll } : {}),
       launcherOpen,
       userInteracted: userInteractedRef.current,
       autoPlanHandled: autoPlanHandledRef.current,
       updatedAt: Date.now(),
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
-  const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  const tabsController = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  const rememberActiveScrollRef = useRef<(() => void) | null>(null);
+  const nativeOpenTab = tabsController.openTab;
+  const addTab = useCallback((tab: SidePanelTabRecord<TaskSidePanelTabPayload>, activate = true) => {
+    if (activate) rememberActiveScrollRef.current?.();
+    nativeOpenTab(tab, activate);
+  }, [nativeOpenTab]);
+  const controller = { ...tabsController, openTab: addTab };
   const localOpenedPluginPanels = useRef(new Set<string>());
   const openedPluginPanels = openedPluginPanelKeys ?? localOpenedPluginPanels.current;
   const localDismissedPluginPanels = useRef(new Set<string>());
@@ -580,14 +599,99 @@ function TaskSidePanelForScope({
     userInteractedRef.current = true;
   }
 
-  function captureScroll() {
-    if (controller.activeTabId && bodyRef.current) {
-      scrollPositionsRef.current.set(controller.activeTabId, bodyRef.current.scrollTop);
+  const scrollTabId = activeTab && activeTab.contentMode !== "full-bleed" ? activeTab.id : null;
+  const annotation = parseDocumentAnnotationHash(location.hash);
+  const hasScrollAnchor = Boolean(activeTab?.payload.kind === "issue-document" &&
+    annotation?.documentKey === activeTab.payload.documentKey &&
+    annotation.revisionId === activeTab.payload.revisionId &&
+    (annotation.documentIssueId ?? issue.id) === (activeTab.payload.documentIssueId ?? issue.id) &&
+    (annotation.threadId || annotation.commentId || annotation.interactionId || annotation.image));
+  const scrollAnchorRef = useRef(hasScrollAnchor);
+
+  const captureScroll = useCallback((id: string | null, viewport: HTMLDivElement | null) => {
+    if (!id || !viewport || pendingScrollRef.current) return false;
+    const top = Math.max(0, viewport.scrollTop);
+    if ((scrollPositionsRef.current.get(id) ?? 0) === top) return false;
+    scrollPositionsRef.current.set(id, top);
+    return true;
+  }, []);
+
+  const flushScrollRef = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    const viewport = bodyRef.current;
+    const state = { tabs: controller.tabs, activeTabId: controller.activeTabId };
+    rememberActiveScrollRef.current = () => { captureScroll(scrollTabId, viewport); };
+    flushScrollRef.current = () => {
+      if (captureScroll(scrollTabId, viewport) || scrollTimerRef.current !== undefined) persist(state);
+    };
+  }, [captureScroll, controller.tabs, controller.activeTabId, persist, scrollTabId]);
+
+  useLayoutEffect(() => {
+    const flush = () => flushScrollRef.current?.();
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+      window.clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    scrollAnchorRef.current = hasScrollAnchor;
+    if (hasScrollAnchor) pendingScrollRef.current?.();
+  }, [hasScrollAnchor]);
+
+  useLayoutEffect(() => {
+    const viewport = bodyRef.current;
+    if (!viewport) return;
+    const clearPlanFocus = () => {
+      if (viewport.hasAttribute("data-plan-pane-attention")) viewport.blur();
+    };
+    if (scrollAnchorRef.current) return clearPlanFocus;
+    const top = scrollTabId ? scrollPositionsRef.current.get(scrollTabId) ?? 0 : 0;
+    if (!top) return scheduleTaskPaneScroll(viewport, 0);
+    if (viewport.clientHeight > 0 && top <= viewport.scrollHeight - viewport.clientHeight) {
+      viewport.scrollTop = top;
+      return clearPlanFocus;
     }
+
+    viewport.scrollTop = 0;
+    const stop = () => {
+      resizeObserver.disconnect();
+      contentObserver.disconnect();
+      pendingScrollRef.current = null;
+    };
+    const resizeObserver = new ResizeObserver(() => {
+      if (!viewport.clientHeight || top > viewport.scrollHeight - viewport.clientHeight) return;
+      viewport.scrollTop = top;
+      stop();
+    });
+    const observeContent = () => {
+      resizeObserver.disconnect();
+      resizeObserver.observe(viewport);
+      for (const child of viewport.children) resizeObserver.observe(child);
+    };
+    const contentObserver = new MutationObserver(observeContent);
+    pendingScrollRef.current = stop;
+    observeContent();
+    contentObserver.observe(viewport, { childList: true });
+    return () => {
+      stop();
+      clearPlanFocus();
+    };
+  }, [controller.activeTabId, scrollTabId]);
+
+  function onBodyScroll(event: UIEvent<HTMLDivElement>) {
+    showScrollbar(event);
+    const viewport = event.currentTarget;
+    if (viewport.scrollTop > 0) pendingScrollRef.current?.();
+    if (!captureScroll(scrollTabId, viewport)) return;
+    window.clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = window.setTimeout(() => flushScrollRef.current?.(), SCROLL_PERSIST_DELAY_MS);
   }
 
   function selectTab(tabId: string) {
-    captureScroll();
+    captureScroll(scrollTabId, bodyRef.current);
     markInteracted();
     controller.selectTab(tabId);
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
@@ -601,10 +705,6 @@ function TaskSidePanelForScope({
     }
   }
 
-  useLayoutEffect(() => {
-    const top = scrollPositionsRef.current.get(controller.activeTabId ?? "") ?? 0;
-    return scheduleTaskPaneScroll(bodyRef.current, top);
-  }, [controller.activeTabId]);
   useEffect(() => {
     if (activeTab) return;
     window.requestAnimationFrame(() => {
@@ -620,6 +720,7 @@ function TaskSidePanelForScope({
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
       if (panel) { dismissedPluginPanels.add(pluginPanelKey(panel)); notifyTaskPluginPanelClosed(panel, issue.id); }
     }
+    scrollPositionsRef.current.delete(tabId);
     controller.closeTab(tabId);
     if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {
       viewer.close();
@@ -742,6 +843,7 @@ function TaskSidePanelForScope({
     }
     else if (item.id === "properties") controller.openTab(taskPanelPropertiesTab());
     else if (item.id === "subtasks") {
+      captureScroll(scrollTabId, bodyRef.current);
       subtasksDismissedRef.current = false;
       controller.resetTabs({
         tabs: insertSubtasksAfterProperties(controller.tabs),
@@ -977,7 +1079,14 @@ function TaskSidePanelForScope({
       <div
         ref={bodyRef}
         data-side-panel-content-viewport="true"
-        onScroll={handleScroll}
+        onScroll={onBodyScroll}
+        onWheel={() => pendingScrollRef.current?.()}
+        onTouchMove={() => pendingScrollRef.current?.()}
+        onKeyDown={(event) => {
+          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+            pendingScrollRef.current?.();
+          }
+        }}
         role={activeTab ? "tabpanel" : undefined}
         id={activeTab ? `side-panel-content-${activeTab.id}` : undefined}
         aria-labelledby={activeTab ? `side-panel-tab-${activeTab.id}` : undefined}
