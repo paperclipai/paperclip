@@ -1633,6 +1633,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/approvals" },
       { method: "GET", path: "/api/companies/co-1/routines" },
       { method: "GET", path: "/api/companies/co-1/skills" },
+      { method: "POST", path: "/api/companies/co-1/skills" },
       { method: "GET", path: "/api/companies/co-1/summary-slots/workspaces_overview/header" },
       { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
       { method: "PUT", path: "/api/companies/co-1/summary-slots/execution_workspace/header" },
@@ -1757,6 +1758,10 @@ describe("sandbox callback bridge", () => {
       // grows new actions later.
       { method: "POST", path: "/api/execution-workspaces/ws-1/runtime-services/delete" },
       { method: "POST", path: "/api/companies/co-1/agents" },
+      { method: "PATCH", path: "/api/agents/agent-1" },
+      { method: "POST", path: "/api/companies/co-1/skills/skill-1" },
+      { method: "PATCH", path: "/api/companies/co-1/skills/skill-1" },
+      { method: "DELETE", path: "/api/companies/co-1/skills/skill-1" },
       // The hire allowlist must not over-match: only the exact .txt discovery
       // files, only agent-hires (not /agents), and no sub-resources beyond it.
       { method: "GET", path: "/llms/agent-configuration" },
