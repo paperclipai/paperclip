@@ -1,4 +1,4 @@
-import { normalizeDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+import { normalizeDeploymentBasePath, stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { consumeMcpDeviceMintContext,assertCurrentMcpDeviceMint,type McpDeviceMintContext } from "./device-mint-authority.js";
 import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cutover.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
@@ -67,6 +67,11 @@ export function livePublicMcpConfig(origin: () => string, resourcePath: string, 
     ...(authorizationOrigin ? { authorizationOrigin } : {}),
   };
 }
+export function liveDotPublicMcpConfig(
+  config: Pick<PublicMcpConfig, "origin" | "authorizationOrigin" | "basePath">,
+): PublicMcpConfig {
+  return livePublicMcpConfig(() => config.origin, DOT_RUNNER_MCP_PATH, config.authorizationOrigin, config.basePath ?? "");
+}
 export type McpPrincipal = {
   grant: typeof mcpOauthGrants.$inferSelect;
   actor: Request["actor"];
@@ -96,7 +101,8 @@ const authorizeSchema = z.object({
 
 export type McpOAuthMode = "personal" | "openai_dot_agent" | "muse_agent";
 export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: { metadataFetch?: MetadataFetch; mode?: McpOAuthMode } = {}) {
-  const mode = options.mode ?? (new URL(config.resource).pathname === DOT_RUNNER_MCP_PATH ? "openai_dot_agent" : "personal");
+  const resourcePath = stripDeploymentBasePath(new URL(config.resource).pathname, config.basePath ?? "");
+  const mode = options.mode ?? (resourcePath === DOT_RUNNER_MCP_PATH ? "openai_dot_agent" : "personal");
   const museAgentConnection = mode === "muse_agent", dotAgentConnection = mode === "openai_dot_agent";
   const agentConnection = museAgentConnection || dotAgentConnection;
   if (museAgentConnection && config.resource !== config.origin + MUSE_RESOURCE_PATH) throw new McpOAuthError("invalid_target", "Muse has one fixed agent resource.");
@@ -105,7 +111,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   // Agent connections are paired once and must renew past the 15-minute access
   // token, so an omitted scope means agent access with a refresh token.
   const defaultScope = museAgentConnection ? MUSE_OAUTH_SCOPES.join(" ") : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : requiredScope;
-  const issuer = () => museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection ? config.origin + DOT_RUNNER_MCP_PATH + "/oauth" : config.origin + (config.basePath ?? "");
+  const issuer = () => museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection
+    ? config.origin + (config.basePath ?? "") + DOT_RUNNER_MCP_PATH + "/oauth"
+    : config.origin + (config.basePath ?? "");
   function withResource(input: unknown) {
     return museAgentConnection && input && typeof input === "object" && !Array.isArray(input) && !("resource" in input)
       ? { ...input, resource: config.resource } : input;

@@ -189,6 +189,17 @@ describe("runner API catalog", () => {
     expect(operation.authorization.actor).toBeTruthy();
   });
 
+  it("adds the deployment prefix to internal Runner API requests when it matches /api", () => {
+    vi.stubEnv("PAPERCLIP_BASE_PATH", "/api");
+    try {
+      const operation = runnerApiOperation(projects);
+      const url = runnerApiUrl(operation, { operationId: projects }, context, "http://127.0.0.1:3100");
+      expect(url.pathname).toBe("/api/api/companies/company-a/projects");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("exposes team preview and install bodies through the actual adapter override search", () => {
     const results = searchRunnerApi({ query: "adapterOverrides install team under manager parentAgentId", limit: 10 }).results;
     const preview = results.find(row => row.operationId === "POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview")!;
