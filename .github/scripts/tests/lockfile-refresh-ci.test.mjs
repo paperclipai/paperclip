@@ -86,6 +86,7 @@ test('only the canonical PR workflow on this refresh head is eligible', () => {
 test('assertion failures, cancellations, and ambiguous policy evidence are not retried', () => {
   for (const jobs of [
     [{ ...job, steps: [{ name: 'Run workflow policy tests', conclusion: 'failure' }] }],
+    [{ ...job, steps: [{ name: 'Verify refresh reporting-lock proof', conclusion: 'failure' }] }],
     [{ ...job, steps: [...job.steps, { name: 'Another check', conclusion: 'failure' }] }],
     [{ ...job, conclusion: 'cancelled' }], [{ ...job, head_sha: 'b'.repeat(40) }],
     [{ ...job, run_id: 999 }], [{ ...job, run_attempt: 3 }], [job, { ...job, id: 203 }], [],

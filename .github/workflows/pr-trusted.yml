@@ -240,6 +240,25 @@ jobs:
           GITHUB_OUTPUT="$age_dir/output" node "$age_dir/check-lockfile-release-age.mjs" "${pairs[@]}" --min-age-days 3 --require-eligible
           grep -qx 'eligible=true' "$age_dir/output"
 
+      - name: Verify refresh reporting-lock proof
+        if: steps.lockfile_writer.outputs.writer == 'refresh-bot'
+        timeout-minutes: 1
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          trusted_base="$BASE_SHA"
+          if [ "$(git rev-parse --verify --quiet "$GITHUB_SHA^2")" = "$HEAD_SHA" ]; then
+            trusted_base="$(git rev-parse "$GITHUB_SHA^1")"
+          fi
+          checker="$RUNNER_TEMP/check-refresh-report-proof.mjs"
+          git show "$trusted_base:.github/scripts/check-refresh-report-proof.mjs" > "$checker"
+          sdk_checker="$RUNNER_TEMP/refresh-sdk-public-inputs.mjs"
+          git show "$trusted_base:tests/runner-e2e/source-sdk-public-inputs.mjs" > "$sdk_checker"
+          : > "$RUNNER_TEMP/refresh-report-proof-output"
+          GITHUB_OUTPUT="$RUNNER_TEMP/refresh-report-proof-output" node "$checker" --base "$trusted_base" --head "$HEAD_SHA" --sdk-checker "$sdk_checker"
+          grep -qx 'verified=true' "$RUNNER_TEMP/refresh-report-proof-output"
+
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
         run: |
