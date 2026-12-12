@@ -179,7 +179,7 @@ export async function buildDatabaseDetailInTx(
     ? await enrichColumnRows(tx, companyId, archivedColRows)
     : undefined;
 
-  const views = viewRows.map(mapViewRow);
+  const views = viewRows.map((row) => mapViewRow(row, activeColRows));
   const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
   const recordCount = countRows[0]?.cnt ?? 0;
   const derivedJsonSchema = deriveRecordDatabaseJsonSchema(databaseRow, activeColRows);
@@ -275,7 +275,7 @@ async function hydrateDatabaseSummariesInTx(
 
   return dbRows.map((dbRow) => {
     const cols = colsByDb.get(dbRow.id) ?? [];
-    const views = (viewsByDb.get(dbRow.id) ?? []).map(mapViewRow);
+    const views = (viewsByDb.get(dbRow.id) ?? []).map((row) => mapViewRow(row, cols));
     const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
     const recordCount = countsByDb.get(dbRow.id) ?? 0;
 

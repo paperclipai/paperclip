@@ -531,6 +531,19 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     expect(recRes.body.rawValues[intentCol.id]).toBe(commercialOptionId);
     expect(recRes.body.rawValues[volumeCol.id]).toBe(3200);
 
+    // Create a saved view referencing mutable column & option keys before renaming
+    const savedViewRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbRes.body.id}/views`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Commercial By Volume",
+        layout: "table",
+        filters: [{ field: "intent", operator: "eq", value: "commercial" }],
+        sorts: [{ field: "volume", direction: "desc" }],
+        visibleColumnIds: [intentCol.id, volumeCol.id],
+      })
+      .expect(201);
+
     // Live rename column key ('volume' -> 'monthly_volume') and option key ('commercial' -> 'high_intent')
     await request(app)
       .patch(
@@ -560,6 +573,25 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       "high_intent",
     );
 
+    const projectedView = renamedIntentRes.body.database.views.find(
+      (v: { id: string }) => v.id === savedViewRes.body.id,
+    );
+    expect(projectedView.filters).toEqual([
+      { field: "intent", operator: "eq", value: "high_intent" },
+    ]);
+    expect(projectedView.sorts).toEqual([{ field: "monthly_volume", direction: "desc" }]);
+
+    // Reopening the saved view and running its projected filters & sorts succeeds with 200
+    const queriedViaView = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbRes.body.id}/records/query`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        filters: projectedView.filters,
+        sorts: projectedView.sorts,
+      })
+      .expect(200);
+    expect(queriedViaView.body.records.map((r: { id: string }) => r.id)).toEqual([recRes.body.id]);
+
     // Reading the untouched record immediately projects the renamed keys!
     const afterRename = await request(app)
       .get(`/api/companies/${companyId}/records/${recRes.body.id}`)
@@ -569,6 +601,20 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     expect(afterRename.body.properties.monthly_volume).toBe(3200);
     expect(afterRename.body.properties.intent).toBe("high_intent");
     expect(afterRename.body.rawValues[intentCol.id]).toBe(commercialOptionId);
+
+    // Archiving monthly_volume removes its sort and visibleColumnIds from the saved view
+    const archivedColRes = await request(app)
+      .patch(
+        `/api/companies/${companyId}/record-databases/${dbRes.body.id}/columns/${volumeCol.id}`,
+      )
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: true })
+      .expect(200);
+    const prunedView = archivedColRes.body.database.views.find(
+      (v: { id: string }) => v.id === savedViewRes.body.id,
+    );
+    expect(prunedView.sorts).toEqual([]);
+    expect(prunedView.visibleColumnIds).toEqual([intentCol.id]);
   });
 
   it("provisions bidirectional relations (forward, reverse, cardinality 'one', self-relations, and paired archive/restore)", async () => {

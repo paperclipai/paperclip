@@ -2,8 +2,13 @@ import type {
   RecordAttachmentMediaKind,
   RecordDatabaseFolderNode,
   RecordDatabaseJsonSchema,
+  RecordFilterClause,
   RecordHydratedAttachment,
   RecordHydratedRelationItem,
+  RecordSelectOption,
+  RecordSortClause,
+  RecordStatusOption,
+  RecordViewLayout,
 } from "./types/records.js";
 import {
   activeSortedRecordColumns,
@@ -669,5 +674,235 @@ export function deriveRecordDatabaseJsonSchema(
     properties,
     required,
     additionalProperties: false,
+  };
+}
+
+const BUILTIN_FILTER_FIELD_MAP: Readonly<Record<string, string>> = {
+  title: "title",
+  recordkey: "recordKey",
+  record_key: "recordKey",
+  createdat: "createdAt",
+  created_at: "createdAt",
+  updatedat: "updatedAt",
+  updated_at: "updatedAt",
+  haslinkedtasks: "hasLinkedTasks",
+  has_linked_tasks: "hasLinkedTasks",
+};
+
+const BUILTIN_SORT_FIELD_MAP: Readonly<Record<string, string>> = {
+  position: "position",
+  title: "title",
+  recordkey: "recordKey",
+  record_key: "recordKey",
+  createdat: "createdAt",
+  created_at: "createdAt",
+  updatedat: "updatedAt",
+  updated_at: "updatedAt",
+};
+
+function mapOptionValueForViewRule(
+  options: ReadonlyArray<RecordSelectOption | RecordStatusOption> | undefined,
+  rawValue: unknown,
+  target: "id" | "key",
+): unknown {
+  if (!options || options.length === 0 || rawValue === undefined || rawValue === null) {
+    return rawValue;
+  }
+  const mapSingle = (item: unknown): unknown => {
+    if (typeof item !== "string") return item;
+    const trimmed = item.trim();
+    if (!trimmed) return item;
+    const byId = options.find((opt) => opt.id === trimmed);
+    if (byId) return target === "id" ? byId.id : byId.key;
+    const lower = trimmed.toLowerCase();
+    const byKey = options.find((opt) => opt.key.toLowerCase() === lower);
+    if (byKey) return target === "id" ? byKey.id : byKey.key;
+    const byLabel = options.find((opt) => opt.label.trim().toLowerCase() === lower);
+    if (byLabel) return target === "id" ? byLabel.id : byLabel.key;
+    return item;
+  };
+  return Array.isArray(rawValue) ? rawValue.map(mapSingle) : mapSingle(rawValue);
+}
+
+export function canonicalizeRecordViewFilters(
+  filters: readonly RecordFilterClause[],
+  activeColumns: readonly RecordSchemaColumnLike[],
+): { ok: true; filters: RecordFilterClause[] } | { ok: false; message: string } {
+  const out: RecordFilterClause[] = [];
+  for (const clause of filters) {
+    const field = clause.field.trim();
+    const lower = field.toLowerCase();
+    const builtin = BUILTIN_FILTER_FIELD_MAP[lower];
+    if (builtin) {
+      out.push({ ...clause, field: builtin });
+      continue;
+    }
+    const col = activeColumns.find(
+      (c) => c.id === field || c.key.toLowerCase() === lower,
+    );
+    if (!col) {
+      return { ok: false, message: `Unknown filter field "${clause.field}"` };
+    }
+    const isOptionKind =
+      col.kind === "select" || col.kind === "status" || col.kind === "multi_select";
+    const nextValue = isOptionKind
+      ? mapOptionValueForViewRule(col.config?.options, clause.value, "id")
+      : clause.value;
+    out.push({
+      ...clause,
+      field: col.id,
+      ...(clause.value !== undefined ? { value: nextValue } : {}),
+    });
+  }
+  return { ok: true, filters: out };
+}
+
+export function canonicalizeRecordViewSorts(
+  sorts: readonly RecordSortClause[],
+  activeColumns: readonly RecordSchemaColumnLike[],
+): { ok: true; sorts: RecordSortClause[] } | { ok: false; message: string } {
+  const out: RecordSortClause[] = [];
+  for (const sort of sorts) {
+    const field = sort.field.trim();
+    const lower = field.toLowerCase();
+    const builtin = BUILTIN_SORT_FIELD_MAP[lower];
+    if (builtin) {
+      out.push({ ...sort, field: builtin });
+      continue;
+    }
+    const col = activeColumns.find(
+      (c) => c.id === field || c.key.toLowerCase() === lower,
+    );
+    if (!col) {
+      return { ok: false, message: `Unknown sort field "${sort.field}"` };
+    }
+    if (col.kind === "relation" || col.kind === "files") {
+      return {
+        ok: false,
+        message: `Cannot sort directly by ${col.kind} column "${col.key}"`,
+      };
+    }
+    out.push({ ...sort, field: col.id });
+  }
+  return { ok: true, sorts: out };
+}
+
+export function projectRecordViewFilters(
+  filters: readonly RecordFilterClause[],
+  activeColumns: readonly RecordSchemaColumnLike[],
+): RecordFilterClause[] {
+  const out: RecordFilterClause[] = [];
+  for (const clause of filters) {
+    const field = clause.field.trim();
+    const lower = field.toLowerCase();
+    const builtin = BUILTIN_FILTER_FIELD_MAP[lower];
+    if (builtin) {
+      out.push({ ...clause, field: builtin });
+      continue;
+    }
+    const col = activeColumns.find(
+      (c) => c.id === field || c.key.toLowerCase() === lower,
+    );
+    if (!col) continue;
+    const isOptionKind =
+      col.kind === "select" || col.kind === "status" || col.kind === "multi_select";
+    const nextValue = isOptionKind
+      ? mapOptionValueForViewRule(col.config?.options, clause.value, "key")
+      : clause.value;
+    out.push({
+      ...clause,
+      field: col.key,
+      ...(clause.value !== undefined ? { value: nextValue } : {}),
+    });
+  }
+  return out;
+}
+
+export function projectRecordViewSorts(
+  sorts: readonly RecordSortClause[],
+  activeColumns: readonly RecordSchemaColumnLike[],
+): RecordSortClause[] {
+  const out: RecordSortClause[] = [];
+  for (const sort of sorts) {
+    const field = sort.field.trim();
+    const lower = field.toLowerCase();
+    const builtin = BUILTIN_SORT_FIELD_MAP[lower];
+    if (builtin) {
+      out.push({ ...sort, field: builtin });
+      continue;
+    }
+    const col = activeColumns.find(
+      (c) => c.id === field || c.key.toLowerCase() === lower,
+    );
+    if (!col) continue;
+    out.push({ ...sort, field: col.key });
+  }
+  return out;
+}
+
+export function pruneArchivedColumnsFromRecordView(params: {
+  layout: RecordViewLayout;
+  groupByColumnId: string | null;
+  filters: readonly RecordFilterClause[];
+  sorts: readonly RecordSortClause[];
+  visibleColumnIds: readonly string[] | null;
+  archivedColumns: ReadonlyArray<{ id: string; key: string }>;
+  remainingActiveColumns: readonly RecordSchemaColumnLike[];
+}): {
+  changed: boolean;
+  layout: RecordViewLayout;
+  groupByColumnId: string | null;
+  filters: RecordFilterClause[];
+  sorts: RecordSortClause[];
+  visibleColumnIds: string[] | null;
+} {
+  const archivedIds = new Set(params.archivedColumns.map((c) => c.id));
+  const archivedKeys = new Set(params.archivedColumns.map((c) => c.key.toLowerCase()));
+  const matchesArchived = (rawField: string) => {
+    const trimmed = rawField.trim();
+    return archivedIds.has(trimmed) || archivedKeys.has(trimmed.toLowerCase());
+  };
+
+  const nextFilters = params.filters.filter((f) => !matchesArchived(f.field));
+  const nextSorts = params.sorts.filter((s) => !matchesArchived(s.field));
+  const nextVisible =
+    params.visibleColumnIds !== null
+      ? params.visibleColumnIds.filter((id) => !archivedIds.has(id))
+      : null;
+
+  let nextLayout = params.layout;
+  let nextGroupBy = params.groupByColumnId;
+  if (nextGroupBy && archivedIds.has(nextGroupBy)) {
+    if (nextLayout === "board") {
+      const fallback = params.remainingActiveColumns.find(
+        (c) => c.kind === "status" || c.kind === "select",
+      );
+      if (fallback) {
+        nextGroupBy = fallback.id;
+      } else {
+        nextLayout = "table";
+        nextGroupBy = null;
+      }
+    } else {
+      nextGroupBy = null;
+    }
+  }
+
+  const changed =
+    nextFilters.length !== params.filters.length ||
+    nextSorts.length !== params.sorts.length ||
+    (nextVisible !== null &&
+      params.visibleColumnIds !== null &&
+      nextVisible.length !== params.visibleColumnIds.length) ||
+    nextGroupBy !== params.groupByColumnId ||
+    nextLayout !== params.layout;
+
+  return {
+    changed,
+    layout: nextLayout,
+    groupByColumnId: nextGroupBy,
+    filters: [...nextFilters],
+    sorts: [...nextSorts],
+    visibleColumnIds: nextVisible,
   };
 }

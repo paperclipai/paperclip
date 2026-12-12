@@ -11,6 +11,9 @@ import {
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import {
+  canonicalizeRecordViewFilters,
+  canonicalizeRecordViewSorts,
+  pruneArchivedColumnsFromRecordView,
   slugifyRecordColumnKey,
   type CreateRecordColumnInput,
   type CreateRecordViewInput,
@@ -515,6 +518,10 @@ export async function updateColumnInTx(params: {
     .returning();
 
   const affectedDatabaseIds = new Set<string>([database.id]);
+  const newlyArchivedByDb = new Map<string, Array<{ id: string; key: string }>>();
+  if (input.archived === true && targetCol.archivedAt === null) {
+    newlyArchivedByDb.set(database.id, [{ id: targetCol.id, key: targetCol.key }]);
+  }
 
   // Synchronously archive or restore paired bidirectional relation column
   if (
@@ -549,6 +556,9 @@ export async function updateColumnInTx(params: {
           .set({ archivedAt: now, updatedAt: now })
           .where(eq(recordColumns.id, pairedCol.id));
         affectedDatabaseIds.add(pairedCol.databaseId);
+        const list = newlyArchivedByDb.get(pairedCol.databaseId) ?? [];
+        list.push({ id: pairedCol.id, key: pairedCol.key });
+        newlyArchivedByDb.set(pairedCol.databaseId, list);
       } else if (input.archived === false && pairedCol.archivedAt !== null) {
         const pairedDbActiveCols = await tx
           .select()
@@ -572,6 +582,38 @@ export async function updateColumnInTx(params: {
           .set({ key: restoredPairedKey, archivedAt: null, updatedAt: now })
           .where(eq(recordColumns.id, pairedCol.id));
         affectedDatabaseIds.add(pairedCol.databaseId);
+      }
+    }
+  }
+
+  for (const [dbId, archivedCols] of newlyArchivedByDb.entries()) {
+    const remainingCols = await loadActiveColumnsForViews(tx, companyId, dbId);
+    const dbViews = await tx
+      .select()
+      .from(recordViews)
+      .where(and(eq(recordViews.companyId, companyId), eq(recordViews.databaseId, dbId)));
+    for (const v of dbViews) {
+      const pruned = pruneArchivedColumnsFromRecordView({
+        layout: v.layout,
+        groupByColumnId: v.groupByColumnId ?? null,
+        filters: Array.isArray(v.filters) ? v.filters : [],
+        sorts: Array.isArray(v.sorts) ? v.sorts : [],
+        visibleColumnIds: v.visibleColumnIds ?? null,
+        archivedColumns: archivedCols,
+        remainingActiveColumns: remainingCols,
+      });
+      if (pruned.changed) {
+        await tx
+          .update(recordViews)
+          .set({
+            layout: pruned.layout,
+            groupByColumnId: pruned.groupByColumnId,
+            filters: pruned.filters,
+            sorts: pruned.sorts,
+            visibleColumnIds: pruned.visibleColumnIds,
+            updatedAt: now,
+          })
+          .where(eq(recordViews.id, v.id));
       }
     }
   }
@@ -689,14 +731,17 @@ export async function listViewsForDatabase(
   actor?: RecordServiceActor,
 ): Promise<{ views: RecordView[] }> {
   await assertDatabasePermission(db, database, actor, "read");
-  const rows = await db
-    .select()
-    .from(recordViews)
-    .where(
-      and(eq(recordViews.companyId, database.companyId), eq(recordViews.databaseId, database.id)),
-    )
-    .orderBy(asc(recordViews.position), asc(recordViews.createdAt));
-  return { views: rows.map(mapViewRow) };
+  const [rows, activeColumns] = await Promise.all([
+    db
+      .select()
+      .from(recordViews)
+      .where(
+        and(eq(recordViews.companyId, database.companyId), eq(recordViews.databaseId, database.id)),
+      )
+      .orderBy(asc(recordViews.position), asc(recordViews.createdAt)),
+    loadActiveColumnsForViews(db, database.companyId, database.id),
+  ]);
+  return { views: rows.map((row) => mapViewRow(row, activeColumns)) };
 }
 
 export async function createViewForDatabase(
@@ -726,6 +771,10 @@ export async function createViewForDatabase(
       activeColumns,
     });
     const visibleColumnIds = validateVisibleColumnIds(input.visibleColumnIds, activeColumns) ?? null;
+    const canonFilters = canonicalizeRecordViewFilters(input.filters ?? [], activeColumns);
+    if (!canonFilters.ok) throw badRequest(canonFilters.message);
+    const canonSorts = canonicalizeRecordViewSorts(input.sorts ?? [], activeColumns);
+    if (!canonSorts.ok) throw badRequest(canonSorts.message);
 
     const maxPos = existingViews.reduce((acc, v) => Math.max(acc, v.position), -1);
     const position = input.position ?? maxPos + 1;
@@ -752,8 +801,8 @@ export async function createViewForDatabase(
         name: input.name.trim(),
         layout,
         groupByColumnId,
-        filters: input.filters ?? [],
-        sorts: input.sorts ?? [],
+        filters: canonFilters.filters,
+        sorts: canonSorts.sorts,
         visibleColumnIds,
         settings: input.settings ?? {},
         position,
@@ -763,7 +812,7 @@ export async function createViewForDatabase(
       })
       .returning();
 
-    return mapViewRow(created!);
+    return mapViewRow(created!, activeColumns);
   });
 }
 
@@ -810,6 +859,22 @@ export async function updateViewForDatabase(
       input.visibleColumnIds !== undefined
         ? (validateVisibleColumnIds(input.visibleColumnIds, activeColumns) ?? null)
         : existing.visibleColumnIds;
+    const nextFilters =
+      input.filters !== undefined
+        ? (() => {
+            const res = canonicalizeRecordViewFilters(input.filters, activeColumns);
+            if (!res.ok) throw badRequest(res.message);
+            return res.filters;
+          })()
+        : undefined;
+    const nextSorts =
+      input.sorts !== undefined
+        ? (() => {
+            const res = canonicalizeRecordViewSorts(input.sorts, activeColumns);
+            if (!res.ok) throw badRequest(res.message);
+            return res.sorts;
+          })()
+        : undefined;
 
     const now = new Date();
     if (input.isDefault === true) {
@@ -841,8 +906,8 @@ export async function updateViewForDatabase(
         ...(input.name !== undefined ? { name: input.name.trim() } : {}),
         layout: nextLayout,
         groupByColumnId: nextGroupByColumnId,
-        ...(input.filters !== undefined ? { filters: input.filters } : {}),
-        ...(input.sorts !== undefined ? { sorts: input.sorts } : {}),
+        ...(nextFilters !== undefined ? { filters: nextFilters } : {}),
+        ...(nextSorts !== undefined ? { sorts: nextSorts } : {}),
         visibleColumnIds: nextVisibleColumnIds,
         ...(nextSettings !== undefined ? { settings: nextSettings } : {}),
         ...(input.position !== undefined ? { position: input.position } : {}),
@@ -852,7 +917,7 @@ export async function updateViewForDatabase(
       .where(eq(recordViews.id, existing.id))
       .returning();
 
-    return mapViewRow(updated!);
+    return mapViewRow(updated!, activeColumns);
   });
 }
 

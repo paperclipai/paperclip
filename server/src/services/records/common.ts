@@ -14,6 +14,8 @@ import {
 } from "@paperclipai/db";
 import {
   normalizeRecordDatabasePath,
+  projectRecordViewFilters,
+  projectRecordViewSorts,
   RECORD_OPTION_KEY_REGEX,
   slugifyRecordColumnKey,
   type CompanyRecordDetail,
@@ -29,6 +31,7 @@ import {
   type RecordDocumentSummary,
   type RecordPermissionAction,
   type RecordPropertyValidationIssue,
+  type RecordSchemaColumnLike,
   type RecordSelectOption,
   type RecordStatusGroup,
   type RecordStatusOption,
@@ -469,7 +472,12 @@ export function mapColumnRow(
   };
 }
 
-export function mapViewRow(row: RecordViewRow): RecordView {
+export function mapViewRow(
+  row: RecordViewRow,
+  activeColumns?: readonly RecordSchemaColumnLike[],
+): RecordView {
+  const rawFilters = Array.isArray(row.filters) ? row.filters : [];
+  const rawSorts = Array.isArray(row.sorts) ? row.sorts : [];
   return {
     id: row.id,
     companyId: row.companyId,
@@ -477,8 +485,8 @@ export function mapViewRow(row: RecordViewRow): RecordView {
     name: row.name,
     layout: row.layout,
     groupByColumnId: row.groupByColumnId ?? null,
-    filters: Array.isArray(row.filters) ? row.filters : [],
-    sorts: Array.isArray(row.sorts) ? row.sorts : [],
+    filters: activeColumns ? projectRecordViewFilters(rawFilters, activeColumns) : rawFilters,
+    sorts: activeColumns ? projectRecordViewSorts(rawSorts, activeColumns) : rawSorts,
     visibleColumnIds: row.visibleColumnIds ?? null,
     settings:
       row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)

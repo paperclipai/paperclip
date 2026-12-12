@@ -3,6 +3,8 @@ import {
   classifyRecordAttachmentMediaKind,
   deriveRecordDatabaseJsonSchema,
   projectRecordPropertiesOutput,
+  projectRecordViewFilters,
+  projectRecordViewSorts,
   type RecordRelationInputOperation,
 } from "../records-schema.js";
 import type {
@@ -98,10 +100,17 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
         };
       });
 
-  const getDbViews = (databaseId: string): RecordView[] =>
-    [...views.values()]
+  const getDbViews = (databaseId: string): RecordView[] => {
+    const activeCols = getDbColumns(databaseId, false);
+    return [...views.values()]
       .filter((v) => v.databaseId === databaseId)
-      .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt));
+      .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt))
+      .map((v) => ({
+        ...v,
+        filters: projectRecordViewFilters(v.filters, activeCols),
+        sorts: projectRecordViewSorts(v.sorts, activeCols),
+      }));
+  };
 
   const countActiveRecords = (databaseId: string): number => {
     let count = 0;

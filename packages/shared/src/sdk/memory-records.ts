@@ -1,9 +1,12 @@
 import type { ZodType } from "zod";
 import type { HeadlessIssueView } from "../headless/index.js";
 import {
+  canonicalizeRecordViewFilters,
+  canonicalizeRecordViewSorts,
   computeRecordNaturalKeyHash,
   deriveRecordDatabaseFolders,
   findRecordDatabasePathCollision,
+  pruneArchivedColumnsFromRecordView,
 } from "../records-schema.js";
 import type {
   CompanyRecord,
@@ -676,17 +679,51 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
       }
       const ts = ctx.nowIso();
       if (input.archived !== undefined) {
+        const wasArchived = col.archivedAt !== null;
         const nextArchived = input.archived ? (col.archivedAt ?? ts) : null;
         col.archivedAt = nextArchived;
+        const archivedByDb = new Map<string, Array<{ id: string; key: string }>>();
+        if (input.archived && !wasArchived) {
+          archivedByDb.set(db.id, [{ id: col.id, key: col.key }]);
+        }
         if (col.kind === "relation" && col.pairedColumnId) {
           const paired = columns.get(col.pairedColumnId);
           if (paired) {
+            const pairedWasArchived = paired.archivedAt !== null;
             paired.archivedAt = nextArchived;
             paired.updatedAt = ts;
+            if (input.archived && !pairedWasArchived) {
+              const list = archivedByDb.get(paired.databaseId) ?? [];
+              list.push({ id: paired.id, key: paired.key });
+              archivedByDb.set(paired.databaseId, list);
+            }
             const targetDb = databases.get(paired.databaseId);
             if (targetDb && targetDb.id !== db.id) {
               targetDb.schemaVersion += 1;
               targetDb.updatedAt = ts;
+            }
+          }
+        }
+        for (const [targetDbId, archivedCols] of archivedByDb.entries()) {
+          const remainingCols = getDbColumns(targetDbId, false);
+          for (const v of views.values()) {
+            if (v.databaseId !== targetDbId) continue;
+            const pruned = pruneArchivedColumnsFromRecordView({
+              layout: v.layout,
+              groupByColumnId: v.groupByColumnId ?? null,
+              filters: v.filters,
+              sorts: v.sorts,
+              visibleColumnIds: v.visibleColumnIds ?? null,
+              archivedColumns: archivedCols,
+              remainingActiveColumns: remainingCols,
+            });
+            if (pruned.changed) {
+              v.layout = pruned.layout;
+              v.groupByColumnId = pruned.groupByColumnId;
+              v.filters = pruned.filters;
+              v.sorts = pruned.sorts;
+              v.visibleColumnIds = pruned.visibleColumnIds;
+              v.updatedAt = ts;
             }
           }
         }
@@ -726,8 +763,16 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           }
           groupByColumnId = found.id;
         }
+        const canonFilters = canonicalizeRecordViewFilters(input.filters ?? [], dbCols);
+        if (!canonFilters.ok) {
+          return errRes(400, "invalid_view_filter", canonFilters.message);
+        }
+        const canonSorts = canonicalizeRecordViewSorts(input.sorts ?? [], dbCols);
+        if (!canonSorts.ok) {
+          return errRes(400, "invalid_view_sort", canonSorts.message);
+        }
         const ts = ctx.nowIso();
-        const existingViews = getDbViews(db.id);
+        const existingViews = [...views.values()].filter((v) => v.databaseId === db.id);
         if (input.isDefault) {
           for (const v of existingViews) v.isDefault = false;
         }
@@ -738,8 +783,8 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           name: input.name,
           layout: input.layout,
           groupByColumnId,
-          filters: input.filters ?? [],
-          sorts: input.sorts ?? [],
+          filters: canonFilters.filters,
+          sorts: canonSorts.sorts,
           visibleColumnIds: input.visibleColumnIds ?? null,
           settings: input.settings ?? {},
           position: input.position ?? existingViews.length,
@@ -748,7 +793,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           updatedAt: ts,
         };
         views.set(created.id, created);
-        return jsonRes(created, 201);
+        return jsonRes(getDbViews(db.id).find((v) => v.id === created.id) ?? created, 201);
       }
     }
 
@@ -781,8 +826,20 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
             view.groupByColumnId = found.id;
           }
         }
-        if (input.filters !== undefined) view.filters = input.filters;
-        if (input.sorts !== undefined) view.sorts = input.sorts;
+        if (input.filters !== undefined) {
+          const canonFilters = canonicalizeRecordViewFilters(input.filters, dbCols);
+          if (!canonFilters.ok) {
+            return errRes(400, "invalid_view_filter", canonFilters.message);
+          }
+          view.filters = canonFilters.filters;
+        }
+        if (input.sorts !== undefined) {
+          const canonSorts = canonicalizeRecordViewSorts(input.sorts, dbCols);
+          if (!canonSorts.ok) {
+            return errRes(400, "invalid_view_sort", canonSorts.message);
+          }
+          view.sorts = canonSorts.sorts;
+        }
         if (input.visibleColumnIds !== undefined) view.visibleColumnIds = input.visibleColumnIds;
         if (input.settings !== undefined) {
           view.settings = { ...(view.settings ?? {}), ...input.settings };
@@ -790,12 +847,14 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
         if (input.position !== undefined) view.position = input.position;
         if (input.isDefault !== undefined) {
           if (input.isDefault) {
-            for (const v of getDbViews(db.id)) v.isDefault = false;
+            for (const v of views.values()) {
+              if (v.databaseId === db.id) v.isDefault = false;
+            }
           }
           view.isDefault = input.isDefault;
         }
         view.updatedAt = ctx.nowIso();
-        return jsonRes(view);
+        return jsonRes(getDbViews(db.id).find((v) => v.id === view.id) ?? view);
       }
       if (method === "DELETE") {
         const denied = assertPermission(db, actor, "manage_schema");
