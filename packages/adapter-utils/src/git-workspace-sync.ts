@@ -1,3 +1,4 @@
+import { projectInheritedExecutionEnv } from "./inherited-env.js";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
@@ -118,7 +119,7 @@ export async function runLocalGit(
       {
         timeout: options.timeout ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
-        env: options.env ?? process.env,
+        env: options.env ?? projectInheritedExecutionEnv(),
       },
       (error, stdout, stderr) => {
         if (error) {
