@@ -14051,6 +14051,7 @@ export function issueRoutes(
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
+        ...(Boolean(rawCreateBody.projectId) ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: req.actor,
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
@@ -14488,6 +14489,7 @@ export function issueRoutes(
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
+        ...(Boolean(createBody.projectId) ? { projectIdExplicit: true } : {}),
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),
         workspaceSelectionActor: req.actor,
@@ -16446,6 +16448,30 @@ export function issueRoutes(
       }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
+
+      if (
+        req.actor.type === "agent" &&
+        nextAssigneeAgentId &&
+        (nextAssigneeAgentId !== existing.assigneeAgentId ||
+          (updateFields.projectId !== undefined && updateFields.projectId !== existing.projectId))
+      ) {
+        await svc.assertReassignmentStorageCompatible?.({
+          companyId: existing.companyId,
+          target: {
+            ...existing,
+            projectId:
+              updateFields.projectId === undefined
+                ? existing.projectId
+                : (updateFields.projectId as string | null),
+            executionPolicy: nextExecutionPolicy,
+            executionWorkspaceSettings:
+              updateFields.executionWorkspaceSettings === undefined
+                ? existing.executionWorkspaceSettings
+                : updateFields.executionWorkspaceSettings,
+          },
+          assigneeAgentId: nextAssigneeAgentId,
+        });
+      }
 
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
