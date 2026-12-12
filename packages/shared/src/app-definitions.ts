@@ -31,6 +31,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "buffer",
   "okara",
   "spreadjam",
+  "basicdeploy",
   "google-sheets",
   "context7",
   "shopify",
@@ -365,9 +366,17 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // workspace role (including publishing, credit-spending, billing allocation,
   // and delete actions), and Okara's mcp:write scope allows mutations across
   // all accessible projects, and Kitful's write_article spends account credits
-  // while publish_article puts a post live. Start write and destructive actions
-  // on Ask first on new connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
+  // while publish_article puts a post live. BasicDeploy sign-ins and API keys
+  // carry the full account (shell execution in public containers, email
+  // sharing, deletion of containers with their database and storage). Start
+  // write and destructive actions on Ask first on new connections while keeping
+  // read actions immediately usable.
+  if (
+    app.slug === "spreadjam" ||
+    app.slug === "okara" ||
+    app.slug === "kitful" ||
+    app.slug === "basicdeploy"
+  ) {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
