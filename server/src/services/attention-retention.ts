@@ -107,12 +107,29 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     const conditions: SQL[] = [source.where, sql`company.status = 'active'`];
     if (scope.companyId != null) conditions.push(sql`${source.companyId} = ${scope.companyId}::uuid`);
     if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
-    if (issueIds.length) conditions.push(sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})`);
+    if (issueIds.length) {
+      if (kind === "failed_run") {
+        const issueList = sql.join(issueIds.map(id => sql`${id}`), sql`, `);
+        conditions.push(sql`((r.context_snapshot->>'issueId') in (${issueList}) or ((r.context_snapshot->>'issueId') is null and (r.context_snapshot->>'taskId') in (${issueList})))`);
+      } else {
+        conditions.push(sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})`);
+      }
+    }
     // Blocker attention re-reads retention for its terminal source in eligible().
     if (kind !== "blocker_attention") conditions.push(sql`(retention.id is null or retention.keep = false) and retention.archived_at is null`);
     if (cursor?.sourceKind === kind) conditions.push(sql`${source.id}::text > ${cursor.sourceId}`);
     const retention = kind === "blocker_attention" ? sql`` : sql`left join decision_retention retention on retention.company_id = ${source.companyId}
       and retention.source_kind = ${kind} and retention.source_id = ${source.id}::text`;
+    if (kind === "failed_run") {
+      return sql`(select ${kind}::text as source_kind, page.id::text as source_id, page.company_id as company_id,
+          page.activity_at as activity_at, coalesce(r_ctx.context_snapshot->>'issueId', r_ctx.context_snapshot->>'taskId') as issue_id
+        from (select r.id, r.company_id, ${source.activityAt} as activity_at
+          from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
+          where ${sql.join(conditions, sql` and `)}
+          order by r.id::text limit ${CANDIDATE_PAGE_SIZE}) page
+        inner join heartbeat_runs r_ctx on r_ctx.id = page.id
+        order by page.id::text)`;
+    }
     return sql`(select ${kind}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
         ${source.activityAt} as activity_at, ${source.issueId} as issue_id
       from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
