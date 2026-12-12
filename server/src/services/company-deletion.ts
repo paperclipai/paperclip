@@ -1,3 +1,4 @@
+import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
@@ -65,6 +66,18 @@ import {
   routines,
 } from "@paperclipai/db";
 
+function isLateCompanyActivityForeignKey(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  while (error && typeof error === "object" && !seen.has(error)) {
+    seen.add(error);
+    const failure = error as { code?: string; constraint_name?: string; constraint?: string; cause?: unknown };
+    if (failure.code === "23503" &&
+      (failure.constraint_name ?? failure.constraint) === "activity_log_company_id_companies_id_fk") return true;
+    error = failure.cause;
+  }
+  return false;
+}
+
 type DeletionTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 async function sweepLateActivity(tx: DeletionTx, companyId: string) {
@@ -89,7 +102,8 @@ async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string
   await sweepLateActivity(tx, companyId);
 }
 
-export async function deleteCompany(db: Db, id: string) {
+export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
+  await preparePhotonCompanyDeletion(db, id, actorUserId);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);
   const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
@@ -191,10 +205,25 @@ export async function deleteCompany(db: Db, id: string) {
         await agentLifecycleCompanyDeletion.deleteCompanyData(tx, id);
         await notifyToolConnectionHealth(tx, id);
         await lockCompanyAndSweepLateActivity(tx, id);
-        const rows = await tx
+        // An authorized activity writer can finish after the earlier audit
+        // cleanup: its FK KEY SHARE intentionally remains compatible with our
+        // NO KEY UPDATE fence. Roll back only this final statement, not the
+        // participants above (which may already have performed external cleanup).
+        const removeCompanyRow = () => tx.transaction(nested => nested
           .delete(companies)
           .where(eq(companies.id, id))
-          .returning();
+          .returning());
+        let rows: Awaited<ReturnType<typeof removeCompanyRow>>;
+        try {
+          rows = await removeCompanyRow();
+        } catch (error) {
+          if (!isLateCompanyActivityForeignKey(error)) throw error;
+          // The savepoint has rolled back. READ COMMITTED sees the activity
+          // that committed during deletion. Keep every FK and company boundary;
+          // if another writer wins again, propagate that second real failure.
+          await tx.delete(activityLog).where(eq(activityLog.companyId, id));
+          rows = await removeCompanyRow();
+        }
         return rows[0] ?? null;
       }));
   await tailscaleDeletion.stopNetworks();

@@ -87,7 +87,7 @@
     "test:typescript": "pnpm run test:typescript:prep && vitest run",
     "test:typescript:prep": "node scripts/run-prep-tests.mjs",
     "test:typescript:vitest": "node ./scripts/run-pr-vitest-lane.mjs",
-    "test:rust": "cargo test --release --manifest-path runner/Cargo.toml --locked --workspace",
+    "test:rust": "cargo test --release --manifest-path runner/Cargo.toml --locked --workspace --exclude paperclip-runner-core && cargo test --release --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core -- --test-threads=1",
     "test:codex": "cargo test --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core --test codex_provider",
     "test:durable": "cargo test --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core durable::",
     "test:browser": "pnpm run build:typescript && pnpm run build:runner-binaries && pnpm run build:browser && playwright test --config devtools/browser/playwright.config.ts",

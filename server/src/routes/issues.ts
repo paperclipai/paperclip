@@ -18123,7 +18123,7 @@ export function issueRoutes(
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
-              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return;
+              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
                   ? wakeup.payload
@@ -18137,14 +18137,14 @@ export function issueRoutes(
                 actorType: "system",
                 actorId: "issue_update",
                 agentId,
-                runId: actor.runId,
-                agentApiKeyId: actor.agentApiKeyId,
+                runId: wakeRun.id,
                 action: "issue.blockers_resolved_wake_emitted",
                 entityType: "issue",
                 entityId: dependentIssueId,
                 details: {
                   source: wakeup.contextSnapshot?.source ?? "issue.update",
-                  wakeupRunId: wakeRun?.id ?? null,
+                  wakeupRunId: wakeRun.id,
+                  ...(actor.runId ? { triggerRunId: actor.runId } : {}),
                   idempotencyKey: wakeup.idempotencyKey ?? null,
                   resolvedBlockerIssueId:
                     typeof payload.resolvedBlockerIssueId === "string"
@@ -21584,7 +21584,7 @@ export function issueRoutes(
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
-              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return;
+              if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
                   ? wakeup.payload
@@ -21598,14 +21598,14 @@ export function issueRoutes(
                 actorType: "system",
                 actorId: "issue_comment",
                 agentId,
-                runId: actor.runId,
-                agentApiKeyId: actor.agentApiKeyId,
+                runId: wakeRun.id,
                 action: "issue.blockers_resolved_wake_emitted",
                 entityType: "issue",
                 entityId: dependentIssueId,
                 details: {
                   source: wakeup.contextSnapshot?.source ?? "issue.comment",
-                  wakeupRunId: wakeRun?.id ?? null,
+                  wakeupRunId: wakeRun.id,
+                  ...(actor.runId ? { triggerRunId: actor.runId } : {}),
                   idempotencyKey: wakeup.idempotencyKey ?? null,
                   resolvedBlockerIssueId:
                     typeof payload.resolvedBlockerIssueId === "string"
