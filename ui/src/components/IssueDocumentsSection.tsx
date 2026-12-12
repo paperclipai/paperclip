@@ -793,7 +793,17 @@ function AccountIssueDocumentsSection({
 
   const reloadDocumentFromServer = useCallback((key: string) => {
     if (documentConflict?.key !== key) return;
-    const serverDocument = documentConflict.serverDocument;
+    let serverDocument = documentConflict.serverDocument;
+    const cached = queryClient.getQueryData<IssueDocument[]>(documentSubject.documentsQueryKey)
+      ?.find(document => document.key === key);
+    if (cached?.id === serverDocument.id) {
+      if (cached.latestRevisionNumber > serverDocument.latestRevisionNumber) {
+        serverDocument = cached;
+      } else if (cached.latestRevisionNumber < serverDocument.latestRevisionNumber) {
+        void queryClient.cancelQueries({ queryKey: documentSubject.documentsQueryKey, exact: true });
+        syncDocumentCaches(serverDocument);
+      }
+    }
     clearStoredDocumentDraft(draftScope, key);
     setDraft({
       key: serverDocument.key,
@@ -805,7 +815,7 @@ function AccountIssueDocumentsSection({
     setDocumentConflict(null);
     resetAutosaveState();
     setError(null);
-  }, [documentConflict, draftScope, resetAutosaveState]);
+  }, [documentConflict, documentSubject.documentsQueryKey, draftScope, queryClient, resetAutosaveState, syncDocumentCaches]);
 
   const overwriteDocumentFromDraft = useCallback(async (key: string) => {
     if (documentConflict?.key !== key) return;
