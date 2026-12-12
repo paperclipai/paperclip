@@ -386,4 +386,73 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
       supersededByRunId: competitorRunId,
     });
   });
+
+  it("allows a later run to retry backup restore if the claiming run failed before stamping its target lease, and blocks retry once stamped", async () => {
+    const seeded = await seedWarmRetainedLease();
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+
+    // Run 1 authorizes restore (claiming source lease) then fails before stamping its target lease.
+    await expect(authorize(seeded)).resolves.toBe(true);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, seeded.currentRunId));
+
+    // A later run must be able to re-authorize from the intact source backup.
+    const retryRunId = randomUUID();
+    const retryTargetProviderLeaseId = `sandbox-retry-${randomUUID()}`;
+    await db.insert(heartbeatRuns).values({
+      id: retryRunId,
+      companyId,
+      agentId,
+      issueId,
+      invocationSource: "automation",
+      status: "running",
+      nextEventSeq: 1,
+    });
+    await expect(authorize({
+      ...seeded,
+      currentRunId: retryRunId,
+      targetProviderLeaseId: retryTargetProviderLeaseId,
+    })).resolves.toBe(true);
+
+    // Once the target lease has stamped nativeHarnessBackup, the source backup is retired for any further run.
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId,
+      environmentId,
+      issueId,
+      heartbeatRunId: retryRunId,
+      status: "active",
+      leasePolicy: "reuse_by_environment",
+      provider: "daytona",
+      providerLeaseId: retryTargetProviderLeaseId,
+      metadata: {
+        nativeHarnessBackup: {
+          schema: "paperclip.native-harness-backup-stamp.v2",
+          normalizedSessionId: seeded.normalizedSessionId,
+          runnerInstanceId: seeded.runnerInstanceId,
+          sessionScopeSha256: "a".repeat(64),
+          sourceProviderLeaseId: seeded.sourceProviderLeaseId,
+          authorizedProviderLeaseId: retryTargetProviderLeaseId,
+          manifestSha256: seeded.manifestSha256,
+          completedAt: seeded.completedAt,
+        },
+      },
+    });
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, retryRunId));
+
+    const thirdRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: thirdRunId,
+      companyId,
+      agentId,
+      issueId,
+      invocationSource: "automation",
+      status: "running",
+      nextEventSeq: 1,
+    });
+    await expect(authorize({
+      ...seeded,
+      currentRunId: thirdRunId,
+      targetProviderLeaseId: `sandbox-third-${randomUUID()}`,
+    })).resolves.toBe(false);
+  });
 });

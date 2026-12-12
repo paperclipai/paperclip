@@ -79,7 +79,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
       || stamp.runnerInstanceId !== input.manifest.runnerInstanceId) return false;
     // A released lease can still be selected for resume; only a retired one is final.
     const idleSource = !destroyed && !await settledRestoreHoldRetiresSource(db, lease);
-    if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input.currentRunId)) return false;
+    if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input)) return false;
     // Provider work recorded after the checkpoint means the destroyed sandbox
     // held newer state than this backup. Restoring would silently rewind it.
     const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
@@ -121,15 +121,56 @@ async function supersedeIdleWarmSource(db: Db, lease: typeof environmentLeases.$
 
 const TERMINAL_SOURCE_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
 
+async function priorRestoreClaimStillHolds(
+  db: Db,
+  lease: typeof environmentLeases.$inferSelect,
+  input: { currentRunId: string; targetProviderLeaseId?: string | null },
+): Promise<boolean> {
+  const superseded = lease.metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] as
+    | { reason?: unknown; supersededByRunId?: unknown; supersededByProviderLeaseId?: unknown }
+    | undefined;
+  if (superseded?.reason !== "harness_backup_restored_elsewhere") return false;
+  if (
+    typeof superseded.supersededByRunId !== "string" ||
+    !superseded.supersededByRunId ||
+    typeof superseded.supersededByProviderLeaseId !== "string" ||
+    !superseded.supersededByProviderLeaseId
+  ) {
+    return true;
+  }
+  if (superseded.supersededByRunId === input.currentRunId) {
+    if (superseded.supersededByProviderLeaseId !== input.targetProviderLeaseId) return true;
+  } else {
+    const [claimRun] = await db
+      .select({ status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, superseded.supersededByRunId)))
+      .limit(1);
+    if (!claimRun || !TERMINAL_SOURCE_RUN_STATUSES.has(claimRun.status)) return true;
+  }
+  const targetLeases = await db
+    .select({ metadata: environmentLeases.metadata })
+    .from(environmentLeases)
+    .where(and(
+      eq(environmentLeases.companyId, lease.companyId),
+      eq(environmentLeases.providerLeaseId, superseded.supersededByProviderLeaseId),
+    ));
+  return targetLeases.some(row =>
+    readNativeHarnessBackupStamp(row.metadata?.nativeHarnessBackup, superseded.supersededByProviderLeaseId as string) !== null);
+}
+
 /**
  * A warm reusable lease whose run has ended and that no run holds. Its sandbox
  * may still be running, but only a run does provider work there, and the
  * caller's later-work check proves none did after the backup. A pending
  * workspace export or cleanup on the allocation keeps it ambiguous.
  */
-async function idleWarmSourceRetiresBackup(db: Db, lease: typeof environmentLeases.$inferSelect, currentRunId: string) {
-  const superseded = lease.metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] as { reason?: unknown } | undefined;
-  if (superseded?.reason === "harness_backup_restored_elsewhere") return false;
+async function idleWarmSourceRetiresBackup(
+  db: Db,
+  lease: typeof environmentLeases.$inferSelect,
+  input: { currentRunId: string; targetProviderLeaseId?: string | null },
+) {
+  if (await priorRestoreClaimStillHolds(db, lease, input)) return false;
   const idleRetainedOrReleased = ["released", "retained"].includes(lease.status)
     && lease.metadata?.pendingCleanupInFlight !== true;
   const stopOnlyPending = lease.status === "pending_cleanup"
@@ -141,14 +182,14 @@ async function idleWarmSourceRetiresBackup(db: Db, lease: typeof environmentLeas
     && Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup");
   if (lease.leasePolicy !== "reuse_by_environment"
     || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending)
-    || !lease.heartbeatRunId || lease.heartbeatRunId === currentRunId
+    || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId
     // A restore hold or a pending shutdown settlement still protects the files; reuse skips these too.
     || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)
     || (lease.metadata?.legacyShutdownWorkspaceSettlement as { state?: unknown } | undefined)?.state === "pending") return false;
   const [run] = await db.select({ sourceRunStatus: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId))).limit(1);
   if (!run || !TERMINAL_SOURCE_RUN_STATUSES.has(run.sourceRunStatus)) return false;
-  return !await nativeWorkspaceExportPendingForResource(db, lease, currentRunId);
+  return !await nativeWorkspaceExportPendingForResource(db, lease, input.currentRunId);
 }
 
 /**
