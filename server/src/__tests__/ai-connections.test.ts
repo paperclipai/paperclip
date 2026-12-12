@@ -7,6 +7,7 @@ import { updateAgentConfigurationInTransaction } from "../services/agent-configu
 import { approvals, issueApprovals } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import * as claudeServer from "@paperclipai/adapter-claude-local/server";
 // Background plan observations have their own provider-fixture coverage. Runtime
 // auth tests must not send the selected fixture credentials to a real provider.
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
@@ -17,10 +18,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { promises as fs } from "node:fs";
-import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, inArray } from "drizzle-orm";
 import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
@@ -2703,6 +2704,162 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       reader.mockResolvedValue({ credential: "completed-before-restart", accountLabel: undefined });
       await expect(login.check(companyId, owner, { ...intent, agentIds: [] }, id)).resolves.toEqual({ status: "ready" });
     } finally { reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)); }
+  });
+  it("keeps a Claude sign-in due for the expiry worker until its Keychain item is deleted", async () => {
+    const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
+    const id = randomUUID();
+    const owner = "keychain-retry";
+    const intent = { provider: "anthropic", method: "subscription", ownership: "personal", name: "Locked Keychain", allAgents: false, agentIds: [] } as const;
+    await db.insert(adapterAuthSessions).values({ id, publicSessionId: id, companyId, environmentId: environment.id, startedByUserId: owner, adapterType: "claude_local", aiConnection: { ...intent, agentIds: [] }, connectionMethod: "local_subscription", status: "waiting_for_user", expiresAt: new Date(Date.now() + 60_000) });
+    const directory = path.join(home, "instances", "ai-connection-fixture", "ai-local-logins", id);
+    const read = async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)))[0]!;
+    const remove = vi.spyOn(claudeServer, "deleteIsolatedClaudeKeychainCredential").mockResolvedValue(false);
+    const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails");
+    try {
+      const login = localAiLoginService(db);
+      await mkdir(directory, { recursive: true });
+      await expect(login.cancel(companyId, owner, id)).rejects.toThrow("Keychain item");
+      expect(remove).toHaveBeenLastCalledWith(directory);
+      expect(await read()).toMatchObject({ status: "waiting_for_user", expiresAt: expect.any(Date) });
+      await db.update(adapterAuthSessions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(adapterAuthSessions.id, id));
+      await expect(login.reapExpired()).rejects.toThrow("cleanup failed");
+      expect(await read()).toMatchObject({ status: "waiting_for_user", expiresAt: expect.any(Date) });
+      await expect(stat(directory)).resolves.toBeTruthy();
+      expect(await login.nextCleanupAt()).not.toBeNull();
+      remove.mockResolvedValue(true);
+      await login.reapExpired();
+      expect(await read()).toMatchObject({ status: "cancelled", expiresAt: null });
+      await expect(stat(directory)).rejects.toThrow();
+      await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+      const replaced = await login.start(companyId, owner, { ...intent, agentIds: [] });
+      const completed = await login.start(companyId, owner, { ...intent, agentIds: [] }, true);
+      expect(remove).toHaveBeenLastCalledWith(path.join(path.dirname(directory), replaced.sessionId));
+      reader.mockResolvedValue({ credential: "fixture-local-token", accountLabel: undefined });
+      await login.complete(companyId, owner, completed.sessionId, { ...intent, agentIds: [] });
+      expect(remove).toHaveBeenLastCalledWith(path.join(path.dirname(directory), completed.sessionId));
+    } finally { remove.mockRestore(); reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner)); }
+  });
+  it("reaches later expired sign-ins while older ones continue to fail their cleanup", async () => {
+    const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
+    const attempt = (provider: "anthropic" | "openai", age: number) => {
+      const id = randomUUID();
+      return { id, publicSessionId: id, companyId, environmentId: environment.id, startedByUserId: `batch-${id}`, adapterType: provider === "anthropic" ? "claude_local" : "codex_local",
+        aiConnection: { provider, method: "subscription" as const, ownership: "personal" as const, name: "Expired sign-in", allAgents: false, agentIds: [] as string[] },
+        connectionMethod: "local_subscription" as const, status: "waiting_for_user" as const, expiresAt: new Date(Date.now() - age) };
+    };
+    const stuck = Array.from({ length: 16 }, (_, index) => attempt("anthropic", 120_000 - index));
+    const later = attempt("openai", 1000);
+    await db.insert(adapterAuthSessions).values([...stuck, later]);
+    const status = async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, later.id)))[0]!.status;
+    const remove = vi.spyOn(claudeServer, "deleteIsolatedClaudeKeychainCredential").mockResolvedValue(false);
+    try {
+      const login = localAiLoginService(db);
+      await expect(login.reapExpired()).rejects.toThrow("cleanup failed");
+      expect(await status()).toBe("waiting_for_user");
+      await expect(login.reapExpired()).rejects.toThrow("cleanup failed");
+      expect(await status()).toBe("timed_out");
+      expect(remove).toHaveBeenCalledTimes(31);
+      expect(await login.nextCleanupAt()).not.toBeNull();
+    } finally { remove.mockRestore(); await db.delete(adapterAuthSessions).where(inArray(adapterAuthSessions.id, [...stuck, later].map(row => row.id))); }
+  });
+  function signInRace(owner: string, abort?: (process: number) => void | Promise<void>) {
+    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: owner, allAgents: false, agentIds: [] as string[] } as const;
+    const running = new Set<number>();
+    let launched = 0;
+    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => {
+      const process = ++launched;
+      running.add(process);
+      return { abort: () => abort ? abort(process) : void running.delete(process) } as never;
+    });
+    const login = localAiLoginService(db);
+    return {
+      login, owner, running, launched: () => launched,
+      start: () => login.start(companyId, owner, intent),
+      attempt: async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner)))[0]!,
+      expire: (ms: number) => db.update(adapterAuthSessions).set({ expiresAt: new Date(Date.now() + ms) }).where(eq(adapterAuthSessions.startedByUserId, owner)),
+      async beforeTransaction<T>(hook: (call: number) => Promise<unknown>, run: () => Promise<T>) {
+        const transaction = db.transaction.bind(db);
+        let call = 0;
+        const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
+          await hook(++call);
+          return transaction(...args);
+        }) as typeof db.transaction);
+        try { return await run(); } finally { spy.mockRestore(); }
+      },
+      async done() {
+        browserLoginMock.startLocalBrowserLogin.mockReset();
+        await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
+      },
+    };
+  }
+  it.each([
+    { retire: "cancel", status: "cancelled" },
+    { retire: "reapExpired", status: "timed_out" },
+  ] as const)("stops a sign-in process that a reopen launched during $retire", async ({ retire, status }) => {
+    const race = signInRace(`reopen-during-${retire}`);
+    try {
+      const id = (await race.start()).sessionId;
+      const expire = async (ms: number) => { if (retire === "reapExpired") await race.expire(ms); };
+      await expire(-1000);
+      let reopened = false;
+      await race.beforeTransaction(async () => {
+        if (reopened || race.running.size) return;
+        reopened = true;
+        await expire(60_000);
+        expect((await race.start()).sessionId).toBe(id);
+        expect([...race.running]).toEqual([2]);
+        await expire(-1000);
+      }, async () => { await (retire === "cancel" ? race.login.cancel(companyId, race.owner, id) : race.login.reapExpired()); });
+      expect(reopened).toBe(true);
+      expect([...race.running]).toEqual([]);
+      expect(await race.attempt()).toMatchObject({ status, expiresAt: null });
+    } finally { await race.done(); }
+  });
+  it.each([
+    { owner: "launch-read-fails", error: "database unavailable" },
+    { owner: "expired-before-launch", error: "This sign-in attempt has expired or was cancelled" },
+  ])("launches no sign-in process when the read under the lock ends with: $error", async ({ owner, error }) => {
+    const race = signInRace(owner);
+    try {
+      await expect(race.beforeTransaction(async (call) => {
+        if (call !== 2) return;
+        if (owner === "launch-read-fails") throw new Error(error);
+        await race.expire(-1000);
+      }, race.start)).rejects.toThrow(error);
+      expect(race.launched()).toBe(0);
+    } finally { await race.done(); }
+  });
+  it("records a pending cancellation when a process that a reopen launched has not stopped, and finishes it once it has", async () => {
+    const stopped = deferredSignal();
+    const race = signInRace("slow-second-stop", (process) => process === 1 ? undefined : stopped.promise);
+    try {
+      const id = (await race.start()).sessionId;
+      await expect(race.beforeTransaction(async (call) => { if (call === 1) await race.start(); },
+        () => race.login.cancel(companyId, race.owner, id))).rejects.toThrow("still stopping");
+      const attempt = await race.attempt();
+      expect(attempt).toMatchObject({ status: "waiting_for_user", failureReason: "local_login_retirement_pending" });
+      expect(attempt.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      stopped.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      await race.login.reapExpired();
+      expect(await race.attempt()).toMatchObject({ status: "cancelled", expiresAt: null });
+    } finally { stopped.resolve(); await race.done(); }
+  });
+  it.skipIf(process.getuid?.() === 0)("makes a cancel due for the expiry worker when its login home cannot be removed", async () => {
+    const race = signInRace("unremovable-home");
+    const parent = path.join(home, "instances", "ai-connection-fixture", "ai-local-logins");
+    try {
+      const id = (await race.start()).sessionId;
+      await chmod(parent, 0o500);
+      await expect(race.login.cancel(companyId, race.owner, id)).rejects.toMatchObject({ code: "EACCES" });
+      const pending = await race.attempt();
+      expect(pending).toMatchObject({ status: "waiting_for_user", failureReason: "local_login_retirement_pending" });
+      expect(pending.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      await expect(race.start()).rejects.toThrow();
+      await chmod(parent, 0o700);
+      await race.login.reapExpired();
+      expect(await race.attempt()).toMatchObject({ status: "cancelled", expiresAt: null });
+    } finally { await chmod(parent, 0o700); await race.done(); }
   });
   it("requires an owned browser sign-in attempt for local subscriptions", async () => {
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({ credential: "fixture-local-token", accountLabel: undefined });
