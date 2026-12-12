@@ -1,13 +1,15 @@
-// One Vitest retry is a PR and merge-queue safety net for contention flakes: a
-// test that fails once under a loaded runner otherwise forces a whole-workflow
-// re-run or queue eviction. Every pass that needed a retry is surfaced by
-// scripts/ci/retry-reporter.mjs; post-merge release verification stays at 0.
+// One Vitest retry is a PR, merge-queue, and Cloud readiness safety net for
+// contention flakes: a test that fails once under a loaded runner otherwise
+// forces a whole-workflow re-run, queue eviction, or failed master deploy.
+// Every pass that needed a retry is surfaced by scripts/ci/retry-reporter.mjs;
+// tagged Release verification stays at 0.
 //
 export const vitestRetryEnvName = "PAPERCLIP_VITEST_RETRY";
 export const prWorkflowName = "PR";
 export const mergeQueueWorkflowName = "Merge queue checks";
+export const cloudReadinessWorkflowName = "Cloud readiness";
 export const prDefaultVitestRetry = 1;
-const defaultRetryWorkflows = new Set([prWorkflowName, mergeQueueWorkflowName]);
+const defaultRetryWorkflows = new Set([prWorkflowName, mergeQueueWorkflowName, cloudReadinessWorkflowName]);
 
 export function vitestRetryCount(env = process.env) {
   const configured = env[vitestRetryEnvName]?.trim();

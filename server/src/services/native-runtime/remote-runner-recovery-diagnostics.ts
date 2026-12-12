@@ -264,3 +264,57 @@ export function remoteRecoveryProbeReason(stage: RemoteRunnerRecoveryDiagnostic[
   }
   return "probe_failed";
 }
+
+export type SettledRemoteRunnerExitPolicy =
+  | "suspended"
+  | "fresh_start"
+  | "fresh_bootstrap"
+  | "warm_settled";
+
+export function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
+  return ["ready", "suspended", "connecting"].includes(String(state.lifecycle))
+    && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null;
+}
+
+export function diagnosticMatchesSettledRunnerExit(
+  diagnostic: RemoteRunnerRecoveryDiagnostic,
+  policy: SettledRemoteRunnerExitPolicy,
+): boolean {
+  if (diagnostic.stage !== "process_verification" || diagnostic.reason !== "process_not_running") {
+    return false;
+  }
+  switch (policy) {
+    case "fresh_bootstrap":
+      return exitedRunnerRequestedFreshBootstrap(diagnostic);
+    case "fresh_start":
+      return true;
+    case "suspended":
+      return diagnostic.runnerLifecycle === "suspended" && diagnostic.runnerSettled === true;
+    case "warm_settled":
+      return diagnostic.runnerSettled === true && (
+        diagnostic.runnerLifecycle === "ready"
+        || diagnostic.runnerLifecycle === "suspended"
+        || exitedRunnerRequestedFreshBootstrap(diagnostic)
+      );
+  }
+}
+
+export function runnerStateMatchesSettledExitPolicy(
+  state: Record<string, unknown>,
+  policy: SettledRemoteRunnerExitPolicy,
+): boolean {
+  switch (policy) {
+    case "fresh_bootstrap":
+      return runnerStateRequestsFreshBootstrap(state);
+    case "fresh_start":
+      return runnerStateAllowsFreshStart(state);
+    case "suspended":
+      return state.lifecycle === "suspended" && describeExitedRemoteRunner(state).runnerSettled === true;
+    case "warm_settled":
+      return describeExitedRemoteRunner(state).runnerSettled === true && (
+        state.lifecycle === "ready"
+        || state.lifecycle === "suspended"
+        || runnerStateRequestsFreshBootstrap(state)
+      );
+  }
+}

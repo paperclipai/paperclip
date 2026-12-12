@@ -1,5 +1,5 @@
 {
-  "id": "d66102de-206a-44ad-9d8f-38a1ca39bb78",
+  "id": "c0fb9c49-f79d-4b78-8c73-7dee931234f5",
   "prevId": "a6bcc251-b487-4034-b649-f29bb7203fc3",
   "version": "7",
   "dialect": "postgresql",
@@ -38726,21 +38726,6 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running', 'scheduled_retry')",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_wakeup_request_id_idx": {
-          "name": "heartbeat_runs_wakeup_request_id_idx",
-          "columns": [
-            {
-              "expression": "wakeup_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
           "concurrently": true,
           "method": "btree",
           "with": {}

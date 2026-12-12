@@ -229,13 +229,17 @@ import { useProjectOrder } from "../hooks/useProjectOrder";
 import { isEligibleRecentTask, recordRecentTask } from "../lib/recent-tasks";
 import { modelStillUnavailableToast } from "../lib/model-retry-refusal";
 import {
+  agentRouteRef,
   relativeTime,
   cn,
   formatDurationMs,
   formatTokens,
+  issueOriginRoutineId,
   visibleRunCostUsd,
   visibleRunTokenTotal,
 } from "../lib/utils";
+import { agentDetailHref } from "./agent-detail-navigation";
+import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { ProjectTile } from "../components/ProjectTile";
@@ -507,6 +511,7 @@ type ActionableIssueThreadInteraction =
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
 type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
+  questionReceipt?: AskUserQuestionsInteraction;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -1040,8 +1045,7 @@ export function IssueDetailLoadingState({
                   {identifier}
                 </span>
               ) : null}
-              {headerSeed.originKind === "routine_execution" &&
-              headerSeed.originId ? (
+              {issueOriginRoutineId(headerSeed) ? (
                 <Badge
                   variant="outline"
                   className="border-violet-500/30 bg-violet-500/10 text-(length:--text-nano) text-violet-600 dark:text-violet-400"
@@ -2187,6 +2191,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           return [
             {
               id: `interaction-response:${interaction.id}`,
+              ...(interaction.kind === "ask_user_questions" ? { questionReceipt: interaction } : {}),
               companyId: interaction.companyId,
               issueId: interaction.issueId,
               authorType: interaction.resolvedByAgentId ? "agent" : "user",
@@ -7936,6 +7941,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       />
     ) : null;
 
+  const originRoutineId = issueOriginRoutineId(issue);
   const issueStatusControl = (
     <StatusIcon
       {...taskStatusIconProps(issue)}
@@ -8044,11 +8050,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </Badge>
         )}
 
-        {issue.originKind === "routine_execution" && issue.originId && (
+        {originRoutineId && (
           <Link
-            to={`/routines/${issue.originId}`}
+            to={routinePath(originRoutineId)}
             className="inline-flex items-center gap-1 rounded-full bg-violet-500/10 border border-violet-500/30 px-2 py-0.5 text-(length:--text-nano) font-medium text-violet-600 dark:text-violet-400 shrink-0 hover:bg-violet-500/20 transition-colors"
-            title={`Routine execution from routine ${issue.originId}`}
+            title={`Routine execution from routine ${originRoutineId}`}
           >
             <Repeat className="h-3 w-3" />
             Routine
@@ -8584,7 +8590,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           )}
           {resolvedDetailTab === "chat" && (
             <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
-              issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
+              issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
+              agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
+              preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />

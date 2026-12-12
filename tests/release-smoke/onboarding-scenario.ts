@@ -166,11 +166,12 @@ export async function completeOnboarding(page: Page, {
   ).toBeVisible({ timeout: 20_000 });
   const choices = page.getByTestId("task-chat-composer-takeover");
   await expect(choices).toBeVisible({ timeout: 20_000 });
-  await expect(choices.getByRole("radio")).toHaveCount(3);
+  await expect(choices.getByRole("radio")).toHaveCount(4);
   for (const label of [
     "Interview me about my goals",
     "Tell me what Paperclip can do",
     "Help me accomplish a task",
+    "Other",
   ]) {
     await expect(choices.getByRole("radio", { name: label, exact: true })).toBeVisible();
   }

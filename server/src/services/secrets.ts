@@ -1346,6 +1346,21 @@ export function secretService(db: Db | DbTransaction) {
     }
   }
 
+  // A release without the label can create connection tokens while a deploy
+  // overlaps; the first read by this release labels them.
+  async function labelUnlabelledConnectionToken(
+    companyId: string,
+    secret: { id: string; scope: string; systemPurpose?: string | null },
+    accessContext: { consumerType: string; consumerId: string; configPath?: string | null } | null | undefined,
+  ) {
+    if (secret.systemPurpose || secret.scope !== "company" || !accessContext || !isConnectionConsumer(accessContext)) return;
+    if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(accessContext.configPath ?? "")) return;
+    if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size === 0) return;
+    await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
+      eq(companySecrets.id, secret.id), eq(companySecrets.companyId, companyId), isNull(companySecrets.systemPurpose),
+    ));
+  }
+
   async function assertNoConnectionOAuthTokens(
     companyId: string,
     secretIds: string[],
@@ -1570,6 +1585,7 @@ export function secretService(db: Db | DbTransaction) {
       }
       await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
       const binding = await assertBindingContext(companyId, secret.id, bindingContext);
+      if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
       const versionRow = preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
         ? preloaded.version : await getSecretVersion(secret.id, resolvedVersion);
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });

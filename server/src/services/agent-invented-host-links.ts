@@ -14,7 +14,7 @@ export const BOARD_ROUTE_ROOTS = new Set([
   "dashboard", "companies", "company", "skills", "teams-catalog", "org", "agents", "chats", "apps",
   "projects", "workspaces", "execution-workspaces", "issues", "tasks", "responsibilities", "routines", "goals", "artifacts",
   "tools", "approvals", "costs", "usage", "activity", "audit", "decisions", "inbox", "board-chat", "u",
-  "design-guide", "search", "settings", "timeline", "status", "status-cards",
+  "design-guide", "search", "settings", "timeline", "status", "status-cards", "records",
 ]);
 
 const URL_PATTERN = /https?:\/\/(?:\[[0-9A-Fa-f:.]+\](?::\d+)?|[^\s/?#()<>[\]"'`]+)[^\s()<>[\]"'`]*/gi;

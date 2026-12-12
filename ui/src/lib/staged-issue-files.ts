@@ -84,6 +84,18 @@ export async function writeStagedIssueFiles(key: string, files: StagedIssueFile[
   });
 }
 
+export async function clearStagedIssueFiles(key: string): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction("files", "readwrite");
+    transaction.objectStore("files").delete(key);
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error);
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
 /**
  * Deletes every staged draft file in this browser. Sign-out calls it. Other
  * tabs close their connection on `versionchange`, so a blocked delete still
