@@ -273,7 +273,7 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
       access: { currentUserRole: "owner", canManageMembers: true, canApproveJoinRequests: false },
     });
     mockDashboardSummary.mockResolvedValue({
-      agents: { active: 2, running: 1, paused: 0, error: 0 },
+      agents: { active: 2, running: 1, paused: 3, error: 0 },
       tasks: { open: 5, inProgress: 2, blocked: 1, done: 10 },
       costs: { monthSpendCents: 1250, monthBudgetCents: 5000, monthUtilizationPercent: 25 },
       pendingApprovals: 1,
@@ -399,11 +399,14 @@ describe("mobile collections, tables, popovers, and settings polish", () => {
   it("stacks Dashboard charts into 1 column on mobile and aligns summary cards to uniform height", async () => {
     renderWithClient(<Dashboard />);
     await vi.waitFor(() => {
-      const metricLabel = Array.from(container.querySelectorAll("p")).find((el) => el.textContent === "Agents Enabled");
+      const metricLabel = Array.from(container.querySelectorAll("p")).find((el) => el.textContent === "Total Agents");
       expect(metricLabel).toBeDefined();
     });
 
-    const metricLabel = Array.from(container.querySelectorAll("p")).find((el) => el.textContent === "Agents Enabled");
+    const metricLabel = Array.from(container.querySelectorAll("p")).find((el) => el.textContent === "Total Agents");
+    expect(metricLabel?.previousElementSibling?.textContent).toBe("6");
+    const inProgress = Array.from(container.querySelectorAll("a")).find((el) => el.textContent?.includes("Tasks In Progress"));
+    expect(inProgress?.getAttribute("href")).toBe("/issues?view=all&status=in_progress");
     const metricGrid = metricLabel?.closest(".grid");
     expect(metricGrid?.className).toContain("auto-rows-fr");
     expect(metricGrid?.className).toContain("items-stretch");

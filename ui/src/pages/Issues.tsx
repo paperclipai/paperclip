@@ -44,6 +44,8 @@ import {
   resolveInitialTaskView,
   saveLastTaskView,
   taskView,
+  writeTaskLinkFilters,
+  type TaskLinkFilters,
   type TaskViewKey,
 } from "../lib/task-views";
 import { useTaskArchiveAction } from "../hooks/useTaskArchiveAction";
@@ -262,7 +264,18 @@ function OrganizationIssues({
     });
   }, [writeTaskParams]);
   const participantAgentId = searchParams.get("participantAgentId") ?? undefined;
+  const initialAssignees = searchParams.getAll("assignee").filter(Boolean);
   const initialWorkspaces = searchParams.getAll("workspace").filter((workspaceId) => workspaceId.length > 0);
+  const urlStatuses = searchParams.getAll("status").filter(Boolean);
+  const handleFiltersChange = useCallback((filters: TaskLinkFilters) => {
+    if (
+      filters.statuses ||
+      (filters.assignees && searchParams.has("assignee")) ||
+      (filters.workspaces && searchParams.has("workspace"))
+    ) {
+      writeTaskParams(next => writeTaskLinkFilters(next, filters));
+    }
+  }, [searchParams, writeTaskParams]);
   const workspaceIdFilter = initialWorkspaces.length === 1 ? initialWorkspaces[0] : undefined;
   const handleSearchChange = useCallback((search: string) => {
     const nextUrl = buildIssuesSearchUrl(window.location.href, search);
@@ -415,9 +428,10 @@ function OrganizationIssues({
       rowPresentation={issuesPresentation.rowPresentation}
       toolbarPresentation={issuesPresentation.toolbarPresentation}
       issueLinkState={issueLinkState}
-      initialAssignees={searchParams.get("assignee") ? [searchParams.get("assignee")!] : undefined}
+      initialAssignees={initialAssignees.length > 0 ? initialAssignees : undefined}
       initialWorkspaces={initialWorkspaces.length > 0 ? initialWorkspaces : undefined}
-      initialStatuses={initialStatuses}
+      initialStatuses={urlStatuses.length > 0 ? urlStatuses : initialStatuses}
+      onFiltersChange={handleFiltersChange}
       toolbarContext={toolbarContext}
       initialSearch={syncedSearch}
       onSearchChange={handleSearchChange}

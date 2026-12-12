@@ -20,7 +20,10 @@ import { useTaskListCollection } from "@/hooks/useTaskListCollection";
 import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
-import { taskListViewStorageKey } from "@/lib/task-list-views";
+import { taskListViews, taskListViewStorageKey, type TaskListView } from "@/lib/task-list-views";
+import { writeTaskStatusParams } from "@/lib/task-views";
+import type { IssueFilterState } from "@/lib/issue-filters";
+import { useSearchParams } from "@/lib/router";
 import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
@@ -28,6 +31,7 @@ const pageSize = 200;
 /** Real API adapter for the Design proposals / Pages / Tasks composition.
  * All visual and collection behavior comes from the reviewed shared subjects. */
 export function DesignSandboxTasks() {
+  const [params, setParams] = useSearchParams();
   const { selectedCompanyId: companyId } = useCompany();
   const { userId } = useAccountIdentity();
   const { openNewIssue } = useDialogActions();
@@ -81,7 +85,27 @@ export function DesignSandboxTasks() {
   }));
   const collection = useTaskListCollection({ items, companyId, userId,
     viewStorageKey: taskListViewStorageKey("design-integration-sandbox", userId ?? "local-board"),
+    initialView: taskListViews.find(option => option.value === params.get("view"))?.value,
+    initialFilters: { statuses: params.getAll("status").filter(Boolean) },
   });
+  function writeLocation(view: TaskListView, statuses: string[]) {
+    const next = new URLSearchParams(params);
+    next.set("view", view);
+    writeTaskStatusParams(next, statuses);
+    setParams(next, { replace: true });
+  }
+  function changeView(view: TaskListView) {
+    collection.setView(view);
+    writeLocation(view, collection.filters.statuses);
+  }
+  function changeFilters(patch: Partial<IssueFilterState>) {
+    collection.updateFilters(patch);
+    if (patch.statuses !== undefined) writeLocation(collection.view, patch.statuses);
+  }
+  function clearFilters() {
+    collection.clear();
+    writeLocation("all", []);
+  }
   const update = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) => issuesApi.update(id, data),
     onSuccess: () => { void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId!) }); },
@@ -89,13 +113,13 @@ export function DesignSandboxTasks() {
   const error = (tasks.isFetchNextPageError ? null : tasks.error) ?? agents.error ?? projects.error ?? directory.error ?? labels.error ?? unread.error ?? update.error;
   const empty = collection.companyItems.length === 0
     ? <EmptyState icon={ListChecks} message="No tasks in this organization" action="New Task" onAction={() => openNewIssue()} />
-    : <EmptyState icon={SearchX} message="No tasks match this view" action="Clear filters" hideActionIcon onAction={collection.clear} />;
+    : <EmptyState icon={SearchX} message="No tasks match this view" action="Clear filters" hideActionIcon onAction={clearFilters} />;
 
   if (!companyId) return <EmptyState icon={ListChecks} message="Select an organization to view tasks." />;
   return <TruncatedTextMarqueeProvider><div className="task-row-design-preview flex flex-col gap-8" data-testid="design-sandbox-tasks">
-    <TaskListToolbar view={collection.view} onViewChange={collection.setView} query={collection.query} onQueryChange={collection.setQuery}
+    <TaskListToolbar view={collection.view} onViewChange={changeView} query={collection.query} onQueryChange={collection.setQuery}
       layout={collection.layout} onLayoutChange={collection.setLayout} allExpanded={collection.allExpanded} onToggleExpanded={collection.toggleExpanded}
-      onNewTask={() => openNewIssue()} filters={{ state: collection.filters, onChange: collection.updateFilters, activeFilterCount: collection.activeFilterCount,
+      onNewTask={() => openNewIssue()} filters={{ state: collection.filters, onChange: changeFilters, activeFilterCount: collection.activeFilterCount,
         enableLiveRunsFilter: false,
         agents: agents.data ?? [], projects: projects.data ?? [], labels: labels.data ?? [], currentUserId: userId, creators: collection.creators }} />
     {error ? <div role="alert" className="flex items-center gap-2 text-sm text-destructive"><span>{error instanceof Error ? error.message : "Could not load tasks"}</span><Button variant="outline" size="sm" onClick={() => { update.reset(); void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) }); void agents.refetch(); void projects.refetch(); void directory.refetch(); void labels.refetch(); }}>Retry</Button></div> : null}
