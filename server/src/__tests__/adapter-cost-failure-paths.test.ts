@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 
 const processResult = vi.hoisted(() => vi.fn());
@@ -32,7 +32,23 @@ describe("CLI adapter accounting on timeout", () => {
   // Keep OpenCode runtime config copies inside each fixture; host config may
   // include plugins and large dependency trees unrelated to accounting.
   const directories: string[] = [];
-  afterEach(async () => { vi.clearAllMocks(); for (const dir of directories.splice(0)) await rm(dir, { recursive: true, force: true }); });
+  const previousHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  beforeEach(async () => {
+    const home = await mkdtemp(join(tmpdir(), "paperclip-adapter-home-"));
+    directories.push(home);
+    // Adapters resolve skills homes and session dirs under the real home
+    // directory; keep those writes inside the fixture.
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+  });
+  afterEach(async () => {
+    vi.clearAllMocks();
+    for (const dir of directories.splice(0)) await rm(dir, { recursive: true, force: true });
+    if (previousHome.HOME === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome.HOME;
+    if (previousHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousHome.USERPROFILE;
+  });
   it.each(cases.filter(f => ["codex", "cursor", "opencode"].includes(f.name)))("$name preserves malformed optional counters through the checkpoint wrapper", async fixture => {
     const dir = await mkdtemp(join(tmpdir(), "paperclip-invalid-counter-")); directories.push(dir);
     const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'openai  test\\n'\n", { mode: 0o755 });

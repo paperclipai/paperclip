@@ -66,8 +66,12 @@ import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
-const PAPERCLIP_SESSIONS_DIR = path.join(os.homedir(), ".pi", "paperclips");
-const PI_AGENT_SKILLS_DIR = path.join(os.homedir(), ".pi", "agent", "skills");
+function paperclipSessionsDir(): string {
+  return path.join(os.homedir(), ".pi", "paperclips");
+}
+function piAgentSkillsDir(): string {
+  return path.join(os.homedir(), ".pi", "agent", "skills");
+}
 
 function firstNonEmptyLine(text: string): string {
   return (
@@ -100,32 +104,32 @@ async function ensurePiSkillsInjected(
   const desiredSet = new Set(desiredSkillNames ?? skillsEntries.map((entry) => entry.key));
   const selectedEntries = skillsEntries.filter((entry) => desiredSet.has(entry.key));
   if (selectedEntries.length === 0) return;
-  await fs.mkdir(PI_AGENT_SKILLS_DIR, { recursive: true });
+  await fs.mkdir(piAgentSkillsDir(), { recursive: true });
   const removedSkills = await removeMaintainerOnlySkillSymlinks(
-    PI_AGENT_SKILLS_DIR,
+    piAgentSkillsDir(),
     selectedEntries.map((entry) => entry.runtimeName),
   );
   for (const skillName of removedSkills) {
     await onLog(
       "stderr",
-      `[paperclip] Removed maintainer-only Pi skill "${skillName}" from ${PI_AGENT_SKILLS_DIR}\n`,
+      `[paperclip] Removed maintainer-only Pi skill "${skillName}" from ${piAgentSkillsDir()}\n`,
     );
   }
 
   for (const entry of selectedEntries) {
-    const target = path.join(PI_AGENT_SKILLS_DIR, entry.runtimeName);
+    const target = path.join(piAgentSkillsDir(), entry.runtimeName);
 
     try {
       const result = await ensurePaperclipSkillSymlink(entry.source, target);
       if (result === "skipped") continue;
       await onLog(
         "stderr",
-        `[paperclip] ${result === "repaired" ? "Repaired" : "Injected"} Pi skill "${entry.runtimeName}" into ${PI_AGENT_SKILLS_DIR}\n`,
+        `[paperclip] ${result === "repaired" ? "Repaired" : "Injected"} Pi skill "${entry.runtimeName}" into ${piAgentSkillsDir()}\n`,
       );
     } catch (err) {
       await onLog(
         "stderr",
-        `[paperclip] Failed to inject Pi skill "${entry.runtimeName}" into ${PI_AGENT_SKILLS_DIR}: ${err instanceof Error ? err.message : String(err)}\n`,
+        `[paperclip] Failed to inject Pi skill "${entry.runtimeName}" into ${piAgentSkillsDir()}: ${err instanceof Error ? err.message : String(err)}\n`,
       );
     }
   }
@@ -150,13 +154,13 @@ function resolvePiBiller(env: Record<string, string>, provider: string | null): 
 }
 
 async function ensureSessionsDir(): Promise<string> {
-  await fs.mkdir(PAPERCLIP_SESSIONS_DIR, { recursive: true });
-  return PAPERCLIP_SESSIONS_DIR;
+  await fs.mkdir(paperclipSessionsDir(), { recursive: true });
+  return paperclipSessionsDir();
 }
 
 function buildSessionPath(agentId: string, timestamp: string): string {
   const safeTimestamp = timestamp.replace(/[:.]/g, "-");
-  return path.join(PAPERCLIP_SESSIONS_DIR, `${safeTimestamp}-${agentId}.jsonl`);
+  return path.join(paperclipSessionsDir(), `${safeTimestamp}-${agentId}.jsonl`);
 }
 
 function buildRemoteSessionPath(sessionRootDir: string, agentId: string, timestamp: string): string {
@@ -691,7 +695,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
         args.push("--tools", "read,bash,edit,write,grep,find,ls");
         args.push("--session", sessionFile);
-        args.push("--skill", remoteSkillsDir ?? PI_AGENT_SKILLS_DIR);
+        args.push("--skill", remoteSkillsDir ?? piAgentSkillsDir());
 
         if (extraArgs.length > 0) args.push(...extraArgs);
         args.push("--extension", attributionExtensionPath);

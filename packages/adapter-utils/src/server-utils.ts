@@ -355,7 +355,10 @@ function normalizePathSlashes(value: string): string {
 }
 
 function isMaintainerOnlySkillTarget(candidate: string): boolean {
-  return normalizePathSlashes(candidate).includes("/.agents/skills/");
+  const normalized = normalizePathSlashes(candidate);
+  if (!normalized.includes("/.agents/skills/")) return false;
+  const homeAgentsRoot = normalizePathSlashes(path.join(os.homedir(), ".agents"));
+  return normalized !== homeAgentsRoot && !normalized.startsWith(`${homeAgentsRoot}/`);
 }
 
 function skillLocationLabel(value: string | null | undefined): string | null {
@@ -4950,10 +4953,7 @@ export async function removeMaintainerOnlySkillSymlinks(
       const resolvedLinkedPath = path.isAbsolute(linkedPath)
         ? linkedPath
         : path.resolve(path.dirname(target), linkedPath);
-      if (
-        !isMaintainerOnlySkillTarget(linkedPath) &&
-        !isMaintainerOnlySkillTarget(resolvedLinkedPath)
-      ) {
+      if (!isMaintainerOnlySkillTarget(resolvedLinkedPath)) {
         continue;
       }
 
