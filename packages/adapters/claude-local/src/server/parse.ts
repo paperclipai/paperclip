@@ -403,11 +403,16 @@ function buildClaudeTransientHaystack(input: {
   const parsed = input.parsed ?? null;
   const resultText = parsed ? asString(parsed.result, "") : "";
   const parsedErrors = parsed ? extractClaudeErrorMessages(parsed) : [];
+  const providerStatus = parsed
+    ? asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0)
+    : 0;
   return [
     input.errorMessage ?? "",
     resultText,
+    parsed ? asString(parsed.error, "") : "",
+    providerStatus ? String(providerStatus) : "",
     ...parsedErrors,
-    input.stdout ?? "",
+    ...(parsed ? [] : [input.stdout ?? ""]),
     input.stderr ?? "",
   ]
     .join("\n")
@@ -573,7 +578,7 @@ export function isClaudeTransientUpstreamError(input: {
 }): boolean {
   const parsed = input.parsed ?? null;
   // Deterministic failures are handled by their own classifiers.
-  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
+  if (parsed && (isClaudeRefusalResult(parsed) || isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
     return false;
   }
   const loginMeta = detectClaudeLoginRequired({
@@ -596,7 +601,7 @@ export function isClaudeProviderQuotaError(input: {
   errorMessage?: string | null;
 }): boolean {
   const parsed = input.parsed ?? null;
-  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
+  if (parsed && (isClaudeRefusalResult(parsed) || isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
     return false;
   }
   const loginMeta = detectClaudeLoginRequired({

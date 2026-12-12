@@ -477,6 +477,26 @@ describe("isClaudeImageProcessingError", () => {
   });
 });
 
+  it("classifies a provider error carried only in error/api_error_status as transient", () => {
+    // The terminal result carries its rate-limit evidence in the error field and
+    // provider status instead of result text; excluding stdout must not drop it.
+    const input = {
+      parsed: { is_error: true, api_error_status: 429, error: "rate_limit_error" },
+      stdout: '{"type":"assistant","message":{"content":[{"type":"text","text":"ordinary prose"}]}}',
+      stderr: "",
+    };
+    expect(isClaudeTransientUpstreamError(input)).toBe(true);
+  });
+
+  it("still reaches the classifiers through the provider status field alone", () => {
+    const input = {
+      parsed: { is_error: true, api_error_status: 503 },
+      stdout: '{"type":"assistant","message":{"content":[{"type":"text","text":"ordinary prose"}]}}',
+      stderr: "",
+    };
+    expect(isClaudeTransientUpstreamError(input)).toBe(true);
+  });
+
 describe("extractClaudeRetryNotBefore", () => {
   it("parses the 'resets 4pm' hint in its explicit timezone", () => {
     const now = new Date("2026-04-22T15:15:00.000Z");
