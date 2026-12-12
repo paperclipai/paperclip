@@ -74,7 +74,7 @@ export function ManualOAuthCodePanel({
               }}
               placeholder="Paste authorization code or callback URL"
               disabled={submitting}
-              className={cn("h-10 font-mono text-sm", ANALYTICS_NO_CAPTURE_CLASS)}
+              className={cn("h-10 font-mono text-base md:text-sm", ANALYTICS_NO_CAPTURE_CLASS)}
             />
             <Button
               type="submit"

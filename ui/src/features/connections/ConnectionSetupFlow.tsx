@@ -862,8 +862,15 @@ function StandardConnectionSetupFlow({
     setDialogOAuthConnectionId(connection.id);
   }, []);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
-  const [manualOAuthContext, setManualOAuthContext] = useState<{ connectionId: string; state: string } | null>(null);
+  const [manualOAuthContext, setManualOAuthContext] = useState<{ connectionId: string; state: string; attemptId: number } | null>(null);
   const [manualOAuthError, setManualOAuthError] = useState<string | null>(null);
+  const manualOAuthAttemptSeqRef = useRef(0);
+  const activeManualOAuthAttemptRef = useRef<number | null>(null);
+  const clearManualOAuthContext = useCallback(() => {
+    activeManualOAuthAttemptRef.current = null;
+    setManualOAuthContext(null);
+    setManualOAuthError(null);
+  }, []);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
   const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
   const oauthLookupScopeRef = useRef(oauthLookupScope);
@@ -1004,24 +1011,36 @@ function StandardConnectionSetupFlow({
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
         savePendingCloudHandoff(start.handoff.session, destination.sessionStorage);
-        setManualOAuthContext(null);
+        clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
         setAuthorizationHost(target.host);
         let parsedState: string | null = null;
+        let isDirectLocalCallback = false;
         if (!start.handoff) {
           try {
-            parsedState = new URL(target.url).searchParams.get("state");
+            const parsedTarget = new URL(target.url);
+            parsedState = parsedTarget.searchParams.get("state");
+            const redirectParam = parsedTarget.searchParams.get("redirect_uri");
+            isDirectLocalCallback = Boolean(
+              redirectParam
+              && new URL(redirectParam).pathname === "/api/tools/oauth/callback",
+            );
           } catch {
             parsedState = null;
+            isDirectLocalCallback = false;
           }
         }
         const activeConnectionId = start.connectionId ?? dialogOAuthConnectionId ?? null;
-        setManualOAuthContext(
-          !start.handoff && activeConnectionId && parsedState
-            ? { connectionId: activeConnectionId, state: parsedState }
-            : null,
-        );
+        if (!start.handoff && isDirectLocalCallback && activeConnectionId && parsedState) {
+          manualOAuthAttemptSeqRef.current += 1;
+          const attemptId = manualOAuthAttemptSeqRef.current;
+          activeManualOAuthAttemptRef.current = attemptId;
+          setManualOAuthContext({ connectionId: activeConnectionId, state: parsedState, attemptId });
+          setManualOAuthError(null);
+        } else {
+          clearManualOAuthContext();
+        }
         setOAuthPhase("redirecting");
       }
       openAuthorization(target.url);
@@ -1030,16 +1049,19 @@ function StandardConnectionSetupFlow({
       if (controller.signal.aborted) return;
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
-      setManualOAuthContext(null);
+      clearManualOAuthContext();
       setOAuthPhase("error");
       setOAuthError(describeError(error).body);
       onPhaseChange?.("needs_retry");
     } finally {
       if (oauthHandoffAbortRef.current === controller) oauthHandoffAbortRef.current = null;
     }
-  }, [dialogOAuthConnectionId, host, onPhaseChange, openAuthorization]);
+  }, [clearManualOAuthContext, dialogOAuthConnectionId, host, onPhaseChange, openAuthorization]);
 
-  useEffect(() => () => oauthHandoffAbortRef.current?.abort(), []);
+  useEffect(() => () => {
+    oauthHandoffAbortRef.current?.abort();
+    activeManualOAuthAttemptRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!connectionIntentId) return;
@@ -1178,6 +1200,7 @@ function StandardConnectionSetupFlow({
     setLinkAdvancedOpen(false);
     setLinkGuidance(null);
     setGenericOAuthPending(false);
+    clearManualOAuthContext();
   };
 
   /**
@@ -1657,23 +1680,20 @@ function StandardConnectionSetupFlow({
     },
   });
   const completeOAuthCodeMutation = useMutation({
-    mutationFn: async (input: string) => {
-      if (!manualOAuthContext) {
-        throw new Error("Start sign-in again before entering a code.");
-      }
-      return toolsApi.completeOAuthCode(manualOAuthContext.connectionId, {
-        input,
-        state: manualOAuthContext.state,
+    mutationFn: async (variables: { input: string; connectionId: string; state: string; attemptId: number }) => {
+      return toolsApi.completeOAuthCode(variables.connectionId, {
+        input: variables.input,
+        state: variables.state,
       });
     },
-    onSuccess: (result) => {
+    onSuccess: (result, variables) => {
+      if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       firstSignInDraftRef.current = null;
       setDialogOAuthConnectionId(null);
       setAuthorizationFallbackUrl(null);
-      setManualOAuthContext(null);
-      setManualOAuthError(null);
+      clearManualOAuthContext();
       setGenericOAuthPending(false);
       setOAuthPhase("entry");
       if (selectedCompanyId) {
@@ -1689,19 +1709,26 @@ function StandardConnectionSetupFlow({
       if (onComplete) onComplete({ connectionId: result.connection.id });
       else navigate(`/apps/${result.connection.id}/permissions?success=1`);
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
       setManualOAuthError(describeError(error).body);
     },
   });
   const manualCodeCompletionProp: ManualOAuthCodeCompletionProps | undefined = manualOAuthContext
     ? {
         state: manualOAuthContext.state,
-        submitting: completeOAuthCodeMutation.isPending,
+        submitting: completeOAuthCodeMutation.isPending
+          && completeOAuthCodeMutation.variables?.attemptId === manualOAuthContext.attemptId,
         error: manualOAuthError,
         onClearError: () => setManualOAuthError(null),
         onSubmit: (input) => {
           setManualOAuthError(null);
-          completeOAuthCodeMutation.mutate(input);
+          completeOAuthCodeMutation.mutate({
+            input,
+            connectionId: manualOAuthContext.connectionId,
+            state: manualOAuthContext.state,
+            attemptId: manualOAuthContext.attemptId,
+          });
         },
       }
     : undefined;
@@ -2936,6 +2963,7 @@ function StandardConnectionSetupFlow({
         onRetry={beginDirectOAuth}
         onBack={() => {
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
           setOAuthPhase("entry");
           setOAuthError(null);
           backToGallery();
@@ -2944,6 +2972,7 @@ function StandardConnectionSetupFlow({
           if (cancellingSignIn) return;
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
           if (!await cancelFirstSignInDraft()) return;
           (onCancel ?? (() => navigate("/apps")))();
         }}
@@ -2973,6 +3002,7 @@ function StandardConnectionSetupFlow({
         cancelling={cancellingSignIn}
         onRetry={() => {
           setOAuthError(null);
+          clearManualOAuthContext();
           const connection = connectResult?.connection;
           if (connection) {
             setOAuthPhase("starting");
@@ -2986,6 +3016,7 @@ function StandardConnectionSetupFlow({
         }}
         onBack={() => {
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
           setGenericOAuthPending(false);
           setOAuthPhase("entry");
           setOAuthError(null);
@@ -2994,6 +3025,7 @@ function StandardConnectionSetupFlow({
           if (cancellingSignIn) return;
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
           if (!await cancelFirstSignInDraft()) return;
           (onCancel ?? (() => navigate("/apps")))();
         }}
