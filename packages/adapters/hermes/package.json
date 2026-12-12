@@ -1,41 +1,34 @@
 {
-  "name": "@paperclipai/hermes-paperclip-adapter",
+  "name": "@paperclipai/adapter-hermes",
   "version": "0.3.1",
-  "description": "Paperclip adapters for Hermes Agent local CLI and Hermes Gateway HTTP/SSE runs",
-  "type": "module",
   "license": "MIT",
-  "author": "Paperclip",
+  "homepage": "https://github.com/paperclipai/paperclip",
+  "bugs": {
+    "url": "https://github.com/paperclipai/paperclip/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/paperclipai/paperclip",
     "directory": "packages/adapters/hermes"
   },
-  "bugs": {
-    "url": "https://github.com/paperclipai/paperclip/issues"
-  },
-  "homepage": "https://github.com/paperclipai/paperclip/tree/master/packages/adapters/hermes#readme",
-  "keywords": [
-    "paperclip",
-    "hermes",
-    "hermes-agent",
-    "ai-agent",
-    "adapter",
-    "orchestration"
-  ],
+  "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./server": "./src/server/index.ts",
-    "./ui": "./src/ui/index.ts",
-    "./cli": "./src/cli/index.ts",
-    "./ui-parser": "./ui-parser.cjs",
-    "./gateway": "./src/gateway/index.ts",
-    "./gateway/server": "./src/gateway/server/index.ts",
-    "./gateway/ui": "./src/gateway/ui/index.ts",
-    "./gateway/cli": "./src/gateway/cli/index.ts",
-    "./gateway/ui-parser": "./gateway-ui-parser.cjs"
-  },
-  "paperclip": {
-    "adapterUiParser": "1.0.0"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui/index.d.ts",
+      "import": "./dist/ui/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/cli/index.js"
+    }
   },
   "publishConfig": {
     "access": "public",
@@ -55,59 +48,30 @@
       "./cli": {
         "types": "./dist/cli/index.d.ts",
         "import": "./dist/cli/index.js"
-      },
-      "./ui-parser": "./ui-parser.cjs",
-      "./gateway": {
-        "types": "./dist/gateway/index.d.ts",
-        "import": "./dist/gateway/index.js"
-      },
-      "./gateway/server": {
-        "types": "./dist/gateway/server/index.d.ts",
-        "import": "./dist/gateway/server/index.js"
-      },
-      "./gateway/ui": {
-        "types": "./dist/gateway/ui/index.d.ts",
-        "import": "./dist/gateway/ui/index.js"
-      },
-      "./gateway/cli": {
-        "types": "./dist/gateway/cli/index.d.ts",
-        "import": "./dist/gateway/cli/index.js"
-      },
-      "./gateway/ui-parser": "./gateway-ui-parser.cjs"
+      }
     },
     "main": "./dist/index.js",
-    "types": "./dist/index.d.ts",
-    "provenance": true
+    "types": "./dist/index.d.ts"
   },
   "files": [
-    "dist",
-    "skills",
-    "ui-parser.cjs",
-    "gateway-ui-parser.cjs",
-    "README.md",
-    "LICENSE"
+    "dist"
   ],
   "scripts": {
     "build": "tsc",
-    "dev": "tsc --watch",
-    "lint": "eslint src/",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:command-resolution": "vitest run src/server/command-resolution.test.ts",
-    "prepack": "node scripts/prepare-publish-package.mjs",
-    "postpack": "node scripts/restore-dev-package.mjs",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@paperclipai/adapter-utils": "workspace:*",
-    "picocolors": "^1.1.1"
+    "@paperclipai/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.3"
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=24.11.0"
-  }
+  },
+  "main": "./dist/index.js"
 }
