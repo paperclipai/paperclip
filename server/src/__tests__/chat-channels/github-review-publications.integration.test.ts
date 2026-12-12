@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { trace, type Span } from "@opentelemetry/api";
 import { and, asc, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -577,6 +578,60 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       await githubResponseCommentService(db, f.providerFetch).processPending();
       expect(f.responseComments.size).toBe(1);
       expect([...f.responseComments.values()][0].body).toContain("paused");
+    });
+
+    it("traces the delayed GitHub check write separately from its durable receipt", async () => {
+      const f = await publicationRetryFixture();
+      const active = new Set<string>();
+      const completed: string[] = [];
+      const writePhases: string[][] = [];
+      const originalGetTracer = trace.getTracer.bind(trace);
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
+      const tracer = vi.spyOn(trace, "getTracer").mockImplementation((name, version) => {
+        const original = originalGetTracer(name, version);
+        if (name !== "paperclip.github-publication") return original;
+        return {
+          ...original,
+          startActiveSpan: (spanName: string, _options: unknown, work: (span: Span) => unknown) => {
+            active.add(spanName);
+            return work({ end: () => {
+              active.delete(spanName);
+              completed.push(spanName);
+            } } as Span);
+          },
+        } as typeof original;
+      });
+      onTestFinished(() => { tracer.mockRestore(); vi.unstubAllEnvs(); });
+      const checkWrite = Promise.withResolvers<void>();
+      f.setSupplementalProviderFetch(async (input, init) => {
+        if (init?.method === "POST" && String(input).endsWith("/check-runs")) {
+          writePhases.push([...active]);
+          queueMicrotask(checkWrite.resolve);
+          await checkWrite.promise;
+          writePhases.push([...active]);
+        }
+        return f.provider(input, init);
+      });
+      const result = await f.service.execute(f.session, "submit_review", f.assessment, "timed-check-write");
+      expect(result).toMatchObject({ status: "processed", receipt: { checkUrl: expect.any(String), summaryUrl: expect.any(String) } });
+      if (!("receipt" in result)) throw new Error("Expected a review publication receipt");
+      expect((await f.action()).result).toEqual(result.receipt);
+      expect(writePhases).toEqual(Array.from({ length: 2 }, () => [
+        "github.publication.attempt", "github.publication.provider.write",
+      ]));
+      expect(completed).toEqual(expect.arrayContaining([
+        "github.publication.preflight.scope",
+        "github.publication.preflight.token",
+        "github.publication.preflight.pull",
+        "github.publication.preflight.review",
+        "github.publication.preflight.files",
+      ]));
+      expect(completed).toContain("github.publication.stage");
+      expect(completed).toContain("github.publication.lease.claim");
+      expect(completed).toContain("github.publication.provider.read");
+      expect(completed.indexOf("github.publication.receipt.commit")).toBeGreaterThan(completed.lastIndexOf("github.publication.provider.write"));
+      expect(completed.indexOf("github.publication.receipt.read")).toBeGreaterThan(completed.indexOf("github.publication.receipt.commit"));
+      expect(active.size).toBe(0);
     });
 
     it("recovers lost inline and check responses without duplicate GitHub publications", async () => {
