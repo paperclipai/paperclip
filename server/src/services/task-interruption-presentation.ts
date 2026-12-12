@@ -221,6 +221,12 @@ export function taskRetryWaitMessage(reason: string): string {
 const UNIDENTIFIED_RUNNER_STOP_MESSAGE = "Paperclip can't confirm that the previous run stopped. The server restarted after it started the agent but before it recorded the agent's process. "
   + "If no agent is still working on this task, a user can confirm that it stopped, and your Retry starts right away. Your message is saved.";
 
+function dependencyRetryWait(dependencies: RetryDependencies): NonNullable<TaskInterruptionPresentation["retryWait"]> {
+  const ids = dependencies.unresolvedBlockerIssueIds ?? [];
+  return { reason: "dependency_blocked", message: dependencyRetryWaitMessage(dependencies),
+    ...(ids.length ? { unresolvedBlockerIssueIds: ids } : {}) };
+}
+
 function dependencyRetryWaitMessage(dependencies: RetryDependencies): string {
   if (dependencies.cancelled) return "Retry is waiting on a cancelled task this one depends on. Remove or replace that dependency to continue. Your Retry is saved.";
   if (dependencies.blocked) return "Retry is waiting on a blocked task this one depends on. Retry or unblock it; this task continues when it is done. Your Retry is saved.";
@@ -421,8 +427,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
   const dependencies = input.retryDependencies;
   if (retryWait?.sourceRunId === run.id && !retryWait.executionWaitReason && !retryWait.preparationStatus && dependencies?.count)
-    return { ...base, intentId: retryWait.id, state: "working",
-      retryWait: { reason: "dependency_blocked", message: dependencyRetryWaitMessage(dependencies) } };
+    return { ...base, intentId: retryWait.id, state: "working", retryWait: dependencyRetryWait(dependencies) };
   if (retryWait?.sourceRunId === run.id && retryWait.executionWaitReason === "process_identity_missing"
       && input.unidentifiedLaunchConfirmable)
     return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: false, userAction: "confirm_run_stopped",
