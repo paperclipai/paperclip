@@ -3,6 +3,7 @@ import { alias } from "drizzle-orm/pg-core";
 import {
   agents,
   agentWakeupRequests,
+  connectionIntentDeliveries,
   heartbeatRuns,
   issueRecoveryActions,
   issues,
@@ -860,6 +861,7 @@ export function hasUnfinishedRepairedAiRecovery(input: {
   systemState?: string | null;
   restoreHoldCandidate?: boolean;
   hasUnreconciledExecutionHold?: boolean;
+  settledDeliveryLeftTaskBlocked?: boolean;
   actionEvidence?: Record<string, unknown> | null;
 }): boolean {
   const requiresWorkspaceRecovery =
@@ -871,7 +873,7 @@ export function hasUnfinishedRepairedAiRecovery(input: {
   if (requiresWorkspaceRecovery && input.systemState !== "complete") {
     return true;
   }
-  if (input.restoreHoldCandidate || input.hasUnreconciledExecutionHold) {
+  if (input.restoreHoldCandidate || input.hasUnreconciledExecutionHold || input.settledDeliveryLeftTaskBlocked) {
     return true;
   }
   const evidence = input.actionEvidence;
@@ -889,17 +891,27 @@ export async function loadRepairedAiAuthRunKeys(
   db: Db,
   companyId: string,
   candidates: ReadonlyArray<{ issueId: string; runId: string }>,
-): Promise<Set<string>> {
-  if (!candidates.length) return new Set();
+): Promise<{ repairedRunKeys: Set<string>; settledDeliveredRunKeys: Set<string> }> {
+  if (!candidates.length) {
+    return { repairedRunKeys: new Set(), settledDeliveredRunKeys: new Set() };
+  }
   const issueIds = [...new Set(candidates.map((entry) => entry.issueId))];
   const runIds = [...new Set(candidates.map((entry) => entry.runId))];
   const pendingInteraction = alias(issueThreadInteractions, "pending_ai_connection_intent");
   const rows = await db
-    .selectDistinct({
+    .select({
       issueId: issueThreadInteractions.issueId,
       sourceRunId: issueThreadInteractions.sourceRunId,
+      deliveredAt: connectionIntentDeliveries.deliveredAt,
     })
     .from(issueThreadInteractions)
+    .leftJoin(
+      connectionIntentDeliveries,
+      and(
+        eq(connectionIntentDeliveries.companyId, issueThreadInteractions.companyId),
+        eq(connectionIntentDeliveries.interactionId, issueThreadInteractions.id),
+      ),
+    )
     .where(and(
       eq(issueThreadInteractions.companyId, companyId),
       inArray(issueThreadInteractions.issueId, issueIds),
@@ -919,5 +931,15 @@ export async function loadRepairedAiAuthRunKeys(
           )),
       ),
     ));
-  return new Set(rows.flatMap((row) => (row.sourceRunId ? [`${row.issueId}:${row.sourceRunId}`] : [])));
+  const repairedRunKeys = new Set<string>();
+  const settledDeliveredRunKeys = new Set<string>();
+  for (const row of rows) {
+    if (!row.sourceRunId) continue;
+    const key = `${row.issueId}:${row.sourceRunId}`;
+    repairedRunKeys.add(key);
+    if (row.deliveredAt !== null) {
+      settledDeliveredRunKeys.add(key);
+    }
+  }
+  return { repairedRunKeys, settledDeliveredRunKeys };
 }

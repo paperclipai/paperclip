@@ -10,6 +10,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
+import { getSecretProvider } from "../secrets/provider-registry.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationBlocked, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -62,7 +63,27 @@ async function hasUnconfirmedRunActionOutcome(
   const apiReceipts = recordOf(recordOf(run.resultJson).apiToolReceipts);
   for (const receipt of Object.values(apiReceipts)) {
     const entry = recordOf(receipt);
-    if (entry.state !== "completed" || typeof entry.operationId !== "string" || !("result" in entry)) {
+    if (entry.state !== "completed" || typeof entry.operationId !== "string") {
+      return true;
+    }
+    if (!("result" in entry) && !entry.encryptedResult) {
+      return true;
+    }
+    let decodedResult: Record<string, unknown>;
+    if (entry.encryptedResult) {
+      try {
+        const decrypted = await getSecretProvider("local_encrypted").resolveVersion({
+          material: recordOf(entry.encryptedResult),
+          externalRef: null,
+        });
+        decodedResult = recordOf(JSON.parse(decrypted));
+      } catch {
+        return true;
+      }
+    } else {
+      decodedResult = recordOf(entry.result);
+    }
+    if (decodedResult.outcome === "unknown" || decodedResult.error === "api_outcome_unknown") {
       return true;
     }
   }

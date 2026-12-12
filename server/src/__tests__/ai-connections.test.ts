@@ -3522,6 +3522,7 @@ describe("AI connection recovery delivery", () => {
     "adopt",
     "automatic",
     "escalated_hold",
+    "encrypted_receipt",
     "liveness_only",
     "manual_block",
     "assignee_block",
@@ -3529,6 +3530,7 @@ describe("AI connection recovery delivery", () => {
     "uncertain_action",
     "replay_blocked_fence",
     "unconfirmed_tool",
+    "unknown_api_receipt",
     "retained_workspace_files",
     "newer_failure",
   ] as const)(
@@ -3564,6 +3566,12 @@ describe("AI connection recovery delivery", () => {
         assigneeAgentId: runtimeAgentId,
         responsibleUserId: userId,
       });
+      const encryptedReceiptMaterial =
+        mode === "encrypted_receipt"
+          ? (await localEncryptedProvider.createSecret({
+              value: JSON.stringify({ ok: true, status: 201, outcome: "applied" }),
+            })).material
+          : undefined;
       await db.insert(heartbeatRuns).values({
         id: failedRunId,
         companyId,
@@ -3589,6 +3597,30 @@ describe("AI connection recovery delivery", () => {
             retryability: "requires_action",
             message: "Not logged in",
           },
+          ...(mode === "encrypted_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-encrypted-1",
+                    digest: "digest-1",
+                    encryptedResult: encryptedReceiptMaterial,
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "unknown_api_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-unknown-1",
+                    digest: "digest-1",
+                    result: { ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown" },
+                  },
+                },
+              }
+            : {}),
           ...(mode === "retained_workspace_files"
             ? {
                 workspaceRestoreFailure: "restore_failed",
@@ -3804,7 +3836,13 @@ describe("AI connection recovery delivery", () => {
       await delivery.deliver(card!.interactionId!);
 
       const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      if (mode === "adopt" || mode === "automatic" || mode === "escalated_hold" || mode === "liveness_only") {
+      if (
+        mode === "adopt"
+        || mode === "automatic"
+        || mode === "escalated_hold"
+        || mode === "encrypted_receipt"
+        || mode === "liveness_only"
+      ) {
         expect(afterIssue!.status).toBe("in_progress");
         const remainingOpen = await db
           .select({ id: issueRecoveryActions.id })
@@ -3831,6 +3869,15 @@ describe("AI connection recovery delivery", () => {
       } else {
         expect(afterIssue!.status).toBe("blocked");
         expect(wakeup).not.toHaveBeenCalled();
+        if (mode !== "newer_failure") {
+          const afterInterruption = await taskInterruptionPresentation(db, afterIssue!);
+          expect(afterInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(afterInterruption?.providerFailure).toBeUndefined();
+        }
         if (mode === "replay_blocked_fence") {
           const [fencedAction] = await db
             .select()

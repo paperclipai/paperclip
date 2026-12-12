@@ -86,7 +86,8 @@ function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status
     && (run.processPid !== null || run.processGroupId !== null) && detail?.recoveryMode === "exact_checkpoint_resume";
 }
 
-type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId">;
+type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId"> &
+  Partial<Pick<typeof issues.$inferSelect, "unblockDescriptor">>;
 type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "status" | "scheduledRetryAt" | "errorCode" | "livenessState" | "resultJson"> &
   Partial<Pick<typeof heartbeatRuns.$inferSelect, "agentId" | "error" | "companyId" | "nativeIssueId" | "runtimeMode" | "startedAt"
@@ -152,6 +153,7 @@ type ProjectionState = {
   aiAuthenticationRepaired?: boolean;
   restoreHoldCandidate?: boolean;
   hasUnreconciledExecutionHold?: boolean;
+  settledDeliveryLeftTaskBlocked?: boolean;
 };
 
 // A task read reports the change that made a task fail, not every later read of
@@ -487,6 +489,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     systemState: system?.state,
     restoreHoldCandidate: input.restoreHoldCandidate,
     hasUnreconciledExecutionHold: input.hasUnreconciledExecutionHold,
+    settledDeliveryLeftTaskBlocked:
+      Boolean(input.settledDeliveryLeftTaskBlocked)
+      || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
@@ -620,7 +625,7 @@ async function loadInterruptionWave2(params: {
     currentAccess,
     cleanupSettling: await cleanupSettlingPromise,
     launchRefusals: await launchRefusalsPromise,
-    repairedAiAuthRunKeys: await repairedAiAuthRunKeysPromise,
+    repairedAiAuth: await repairedAiAuthRunKeysPromise,
   };
 }
 
@@ -777,7 +782,7 @@ export async function taskInterruptionPresentations(
     currentAccess,
     cleanupSettling,
     launchRefusals,
-    repairedAiAuthRunKeys,
+    repairedAiAuth,
   } = await observe(
     "wave2",
     () => loadInterruptionWave2({
@@ -917,12 +922,19 @@ export async function taskInterruptionPresentations(
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
-      aiAuthenticationRepaired: facts.run ? repairedAiAuthRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
+      aiAuthenticationRepaired: facts.run ? repairedAiAuth.repairedRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
       restoreHoldCandidate: restoreHoldCandidateIssueIds.has(issue.id),
       hasUnreconciledExecutionHold: facts.run ? unreconciledHoldRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
+      settledDeliveryLeftTaskBlocked:
+        issue.status === "blocked"
+        && Boolean(
+          issue.unblockDescriptor
+          || (facts.run && repairedAiAuth.settledDeliveredRunKeys.has(`${issue.id}:${facts.run.id}`)),
+        ),
     }, now);
     result.set(issue.id, presentation);
   }
+  const issueById = new Map(selected.map((entry) => [entry.id, entry]));
   const offered = [...result].flatMap(([issueId, presentation]) =>
     presentation?.canRetry && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
   if (offered.length) {
@@ -937,14 +949,21 @@ export async function taskInterruptionPresentations(
           const presentation = result.get(issueId);
           if (!presentation) continue;
           const observedRun = runMap.get(issueId);
+          const targetIssue = issueById.get(issueId);
           if (!blocker) {
             if (
               observedRun
-              && repairedAiAuthRunKeys.has(`${issueId}:${observedRun.id}`)
+              && repairedAiAuth.repairedRunKeys.has(`${issueId}:${observedRun.id}`)
               && !hasUnfinishedRepairedAiRecovery({
                 runResultJson: observedRun.resultJson,
                 systemState: readSystemRecovery(actionMap.get(issueId)?.evidence)?.state,
                 hasUnreconciledExecutionHold: unreconciledHoldRunKeys.has(`${issueId}:${observedRun.id}`),
+                settledDeliveryLeftTaskBlocked:
+                  targetIssue?.status === "blocked"
+                  && Boolean(
+                    targetIssue.unblockDescriptor
+                    || repairedAiAuth.settledDeliveredRunKeys.has(`${issueId}:${observedRun.id}`),
+                  ),
                 actionEvidence: actionMap.get(issueId)?.evidence,
               })
             ) {
