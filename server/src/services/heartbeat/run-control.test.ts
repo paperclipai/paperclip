@@ -959,6 +959,18 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(deps.setRunStatusFromLive).toHaveBeenCalledTimes(1);
   });
 
+  it("signals an SSH run's remote process group before stopping the local ssh client", async () => {
+    const { company, agent } = await fixture();
+    const run = await liveRun(company.id, agent.id);
+    const calls: string[] = [];
+    const remoteSignal = vi.fn(async (signal: NodeJS.Signals) => { calls.push(`remote:${signal}`); return true; });
+    runningProcesses.set(run.id, { ...runningProcesses.get(run.id)!, remoteSignal });
+    vi.mocked(terminateLocalService).mockImplementationOnce(async () => { calls.push("local"); });
+    expect(await createHeartbeatRunControl(db, callbacks(db)).cancelRunInternal(run.id)).toMatchObject({ status: "cancelled" });
+    expect(remoteSignal).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(["remote:SIGTERM", "local"]);
+  });
+
   it("settles every joined Stop caller with the same termination failure", async () => {
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);

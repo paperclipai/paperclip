@@ -1755,6 +1755,7 @@ export async function buildSshSpawnTarget(input: {
   args: string[];
   stdinPrefix: string;
   cleanup: () => Promise<void>;
+  remoteSignal: (signal: NodeJS.Signals) => Promise<boolean>;
 }> {
   const env = ownRemoteCommandEnvironment(input.env, "ssh command");
   for (const key of Object.keys(env)) {
@@ -1768,6 +1769,7 @@ export async function buildSshSpawnTarget(input: {
     .filter((entry): entry is [string, string] => typeof entry[1] === "string")
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
+  const pidFile = `"\${TMPDIR:-/tmp}/paperclip-run-${randomUUID()}.pgid"`;
   // Source the login profiles first, then run `env KEY=VAL cmd` so
   // user-supplied identity overrides win over anything a profile re-exports.
   // The SSH target is an operator-configured host, not a Paperclip sandbox
@@ -1782,9 +1784,10 @@ export async function buildSshSpawnTarget(input: {
   const remoteScript = [
     ...LOGIN_PROFILE_SOURCE_LINES,
     `cd ${shellQuote(input.spec.remoteCwd)}`,
-    envArgs.length > 0
-      ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`
-      : `exec ${remoteCommandParts}`,
+    buildSshProcessGroupLauncher(
+      pidFile,
+      envArgs.length > 0 ? `env ${envArgs.join(" ")} ${remoteCommandParts}` : remoteCommandParts,
+    ),
   ].join(" && ");
 
   sshArgs.push(
@@ -1799,7 +1802,38 @@ export async function buildSshSpawnTarget(input: {
     args: sshArgs,
     stdinPrefix: Buffer.from(remoteScript).toString("base64") + "\n",
     cleanup: auth.cleanup,
+    remoteSignal: async (signal) => {
+      try {
+        await runSshCommand(input.spec, buildSshRemoteSignalScript(pidFile, signal), { timeoutMs: 10_000 });
+        return true;
+      } catch {
+        return false;
+      }
+    },
   };
+}
+
+export function buildSshProcessGroupLauncher(pidFile: string, command: string): string {
+  return `{ ${[
+    `paperclip_pgid_file=${pidFile}`,
+    "if command -v setsid >/dev/null 2>&1; then paperclip_setsid=setsid; else paperclip_setsid=; fi",
+    `$paperclip_setsid sh -c ${shellQuote('echo "$$" > "$1"; shift; exec "$@"')} paperclip-run "$paperclip_pgid_file" ${command}`,
+    "paperclip_status=$?",
+    'rm -f "$paperclip_pgid_file"',
+    'exit "$paperclip_status"',
+  ].join("; ")}; }`;
+}
+
+export function buildSshRemoteSignalScript(pidFile: string, signal: NodeJS.Signals): string {
+  const sig = signal.replace(/^SIG/, "");
+  if (!/^[A-Z0-9]+$/.test(sig)) throw new Error(`Invalid signal: ${signal}`);
+  return [
+    `f=${pidFile}`,
+    '[ -f "$f" ] || exit 0',
+    'p=$(cat "$f" 2>/dev/null)',
+    'case "$p" in ""|*[!0-9]*) exit 0;; esac',
+    `kill -${sig} "-$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`,
+  ].join("; ");
 }
 
 export async function syncDirectoryToSsh(input: {
