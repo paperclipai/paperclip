@@ -1323,6 +1323,50 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     }
   });
 
+  it("lists an agent-created task with an open question for the person responsible for it", async () => {
+    const companyId = randomUUID();
+    const userId = `responsible-${randomUUID()}`, otherUserId = `other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Responsible", issuePrefix: `R${companyId.slice(0, 6).toUpperCase()}` });
+    const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Splitter", adapterType: "process", status: "active" }).returning();
+    const named = new Map<string, string>();
+    const add = async (name: string, values: Partial<typeof issues.$inferInsert> = {}) => {
+      const [row] = await ctx.db.insert(issues).values({
+        companyId, title: name, status: "in_review", createdByUserId: null, createdByAgentId: agent!.id,
+        assigneeAgentId: agent!.id, responsibleUserId: userId, createdAt: at(0), updatedAt: at(named.size), ...values,
+      }).returning();
+      named.set(name, row!.id);
+      return row!.id;
+    };
+    const ask = (issueId: string, values: Partial<typeof issueThreadInteractions.$inferInsert> = {}) =>
+      ctx.db.insert(issueThreadInteractions).values({
+        companyId, issueId, kind: "ask_user_questions", status: "pending", createdByAgentId: agent!.id,
+        addresseeUserId: null, addresseeAgentId: null, requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
+        payload: { version: 1, questions: [{ id: "next", prompt: "What next on MR 952?" }] } as never, createdAt: at(600), ...values,
+      });
+
+    await ask(await add("open question, I am responsible"));
+    await ask(await add("open question to anyone, I am responsible"), { requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" });
+    await ask(await add("open question, someone else responsible", { responsibleUserId: otherUserId }));
+    await ask(await add("question to an agent, I am responsible"), { addresseeAgentId: agent!.id, requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" });
+    await ask(await add("question to someone else, I am responsible"), { addresseeUserId: otherUserId });
+    await ask(await add("answered question, I am responsible"), { status: "answered" });
+    await ask(await add("open question on done task, I am responsible", { status: "done", completedAt: at(30) }));
+    await add("no question, I am responsible");
+
+    const all = await compare(companyId, await mineFilters(userId, { limit: 1000 }));
+    for (const name of ["open question, I am responsible", "open question to anyone, I am responsible"])
+      expect(all, name).toContain(named.get(name));
+    for (const name of [
+      "open question, someone else responsible", "question to an agent, I am responsible",
+      "question to someone else, I am responsible", "answered question, I am responsible",
+      "open question on done task, I am responsible", "no question, I am responsible",
+    ]) expect(all, name).not.toContain(named.get(name));
+
+    const archived = named.get("open question, I am responsible")!;
+    await ctx.db.insert(issueInboxArchives).values({ companyId, issueId: archived, userId, archivedAt: at(500) });
+    expect(await compare(companyId, await mineFilters(userId, { limit: 1000 }))).toContain(archived);
+  });
+
   it("ranks agent participation candidates identically across all channels, sort orders, archives, privacy, and UUID edge cases", async () => {
     const companyId = randomUUID();
     const foreignCompanyId = randomUUID();

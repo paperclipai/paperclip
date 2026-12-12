@@ -136,16 +136,17 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     const f = await fixture();
     const user = f.actor.userId!;
     const names = ["created", "read", "untouched", "assigned", "human-comment", "derived-comment", "activity",
-      "read-only-activity", "pending", "not-creator", "withdrawn", "withdrawn-read", "deleted-comment", "self-after-external"];
+      "read-only-activity", "pending", "pending-responsible", "not-creator", "withdrawn", "withdrawn-read", "deleted-comment", "self-after-external"];
     const day = (n: number) => new Date(`2026-01-0${n}`);
     const rows = await ctx.db.insert(issues).values(names.map(title => ({
       companyId: f.companyId, parentId: f.rows[0]!.id, title, createdAt: day(1), updatedAt: day(1),
       createdByUserId: ["created", "read", "withdrawn", "withdrawn-read", "deleted-comment", "self-after-external"].includes(title) ? user : "other",
       assigneeUserId: title === "assigned" ? user : null,
+      responsibleUserId: title === "pending-responsible" ? user : null,
     }))).returning();
     const byName = new Map(rows.map(row => [row.title, row]));
     const id = (name: string) => byName.get(name)!.id;
-    const noExternal = new Set(["pending", "not-creator", "withdrawn", "withdrawn-read"]);
+    const noExternal = new Set(["pending", "pending-responsible", "not-creator", "withdrawn", "withdrawn-read"]);
     await ctx.db.insert(issueComments).values(rows.filter(row => !noExternal.has(row.title)).map(row => ({
       companyId: f.companyId, issueId: row.id, authorUserId: "other", body: "External", createdAt: day(3),
       deletedAt: row.title === "deleted-comment" ? day(4) : null,
@@ -169,13 +170,19 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       addresseeUserId: user, createdByUserId: user, createdAt: day(3),
       effectiveResolverPolicy: name === "not-creator" ? "not_creator" as const : "anyone" as const,
     })));
+    await ctx.db.insert(issueThreadInteractions).values({
+      companyId: f.companyId, issueId: id("pending-responsible"), kind: "ask_user_questions",
+      payload: { version: 1, questions: [{ id: "next", prompt: "What next?" }] } as never,
+      addresseeUserId: null, addresseeAgentId: null, createdByUserId: "other", createdAt: day(3),
+      requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
+    });
     const oracle = await ctx.db.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, f.companyId), inArray(issues.id, rows.map(row => row.id)),
       issueServices.unreadForUserCondition(f.companyId, user),
     ));
     const expected = new Set(oracle.map(row => row.id));
     expect(rows.filter(row => expected.has(row.id)).map(row => row.title).sort()).toEqual([
-      "activity", "assigned", "created", "human-comment", "pending", "withdrawn",
+      "activity", "assigned", "created", "human-comment", "pending", "pending-responsible", "withdrawn",
     ]);
     const res = await request(app(f.actor)).get(url(f.companyId)).query({
       ids: [f.rows[0]!.id, ...rows.map(row => row.id)].join(","), navigation: "true",
