@@ -256,6 +256,17 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(childrenRead.body.find((row: { id: string }) => row.id === children[13]!.id)?.isUnreadForMe).toBe(false);
     expect(childrenRead.body.find((row: { id: string }) => row.id === children[12]!.id)?.isUnreadForMe).toBe(true);
     expect(childrenRead.body.find((row: { id: string }) => row.id === untouched!.id)?.isUnreadForMe).toBe(false);
+    const indexRead = await request(app(f.actor)).get(`/api/companies/${f.companyId}/issues`).query({
+      view: "index", limit: 200, includeReadState: "true",
+    }).expect(200);
+    expect(indexRead.body.find((row: { id: string }) => row.id === children[13]!.id)?.isUnreadForMe).toBe(false);
+    expect(indexRead.body.find((row: { id: string }) => row.id === children[12]!.id)?.isUnreadForMe).toBe(true);
+    expect(indexRead.body.find((row: { id: string }) => row.id === untouched!.id)?.isUnreadForMe).toBe(false);
+    const attentionRead = await request(app(f.actor)).get(`/api/companies/${f.companyId}/issues`).query({
+      ids: [children[12]!.id, children[13]!.id].join(","), view: "index", limit: 100, includeReadState: "true",
+    }).expect(200);
+    expect(attentionRead.body.find((row: { id: string }) => row.id === children[13]!.id)?.isUnreadForMe).toBe(false);
+    expect(attentionRead.body.find((row: { id: string }) => row.id === children[12]!.id)?.isUnreadForMe).toBe(true);
     const otherViewer = { ...f.actor, userId: "untouched-viewer" };
     await ctx.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: otherViewer.userId, status: "active", membershipRole: "owner" });
     await ensureHumanRoleDefaultGrants(ctx.db, { companyId: f.companyId, principalId: otherViewer.userId, membershipRole: "owner", grantedByUserId: null });

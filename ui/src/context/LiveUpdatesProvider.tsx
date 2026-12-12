@@ -1729,6 +1729,8 @@ function invalidateActivityQueries(
         queryKeys.issues.listMineByMe(companyId),
         queryKeys.issues.listTouchedByMe(companyId),
         queryKeys.issues.listUnreadTouchedByMe(companyId),
+        queryKeys.issues.coordinatorTable(companyId),
+        queryKeys.issues.coordinatorAttentionIndex(companyId),
         queryKeys.sidebarBadges(companyId),
         queryKeys.agentChats.list(companyId, readerId),
       ]) queryClient.invalidateQueries({ queryKey });
