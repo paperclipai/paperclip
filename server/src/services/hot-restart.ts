@@ -174,6 +174,16 @@ function runProcessCommand(command: string, args: string[]) {
   });
 }
 
+const WINDOWS_PROCESS_NOT_FOUND = "PAPERCLIP_PROCESS_NOT_FOUND";
+
+/** The probe saw that no running process owns the PID. */
+export class ProcessNotFoundError extends Error {
+  constructor(readonly pid: number) {
+    super(`No running process owns PID ${pid}`);
+    this.name = "ProcessNotFoundError";
+  }
+}
+
 export async function readProcessStartedAt(
   pid: number,
   options: {
@@ -200,9 +210,11 @@ export async function readProcessStartedAt(
   }
 
   if (platform === "win32") {
+    // Windows can refuse to open a PID (EPERM) that no running process owns;
+    // report that absence instead of failing like an unreadable live process.
     const script = [
-      `$process = Get-Process -Id ${pid} -ErrorAction Stop`,
-      "$process.StartTime.ToUniversalTime().ToString('o')",
+      `$process = Get-Process -Id ${pid} -ErrorAction SilentlyContinue`,
+      `if ($null -eq $process) { '${WINDOWS_PROCESS_NOT_FOUND}' } else { $process.StartTime.ToUniversalTime().ToString('o') }`,
     ].join("; ");
     let stdout: string;
     try {
@@ -222,6 +234,7 @@ export async function readProcessStartedAt(
         script,
       ]);
     }
+    if (stdout.trim() === WINDOWS_PROCESS_NOT_FOUND) throw new ProcessNotFoundError(pid);
     const startedAt = asDateString(stdout.trim());
     if (!startedAt) {
       throw new Error(`Could not parse Windows process start time for PID ${pid}`);

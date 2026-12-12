@@ -6,6 +6,7 @@ import {
   findMissingHotRestartSnapshotRunIds,
   isObservedHotRestartTargetAlive,
   parseHotRestartIntent,
+  ProcessNotFoundError,
   readHotRestartIntent,
   readProcessStartedAt,
   removeHotRestartIntent,
@@ -134,6 +135,20 @@ describe("hot-restart path compatibility", () => {
         },
       }),
     ).resolves.toBe("2026-08-01T01:02:03.456Z");
+  });
+
+  it("reports a Windows PID that no running process owns as not found", async () => {
+    const commands: string[] = [];
+    const probe = readProcessStartedAt(44_208, {
+      platform: "win32",
+      runCommand: async (command, args) => {
+        commands.push(command);
+        expect(args.at(-1)).toContain("Get-Process -Id 44208");
+        return "PAPERCLIP_PROCESS_NOT_FOUND\r\n";
+      },
+    });
+    await expect(probe).rejects.toBeInstanceOf(ProcessNotFoundError);
+    expect(commands).toEqual(["powershell.exe"]);
   });
 
   it("falls back from Windows PowerShell to pwsh", async () => {

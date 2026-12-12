@@ -238,6 +238,45 @@ describe("deferred receipt durable dispatch", () => {
     await quiet();
   });
 
+  it("starts a saved review-stage wake once the author's reassigned run has settled", async () => {
+    const f = await fixture();
+    const [author] = await db.insert(agents).values({ companyId: f.companyId, name: "Author", adapterType: "process",
+      status: "idle", adapterConfig: {} }).returning();
+    await db.update(heartbeatRuns).set({ agentId: author.id, runtimeMode: "legacy", status: "cancelled",
+      errorCode: "issue_reassigned", startedAt: new Date(), resultJson: { stopReason: "cancelled",
+      cancellation: { reason: "Cancelled before issue reassignment", source: "control_plane", expected: true },
+      executionCancellation: { state: "acknowledged" }, conversationContinuation: "continue_conversation_v1",
+      reassignmentStopConfirmed: true } }).where(eq(heartbeatRuns.id, f.source.id));
+    await db.update(issues).set({ status: "in_review", executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, f.issue.id));
+    const executionStage = { stageId: randomUUID(), stageType: "review", wakeRole: "reviewer",
+      allowedActions: ["approve", "request_changes"], currentParticipant: { type: "agent", agentId: f.agent.id },
+      returnAssignee: { type: "agent", agentId: author.id } };
+    // The release of the author's run promoted the handoff while the author's
+    // environment was still held, so admission saved it instead of starting it.
+    const [receipt] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agent.id,
+      source: "assignment", triggerDetail: "system", reason: "issue_execution_promoted", status: "deferred_issue_execution",
+      requestedByActorType: "agent", requestedByActorId: author.id,
+      payload: { issueId: f.issue.id, mutation: "update", executionStage, interruptedRunId: f.source.id,
+        executionWait: { reason: "execution_recovery", message: "Waiting for execution recovery.", recoveryActionId: null },
+        _paperclipWakeContext: { issueId: f.issue.id, taskId: f.issue.id, source: "issue.execution_stage",
+          wakeReason: "execution_review_requested", wakeSource: "assignment", executionStage } },
+    }).returning();
+    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
+    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+    await waitForReal(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await Promise.allSettled([...passes]); await heartbeat.drainActiveRunExecutions();
+      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id));
+      expect(saved.status, JSON.stringify({ errors })).toBe("completed");
+      expect(saved.runId).not.toBeNull();
+    }, { timeout: 15_000 });
+    await finish(f.issue.id);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id));
+    expect(runs.filter(run => run.contextSnapshot?.wakeReason === "execution_review_requested")).toHaveLength(1);
+    await quiet();
+  });
+
   it.each(["restart", "cleanup"] as const)("recovers a dependency wake after native audit %s into one continuation", async event => {
     const f = await strandedDependency();
     const { receipt } = f;
