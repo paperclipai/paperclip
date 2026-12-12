@@ -31,6 +31,7 @@ import { RetryWorkspaceRefused, prepareHeartbeatWorkspace, type HeartbeatWorkspa
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import * as managedRepositoryCheckout from "../managed-repository-checkout.js";
+import { taskRepositoryRelativePath } from "../execution-workspace-repositories.js";
 import * as freshWorkspaceSeed from "../fresh-workspace-seed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { readFreshWorkspaceReadiness } from "../fresh-workspace-continuation.js";
@@ -156,7 +157,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     const prepare = service.prepareTaskRepositoriesForAdmission.bind(service);
     let repositoryId: string | undefined, checkout: string | undefined;
     vi.spyOn(service, "prepareTaskRepositoriesForAdmission").mockImplementation(async admission => {
-      const relativePath = ".paperclip-repositories/cancel-source";
+      const relativePath = taskRepositoryRelativePath("https://github.com/team/cancel-source");
       const [receipt] = await db.insert(executionWorkspaceRepositories).values({ companyId: admission.companyId,
         executionWorkspaceId: admission.workspaceId, requestedByIssueId: admission.issueId,
         repoUrl: "https://github.com/team/cancel-source", repositoryIdentity: "https://github.com/team/cancel-source",
