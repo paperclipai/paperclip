@@ -329,6 +329,16 @@ pub enum CommandDisposition {
     Reject(StoredCommandResult),
 }
 
+fn listener_address_from_connect_url(connect_url: &str) -> Option<String> {
+    let remainder = connect_url.strip_prefix("listen://")?;
+    let (authority, _) = remainder.split_once('/')?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DurableState {
@@ -376,6 +386,8 @@ pub struct DurableState {
     pub diagnostics: Vec<String>,
     pub backpressure: bool,
     pub recoverable_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_address: Option<String>,
 }
 
 impl DurableState {
@@ -429,6 +441,7 @@ impl DurableState {
             diagnostics: Vec::new(),
             backpressure: false,
             recoverable_failure: None,
+            listener_address: listener_address_from_connect_url(&config.connect_url),
         }
     }
 
@@ -1229,6 +1242,11 @@ impl DurableStateStore {
             changed = true;
         }
         if state.reconcile_pending_commands() {
+            changed = true;
+        }
+        let current_listener_address = listener_address_from_connect_url(&config.connect_url);
+        if state.listener_address != current_listener_address {
+            state.listener_address = current_listener_address;
             changed = true;
         }
         if changed {
@@ -2406,9 +2424,48 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             .filter(|_| !unsafe_after_provisional)
             .unwrap_or(scan_end)
     };
-    let is_redaction_marker = |start: usize| {
-        normalized[start..].starts_with("[redacted]")
-            || normalized[start..].starts_with("***redacted***")
+    let is_redaction_marker = |start: usize, quote: Option<(u8, usize)>| {
+        let marker_len = if normalized[start..].starts_with("[redacted]") {
+            "[redacted]".len()
+        } else if normalized[start..].starts_with("***redacted***") {
+            "***redacted***".len()
+        } else {
+            return false;
+        };
+        let after = start + marker_len;
+        if after == bytes.len() {
+            return true;
+        }
+        match quote {
+            Some((delimiter, backslashes)) => {
+                let quote_pos = after.saturating_add(backslashes);
+                quote_pos < bytes.len()
+                    && bytes[after..quote_pos].iter().all(|value| *value == b'\\')
+                    && bytes[quote_pos] == delimiter
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+            None => {
+                if is_value_end(bytes[after])
+                    || (bytes[after] == b'.'
+                        && bytes
+                            .get(after + 1)
+                            .is_none_or(|next| next.is_ascii_whitespace()))
+                {
+                    return true;
+                }
+                let mut quote_pos = after;
+                while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
+                    quote_pos += 1;
+                }
+                quote_pos < bytes.len()
+                    && matches!(bytes[quote_pos], b'\'' | b'"')
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+        }
     };
 
     // PEM private keys are multiline values, so the ordinary assignment scanner
@@ -2518,7 +2575,7 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             value_start += 1;
         }
         let (value_start, quote) = quoted_value_start(value_start);
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = quote.map_or_else(
@@ -2716,7 +2773,7 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                 break;
             }
         }
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = if let Some(quote) = quote {
@@ -4648,6 +4705,33 @@ mod tests {
             redact_text("Missing bearer [REDACTED]"),
             "Missing bearer [REDACTED]"
         );
+        for already_redacted in [
+            r#"{"upload_headers":{"authorization":"***REDACTED***"}}"#,
+            r#"{\"upload_headers\":{\"authorization\":\"***REDACTED***\"}}"#,
+            "{\n  \"upload_headers\": {\n    \"authorization\": \"***REDACTED***\"\n  }\n}",
+            "Authorization: Bearer ***REDACTED***; retry",
+        ] {
+            assert_eq!(redact_text(already_redacted), already_redacted);
+            assert!(!redact_text(already_redacted).contains("[REDACTED]***"));
+        }
+        let smuggled = r#"{"authorization":"***REDACTED***real-secret"}"#;
+        assert_eq!(redact_text(smuggled), r#"{"authorization":"[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn durable_sanitization_keeps_short_lived_upload_grants_redacted() {
+        let upload_token = "notion_file_upload_grant_0123456789abcdef";
+        let payload = json!({
+            "upload_url": "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+            "upload_headers": { "authorization": format!("Bearer {upload_token}") },
+            "gcs_url": "https://storage.googleapis.com/bucket/file.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=uploader%40proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Signature=0123456789abcdef",
+            "text": format!(r#"{{"upload_headers":{{"authorization":"Bearer {upload_token}"}}}}"#),
+        });
+        let sanitized = sanitize_value(&payload);
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains(upload_token));
+        assert!(!serialized.contains("uploader%40proj"));
+        assert_eq!(sanitized["upload_headers"]["authorization"], "[REDACTED]");
     }
 
     #[test]
@@ -4821,6 +4905,120 @@ mod tests {
             )
             .is_err());
         assert!(state.outbox.is_empty());
+    }
+
+    #[test]
+    fn durable_state_persists_listener_address_only_for_listen_transports() {
+        let dir = temporary_directory("listener-address-listen");
+        let store = DurableStateStore::new(&dir).unwrap();
+        let mut listen_config = config(dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43210/api/runner/v1/connect/run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&listen_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(created.listener_address.as_deref(), Some("127.0.0.1:43210"));
+        let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["listenerAddress"], json!("127.0.0.1:43210"));
+
+        let mut replacement = listen_config.clone();
+        replacement.connect_url = "listen://127.0.0.1:43211/api/runner/v1/connect/run_1".to_owned();
+        let (reloaded, recovered) = store.load_or_create(&replacement).unwrap();
+        assert!(recovered);
+        assert_eq!(
+            reloaded.listener_address.as_deref(),
+            Some("127.0.0.1:43211")
+        );
+        let resaved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(resaved["listenerAddress"], json!("127.0.0.1:43211"));
+
+        let dial_dir = temporary_directory("listener-address-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        let (dial_state, _) = dial_store.load_or_create(&dial_config).unwrap();
+        assert_eq!(dial_state.listener_address, None);
+        let dial_saved: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(dial_saved.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn previous_release_runner_state_without_listener_address_resumes_cleanly() {
+        let legacy_json = |cfg: &DurableRunnerConfig| {
+            serde_json::to_vec_pretty(&json!({
+                "schema": STATE_SCHEMA,
+                "runnerInstanceId": cfg.runner_instance_id,
+                "environmentLeaseId": cfg.environment_lease_id,
+                "runId": cfg.run_id,
+                "normalizedSessionId": cfg.normalized_session_id,
+                "turnId": cfg.turn_id,
+                "itemId": cfg.item_id,
+                "lifecycle": "suspended",
+                "nextSourceSeq": 4,
+                "ackedSourceSeq": 3,
+                "lastControllerCommandSeq": 2,
+                "compactedThroughControllerSeq": 2,
+                "reconnectCount": 2,
+                "maxOutboxBytes": cfg.max_outbox_bytes,
+                "p0ReserveBytes": cfg.p0_reserve_bytes,
+                "peakOutboxBytes": 128,
+                "outbox": [],
+                "processedCommands": {},
+                "processedCommandFingerprints": {},
+                "pendingTerminalDelivery": null,
+                "executorEventReceipts": {},
+                "v2ReplayEvents": {},
+                "lastConnectionProtocolVersion": 3,
+                "generation": 1,
+                "diagnostics": [],
+                "backpressure": false,
+                "recoverableFailure": null
+            }))
+            .unwrap()
+        };
+
+        let listen_dir = temporary_directory("legacy-resume-listen");
+        let listen_store = DurableStateStore::new(&listen_dir).unwrap();
+        let mut listen_config = config(listen_dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43215/api/runner/v1/connect/run_1".to_owned();
+        fs::write(listen_store.path(), legacy_json(&listen_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(listen_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_listen, recovered) = listen_store.load_or_create(&listen_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_listen.next_source_seq, 4);
+        assert_eq!(resumed_listen.acked_source_seq, 3);
+        assert_eq!(resumed_listen.reconnect_count, 2);
+        assert_eq!(
+            resumed_listen.listener_address.as_deref(),
+            Some("127.0.0.1:43215")
+        );
+        let saved_listen: Value =
+            serde_json::from_slice(&fs::read(listen_store.path()).unwrap()).unwrap();
+        assert_eq!(saved_listen["listenerAddress"], json!("127.0.0.1:43215"));
+
+        let dial_dir = temporary_directory("legacy-resume-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        fs::write(dial_store.path(), legacy_json(&dial_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(dial_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_dial, recovered) = dial_store.load_or_create(&dial_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_dial.next_source_seq, 4);
+        assert_eq!(resumed_dial.acked_source_seq, 3);
+        assert_eq!(resumed_dial.listener_address, None);
+        let saved_dial: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(saved_dial.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&listen_dir);
+        let _ = fs::remove_dir_all(&dial_dir);
     }
 
     include!("tests/redaction_display_bounds.rs");

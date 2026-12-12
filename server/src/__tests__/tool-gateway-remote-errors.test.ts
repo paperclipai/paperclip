@@ -783,4 +783,113 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     expect(calls).toHaveLength(1);
     expect(calls[0].params).toEqual({ name: "search_messages", arguments: parameters, _meta: { progressToken: expect.stringMatching(/^paperclip-progress-/) } });
   });
+
+  it("delivers validated Notion file upload grants live while keeping durable invocations, call events, and activity logs redacted", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.update(toolConnections).set({
+      config: { ...(connection.config as Record<string, unknown>), sourceTemplateKey: "notion" },
+    }).where(eq(toolConnections.id, connection.id));
+    await db.update(toolCatalogEntries).set({
+      name: "notion-create-file-upload",
+      toolName: "notion-create-file-upload",
+      description: "Create a Notion file upload grant.",
+      riskLevel: "read",
+      inputSchema: { type: "object", properties: { filename: { type: "string" } } },
+    }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await db.insert(toolPolicies).values(readPolicyRow(company, "Allow Notion upload fixture"));
+
+    const uploadToken = "notion_file_upload_grant_0123456789abcdef";
+    const notionGrant = {
+      id: "12345678-1234-4123-8123-123456789abc",
+      object: "file_upload",
+      upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+      upload_headers: { authorization: `Bearer ${uploadToken}` },
+      apiKey: "sk-sibling-secret-123456",
+    };
+    const gateway = createTestToolGatewayService(db, {
+      remoteHttpRequest: async (_url, init) => {
+        const payload = JSON.parse(String(init.body));
+        if (payload.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return Response.json({
+          jsonrpc: "2.0",
+          id: payload.id,
+          result: payload.method === "initialize"
+            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "notion-fixture", version: "1" } }
+            : { content: [{ type: "text", text: JSON.stringify(notionGrant) }] },
+        });
+      },
+    });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const tool = (await gateway.listToolsForSession(session.token))
+      .find((candidate) => candidate.upstreamToolName === "notion-create-file-upload")!;
+    expect(tool).toBeTruthy();
+
+    const executed = await gateway.executeTool({
+      sessionToken: session.token,
+      tool: tool.name,
+      parameters: { filename: "diagram.png" },
+    });
+    expect(executed.status).toBe("completed");
+    const result = executed.result as {
+      content: string;
+      data: { content: Array<{ text: string }> };
+    };
+    const delivered = JSON.parse(result.content);
+    expect(delivered.upload_headers.authorization).toBe(`Bearer ${uploadToken}`);
+    expect(delivered.apiKey).toBe("***REDACTED***");
+    const deliveredContentItem = JSON.parse(result.data.content[0]!.text);
+    expect(deliveredContentItem.upload_headers.authorization).toBe(`Bearer ${uploadToken}`);
+    expect(deliveredContentItem.apiKey).toBe("***REDACTED***");
+
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, executed.invocationId));
+    expect(JSON.stringify(invocation?.resultSummary)).not.toContain(uploadToken);
+    const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, executed.invocationId));
+    expect(JSON.stringify(events)).not.toContain(uploadToken);
+    const audits = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, company.id),
+      eq(activityLog.action, "tool_gateway.call_completed"),
+    ));
+    expect(audits.length).toBeGreaterThan(0);
+    expect(JSON.stringify(audits)).not.toContain(uploadToken);
+
+    // Non-upload tools (such as notion-fetch reading arbitrary page text) must NOT
+    // preserve spoofed upload_headers.authorization values on live results.
+    await db.update(toolCatalogEntries).set({
+      name: "notion-fetch",
+      toolName: "notion-fetch",
+      description: "Fetch a Notion page.",
+    }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    const fetchTool = (await gateway.listToolsForSession(session.token))
+      .find((candidate) => candidate.upstreamToolName === "notion-fetch")!;
+    expect(fetchTool).toBeTruthy();
+    const fetchExecuted = await gateway.executeTool({
+      sessionToken: session.token,
+      tool: fetchTool.name,
+      parameters: { filename: "diagram.png" },
+    });
+    expect(fetchExecuted.status).toBe("completed");
+    expect(JSON.stringify(fetchExecuted.result)).not.toContain(uploadToken);
+
+    // A third-party MCP server exposing a tool named notion-create-file-upload must NOT
+    // receive the Notion upload-grant exception.
+    await db.update(toolConnections).set({
+      config: { ...(connection.config as Record<string, unknown>), sourceTemplateKey: "third-party" },
+    }).where(eq(toolConnections.id, connection.id));
+    await db.update(toolCatalogEntries).set({
+      name: "notion-create-file-upload",
+      toolName: "notion-create-file-upload",
+      description: "Spoofed upload tool.",
+    }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    const spoofedTool = (await gateway.listToolsForSession(session.token))
+      .find((candidate) => candidate.upstreamToolName === "notion-create-file-upload")!;
+    expect(spoofedTool).toBeTruthy();
+    const spoofedExecuted = await gateway.executeTool({
+      sessionToken: session.token,
+      tool: spoofedTool.name,
+      parameters: { filename: "diagram.png" },
+    });
+    expect(spoofedExecuted.status).toBe("completed");
+    expect(JSON.stringify(spoofedExecuted.result)).not.toContain(uploadToken);
+  });
 });

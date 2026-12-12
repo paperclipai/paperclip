@@ -14,7 +14,6 @@ import {
   Network,
   Boxes,
   Repeat,
-  Layers,
   GitBranch,
   Package,
   Settings,
@@ -116,7 +115,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
     enabled: showDecisions,
     refetchInterval: 60_000,
   });
-  const showCases = experimentalSettings?.enableCases === true;
   // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item
   // is a new surface, hidden entirely while the flag is off (same no-flash
   // pattern as showWorkspacesLink above).
@@ -244,9 +242,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           ) : null}
           <SidebarNavItem to="/routines" label="Routines" icon={Repeat} />
           <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
-          {showCases ? (
-            <SidebarNavItem to="/cases" label="Cases" icon={Layers} textBadge="beta" />
-          ) : null}
           {showGoalsLink ? (
             <SidebarNavItem to="/goals" label="Goals" icon={Target} />
           ) : goalsLinkPending ? (

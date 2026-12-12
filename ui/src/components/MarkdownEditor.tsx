@@ -24,6 +24,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  BoldItalicUnderlineToggles,
+  ListsToggle,
+  toolbarPlugin,
   CodeMirrorEditor,
   MDXEditor,
   codeBlockPlugin,
@@ -99,11 +102,13 @@ interface MarkdownEditorProps {
   contentClassName?: string;
   onBlur?: () => void;
   imageUploadHandler?: (file: File) => Promise<string>;
+  imagePreviewHandler?: (src: string) => Promise<string>;
   /** Called when a non-image file is dropped onto the editor (e.g. .zip). */
   onDropFile?: (file: File) => Promise<void>;
   /** When set to `parent`, a wrapper owns drag/drop behavior and visuals. */
   fileDropTarget?: "editor" | "parent";
   bordered?: boolean;
+  formattingToolbar?: boolean;
   /** List of mentionable entities. Enables @-mention autocomplete. */
   mentions?: MentionOption[];
   /** Capability-aware action commands supplied by the owning composer. */
@@ -774,9 +779,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   contentClassName,
   onBlur,
   imageUploadHandler,
+  imagePreviewHandler,
   onDropFile,
   fileDropTarget = "editor",
   bordered = true,
+  formattingToolbar = false,
   mentions,
   actionCommands = [],
   onSubmit,
@@ -1074,9 +1081,17 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeMirrorPlugin({ codeBlockLanguages: CODE_BLOCK_LANGUAGES }),
       markdownShortcutPlugin(),
     ];
-    all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
+    if (formattingToolbar) {
+      all.push(toolbarPlugin({
+        toolbarContents: () => <>
+          <BoldItalicUnderlineToggles options={["Bold", "Italic"]} />
+          <ListsToggle options={["bullet", "number"]} />
+        </>,
+      }));
+    }
+    all.push(imagePlugin({ imageUploadHandler: imageHandler, imagePreviewHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload, quoting]);
+  }, [hasImageUpload, imagePreviewHandler, formattingToolbar, quoting]);
 
   useEffect(() => {
     if (editorValue !== latestValueRef.current) {

@@ -45,6 +45,13 @@ Runner setting in addition to Dot.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
+The setup prompt asks Dot to handle routine text replies to your direct Paperclip
+chat messages in the same chat. This includes checking task status, assignees,
+or comment counts when you ask and Dot already has access. If Dot needs to confirm
+that instruction, it can ask during setup. For an existing connection, give the
+same instruction directly in your Dot conversation. Approval requirements for
+tools and governed actions still apply.
+
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
 task prompt or saved adapter config. Pairing codes expire after 15 minutes.

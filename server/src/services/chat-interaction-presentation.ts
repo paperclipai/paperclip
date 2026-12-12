@@ -17,7 +17,7 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
           if (options.compactChoices && option.label.length <= 60 && (option.description?.length ?? 0) <= 75) continue;
           context.push(`- ${option.label}${recommended ? " (recommended)" : ""}${option.description ? `: ${option.description}` : ""}`);
         }
-        if (!options.compactChoices && !options.nativeCustomAnswer && (source?.customAnswer || (question.allowOther && question.options.some(item => !item.freeText)))) {
+        if (!options.compactChoices && !options.nativeCustomAnswer && (source?.customAnswer?.enabled || (question.allowOther && question.options.some(item => !item.freeText)))) {
           context.push("You can also provide your own answer.");
         }
       }

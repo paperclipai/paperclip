@@ -158,7 +158,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableChatConnectors: {
     title: "Chat connectors",
     description:
-      "Show experimental chat connector setup and task conversation controls. Existing connections keep running when hidden; AgentMail, GitHub review bots, and tool connectors are unaffected.",
+      "Show experimental chat connector setup and task conversation controls. Existing connections keep running when hidden; AgentMail, GitHub review bots, Speko voice, and tool connectors are unaffected.",
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: false,
@@ -197,14 +197,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: true,
-  },
-  enableCases: {
-    title: "Cases",
-    description:
-      "Durable work products that tasks create and iterate on. Adds the Cases tab and the agent case API.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
   },
   enableAgentChat: {
     title: "Agent Chat (compatibility)",
@@ -280,6 +272,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Areas & Responsibilities dashboard",
     description:
       "Replace the classic dashboard with the experimental one built on areas and responsibilities, and enable its API: per-person areas with the projects, tasks and routines under them, rolled-up health, agent proposals and delegation.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableRecords: {
+    title: "Record Databases",
+    description:
+      "Show the experimental Record Databases web UI (/records) for browsing and editing typed company databases, Table and Board views, two-way relations, files, and Markdown record pages. Agent APIs, CLI commands, and Runner access remain available when hidden.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

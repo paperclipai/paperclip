@@ -342,6 +342,9 @@ RUN PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build
 RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" && exit 1)
 RUN pnpm --filter @paperclipai/server build:runtime \
   && test -f server/dist-runtime/index.mjs || (echo "ERROR: server runtime bundle missing" && exit 1)
+# Drop non-runtime test suites, documentation, maps, and Rust sources so the
+# per-commit /app layer stays small and fast to pull on deploy.
+RUN rm -rf tests doc docs maps packages/paperclip-runner/runner
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -353,20 +356,28 @@ FROM base AS runner-provider-pack
 # Never invent a source revision to make an unqualified pack look verified.
 # The pack is ~2.5 GB of provider binaries that change only when a provider
 # version does, next to small files that change on every commit (the manifest
-# carries the source revision). Move the large files to their own tree so
-# production can copy them as a layer that stays identical between commits.
-# Normalized mtimes keep that layer's bytes identical when this stage reruns.
+# carries the source revision). Move both the large pack files and their
+# corresponding stable transport archives (.tar.zst for non-dist/ files) to
+# their own trees so production can copy them as linked layers that stay
+# identical between commits. Normalized mtimes keep those layers' bytes
+# identical when this stage reruns.
 RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
-  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
+  mkdir -p /provider-pack /provider-pack-large /provider-pack-archives-stable/provider-pack.archives /provider-pack-transport \
   && if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
     cp -a /runner-artifacts/provider-pack/. /provider-pack/ \
       && cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/; \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
   fi \
+  && if [ -f /provider-pack-transport/provider-pack.archive.json ]; then \
+    node -e 'for (const [index, file] of require("/provider-pack-transport/provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives \
+      && while read -r index; do mv "/provider-pack-transport/provider-pack.archives/$index.tar.zst" /provider-pack-archives-stable/provider-pack.archives/; done < /tmp/stable-archives \
+      && rm /tmp/stable-archives; \
+  fi \
   && cd /provider-pack \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
-  && find /provider-pack-large -exec touch -h -d @0 {} +
+  && find /provider-pack-large -exec touch -h -d @0 {} + \
+  && find /provider-pack-archives-stable -exec touch -h -d @0 {} +
 
 FROM base AS production
 ARG USER_UID=1000
@@ -403,11 +414,13 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
 
-# Large provider binaries first, linked so the layer does not depend on the
-# per-commit /app layer above; then the small per-commit remainder of the pack.
+# Large provider binaries and their stable transport archives first, linked so
+# neither layer depends on the per-commit /app layer above; then the small
+# per-commit remainder of the pack and its transport overlay/receipt.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
 COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
+COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
 RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
@@ -490,7 +503,8 @@ RUN set -eu; \
     pnpm -C "$dir" install --ignore-workspace --no-lockfile; \
     pnpm -C "$dir" build; \
     test -f "$dir/dist/manifest.js" || { echo "ERROR: $dir is missing dist/manifest.js after build" >&2; exit 1; }; \
-  done
+  done; \
+  find /app/packages/plugins/sandbox-providers -exec touch -h -d @0 {} +
 
 # The hosted image variant ships selected optional peer packages
 # pre-installed. A managed tenant then needs no separate install step.
@@ -533,7 +547,10 @@ RUN set -eu; \
 # - an automated check asserts the installed direct version after every
 #   build, so a transitive drift that breaks the package still fails the
 #   build
-FROM build AS cloud-server-deps
+FROM base AS cloud-server-deps
+WORKDIR /app
+COPY package.json .npmrc ./
+COPY server/package.json server/
 WORKDIR /app/.cloud-server-deps
 ARG CLOUD_BUNDLED_SERVER_DEPS="@sentry/node"
 RUN set -eu; \
@@ -546,12 +563,15 @@ RUN set -eu; \
     specifiers="$specifiers ${name}@${version}"; \
   done; \
   test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
-  pnpm add --ignore-workspace --no-lockfile $specifiers
+  pnpm add --ignore-workspace --no-lockfile $specifiers; \
+  find /app/.cloud-server-deps/node_modules -exec touch -h -d @0 {} +
 
 FROM production AS cloud
-COPY --chown=node:node --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
+ARG USER_UID=1000
+ARG USER_GID=1000
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
 # Land the isolated install inside the server's own `node_modules`, the
 # directory Node's module resolution walks up to from `/app/server` for
 # both a CommonJS `require.resolve` and an ECMAScript `import` — an entry
 # on `NODE_PATH` would satisfy only the first and silently fail the second.
-COPY --chown=node:node --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules

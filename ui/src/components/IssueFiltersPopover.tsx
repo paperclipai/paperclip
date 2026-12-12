@@ -5,13 +5,16 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Bot, Check, Filter, Search, User, X } from "lucide-react";
+import { resolveAsanaLabelSwatch } from "@paperclipai/shared";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { StatusIcon } from "./StatusIcon";
 import {
   defaultIssueFilterState,
+  displayLabelForCatalogFilterOption,
   externalObjectFilterLabel,
   externalObjectFilterOrder,
+  filterTokenForCatalogLabel,
   issueFilterArraysEqual,
   issueFilterLabel,
   issuePriorityOrder,
@@ -153,7 +156,10 @@ export function IssueFiltersPopover({
     [projects, projectSearch],
   );
   const visibleLabels = useMemo(
-    () => searchIssueFilterOptions(labels, labelSearch, (option) => option.name),
+    () =>
+      searchIssueFilterOptions(labels, labelSearch, (option) =>
+        displayLabelForCatalogFilterOption(option),
+      ),
     [labels, labelSearch],
   );
   const creatorOptions = creators ?? [];
@@ -500,16 +506,26 @@ export function IssueFiltersPopover({
                     <FilterOptionSearch value={labelSearch} onChange={setLabelSearch} label="Labels" />
                   ) : null}
                   <div data-filter-options="labels" className={streamlined ? "space-y-0.5" : "max-h-32 space-y-0.5 overflow-y-auto"}>
-                    {(streamlined ? visibleLabels : labels).map((label) => (
-                      <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
-                        <Checkbox
-                          checked={state.labels.includes(label.id)}
-                          onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, label.id) })}
-                        />
-                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: label.color }} />
-                        <span className="text-sm">{label.name}</span>
-                      </label>
-                    ))}
+                    {(streamlined ? visibleLabels : labels).map((label) => {
+                      const token = filterTokenForCatalogLabel(label);
+                      const swatch = resolveAsanaLabelSwatch(label.color);
+                      return (
+                        <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                          <Checkbox
+                            checked={state.labels.includes(token)}
+                            onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, token) })}
+                          />
+                          <span
+                            data-label-swatch={swatch?.id}
+                            className={cn(
+                              "h-2.5 w-2.5 shrink-0 rounded-sm",
+                              swatch ? "unified-label-dot" : "border border-border bg-muted",
+                            )}
+                          />
+                          <span className="text-sm">{displayLabelForCatalogFilterOption(label)}</span>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}

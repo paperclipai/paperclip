@@ -12,7 +12,7 @@ import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
-import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { DurablePrpControlPlane, dispatchToolCallback } from "../../vendor/paperclip-runner/index.js";
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
 import * as pluginCredentialWriteback from "../plugin-task-credential-writeback.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
@@ -6199,6 +6199,24 @@ describe("remote runner build metadata", () => {
         "listen_ws",
       ),
     ).toThrow("runner_remote_transport_capability_missing:listen_ws");
+    expect(() =>
+      assertRemoteRunnerBuildMetadata(
+        {
+          ...current,
+          prpTransportModes: ["dial_ws_loopback", "dial_wss", "listen_ws"],
+        },
+        "listen_ws_loopback",
+      ),
+    ).toThrow("runner_remote_transport_capability_missing:listen_ws_loopback");
+    expect(() =>
+      assertRemoteRunnerBuildMetadata(
+        {
+          ...current,
+          prpTransportModes: ["dial_ws_loopback", "dial_wss", "listen_ws", "listen_ws_loopback"],
+        },
+        "listen_ws_loopback",
+      ),
+    ).not.toThrow();
   });
 });
 
@@ -6210,6 +6228,21 @@ describe("remote runner transport authorization", () => {
     remoteCwd: "/workspace",
     leaseId: "lease-1",
     effectiveCapabilities: { runnerWebSocketIngress: true },
+  } as const;
+  const sshTarget = {
+    kind: "remote",
+    transport: "ssh",
+    remoteCwd: "/workspace",
+    spec: {
+      host: "100.64.0.10",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/workspace",
+      remoteCwd: "/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    },
   } as const;
 
   it("fails before selecting sandbox ingress for an unauthorized run", () => {
@@ -6228,6 +6261,22 @@ describe("remote runner transport authorization", () => {
         runnerIngressAuthorized: true,
       }),
     ).toBe("listen_ws");
+  });
+
+  it("selects listen_ws_loopback for SSH targets without a public URL and dial_wss when configured", () => {
+    expect(
+      resolveRemoteRunnerTransportMode({
+        target: sshTarget as never,
+        runnerIngressAuthorized: false,
+      }),
+    ).toBe("listen_ws_loopback");
+    expect(
+      resolveRemoteRunnerTransportMode({
+        target: sshTarget as never,
+        runnerIngressAuthorized: false,
+        runnerPublicUrl: "wss://core.example",
+      }),
+    ).toBe("dial_wss");
   });
 });
 
@@ -18786,7 +18835,8 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  it.each(["settled", "resumed-other-sandbox", "unsettled-journal"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
+  it.each(["settled", "resumed-other-sandbox", "unsettled-journal", "restart-orphaned-tool-input",
+    "tool-input-running-here"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
     const first = { ...scopedNativeExecution(`warm-created-sandbox-projection-${mode}`),
       schema: "paperclip.native-execution-input.v5" as const,
       provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
@@ -18800,6 +18850,13 @@ describe("runnerd provider runtime wiring", () => {
     await rm(root, { recursive: true, force: true });
     const close = vi.fn<() => Promise<void>>(async () => { throw new Error("Daytona sandbox lease sandbox-a is no longer active."); });
     const nextClose = vi.fn(async () => undefined);
+    const toolInputUnanswered = mode === "restart-orphaned-tool-input" || mode === "tool-input-running-here";
+    const settles = mode === "settled" || mode === "resumed-other-sandbox" || mode === "restart-orphaned-tool-input";
+    let finishRunningCallback = () => {};
+    const runningCallback = mode === "tool-input-running-here"
+      ? dispatchToolCallback(first.binding.runId, "connections-search-call",
+        () => new Promise<void>(resolve => { finishRunningCallback = resolve; }))
+      : Promise.resolve();
     const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "done", completionClaim: { contractRevision: first.completionContract.contract.revision, objectiveSatisfied: true,
         criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
@@ -18817,7 +18874,12 @@ describe("runnerd provider runtime wiring", () => {
         commands: [{ type: "turn.start", status: mode === "unsettled-journal" ? "pending" : "completed" }],
         committedEvents: mode === "unsettled-journal"
           ? []
-          : [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+          : [...(toolInputUnanswered ? [{
+            eventType: "semantic_tool.input", sourceEventId: "connections-search-input",
+            envelope: { ...identity, payload: { payload: { semantic_tool: {
+              callId: "connections-search-call", operationId: "connections_search", input: { query: "aws" } } } } },
+          }] : []),
+          { eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
       return result;
     }).mockImplementationOnce(async options => {
@@ -18887,22 +18949,26 @@ describe("runnerd provider runtime wiring", () => {
           remoteCwd: "/home/daytona/workspace",
           runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
           sandboxLeaseAcquisition: { outcome: nextOutcome, providerLeaseId: "sandbox-b" } } as never });
-      if (mode === "settled" || mode === "resumed-other-sandbox") {
+      if (settles) {
         await expect(continuation).resolves.toMatchObject({ exitCode: 0 });
         expect(state.execute).toHaveBeenCalledTimes(2);
         expect(existsSync(join(root, "continuity-breaks"))).toBe(true);
       } else {
-        await expect(continuation).rejects.toThrow("prior_owner_terminal_state_indeterminate");
+        await expect(continuation).rejects.toThrow(mode === "tool-input-running-here"
+          ? "prior_owner_terminal_state_indeterminate; retirement_refused=journal_tool_input_unanswered(semantic.connections_search.no_result)"
+          : "prior_owner_terminal_state_indeterminate");
         expect(state.execute).toHaveBeenCalledOnce();
         expect(existsSync(join(root, "continuity-breaks"))).toBe(false);
       }
     } finally {
+      finishRunningCallback();
+      await runningCallback;
       feedback.mockRestore();
       close.mockResolvedValue(undefined);
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" }).catch(() => undefined);
     }
     expect(close).toHaveBeenCalledOnce();
-    expect(nextClose).toHaveBeenCalledTimes(mode === "unsettled-journal" ? 0 : 1);
+    expect(nextClose).toHaveBeenCalledTimes(settles ? 1 : 0);
   });
 
   it.each([
@@ -20577,6 +20643,730 @@ describe("runnerd provider runtime wiring", () => {
     expect(freshOpenSession).not.toHaveBeenCalled();
     expect(state.createBackend).toHaveBeenCalledTimes(1);
     expect(existsSync(join(root, "control-plane", "control-plane-state.json"))).toBe(true);
+  });
+
+  it.each([
+    { scenario: "rotated-exited", runnerPhase: "rotated", alive: false, controlPlanePhase: "staged" },
+    { scenario: "rotated-live", runnerPhase: "rotated", alive: true, controlPlanePhase: "warm-transition" },
+    { scenario: "source-exited", runnerPhase: "source", alive: false, controlPlanePhase: "staged" },
+    { scenario: "activated-before-reattach", runnerPhase: "activated-before-reattach", alive: false, controlPlanePhase: "activated" },
+    { scenario: "activated-during-recover", runnerPhase: "activated-during-recover", alive: false, controlPlanePhase: "staged" },
+  ] as const)(
+    "replaces a staged remote reattachment across authority states cleanly ($scenario)",
+    async ({ scenario, runnerPhase, alive, controlPlanePhase }) => {
+      const current = scopedNativeExecution(`staged-replacement-${scenario}`);
+      const runnerVersion = "admitted-version";
+      const runnerDigest = `sha256:${"a".repeat(64)}`;
+      const sourceIdentity = {
+        runId: `source-run-${scenario}`,
+        normalizedSessionId: current.session.normalizedSessionId!,
+        runnerInstanceId: "staged-codex-runner",
+        environmentLeaseId: "staged-lease",
+        turnId: `turn_source_${randomUUID()}`,
+        itemId: `item_source_${randomUUID()}`,
+      };
+      const targetIdentity = {
+        ...sourceIdentity,
+        runId: current.binding.runId,
+        turnId: `turn_target_${randomUUID()}`,
+        itemId: `item_target_${randomUUID()}`,
+      };
+      const root = await initializeScopedRunnerRoot(current, sourceIdentity.runnerInstanceId);
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: join(root, "control-plane"),
+        identity: sourceIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      controller.stageRunAttachment(targetIdentity, {
+        provider: { kind: "codex", instructions: "prepared attachment grant" },
+      });
+      await controller.stop();
+
+      const canonical = (value: unknown): string => Array.isArray(value)
+        ? `[${value.map(canonical).join(",")}]`
+        : value && typeof value === "object"
+          ? `{${Object.keys(value).sort().filter(key => (value as Record<string, unknown>)[key] !== undefined)
+              .map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`
+          : JSON.stringify(value);
+      const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+
+      const corePath = join(root, "control-plane", "control-plane-state.json");
+      const savedControl = JSON.parse(await readFile(corePath, "utf8")) as Record<string, unknown>;
+      const expiresAtUnixMs = Date.now() + 300_000;
+      const leaseId = "lease-warm-1";
+      const credentialId = "cred-warm-1";
+      const commandId = `cmd-attach-${randomUUID()}`;
+      const commandWire = {
+        schema: "paperclip.prp.command.v3",
+        commandId,
+        controllerSeq: 1,
+        type: "run.attach",
+        payload: {
+          provider: { kind: "codex", instructions: "prepared attachment grant" },
+          paperclipNextAuthority: {
+            identity: targetIdentity,
+            connection: { mode: "external" },
+          },
+        },
+        issuedAt: new Date().toISOString(),
+        deadlineAt: null,
+        precondition: null,
+      };
+      const attachResult = {
+        status: "completed",
+        commandId,
+        commandType: "run.attach",
+        controllerSeq: 1,
+        result: {},
+      };
+      const receiptBody = {
+        schema: "paperclip.runner.warm-transition.v1",
+        oldIdentity: sourceIdentity,
+        newIdentity: targetIdentity,
+        commandId,
+        controllerSeq: 1,
+        commandFingerprint: digest(commandWire),
+        resultDigest: digest(attachResult),
+        oldAckedSourceSeq: 0,
+        connection: { mode: "external" },
+        runnerVersion,
+        runnerDigest,
+        leaseId,
+        leaseExpiresAtUnixMs: expiresAtUnixMs,
+        leaseRevocationEpoch: 0,
+      };
+      const receipt = { ...receiptBody, transitionId: digest(receiptBody) };
+      const leaseRecord = {
+        credentialId,
+        leaseId,
+        authKeyDigest: `sha256:${"b".repeat(64)}`,
+        identity: sourceIdentity,
+        protocolVersion: 3,
+        runnerVersion,
+        runnerDigest,
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(expiresAtUnixMs).toISOString(),
+        expiresAtUnixMs,
+        revocationEpoch: 0,
+        revokedAt: null,
+      };
+      const warmCommand = { ...commandWire, status: "completed", result: attachResult };
+      const stagedWithCommand = {
+        sourceIdentity,
+        targetIdentity,
+        templateDigest: (savedControl.stagedRunAttachment as { templateDigest: string }).templateDigest,
+        commandId,
+      };
+      if (controlPlanePhase === "warm-transition") {
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          stagedRunAttachment: stagedWithCommand,
+          leases: { [credentialId]: leaseRecord },
+          commands: [warmCommand],
+          warmTransition: {
+            receipt,
+            phase: "prepared",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+      } else if (controlPlanePhase === "activated") {
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          identity: targetIdentity,
+          stagedRunAttachment: stagedWithCommand,
+          leases: { [credentialId]: leaseRecord },
+          commands: [warmCommand],
+          completedWarmTransition: {
+            receipt,
+            phase: "activated",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+      }
+
+      const rotatedRunnerState = {
+        schema: "paperclip.runner.durable.state.warm-transition.v1",
+        ...targetIdentity,
+        lifecycle: alive ? "ready" : "suspended",
+        ackedSourceSeq: 0,
+        nextSourceSeq: 1,
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+        warmTransition: {
+          receipt,
+          phase: "activating",
+          command: commandWire,
+          result: attachResult,
+        },
+      };
+      const sourceRunnerState = {
+        ...durableRunnerState(sourceIdentity, "suspended"),
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      };
+      const activatedRunnerState = {
+        ...durableRunnerState(targetIdentity, "suspended"),
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      };
+
+      const savedWithTemplate = JSON.parse(await readFile(corePath, "utf8")) as {
+        stagedRunAttachment: { templateDigest: string };
+      };
+      const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+      const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue("staged header");
+      const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery").mockResolvedValue({
+        currentExecution: structuredClone(current),
+        sourceIdentity,
+        targetIdentity,
+        protocolIdentity: controlPlanePhase === "activated" ? targetIdentity : sourceIdentity,
+        phase: controlPlanePhase === "activated" ? "activated" : "staged",
+        templateDigest: savedWithTemplate.stagedRunAttachment.templateDigest,
+        runnerVersion,
+        runnerDigest,
+      } as never);
+      onTestFinished(() => {
+        restore.mockRestore();
+        header.mockRestore();
+        verify.mockRestore();
+      });
+
+      let runnerStopped = !alive;
+      let sessionArchived = false;
+      let activeRunnerState: Record<string, unknown> = scenario === "rotated-live"
+        ? rotatedRunnerState
+        : controlPlanePhase === "activated"
+          ? activatedRunnerState
+          : sourceRunnerState;
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        if (script.includes(".continuity-break-")) sessionArchived = true;
+        if (request.args[2] === "paperclip-runner-recovery-check") {
+          const signalled = script.includes('kill -"$6"');
+          const exitCode = runnerStopped ? 45 : 0;
+          if (signalled) runnerStopped = true;
+          return { exitCode, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (sessionArchived && script.includes("runner-state.json")) {
+          return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+        }
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stderr: "",
+          stdout: request.args[0] === "--build-metadata"
+            ? JSON.stringify({
+                schema: "paperclip-runner/runnerd-build-metadata/v1",
+                binaryName: "paperclip-runnerd",
+                packageName: "@paperclipai/paperclip-runner",
+                binaryContractVersion: 2,
+                durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+                prpTransportModes: ["listen_ws"],
+              })
+            : script.includes("base64")
+              ? Buffer.from(JSON.stringify(activeRunnerState)).toString("base64")
+              : script.includes("cat --")
+                ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+                : "",
+        };
+      });
+
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+      const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
+      const freshOpenSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
+      state.createBackend
+        .mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "staged-reattached" }) } as never)
+        .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, descriptor: () => ({ name: "replacement" }) } as never);
+
+      const backend = await createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: sourceIdentity.runnerInstanceId,
+        runnerIngressAuthorized: true,
+        controllerPersistence: { bootId: "successor", runnerArtifact: { version: runnerVersion, digest: runnerDigest } },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: sourceIdentity.environmentLeaseId,
+          providerKey: "daytona",
+          runner: { execute },
+          effectiveCapabilities: { runnerWebSocketIngress: true },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+        } as never,
+        restartRecovery: {
+          kind: "reattach_remote_runner",
+          runId: current.binding.runId,
+          leaseOwner: "controller",
+          controllerGeneration: 2,
+          providerAttempt: 2,
+          restartKind: "hard",
+          recoveryRequestId: null,
+          remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+        },
+      });
+
+      if (scenario === "rotated-exited") {
+        // Simulate issueWarmTransitionBootstrapTicket + runnerd advancing runner-state.json to targetIdentity and suspending during recoverSession.
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          stagedRunAttachment: stagedWithCommand,
+          leases: { [credentialId]: leaseRecord },
+          commands: [warmCommand],
+          warmTransition: {
+            receipt,
+            phase: "prepared",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+        activeRunnerState = rotatedRunnerState;
+      } else if (runnerPhase === "activated-during-recover") {
+        // Simulate run.attach completing warm activation during recoverSession before thread/read failed.
+        await writeFile(corePath, JSON.stringify({
+          ...savedControl,
+          identity: targetIdentity,
+          stagedRunAttachment: stagedWithCommand,
+          commands: [warmCommand],
+          leases: { [credentialId]: leaseRecord },
+          completedWarmTransition: {
+            receipt,
+            phase: "activated",
+            credentialId,
+            command: warmCommand,
+          },
+        }));
+        activeRunnerState = activatedRunnerState;
+      }
+
+      const replaced = await backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never);
+      expect(runnerStopped).toBe(true);
+      if (alive) {
+        const signalIndex = execute.mock.calls.findIndex(([request]) => request.args[1]?.includes('kill -"$6"'));
+        const archiveIndex = execute.mock.calls.findIndex(([request]) => request.args[1]?.includes(".continuity-break-"));
+        expect(signalIndex).toBeGreaterThanOrEqual(0);
+        expect(signalIndex).toBeLessThan(archiveIndex);
+      } else {
+        expect(execute.mock.calls.some(([request]) => request.args[1]?.includes('kill -"$6"'))).toBe(false);
+      }
+      expect(execute.mock.calls.some(([request]) => request.args[1]?.includes(".continuity-break-"))).toBe(true);
+      expect(backend.descriptor()).toEqual({ name: "replacement" });
+      expect(backend.bindManagedSession(replaced)).toBe(replaced);
+      expect(freshOpenSession).toHaveBeenCalledOnce();
+      expect(state.createBackend).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["probe-timeout", "corrupt-warm-transition", "corrupt-warm-transition-activated", "foreign-runner-identity"] as const)(
+    "refuses a staged remote replacement when stop proof fails closed (%s)",
+    async failureMode => {
+      const current = scopedNativeExecution(`staged-replacement-refuse-${failureMode}`);
+      const runnerVersion = "admitted-version";
+      const runnerDigest = `sha256:${"a".repeat(64)}`;
+      const sourceIdentity = {
+        runId: `source-run-${failureMode}`,
+        normalizedSessionId: current.session.normalizedSessionId!,
+        runnerInstanceId: "staged-codex-runner",
+        environmentLeaseId: "staged-lease",
+        turnId: `turn_source_${randomUUID()}`,
+        itemId: `item_source_${randomUUID()}`,
+      };
+      const targetIdentity = {
+        ...sourceIdentity,
+        runId: current.binding.runId,
+        turnId: `turn_target_${randomUUID()}`,
+        itemId: `item_target_${randomUUID()}`,
+      };
+      const root = await initializeScopedRunnerRoot(current, sourceIdentity.runnerInstanceId);
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: join(root, "control-plane"),
+        identity: sourceIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      controller.stageRunAttachment(targetIdentity, {
+        provider: { kind: "codex", instructions: "prepared attachment grant" },
+      });
+      await controller.stop();
+
+      const corePath = join(root, "control-plane", "control-plane-state.json");
+      let savedControlBytes = await readFile(corePath, "utf8");
+      const savedControl = JSON.parse(savedControlBytes) as Record<string, unknown> & {
+        stagedRunAttachment: { templateDigest: string };
+      };
+      let activatedControlBytes: string | null = null;
+      if (failureMode === "corrupt-warm-transition-activated") {
+        const canonical = (value: unknown): string => Array.isArray(value)
+          ? `[${value.map(canonical).join(",")}]`
+          : value && typeof value === "object"
+            ? `{${Object.keys(value).sort().filter(key => (value as Record<string, unknown>)[key] !== undefined)
+                .map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`
+            : JSON.stringify(value);
+        const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+        const expiresAtUnixMs = Date.now() + 300_000;
+        const leaseId = "lease-warm-refuse";
+        const credentialId = "cred-warm-refuse";
+        const commandId = `cmd-attach-${randomUUID()}`;
+        const commandWire = {
+          schema: "paperclip.prp.command.v3",
+          commandId,
+          controllerSeq: 1,
+          type: "run.attach",
+          payload: {
+            provider: { kind: "codex", instructions: "prepared attachment grant" },
+            paperclipNextAuthority: {
+              identity: targetIdentity,
+              connection: { mode: "external" },
+            },
+          },
+          issuedAt: new Date().toISOString(),
+          deadlineAt: null,
+          precondition: null,
+        };
+        const attachResult = {
+          status: "completed",
+          commandId,
+          commandType: "run.attach",
+          controllerSeq: 1,
+          result: {},
+        };
+        const receiptBody = {
+          schema: "paperclip.runner.warm-transition.v1",
+          oldIdentity: sourceIdentity,
+          newIdentity: targetIdentity,
+          commandId,
+          controllerSeq: 1,
+          commandFingerprint: digest(commandWire),
+          resultDigest: digest(attachResult),
+          oldAckedSourceSeq: 0,
+          connection: { mode: "external" },
+          runnerVersion,
+          runnerDigest,
+          leaseId,
+          leaseExpiresAtUnixMs: expiresAtUnixMs,
+          leaseRevocationEpoch: 0,
+        };
+        const receipt = { ...receiptBody, transitionId: digest(receiptBody) };
+        const warmCommand = { ...commandWire, status: "completed", result: attachResult };
+        const leaseRecord = {
+          credentialId,
+          leaseId,
+          authKeyDigest: `sha256:${"b".repeat(64)}`,
+          identity: targetIdentity,
+          protocolVersion: 3,
+          runnerVersion,
+          runnerDigest,
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(expiresAtUnixMs).toISOString(),
+          expiresAtUnixMs,
+          revocationEpoch: 0,
+          revokedAt: null,
+        };
+        activatedControlBytes = JSON.stringify({
+          ...savedControl,
+          identity: targetIdentity,
+          stagedRunAttachment: {
+            sourceIdentity,
+            targetIdentity,
+            templateDigest: savedControl.stagedRunAttachment.templateDigest,
+            commandId,
+          },
+          commands: [warmCommand],
+          leases: { [credentialId]: leaseRecord },
+          completedWarmTransition: {
+            receipt,
+            phase: "activated",
+            credentialId,
+            command: warmCommand,
+          },
+        });
+      }
+      const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+      const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue("staged header");
+      const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery").mockResolvedValue({
+        currentExecution: structuredClone(current),
+        sourceIdentity,
+        targetIdentity,
+        protocolIdentity: sourceIdentity,
+        phase: "staged",
+        templateDigest: savedControl.stagedRunAttachment.templateDigest,
+        runnerVersion,
+        runnerDigest,
+      } as never);
+      onTestFinished(() => {
+        restore.mockRestore();
+        header.mockRestore();
+        verify.mockRestore();
+      });
+
+      const sourceRunnerState = {
+        ...durableRunnerState(sourceIdentity, "suspended"),
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      };
+      let replacementPhase = false;
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        if (request.args[2] === "paperclip-runner-recovery-check") {
+          if (replacementPhase && failureMode === "probe-timeout") {
+            return { exitCode: 0, timedOut: true, stderr: "", stdout: "" };
+          }
+          return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (replacementPhase && script.includes("base64")) {
+          const statePayload = failureMode === "corrupt-warm-transition"
+            ? { ...sourceRunnerState, warmTransition: { phase: "prepared", bad: true } }
+            : failureMode === "corrupt-warm-transition-activated"
+              ? {
+                  ...durableRunnerState(targetIdentity, "suspended"),
+                  schema: "paperclip.runner.durable.state.warm-transition.v1",
+                  outbox: [],
+                  pendingTerminalDelivery: null,
+                  pendingProviderCleanup: null,
+                  warmTransition: { phase: "activating", bad: true },
+                }
+              : failureMode === "foreign-runner-identity"
+                ? { ...sourceRunnerState, runId: "foreign-unrecognized-run" }
+                : sourceRunnerState;
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(statePayload)).toString("base64") };
+        }
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stderr: "",
+          stdout: script.includes("base64")
+            ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+            : script.includes("cat --")
+              ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+              : "",
+        };
+      });
+
+      state.createBackend.mockClear();
+      const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+      state.createBackend.mockReturnValueOnce({
+        kind: "test",
+        openSession: vi.fn(),
+        descriptor: () => ({ name: "staged-reattached" }),
+      } as never);
+
+      const backend = await createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: sourceIdentity.runnerInstanceId,
+        runnerIngressAuthorized: true,
+        controllerPersistence: { bootId: "successor", runnerArtifact: { version: runnerVersion, digest: runnerDigest } },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: sourceIdentity.environmentLeaseId,
+          providerKey: "daytona",
+          runner: { execute },
+          effectiveCapabilities: { runnerWebSocketIngress: true },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+        } as never,
+        restartRecovery: {
+          kind: "reattach_remote_runner",
+          runId: current.binding.runId,
+          leaseOwner: "controller",
+          controllerGeneration: 2,
+          providerAttempt: 2,
+          restartKind: "hard",
+          recoveryRequestId: null,
+          remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+        },
+      });
+
+      if (activatedControlBytes !== null) {
+        savedControlBytes = activatedControlBytes;
+        await writeFile(corePath, savedControlBytes);
+      }
+      replacementPhase = true;
+      await expect(backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never))
+        .rejects.toThrow("native_runner_replacement_stop_unproven");
+      expect(execute.mock.calls.some(([request]) => request.args[1]?.includes(".continuity-break-"))).toBe(false);
+      expect(execute.mock.calls.some(([request]) => request.args[1]?.includes('kill -"$6"'))).toBe(false);
+      expect(state.createBackend).toHaveBeenCalledTimes(1);
+      expect(await readFile(corePath, "utf8")).toBe(savedControlBytes);
+    },
+  );
+
+  it("binds the remote launcher process identity to stagedRecovery.targetIdentity.runnerInstanceId", async () => {
+    const current = scopedNativeExecution("staged-launcher-runner-id");
+    const runnerVersion = "admitted-version";
+    const runnerDigest = `sha256:${"a".repeat(64)}`;
+    const sourceIdentity = {
+      runId: "source-run-launcher-id",
+      normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "staged-target-runner-id",
+      environmentLeaseId: "staged-lease",
+      turnId: `turn_source_${randomUUID()}`,
+      itemId: `item_source_${randomUUID()}`,
+    };
+    const targetIdentity = {
+      ...sourceIdentity,
+      runId: current.binding.runId,
+      turnId: `turn_target_${randomUUID()}`,
+      itemId: `item_target_${randomUUID()}`,
+    };
+    const root = await initializeScopedRunnerRoot(current, sourceIdentity.runnerInstanceId);
+    await mkdir(join(root, "codex-home", "skills"), { recursive: true });
+    const controller = new DurablePrpControlPlane({
+      stateDirectory: join(root, "control-plane"),
+      identity: sourceIdentity,
+      expectedRunnerVersion: runnerVersion,
+      expectedRunnerDigest: runnerDigest,
+    });
+    controller.stageRunAttachment(targetIdentity, {
+      provider: { kind: "codex", instructions: "prepared attachment grant" },
+    });
+    await controller.stop();
+
+    const savedControl = JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8")) as {
+      stagedRunAttachment: { templateDigest: string };
+    };
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue("staged header");
+    const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery").mockResolvedValue({
+      currentExecution: structuredClone(current),
+      sourceIdentity,
+      targetIdentity,
+      protocolIdentity: sourceIdentity,
+      phase: "staged",
+      templateDigest: savedControl.stagedRunAttachment.templateDigest,
+      runnerVersion,
+      runnerDigest,
+    } as never);
+    onTestFinished(() => {
+      restore.mockRestore();
+      header.mockRestore();
+      verify.mockRestore();
+    });
+
+    const sourceRunnerState = {
+      ...durableRunnerState(sourceIdentity, "suspended"),
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: null,
+    };
+    const providerState = {
+      schema: "paperclip.runner.codex-provider-state.v1",
+      lifecycle: "session_open",
+      threadId: "thread-launcher-id",
+      providerSessionId: null,
+      activeProviderTurnId: null,
+      config: { provider: "codex", driver: "codex_app_server" },
+    };
+    let launchedNonce = "";
+    let launchedRunnerId = "";
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (request.args[2] === "paperclip-runner-launch") {
+        launchedNonce = request.args[4] ?? "";
+        launchedRunnerId = request.args[5] ?? "";
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      }
+      if (request.args[2] === "paperclip-runner-process-identity") {
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stderr: "",
+          stdout: `${launchedNonce}\n930\n2026-09-19T10:00:00.000Z\n${launchedRunnerId}\nlinux:abcd-1234:100\n`,
+        };
+      }
+      if (request.args[2] === "paperclip-runner-recovery-check" || request.args[2] === "paperclip-runner-monitor") {
+        return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+      }
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stderr: "",
+        stdout: request.args[0] === "--build-metadata"
+          ? JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1",
+              binaryName: "paperclip-runnerd",
+              packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2,
+              durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+              prpTransportModes: ["listen_ws"],
+            })
+          : request.args[0] === "--version"
+            ? "codex-cli 0.170.0"
+          : script.includes("base64") && script.includes("runner-state.json")
+            ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+          : script.includes("base64")
+            ? Buffer.from(JSON.stringify(providerState)).toString("base64")
+            : script.includes("cat --")
+              ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+              : "",
+      };
+    });
+
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    state.createBackend.mockReturnValueOnce({
+      kind: "test",
+      openSession: vi.fn(),
+      descriptor: () => ({ name: "staged-launcher" }),
+    } as never);
+
+    await createRunnerdBackend({
+      db: leaseDb(current),
+      execution: current,
+      runnerInstanceId: "mismatched-caller-runner-id",
+      runnerIngressAuthorized: true,
+      controllerPersistence: { bootId: "successor", runnerArtifact: { version: runnerVersion, digest: runnerDigest } },
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: "environment",
+        leaseId: sourceIdentity.environmentLeaseId,
+        providerKey: "daytona",
+        runner: { execute, syncIn: vi.fn(async () => undefined) },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+      } as never,
+      restartRecovery: {
+        kind: "reattach_remote_runner",
+        runId: current.binding.runId,
+        leaseOwner: "controller",
+        controllerGeneration: 2,
+        providerAttempt: 2,
+        restartKind: "hard",
+        recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+      },
+    });
+
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+      prepareExternalRunnerState?: () => Promise<void>;
+      runnerProcessLauncher?: (spec: unknown) => { completion: Promise<unknown> };
+    };
+    expect(transportOptions.prpIdentity?.runnerInstanceId).toBe(targetIdentity.runnerInstanceId);
+    await transportOptions.prepareExternalRunnerState?.();
+    const handle = transportOptions.runnerProcessLauncher!({
+      command: "paperclip-runnerd",
+      args: ["--runner-id", targetIdentity.runnerInstanceId],
+      cwd: "/workspace",
+      environment: {},
+    });
+    await handle.completion;
+    expect(launchedRunnerId).toBe(targetIdentity.runnerInstanceId);
+    expect(launchedRunnerId).not.toBe("mismatched-caller-runner-id");
   });
 
   it.each(["progressing", "wedged"] as const)("reattaches a live %s Runner whose recovery read went unanswered on a resumed sandbox lease", async mode => {

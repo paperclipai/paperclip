@@ -97,22 +97,6 @@
       ]
     },
     {
-      "id": "cases",
-      "description": "Read and update authorized case facts and revisioned documents, author company workflow prompts, and durably hand off the primary task. list_cases and upsert_case remain scenario mocks.",
-      "operationIds": [
-        "list_cases",
-        "upsert_case",
-        "create_case",
-        "read_case",
-        "update_case",
-        "list_workflows",
-        "read_workflow",
-        "create_workflow",
-        "update_workflow",
-        "handoff_case"
-      ]
-    },
-    {
       "id": "responsibilities",
       "description": "Read and change a person's areas and responsibilities and file work under them, through the live company/run authority. Acting for the person the run works for, an agent may do what that person could; each change is an undoable Dashboard version and a permanent delete waits for the person's confirmation card. Hidden while the instance has Responsibilities off.",
       "operationIds": [
@@ -335,8 +319,7 @@
       "operationIds": [
         "create_task",
         "reassign_task",
-        "hire_agent",
-        "handoff_case"
+        "hire_agent"
       ],
       "controlPlaneOperationIds": [
         "route_wake"
@@ -351,7 +334,7 @@
         "audit"
       ],
       "prpEvidence": "company/task state diff, audit reference, and continuation wake evidence",
-      "gap": "create_task is production-bound to ordinary active-issue child creation with assignment, dependency-ready wake, company checks, child limits, and durable source-scoped idempotency. handoff_case is live-only: the dedicated case service moves the same primary task after source execution settles, or records completion intent subject to ordinary completion gates; legacy scenarios do not claim that coverage."
+      "gap": "create_task is production-bound to ordinary active-issue child creation with assignment, dependency-ready wake, company checks, child limits, and durable source-scoped idempotency."
     },
     {
       "id": "bl",
@@ -402,7 +385,7 @@
         "fault"
       ],
       "prpEvidence": "bounded reads and revision-safe write/conflict/denial receipts with revision lineage",
-      "gap": "restore_document_revision is an approved optional-tool gap; lock/unlock/delete are intentionally control-plane-only. Case kickoff initialDocuments become ordinary task documents in the same transaction. Case reads roll up authorized task document metadata; historical case-document REST storage remains readable without dedicated native document tools."
+      "gap": "restore_document_revision is an approved optional-tool gap; lock/unlock/delete are intentionally control-plane-only."
     },
     {
       "id": "ix",
@@ -521,15 +504,6 @@
       "name": "Reference files",
       "owner": "always instruction tools + optional domain tools + test-only escape hatch",
       "operationIds": [
-        "list_cases",
-        "upsert_case",
-        "create_case",
-        "read_case",
-        "update_case",
-        "list_workflows",
-        "read_workflow",
-        "create_workflow",
-        "update_workflow",
         "list_routines",
         "manage_routine",
         "update_routine",
@@ -564,10 +538,9 @@
       "controlPlaneOperationIds": [
         "append_audit_record"
       ],
-      "realSurface": "agent instruction revisions, project, case, routine, company-skill, secret, portability, and administration services, and run-attributed agent commentary; responsibility and area routes",
+      "realSurface": "agent instruction revisions, project, routine, company-skill, secret, portability, and administration services, and run-attributed agent commentary; responsibility and area routes",
       "mockStateDomains": [
         "company",
-        "cases",
         "routines",
         "skills",
         "secrets",
@@ -575,7 +548,7 @@
         "fault"
       ],
       "prpEvidence": "bounded domain projections, redacted broker receipts, company diffs, and audit references",
-      "gap": "Instruction read/update/history/restore require the live canonical revision service, current responsible-user permissions, and pinned base revisions for writes. Their service, authority, and product E2E tests are separate from the legacy mock scenarios. Project and skill creation and API tools require the live server authority; generic_api_request is test-only. Workflow definition tools are live-only company-scoped prompt authoring and bounded retrieval under the Cases flag. create_case, read_case and update_case are live-only authorized case creation, projections and fact mutations; list_cases and upsert_case remain scenario mocks. list_routines and update_routine are live through the routine routes for the agent's own routines and its person's; manage_routine and other domain operations remain scenario-only. Broad administer_company is deferred and cannot claim product coverage. Production API and paired dedicated-tool regressions are recorded separately in paperclip-evals/evals/runner-api-tools; the legacy scenario count is not evidence of that coverage. Feedback actions are live-only: shared persistence, authority, API, and actual Codex smoke tests cover them; the legacy scenario count does not claim feedback coverage. Responsibility and area changes are live-only and bound to the person the run works for; the mock dispatcher does not implement them."
+      "gap": "Instruction read/update/history/restore require the live canonical revision service, current responsible-user permissions, and pinned base revisions for writes. Their service, authority, and product E2E tests are separate from the legacy mock scenarios. Project and skill creation and API tools require the live server authority; generic_api_request is test-only. list_routines and update_routine are live through the routine routes for the agent's own routines and its person's; manage_routine and other domain operations remain scenario-only. Broad administer_company is deferred and cannot claim product coverage. Production API and paired dedicated-tool regressions are recorded separately in paperclip-evals/evals/runner-api-tools; the legacy scenario count is not evidence of that coverage. Feedback actions are live-only: shared persistence, authority, API, and actual Codex smoke tests cover them; the legacy scenario count does not claim feedback coverage. Responsibility and area changes are live-only and bound to the person the run works for; the mock dispatcher does not implement them."
     },
     {
       "id": "mh",
@@ -693,7 +666,7 @@
   "documentLifecycle": {
     "scope": [
       "Issue documents are active-task working records identified by (activeIssueId, key). Always-present document tools do not accept a company id or arbitrary issue id.",
-      "Cross-task document reads require a future explicit optional operation and grant; case documents and future company knowledge are separate resource types.",
+      "Cross-task document reads require a future explicit optional operation and grant; future company knowledge is a separate resource type.",
       "Locked-document fallback may create a deterministic new key only when lockedDocumentStrategy is create_new_document; the source stays locked and the returned receipt names the redirected key."
     ],
     "operations": [

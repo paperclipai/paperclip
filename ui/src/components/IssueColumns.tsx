@@ -23,6 +23,7 @@ import { cn } from "../lib/utils";
 import { timeAgo } from "../lib/timeAgo";
 import { issueUpdatedTime } from "../lib/issue-filters";
 import { Identity } from "./Identity";
+import { UnifiedRowLabelsCell } from "./UnifiedLabels";
 import { StatusIcon } from "./StatusIcon";
 import { Badge } from "@/components/ui/badge";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -438,27 +439,13 @@ export function InboxIssueTrailingColumns({
         }
 
         if (column === "labels") {
-          if ((issue.labels ?? []).length > 0) {
+          const hasUnifiedLabels =
+            (issue.labels ?? []).length > 0 ||
+            Object.keys(issue.kvLabels ?? {}).length > 0;
+          if (hasUnifiedLabels) {
             return (
               <span key={column} className="flex min-w-0 items-center gap-1 overflow-hidden">
-                {(issue.labels ?? []).slice(0, 2).map((label) => (
-                  <Badge variant="outline"
-                    key={label.id}
-                    className="min-w-0 max-w-full px-1.5 py-0 text-(length:--text-nano)"
-                    style={{
-                      borderColor: label.color,
-                      color: pickTextColorForPillBg(label.color, 0.12),
-                      backgroundColor: `${label.color}1f`,
-                    }}
-                  >
-                    <span className="truncate">{label.name}</span>
-                  </Badge>
-                ))}
-                {(issue.labels ?? []).length > 2 ? (
-                  <span className="shrink-0 text-(length:--text-nano) font-medium text-muted-foreground">
-                    +{(issue.labels ?? []).length - 2}
-                  </span>
-                ) : null}
+                <UnifiedRowLabelsCell issue={issue} maxVisible={2} />
               </span>
             );
           }

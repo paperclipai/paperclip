@@ -759,7 +759,6 @@ tests are the source of truth.
 | Skills and teams catalogs | [skills-and-teams-catalog.md](skills-and-teams-catalog.md) |
 | Board UI internals, saved read cache | [ui-internals.md](ui-internals.md) |
 | Storybook publishing | [STORYBOOK-DEPLOYMENT.md](STORYBOOK-DEPLOYMENT.md) |
-| Cases experiment | [case-handoffs.md](case-handoffs.md) |
 | Slack chat in local dev, connector diagnostics | [chat-connector-development.md](chat-connector-development.md) |
 | Environment switches and Cloud startup configuration | [instance-configuration.md](instance-configuration.md) |
 | Small integration API contracts | [integration-api-notes.md](integration-api-notes.md) |
