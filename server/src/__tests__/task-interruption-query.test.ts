@@ -17,6 +17,8 @@ const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTER
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const captureTaskInterruptionFailure = vi.hoisted(() => vi.fn());
 vi.mock("../sentry.js", () => ({ captureTaskInterruptionFailure }));
+const getServerProcessStartedAt = vi.hoisted(() => vi.fn(() => new Date(0).toISOString()));
+vi.mock("../server-info.js", () => ({ getServerProcessStartedAt }));
 
 describe.skipIf(!support.supported)("task interruption latest run query", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -650,6 +652,38 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(result.get(input[3]!.id)?.state).toBe("retry_scheduled");
     for (const n of [4, 5]) expect(result.get(input[n]!.id)?.state).toBe("resolved");
     for (const n of [6, 8]) expect(result.get(input[n]!.id)?.responsibility).toBe("user");
+  });
+
+  it("only reports saved-message failures changed during the current process", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Restart failures", issuePrefix: `B${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    const input = await db.insert(issues).values(Array.from({ length: 4 }, (_, n) => ({
+      companyId, title: `Restart ${n}`, status: "in_progress", assigneeAgentId: agentId,
+    }))).returning();
+    const startedAt = Date.now() - 60_000;
+    const runs = await db.insert(heartbeatRuns).values(input.map((issue, n) => ({
+      companyId, agentId, issueId: issue.id, status: "failed",
+      finishedAt: n === 0 ? new Date(Date.now() - 20 * 60_000)
+        : n === 1 ? new Date(startedAt) : n === 2 ? new Date(startedAt + 30_000) : null,
+    }))).returning();
+    getServerProcessStartedAt.mockReturnValueOnce(new Date(startedAt).toISOString());
+    captureTaskInterruptionFailure.mockClear();
+    const result = await taskInterruptionPresentations(db, companyId, input);
+    for (const issue of input) expect(result.get(issue.id)?.state).toBe("failed");
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(3);
+    for (const n of [1, 2, 3]) expect(captureTaskInterruptionFailure).toHaveBeenCalledWith(expect.objectContaining({
+      taskId: input[n]!.id, runId: runs[n]!.id,
+    }));
+    captureTaskInterruptionFailure.mockClear();
+    getServerProcessStartedAt.mockReturnValueOnce(new Date(startedAt).toISOString());
+    expect(await taskInterruptionPresentation(db, input[0]!)).toMatchObject({ state: "failed" });
+    expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
+    getServerProcessStartedAt.mockReturnValueOnce(new Date(startedAt).toISOString());
+    expect(await taskInterruptionPresentation(db, input[2]!)).toMatchObject({ state: "failed" });
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      taskId: input[2]!.id, runId: runs[2]!.id,
+    }));
   });
 
   it("reports a retained failure once at its state change, not on every later process's read", async () => {

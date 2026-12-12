@@ -11,6 +11,7 @@ import { agents, agentWakeupRequests, approvals, chatActions, companies, environ
 import { unionAll } from "drizzle-orm/pg-core";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
+import { getServerProcessStartedAt } from "../server-info.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
@@ -868,6 +869,7 @@ export async function taskInterruptionPresentations(
   const claudeVersionBlocks = await claudeCodeRetryBlocks(db, companyId,
     runs.map(run => ({ issueId: run.issueId, run })));
   const now = Date.now();
+  const processStartedAt = Date.parse(getServerProcessStartedAt());
   for (const issue of selected) {
     const required = requirements.get(issue.id);
     const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
@@ -899,7 +901,8 @@ export async function taskInterruptionPresentations(
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
     const changedAt = taskInterruptionChangedAt(facts);
     if (presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
-        && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
+        && (changedAt === null || (changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS
+          && changedAt >= processStartedAt))) {
       captureTaskInterruptionFailure({ companyId, taskId: issue.id, agentId: run.agentId,
         runId: run.id, runStatus, intentId: presentation.intentId, runErrorCode: run.errorCode ?? null,
         agentAdapter: run.agentAdapter ?? "unknown" });
