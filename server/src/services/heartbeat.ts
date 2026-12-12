@@ -765,25 +765,38 @@ export function shouldAutoCheckoutIssueForWake(input: {
   const executionState = parseIssueExecutionState(input.issueExecutionState);
   if (executionState?.status === "pending") return false;
 
-  const issueStatus = readNonEmptyString(input.issueStatus);
-  if (
-    issueStatus !== "todo" &&
-    issueStatus !== "backlog" &&
-    issueStatus !== "blocked" &&
-    issueStatus !== "in_progress"
-  ) {
-    return false;
-  }
-
   // A compaction run does no task work, so it never claims a parked task.
   if (isContextCompactionRun(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
+
+  const issueStatus = readNonEmptyString(input.issueStatus);
+  const startsWorkFromReview = issueStatus === "in_review" &&
+    (wakeReason === "issue_commented" || wakeReason === "issue_assigned") &&
+    input.contextSnapshot?.reviewPathLost !== true;
+  if (
+    issueStatus !== "todo" &&
+    issueStatus !== "backlog" &&
+    issueStatus !== "blocked" &&
+    issueStatus !== "in_progress" &&
+    !startsWorkFromReview
+  ) {
+    return false;
+  }
   if (wakeReason === "issue_comment_mentioned") return false;
   if (wakeReason === "source_scoped_recovery_action") return false;
   if (wakeReason.startsWith("execution_")) return false;
 
   return true;
+}
+
+export function autoCheckoutExpectedStatuses(input: {
+  issueStatus: string | null;
+  workspaceReconstructionActionId: unknown;
+}) {
+  if (typeof input.workspaceReconstructionActionId === "string") return ["todo"];
+  if (input.issueStatus === "in_review") return ["todo", "backlog", "blocked", "in_review"];
+  return ["todo", "backlog", "blocked"];
 }
 
 export function resolvedInteractionCheckoutExpectedStatuses() {
@@ -2482,11 +2495,15 @@ export function heartbeatService(
           agentId: agent.id,
         })
       ) {
+        const expectedStatuses = autoCheckoutExpectedStatuses({
+          issueStatus: issueContext.status,
+          workspaceReconstructionActionId: context.workspaceReconstructionActionId,
+        });
         try {
           await timePreparation("issue_checkout", () => issuesSvc.checkout(
             issueId,
             agent.id,
-            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+            expectedStatuses,
             run.id,
           ));
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
