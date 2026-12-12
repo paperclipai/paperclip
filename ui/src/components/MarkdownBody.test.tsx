@@ -533,6 +533,16 @@ describe("MarkdownBody", () => {
     expect(html).toContain("/tmp/agent.log");
   });
 
+  it("demotes a local path containing issue-looking segments without re-linking it", () => {
+    const html = renderMarkdown("[log](/tmp/issues/100%25.md) and [note](/tmp/issues/PAP-12/out.md)", [], {
+      linkIssueReferences: true,
+    });
+
+    expect(html).not.toContain("href=");
+    expect(html).toContain("/tmp/issues/100%.md");
+    expect(html).toContain("/tmp/issues/PAP-12/out.md");
+  });
+
   it("promotes an openable auto-detected path to a workspace file chip", () => {
     const html = renderMarkdown(
       "Check `ui/src/pages/IssueDetail.tsx:42` please.",

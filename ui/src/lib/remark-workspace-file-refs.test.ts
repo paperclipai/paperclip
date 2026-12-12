@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildWorkspaceFileHref,
+  createRemarkLocalFileLinkDemotion,
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
   type WorkspaceFileRefResolver,
@@ -11,6 +12,7 @@ type MarkdownNode = {
   type: string;
   value?: string;
   url?: string;
+  identifier?: string;
   children?: MarkdownNode[];
 };
 
@@ -275,10 +277,13 @@ describe("remarkWorkspaceFileRefs", () => {
     function link(url: string, label: MarkdownNode[]): MarkdownNode {
       return { type: "link", url, children: label };
     }
+    function demote(tree: MarkdownNode): MarkdownNode {
+      createRemarkLocalFileLinkDemotion()()(tree);
+      return tree;
+    }
 
     it("demotes a POSIX filesystem-path destination to a label plus a copyable code span", () => {
-      const tree = paragraph([link("/Volumes/Example/Project%20Files/report.md", [textNode("Report")])]);
-      runPlugin(tree, resolveNoneOpenable);
+      const tree = demote(paragraph([link("/Volumes/Example/Project%20Files/report.md", [textNode("Report")])]));
       expect(tree.children!.map((child) => child.type)).toEqual(["text", "text", "inlineCode", "text"]);
       expect(tree.children![2].value).toBe("/Volumes/Example/Project Files/report.md");
       expect(tree.children!.some((child) => child.type === "link")).toBe(false);
@@ -291,10 +296,15 @@ describe("remarkWorkspaceFileRefs", () => {
       "/home/deploy/out/result.json",
       "/tmp/build.log",
     ])("demotes the local path destination %s", (url) => {
-      const tree = paragraph([link(url, [textNode("file")])]);
-      runPlugin(tree, resolveNoneOpenable);
+      const tree = demote(paragraph([link(url, [textNode("file")])]));
       expect(tree.children!.some((child) => child.type === "link")).toBe(false);
       expect(tree.children!.some((child) => child.type === "inlineCode")).toBe(true);
+    });
+
+    it("keeps the server when demoting a file:// link to a network share", () => {
+      const tree = demote(paragraph([link("file://server/share/report.md", [textNode("Report")])]));
+      expect(tree.children!.some((child) => child.type === "link")).toBe(false);
+      expect(tree.children!.find((child) => child.type === "inlineCode")?.value).toBe("//server/share/report.md");
     });
 
     it.each([
@@ -305,11 +315,36 @@ describe("remarkWorkspaceFileRefs", () => {
       "#section",
       "mailto:a@b.c",
     ])("keeps the non-filesystem destination %s as a link", (url) => {
-      const tree = paragraph([link(url, [textNode("go")])]);
-      runPlugin(tree, resolveNoneOpenable);
+      const tree = demote(paragraph([link(url, [textNode("go")])]));
       expect(tree.children).toHaveLength(1);
       expect(tree.children![0].type).toBe("link");
       expect(tree.children![0].url).toBe(url);
+    });
+
+    it("demotes a reference-style link whose definition is a local path", () => {
+      const tree: MarkdownNode = {
+        type: "root",
+        children: [
+          paragraph([{ type: "linkReference", identifier: "report", children: [textNode("Report")] }]),
+          { type: "definition", identifier: "report", url: "/Volumes/Example/report.md" },
+        ],
+      };
+      demote(tree);
+      const paragraphNode = tree.children![0];
+      expect(paragraphNode.children!.some((child) => child.type === "linkReference")).toBe(false);
+      expect(paragraphNode.children!.some((child) => child.type === "inlineCode")).toBe(true);
+    });
+
+    it("keeps a reference-style link whose definition is not a local path", () => {
+      const tree: MarkdownNode = {
+        type: "root",
+        children: [
+          paragraph([{ type: "linkReference", identifier: "issues", children: [textNode("issues")] }]),
+          { type: "definition", identifier: "issues", url: "/issues/PAP-1" },
+        ],
+      };
+      demote(tree);
+      expect(tree.children![0].children![0].type).toBe("linkReference");
     });
 
     it("promotes an openable workspace-relative destination while keeping the label", () => {
@@ -327,13 +362,6 @@ describe("remarkWorkspaceFileRefs", () => {
       runPlugin(tree, resolveNoneOpenable);
       expect(tree.children![0].type).toBe("link");
       expect(tree.children![0].url).toBe("docs/guide.md");
-    });
-
-    it("demotes local-path destinations even without an availability resolver", () => {
-      const tree = paragraph([link("/Volumes/Example/report.md", [textNode("Report")])]);
-      createRemarkWorkspaceFileRefs(undefined)()(tree);
-      expect(tree.children!.some((child) => child.type === "link")).toBe(false);
-      expect(tree.children!.some((child) => child.type === "inlineCode")).toBe(true);
     });
   });
 });

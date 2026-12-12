@@ -31,6 +31,7 @@ import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import {
+  createRemarkLocalFileLinkDemotion,
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
   WORKSPACE_FILE_HREF_PREFIX,
@@ -861,10 +862,13 @@ function MarkdownBodyImpl({
     if (enableWikiLinks) {
       plugins.push(createRemarkWikiLinks({ wikiLinkRoot, resolveWikiLinkHref }));
     }
-    plugins.push(createRemarkWorkspaceFileRefs(resolveWorkspaceFileRef));
+    if (resolveWorkspaceFileRef) {
+      plugins.push(createRemarkWorkspaceFileRefs(resolveWorkspaceFileRef));
+    }
     if (linkIssueReferences) {
       plugins.push([remarkLinkIssueReferences, { knownPrefixes }]);
     }
+    plugins.push(createRemarkLocalFileLinkDemotion());
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
