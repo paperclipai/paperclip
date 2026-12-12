@@ -336,14 +336,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;
   }
-  // Materialize custom Pi providers (PAPERCLIP_PI_PROVIDERS) into a managed
-  // PI_CODING_AGENT_DIR before runtimeEnv is computed, so both local validation
-  // and the spawned Pi process resolve models against the managed models.json.
-  const preparedRuntimeConfig = await preparePiRuntimeConfig({ env });
+  const preparedRuntimeConfig = await preparePiRuntimeConfig({
+    env,
+    mcpServers: ctx.runtimeMcp?.getServers() ?? [],
+    remote: executionTargetIsRemote,
+  });
+  Object.assign(env, preparedRuntimeConfig.env);
   const localAgentConfigDir = preparedRuntimeConfig.agentConfigDir ?? "";
-  if (localAgentConfigDir) {
-    env.PI_CODING_AGENT_DIR = localAgentConfigDir;
-  }
   let attributionExtension: Awaited<ReturnType<typeof preparePiOpenRouterExtension>> | undefined;
   try {
     attributionExtension = await preparePiOpenRouterExtension();
