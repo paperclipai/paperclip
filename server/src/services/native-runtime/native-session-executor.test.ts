@@ -21539,7 +21539,10 @@ describe("runnerd provider runtime wiring", () => {
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
       const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
       expect(options.adoptExistingRunner).toBeUndefined();
+      const stateReadsBeforePrepare = fixture.execute.mock.calls.filter(([req]) => Boolean(req.args[1]?.includes("base64"))).length;
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      const stateReadsAfterPrepare = fixture.execute.mock.calls.filter(([req]) => Boolean(req.args[1]?.includes("base64"))).length;
+      expect(stateReadsAfterPrepare).toBe(stateReadsBeforePrepare);
       expect(fixture.revalidate).toHaveBeenCalledTimes(2);
       expect(fixture.logs.some(line => line.includes("Starting a new warm runner"))).toBe(true);
     });
@@ -21552,6 +21555,7 @@ describe("runnerd provider runtime wiring", () => {
       ["lifecycle stopped", { lifecycle: "stopped", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
       ["lifecycle turn_active", { lifecycle: "turn_active", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
       ["unknown recoverable failure", { lifecycle: "recoverable_failure", recoverableFailure: "provider_failed", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, undefined],
+      ["outbox became unsettled after exit", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, { lifecycle: "ready", outbox: [{ id: 9 }], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
       ["identity mismatch after exit", { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }, { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null, runnerInstanceId: "other-runner" }],
     ] as const)("fails closed on process_not_running when exited warm runner has %s", async (_label, initial, afterExit) => {
       const fixture = createWarmExitedFixture(initial, afterExit ? { afterCreateState: afterExit } : {});
@@ -21560,34 +21564,186 @@ describe("runnerd provider runtime wiring", () => {
       expect(readRemoteRunnerRecoveryError(error)).toMatchObject({ stage: "process_verification", reason: "process_not_running" });
     });
 
-    it.each(["outbox became unsettled", "identity mutated", "warm lease revalidation failed"] as const)(
-      "fails closed during prepareExternalRunnerState when %s after settled-exit verification",
-      async (mode) => {
-        state.createBackend.mockClear();
-        state.createTransport.mockClear();
-        let calls = 0;
-        const fixture = createWarmExitedFixture(
-          { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null },
-          mode === "warm lease revalidation failed"
-            ? {
-                revalidateImpl: async () => {
-                  calls += 1;
-                  if (calls > 1) throw new Error("fixture_warm_owner_changed");
-                },
-              }
-            : {},
-        );
-        await expect(fixture.invokeCreateBackend()).resolves.toBeDefined();
-        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
-        const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
-        if (mode === "outbox became unsettled") {
-          fixture.setRunnerStateForPrepare({ lifecycle: "ready", outbox: [{ id: 9 }], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null });
-        } else if (mode === "identity mutated") {
-          fixture.setRunnerStateForPrepare({ lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null, runnerInstanceId: "other-runner" });
+    it("fails closed with exact owner error during prepareExternalRunnerState when warm lease revalidation fails", async () => {
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      let calls = 0;
+      const fixture = createWarmExitedFixture(
+        { lifecycle: "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null },
+        {
+          revalidateImpl: async () => {
+            calls += 1;
+            if (calls > 1) throw new Error("fixture_warm_owner_changed");
+          },
+        },
+      );
+      await expect(fixture.invokeCreateBackend()).resolves.toBeDefined();
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+      await expect(options.prepareExternalRunnerState()).rejects.toMatchObject({ message: "fixture_warm_owner_changed" });
+    });
+
+    it("emits fresh replacement runner startup reuse when settled exited warm runner relaunches", async () => {
+      const stateBase = await mkdtemp(join(tmpdir(), "paperclip-warm-settled-reuse-"));
+      const previousStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_RUNNER_STATE_DIR = stateBase;
+      process.env.PAPERCLIP_HOME = stateBase;
+      const previous = {
+        ...scopedNativeExecution("warm-settled-reuse-event"),
+        schema: "paperclip.native-execution-input.v5" as const,
+        executionMode: "default" as const,
+        planningContext: null,
+        runtimeContext: nativeRuntimeContextFixture(),
+        provider: { ...execution.provider, approvalPolicy: "never" as const },
+        session: { ...execution.session, normalizedSessionId: "session-warm-settled-reuse-event", lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+      } as unknown as NativeExecutionInput;
+      parseNativeExecutionInput(previous);
+      const current = { ...previous, binding: { ...previous.binding, runId: "run-warm-settled-reuse-next" } };
+      const identity = {
+        runnerInstanceId: "runner-warm-reuse-event",
+        environmentLeaseId: "lease-warm-reuse-event",
+        runId: previous.binding.runId,
+        normalizedSessionId: previous.session.normalizedSessionId!,
+        turnId: "turn-prior",
+        itemId: "item-prior",
+      };
+      state.createTransport.mockClear();
+      await createRunnerdBackend({
+        db: leaseDb(previous),
+        execution: previous,
+        runnerInstanceId: identity.runnerInstanceId,
+      });
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const root = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
+      await mkdir(join(root, "control-plane"), { recursive: true });
+      await writeFile(
+        join(root, "control-plane", "control-plane-state.json"),
+        JSON.stringify(durableControlPlaneState(identity)),
+      );
+      await mkdir(join(root, "runner"), { recursive: true });
+      await writeFile(
+        join(root, "runner", "runner-state.json"),
+        JSON.stringify(durableRunnerState(identity, "ready")),
+      );
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        if (request.args[2] === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: `nonce\n1806\n2026-11-13T08:30:36.187Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` };
         }
-        await expect(options.prepareExternalRunnerState()).rejects.toThrow();
-      },
-    );
+        if (request.args[2] === "paperclip-runner-recovery-check") {
+          return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (script.includes("base64")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: Buffer.from(JSON.stringify({
+              ...identity,
+              lifecycle: "ready",
+              outbox: [],
+              pendingTerminalDelivery: null,
+              pendingProviderCleanup: null,
+              warmTransition: null,
+            })).toString("base64"),
+          };
+        }
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      });
+      const recoveredSession = {
+        identity: () => current.binding,
+        snapshot: vi.fn(async () => ({
+          identity: { runId: current.binding.runId, sessionId: current.session.normalizedSessionId, companyId: current.binding.companyId, issueId: current.binding.issueId, agentId: current.binding.agentId },
+          providerSessionId: "provider-warm-settled",
+          activeTurnId: null,
+          semanticResult: null,
+          terminal: null,
+        })),
+        close: vi.fn(async () => undefined),
+      };
+      const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockResolvedValue({
+        identity,
+        reuseProcess: true,
+        previousExecution: previous,
+        checkpoint: {
+          identity: { runId: previous.binding.runId, sessionId: previous.session.normalizedSessionId!, companyId: previous.binding.companyId, issueId: previous.binding.issueId, agentId: previous.binding.agentId },
+          providerSessionId: "provider-warm-settled",
+          activeTurnId: null,
+          semanticResult: { summary: "prior" },
+          terminal: { runTerminalState: "succeeded" },
+        } as never,
+        remote: { providerLeaseId: "retained-sandbox", remoteCwd: "/workspace" },
+        revalidate: async () => undefined,
+      });
+      const projections = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+      onTestFinished(async () => {
+        inspected.mockRestore();
+        projections.mockRestore();
+        if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+        else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
+        if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+        await rm(stateBase, { recursive: true, force: true });
+      });
+      state.createBackend.mockImplementationOnce(() => ({
+        kind: "test",
+        recoverSession: async () => ({ recovered: true, session: recoveredSession }),
+      }) as never);
+      state.execute.mockReset().mockResolvedValueOnce({
+        result: { summary: "completed" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: "turn-next",
+        normalizedSessionId: current.session.normalizedSessionId,
+        providerSessionId: "provider-warm-settled",
+        driverKind: "test",
+        driverVersion: "1",
+        nativeEventCount: 1,
+        highestContiguousSourceSeq: 1,
+        usage: null,
+      });
+      const db = leaseDb(current);
+      const select = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => {
+        if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+          return {
+            from: () => ({
+              where: () => ({
+                limit: async () => [{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: previous } }],
+              }),
+            }),
+          };
+        }
+        return select(fields as never);
+      }) as Db["select"];
+      const events: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
+      await executePaperclipNativeSession({
+        db,
+        execution: current,
+        runnerInstanceId: identity.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        onEvent: async (event) => {
+          events.push({ eventType: event.eventType, payload: event.payload as Record<string, unknown> | undefined });
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: "environment",
+          leaseId: identity.environmentLeaseId,
+          providerKey: "daytona",
+          effectiveCapabilities: { runnerWebSocketIngress: true },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
+          runner: { execute, syncIn: vi.fn(async () => undefined) },
+        } as never,
+      });
+      const reuseEvents = events
+        .filter(event => event.eventType === "run.startup.reuse")
+        .map(event => event.payload);
+      expect(reuseEvents).toContainEqual(expect.objectContaining({ layer: "runner", state: "fresh", reason: "replacement" }));
+      expect(reuseEvents).toContainEqual(expect.objectContaining({ layer: "provider_session", state: "reused", reason: "verified_reuse" }));
+    });
 
     it.each([
       ["live suspended runner", { lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null }],
