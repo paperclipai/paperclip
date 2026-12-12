@@ -4,7 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { AiConnectionSelect } from "@/components/ai-connections/AiConnectionSelect";
 import { AiConnectionField } from "@/components/ai-connections/AiConnectionField";
-import { AgentProviderConnection, type ProviderConnection } from "@/components/new-agent/AgentProviderConnection";
+import { ProviderAuthStep, type ProviderConnection } from "@/components/provider-auth/ProviderAuthStep";
+import { Button } from "@/components/ui/button";
 import { useConnectionModels } from "@/components/ai-connections/useConnectionModels";
 import { ModelDropdown } from "@/components/AgentConfigForm";
 import { Field } from "@/components/agent-config-primitives";
@@ -160,10 +161,10 @@ function AgentConnectionModes() {
     return query;
   });
   return <QueryClientProvider client={client}>
-    <AgentProviderConnection companyId={companyId} adapterType="codex_local" environmentId={null}
-      canLogin={false} onBack={() => {}} testConnection={async () => true} onConnected={setConnected}
-      advancedConnection={{ value, content: <AiConnectionField companyId={companyId} agentName="Nova"
-        adapterType="codex_local" value={value} onChange={binding => { if (binding.mode !== "router") setValue(binding); }} preferAdvanced /> }} />
+    <ProviderAuthStep companyId={companyId} adapterType="codex_local" environmentId={null}
+      canLogin={false} allowSavedCredentials onBack={() => {}} onConnected={setConnected}
+      advancedSlot={<details className="mt-2 space-y-3"><summary className="cursor-pointer text-sm text-muted-foreground">Advanced</summary><div className="space-y-3 pt-2"><AiConnectionField companyId={companyId} agentName="Nova"
+        adapterType="codex_local" value={value} onChange={binding => { if (binding.mode !== "router") setValue(binding); }} preferAdvanced />{value && <Button type="button" onClick={() => setConnected({ env: {}, aiConnection: value })}>Use connection</Button>}</div></details>} />
     {connected && <p role="status">Continue to Configure with {connected.aiConnection?.provider}.</p>}
   </QueryClientProvider>;
 }
@@ -192,29 +193,20 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 export const NewAgentConnectionModes: Story = {
   name: "New agent connection modes",
-  parameters: { docs: { description: { story: "Agents → New agent → Connect. Three persistent production tiles switch between saved subscriptions, API keys, and advanced connections. Environment selection belongs to Configure." } } },
+  parameters: { docs: { description: { story: "Agents → New agent → Connect. Switches between saved subscriptions, API keys, and advanced connections." } } },
   render: () => <AgentConnectionModes />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(canvas.getAllByRole("radio")).toHaveLength(3);
-    await expect(canvas.getByRole("radio", { name: "OpenAI Subscription" })).toBeChecked();
     await expect(canvas.getByRole("combobox", { name: "Saved subscription" })).toBeVisible();
-    await userEvent.click(canvas.getByRole("radio", { name: "OpenAI API key" }));
+    await userEvent.click(canvas.getByRole("button", { name: "Use API key instead" }));
     await waitFor(() => expect(canvas.getByPlaceholderText("Enter API key here")).toBeVisible());
-    await userEvent.click(canvas.getByRole("radio", { name: "Advanced Custom Gateway" }));
-    await expect(canvas.queryByPlaceholderText("Enter API key here")).not.toBeInTheDocument();
-    await expect(canvas.getAllByRole("radio")).toHaveLength(3);
-    await expect(canvas.getByRole("radio", { name: "Advanced Custom Gateway" })).toBeChecked();
-    await expect(canvas.getByRole("button", { name: "Use connection" })).toBeDisabled();
+    await userEvent.click(canvas.getByText("Advanced"));
     await userEvent.click(canvas.getByRole("combobox", { name: "Connection" }));
     await userEvent.click(within(canvasElement.ownerDocument.body).getByRole("option", { name: "Company OpenRouter · API key · Company shared" }));
     await userEvent.click(canvas.getByRole("button", { name: "Use connection" }));
     await expect(canvas.getByRole("status")).toHaveTextContent("Continue to Configure with openrouter.");
-    await userEvent.click(canvas.getByRole("radio", { name: "OpenAI Subscription" }));
-    await expect(canvas.getAllByRole("radio")).toHaveLength(3);
-    await expect(canvas.getByRole("radio", { name: "OpenAI Subscription" })).toBeChecked();
+    await userEvent.click(canvas.getByRole("button", { name: "Use subscription instead" }));
     await expect(canvas.getByRole("combobox", { name: "Saved subscription" })).toBeVisible();
-    await expect(canvas.queryByRole("combobox", { name: "Connection" })).not.toBeInTheDocument();
   },
 };
 export const OpenRouterPopularModels: Story = {

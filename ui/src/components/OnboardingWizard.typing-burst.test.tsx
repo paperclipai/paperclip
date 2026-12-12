@@ -121,8 +121,8 @@ describe("OnboardingWizard connect step typing", () => {
       </MemoryRouter>,
     );
 
+    (await waitFor(() => button("Claude"), "the Claude tile")).click();
     (await waitFor(() => button("Use API key instead"), "the API key link")).click();
-    (await waitFor(() => button("ClaudeAPI key"), "the Claude API key tile")).click();
     const field = await waitFor(
       () => document.querySelector<HTMLInputElement>('input[aria-label="API key"]'),
       "the API key field",

@@ -159,9 +159,10 @@ describe("AppsConnect Antigravity routing and branding", () => {
       expect(host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).not.toBeNull();
     });
     const buttons = () => Array.from(host.querySelectorAll("button")).map((button) => button.textContent?.trim());
+    const links = () => Array.from(host.querySelectorAll("a")).map((link) => link.textContent?.trim());
     expect(host.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
     expect(host.textContent).toContain("Connection name");
-    expect(buttons()).toContain("Sign in");
+    expect(links()).toContain("Sign in");
     expect(buttons()).not.toContain("Sign in to Antigravity");
     expect(buttons()).not.toContain("Back");
     expect(host.textContent).not.toContain("Connect Google");

@@ -341,6 +341,7 @@ export function AgentDetail() {
     runId?: string;
   }>();
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const { pushToast } = useToastActions();
   const { closePanel } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
@@ -381,7 +382,7 @@ export function AgentDetail() {
   const onConfigSaved = useCallback(() => setConfigSaveVersion(value => value + 1), []);
   const [pendingLeave, setPendingLeave] = useState<HTMLAnchorElement | null>(null);
   const leaveBypassRef = useRef(false);
-  const saveConfigActionRef = useRef<(() => void) | null>(null);
+  const saveConfigActionRef = useRef<(() => Promise<boolean> | boolean | void) | null>(null);
   const cancelConfigActionRef = useRef<(() => void) | null>(null);
   const { isMobile } = useSidebar();
   const routeAgentRef = agentId ?? "";
@@ -392,7 +393,7 @@ export function AgentDetail() {
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
   const canFetchAgent = routeAgentRef.length > 0 && (isUuidLike(routeAgentRef) || Boolean(lookupCompanyId));
-  const setSaveConfigAction = useCallback((fn: (() => void) | null) => { saveConfigActionRef.current = fn; }, []);
+  const setSaveConfigAction = useCallback((fn: (() => Promise<boolean> | boolean | void) | null) => { saveConfigActionRef.current = fn; }, []);
   const setCancelConfigAction = useCallback((fn: (() => void) | null) => { cancelConfigActionRef.current = fn; }, []);
   const prepareAgentNavigation = useCallback(() => {
     if (activeView === "advanced" && configSaving) return false;
@@ -631,6 +632,49 @@ export function AgentDetail() {
     },
   });
 
+  const finishSetup = useMutation({
+    mutationFn: async () => {
+      if (!agent || !resolvedCompanyId) throw new Error("Select an organization to finish setup.");
+      if (configDirty && saveConfigActionRef.current) {
+        const saved = await Promise.resolve(saveConfigActionRef.current());
+        if (saved === false) return null;
+      }
+      const fresh = await agentsApi.get(agent.id, resolvedCompanyId);
+      return agentsApi.hire(resolvedCompanyId, {
+        setupAgentId: fresh.id,
+        name: fresh.name,
+        appearance: fresh.appearance,
+        role: fresh.role,
+        reportsTo: fresh.reportsTo,
+        adapterType: fresh.adapterType,
+        adapterConfig: fresh.adapterConfig,
+        defaultEnvironmentId: fresh.defaultEnvironmentId,
+        runtimeConfig: fresh.runtimeConfig,
+        budgetMonthlyCents: fresh.budgetMonthlyCents,
+      });
+    },
+    onSuccess: (response) => {
+      if (!response) return;
+      setActionError(null);
+      queryClient.setQueryData(queryKeys.agents.detail(response.agent.id), response.agent);
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
+      if (resolvedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(resolvedCompanyId) });
+      }
+      pushToast({
+        title: response.agent.status === "pending_approval" ? "Agent submitted for approval" : "Agent ready",
+        tone: "success",
+      });
+    },
+    onError: (err) => {
+      const message = describeError(err).body;
+      setActionError(message);
+      pushToast({ title: "Could not finish setup", body: message, tone: "error" });
+    },
+  });
+
   const updateIcon = useMutation({
     mutationFn: (icon: string) => agentsApi.update(agentLookupRef, { icon }, resolvedCompanyId ?? undefined),
     onSuccess: () => {
@@ -781,6 +825,10 @@ export function AgentDetail() {
   const currentAgent = lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (agent.lifecycleVersion ?? 0)
     ? { ...agent, ...lifecycle.data } : agent;
   const isPendingApproval = currentAgent.status === "pending_approval";
+  const isNeedsSetup =
+    currentAgent.pauseReason === "setup" &&
+    currentAgent.status !== "terminated" &&
+    !["terminating", "cleaning_up", "terminated", "rejected"].includes(currentAgent.lifecycleState ?? "");
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pausedEscalationWarning = !hasInvalidOrgChain ? agent.orgChainHealth?.escalationWarning ?? null : null;
   const showConfigActionBar = (
@@ -1050,6 +1098,33 @@ export function AgentDetail() {
       )}
 
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
+      {isNeedsSetup && (
+        <InlineBanner
+          tone="info"
+          title="Finish agent setup"
+          actions={
+            activeView === "runtime" ? (
+              <Button
+                size="sm"
+                onClick={() => finishSetup.mutate()}
+                disabled={finishSetup.isPending || configSaving}
+              >
+                {finishSetup.isPending ? "Finishing…" : "Finish setup"}
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => navigate(`/agents/${canonicalAgentRef}/runtime`)}
+              >
+                Configure harness
+              </Button>
+            )
+          }
+        >
+          This agent is paused until setup is finished. Review its harness settings below, then finish setup to activate it.
+        </InlineBanner>
+      )}
       {isPendingApproval && (
         <div className="flex flex-wrap items-center gap-3 rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200">
           <span>This agent is awaiting approval. It can run once approved.</span>

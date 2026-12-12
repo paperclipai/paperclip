@@ -121,8 +121,8 @@ home feeds a zero-turn native admission Test; uncertain cleanup returns a bounde
 diagnostic and retains the credential home until physical retirement and refresh
 handoff, then performs normal writeback. This exception leaves global release
 qualification pending. UI discoverability grants no additional agent or probe
-authority. Source: [picker](../../ui/src/components/new-agent/AgentBasicsDialog.tsx)
-and [setup](../../ui/src/components/new-agent/NewAgentSetup.tsx). This scoped note
+authority. Source: [picker & modal setup](../../ui/src/components/new-agent/AgentBasicsDialog.tsx)
+and [provider auth](../../ui/src/components/provider-auth/ProviderAuthStep.tsx). This scoped note
 is source-only and does not claim a permitted-agent journey or live Antigravity
 task acceptance.
 
