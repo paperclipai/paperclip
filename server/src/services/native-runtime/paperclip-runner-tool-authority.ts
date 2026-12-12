@@ -2924,7 +2924,7 @@ export class PaperclipRunnerToolAuthority {
     const { result, publication } = receipt;
     if (publication) publishActivity(publication);
     const syncExternalObjects = this.binding.syncIssueExternalObjects ?? externalObjectService(this.db, {
-      enabled: async () => (await instanceSettingsService(this.db).getExperimental()).enableExternalObjects === true,
+      enabled: async (reader) => (await instanceSettingsService(this.db).getExperimentalReadOnly(reader)).enableExternalObjects === true,
     }).syncIssueSafely;
     await syncExternalObjects(this.binding.issueId);
     return result;
