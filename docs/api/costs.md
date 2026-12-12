@@ -60,6 +60,33 @@ The cost reports above use the current UTC calendar month by default. To change 
 - `from` and `to` — an ISO date or an ISO date-time with an offset
 - `period=all` — all recorded costs. Do not combine it with `from` or `to`
 
+## Token Totals and `usageKnown`
+
+Report rows that carry token totals (`inputTokens`, `cachedInputTokens`, `outputTokens`) also carry an optional boolean, `usageKnown`. The token totals do not change. `usageKnown` says whether they are complete per-run counts.
+
+It appears on:
+
+- `costs/by-user`, `costs/by-agent`, `costs/by-agent-model`, `costs/by-provider`, `costs/by-biller`, `costs/window-spend`, and `costs/by-project`
+- `GET /api/issues/{issueId}/cost-summary`
+- the `usage` of each account in `costs/subscriptions`
+- the window, daily, agent, and provider usage of `GET /api/companies/{companyId}/users/{userSlug}/profile`
+- each span of `GET /api/companies/{companyId}/timeline`
+
+| Value | Meaning |
+|-------|---------|
+| `true` | Every cost event counted in the row has a server marker for a complete per-run token count. A row that counts no cost events is also `true`, because there is nothing unverified in its totals |
+| `false` | At least one counted cost event has no such marker, for example usage that an adapter reported as a session total, a partial count, or a cost event sent to `POST /api/companies/{companyId}/cost-events`. The totals still include it |
+| omitted | The server did not compute the flag, for example an older server. Treat the totals as unverified |
+
+`usageKnown` is computed from cost events only. A run that recorded no cost event adds nothing to the totals and does not make the row `false`. A timeline span reads its own run's usage record instead: it is `true` only when that run has the per-run marker.
+
+The server sets the marker on a run's cost events from the usage it saved for that run. The usage must have `usageSource: "per_run"`, `accountingReceiptReady: true` and numeric token counts, and one of:
+
+- a receipt owned by the native producer (`accountingReceiptOwner: "native_producer"`), which tracks usage independently of the completion adapter;
+- a complete report from an adapter on the server's verified per-run list. This also applies to adapter receipts and older receipts without a recorded owner. The list is currently empty, so these reports stay `false`.
+
+A receipt whose usage is only a lower bound, because a provider turn was lost on restore and never reported its usage, counts as `false`. A receipt the adapter marks incomplete, such as session-delta usage whose baseline is missing, whose counter was reset, or whose value is a default 0, is not ready, so its events count as `false`. So does session-cumulative usage.
+
 ## Subscriptions and Provider Quota
 
 ```

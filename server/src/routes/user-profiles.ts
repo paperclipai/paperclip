@@ -19,6 +19,7 @@ import type {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
+import { usageKnown } from "../services/token-usage-provenance.js";
 import { assertCompanyAccess } from "./authz.js";
 
 type CompanyUserRow = {
@@ -206,6 +207,7 @@ async function loadWindowStats(
       inputTokens: sumNumber(costEvents.inputTokens),
       cachedInputTokens: sumNumber(costEvents.cachedInputTokens),
       outputTokens: sumNumber(costEvents.outputTokens),
+      usageKnown,
       costEventCount: sql<number>`count(${costEvents.id})::int`,
     })
     .from(costEvents)
@@ -225,6 +227,7 @@ async function loadWindowStats(
     inputTokens: Number(costStats?.inputTokens ?? 0),
     cachedInputTokens: Number(costStats?.cachedInputTokens ?? 0),
     outputTokens: Number(costStats?.outputTokens ?? 0),
+    usageKnown: costStats?.usageKnown ?? true,
     costEventCount: Number(costStats?.costEventCount ?? 0),
   };
 }
@@ -242,6 +245,7 @@ async function loadDailyStats(db: Db, companyId: string, userId: string): Promis
       inputTokens: 0,
       cachedInputTokens: 0,
       outputTokens: 0,
+      usageKnown: true,
     });
   }
 
@@ -298,6 +302,7 @@ async function loadDailyStats(db: Db, companyId: string, userId: string): Promis
       inputTokens: sumNumber(costEvents.inputTokens),
       cachedInputTokens: sumNumber(costEvents.cachedInputTokens),
       outputTokens: sumNumber(costEvents.outputTokens),
+      usageKnown,
     })
     .from(costEvents)
     .innerJoin(issues, and(eq(issues.id, costEvents.issueId), eq(issues.companyId, costEvents.companyId)))
@@ -317,6 +322,7 @@ async function loadDailyStats(db: Db, companyId: string, userId: string): Promis
     point.inputTokens = Number(row.inputTokens);
     point.cachedInputTokens = Number(row.cachedInputTokens);
     point.outputTokens = Number(row.outputTokens);
+    point.usageKnown = row.usageKnown;
   }
 
   return [...points.values()];
@@ -392,6 +398,7 @@ export function userProfileRoutes(db: Db) {
           inputTokens: sumNumber(costEvents.inputTokens),
           cachedInputTokens: sumNumber(costEvents.cachedInputTokens),
           outputTokens: sumNumber(costEvents.outputTokens),
+          usageKnown,
         })
         .from(costEvents)
         .innerJoin(issues, and(eq(issues.id, costEvents.issueId), eq(issues.companyId, costEvents.companyId)))
@@ -409,6 +416,7 @@ export function userProfileRoutes(db: Db) {
           inputTokens: sumNumber(costEvents.inputTokens),
           cachedInputTokens: sumNumber(costEvents.cachedInputTokens),
           outputTokens: sumNumber(costEvents.outputTokens),
+          usageKnown,
         })
         .from(costEvents)
         .innerJoin(issues, and(eq(issues.id, costEvents.issueId), eq(issues.companyId, costEvents.companyId)))
