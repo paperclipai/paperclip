@@ -450,6 +450,14 @@ const managedCheckoutMaterializations = new Map<
   Promise<{ cwd: string; warning: string | null }>
 >();
 
+function managedCheckoutOriginMatches(origin: string, repoUrl: string): boolean {
+  if (origin === repoUrl) return true;
+  const githubRepositoryUrl = /^https:\/\/(?:www\.)?github\.com\/[\w-]+\/[\w.-]+$/i;
+  return githubRepositoryUrl.test(origin)
+    && githubRepositoryUrl.test(repoUrl)
+    && projectRepositoryIdentity(origin) === projectRepositoryIdentity(repoUrl);
+}
+
 export async function ensureManagedProjectWorkspace(input: {
   companyId: string;
   projectId: string;
@@ -467,7 +475,7 @@ export async function ensureManagedProjectWorkspace(input: {
   if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
     const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
       .then((result) => result.stdout.trim()).catch(() => null);
-    if (origin && origin !== input.repoUrl) {
+    if (origin && !managedCheckoutOriginMatches(origin, input.repoUrl)) {
       cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
     }
   }
@@ -495,7 +503,7 @@ export async function ensureManagedProjectWorkspace(input: {
     // initial origin check and the atomic rename. Never adopt its other repo.
     const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
       .then((value) => value.stdout.trim()).catch(() => null);
-    if (origin && origin !== input.repoUrl) {
+    if (origin && !managedCheckoutOriginMatches(origin, input.repoUrl)) {
       if (cwd !== defaultCwd) throw new Error("Managed checkout origin does not match the requested repository");
       return ensureManagedProjectWorkspace(input);
     }
