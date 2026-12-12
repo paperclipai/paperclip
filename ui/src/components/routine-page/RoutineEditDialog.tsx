@@ -254,6 +254,7 @@ export function RoutineEditDialog({
                 <ScheduleEditor
                   inline
                   value={draft.schedule.cronExpression}
+                  timeZone={draft.schedule.timezone}
                   onChange={(cronExpression) =>
                     setDraft((current) => (current.schedule ? { ...current, schedule: { ...current.schedule, cronExpression } } : current))
                   }

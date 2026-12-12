@@ -81,7 +81,7 @@ import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
-import { parseCron, validateCron } from "./cron.js";
+import { matchesCronDay, parseCron, validateCron } from "./cron.js";
 import { heartbeatService } from "./heartbeat.js";
 import { finalizeRoutineRun, routineExecutionStatusService, syncRoutineRunStatusForIssue } from "./routine-run-status.js";
 import {
@@ -250,17 +250,15 @@ function getZonedMinuteParts(date: Date, timeZone: string) {
 function matchesCronMinute(cron: ReturnType<typeof parseCron>, timeZone: string, date: Date) {
   if (timeZone === "UTC" && Number.isFinite(date.getTime()) && (
     !cron.minutes.includes(date.getUTCMinutes())
-    || !cron.daysOfMonth.includes(date.getUTCDate())
     || !cron.months.includes(date.getUTCMonth() + 1)
-    || !cron.daysOfWeek.includes(date.getUTCDay())
+    || !matchesCronDay(cron, date.getUTCDate(), date.getUTCDay())
   )) return false;
   const parts = getZonedMinuteParts(date, timeZone);
   return (
     cron.minutes.includes(parts.minute) &&
     cron.hours.includes(parts.hour) &&
-    cron.daysOfMonth.includes(parts.day) &&
     cron.months.includes(parts.month) &&
-    cron.daysOfWeek.includes(parts.weekday)
+    matchesCronDay(cron, parts.day, parts.weekday)
   );
 }
 
