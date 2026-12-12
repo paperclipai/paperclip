@@ -106,6 +106,39 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(queue.calls).toHaveLength(1);
   }, 60_000);
 
+  it("does not retry a scheduled run cancelled before it started because the issue was done", async () => {
+    const f = await seedCompany();
+    const issueId = await f.issue({ status: "todo" });
+    const predecessor = await f.run(issueId, {
+      status: "succeeded",
+      errorCode: null,
+      livenessState: null,
+      startedAt: new Date(Date.now() - 6 * HOUR),
+      createdAt: new Date(Date.now() - 6 * HOUR),
+      finishedAt: new Date(Date.now() - 5 * HOUR),
+    });
+    await f.run(issueId, {
+      runtimeMode: "legacy",
+      status: "cancelled",
+      startedAt: null,
+      errorCode: "issue_terminal_status",
+      livenessState: "failed",
+      retryOfRunId: predecessor.id,
+      scheduledRetryAttempt: 1,
+      scheduledRetryReason: "transient_failure",
+    });
+    const queue = wakeQueue();
+    const scheduleRecoveryRetry = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup, scheduleRecoveryRetry });
+
+    await recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
+
+    expect(scheduleRecoveryRetry).not.toHaveBeenCalled();
+    expect(queue.calls).toHaveLength(0);
+    const [reopened] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(reopened.status).toBe("todo");
+  }, 60_000);
+
   it("a wake deferred behind a run that ended long ago is not a pending path; a fresh one still is", async () => {
     const f = await seedCompany();
     const issueId = await f.issue();

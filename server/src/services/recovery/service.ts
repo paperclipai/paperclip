@@ -2313,6 +2313,11 @@ export function recoveryService(
           });
           return null;
         }
+        if (
+          predecessor.status === "cancelled" &&
+          predecessor.startedAt === null &&
+          predecessor.errorCode === "issue_terminal_status"
+        ) return null;
         if (deps.scheduleRecoveryRetry) {
           const scheduling: StrandedRecoveryOutcome = {};
           const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
