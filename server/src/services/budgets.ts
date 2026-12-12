@@ -779,6 +779,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     policy: PolicyRow,
     observed: ObservedSpend,
     requestCancellation: boolean,
+    pauseScope = true,
   ) {
     const observedAmount = observed.total;
     const softThreshold = Math.ceil((policy.amount * policy.warnPercent) / 100);
@@ -808,7 +809,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     if (hardStopReached(policy, observed)) {
       await resolveOpenSoftIncidents(policy.id, policy.companyId);
       const hardIncident = await createIncidentIfNeeded(policy, "hard", observed);
-      await pauseAndCancelScopeForBudget(policy, requestCancellation);
+      if (pauseScope) {
+        await pauseAndCancelScopeForBudget(policy, requestCancellation);
+      }
       if (hardIncident?.created) {
         await recordActivity({
           companyId: policy.companyId,
@@ -1200,7 +1203,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       if (inserted && runCapPolicies.length > 0) {
         const afterObservations = await computeObservedSpends(db, runCapPolicies, attemptTime);
         for (const [index, policy] of runCapPolicies.entries()) {
-          await applyThresholdTransitions(policy, afterObservations[index], false);
+          // Open soft/hard incidents immediately, but do NOT pause the scope
+          // while this newly admitted attempt is still reaching provider dispatch;
+          // any subsequent attempt hits the pre-insert check above and pauses.
+          await applyThresholdTransitions(policy, afterObservations[index], false, false);
         }
       }
 
