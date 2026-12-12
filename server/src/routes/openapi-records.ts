@@ -30,6 +30,10 @@ const openApiListRecordDatabasesQuerySchema = z.object({
     .describe(
       "Optional lazy folder prefix filter such as 'aeo/' (strict descendants) or 'aeo' (exact or descendants)",
     ),
+  search: z
+    .string()
+    .optional()
+    .describe("Case-insensitive search across database paths, names, singular names, and descriptions"),
   includeArchived: z.boolean().optional().describe("Include archived record databases"),
 });
 

@@ -1863,7 +1863,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("does not create SDK eyes reactions for accepted GitHub requests", async () => {
+  it("creates an eyes receipt reaction for accepted GitHub comment mentions", async () => {
     const fixture = await seedCompany();
     let reactionTransportCalls = 0;
     const { callbacks, endpoint, runtime } = await configuredGitHubEndpoint(fixture, {
@@ -1879,11 +1879,13 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       message: makeMessage({ id: "90901", text: "@maya acknowledge this", mentioned: true }),
       trigger: "mention",
     });
-    expect(reactionTransportCalls).toBe(0);
-    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([]);
+    expect(reactionTransportCalls).toBe(1);
+    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([
+      expect.objectContaining({ emoji: "eyes", messageId: "90901" }),
+    ]);
     expect(await db.select().from(chatActions).where(and(
       eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "receipt_reaction"),
-    ))).toEqual([]);
+    ))).toHaveLength(1);
   });
 
   it("filters a durably admitted GitHub callback when rotation and reconnect supersede its runtime before deferred processing", async () => {

@@ -232,6 +232,7 @@ export interface ClaimedTask {
 
 export interface ListRecordDatabasesSdkOptions {
   prefix?: string;
+  search?: string;
   includeArchived?: boolean;
 }
 

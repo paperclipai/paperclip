@@ -298,12 +298,20 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
       });
       const parsed = parseWithSchema(listRecordDatabasesQuerySchema, queryObj);
       if (!parsed.ok) return parsed.response;
-      const { prefix, includeArchived } = parsed.data;
+      const { prefix, search, includeArchived } = parsed.data;
+      const searchTerm = search?.trim().toLowerCase();
 
       const visible = [...databases.values()]
         .filter((db) => includeArchived || db.archivedAt === null)
         .filter((db) => computeEffectivePermissions(db, actor).read)
         .filter((db) => (prefix ? matchesRecordDatabasePrefix(db.path, prefix) : true))
+        .filter((db) =>
+          searchTerm
+            ? [db.path, db.name, db.singularName, db.description].some(
+                (val) => typeof val === "string" && val.toLowerCase().includes(searchTerm),
+              )
+            : true,
+        )
         .sort((a, b) => a.path.localeCompare(b.path))
         .map(toDatabaseSummary);
 

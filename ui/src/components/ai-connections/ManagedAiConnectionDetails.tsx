@@ -78,6 +78,11 @@ export function ManagedAiConnectionDetails({
     mutationFn: (id: string) => heartbeatsApi.cancel(id),
     onSuccess: refresh,
   });
+  const updatePaidCredits = useMutation({
+    mutationFn: (usePaidCredits: boolean) =>
+      aiConnectionsApi.updateSettings(connection.companyId, connection.id, { usePaidCredits }),
+    onSuccess: refresh,
+  });
   const visibleGrants = new Set(grants.data?.grants.map(grant => grant.id));
   const candidates = defaults.data?.connections.filter(account => account.id === connection.id && account.companyId === connection.companyId && visibleGrants.has(account.grantId)) ?? [];
   // Routed personal accounts also need details; default eligibility excludes them.
@@ -86,7 +91,7 @@ export function ManagedAiConnectionDetails({
     ?? candidates.find(ownPersonal) ?? candidates[0];
   const grant = grants.data?.grants.find((g) => g.id === account?.grantId);
   const loadError = [sessionView, accountsView, grantsView].find((view) => view.kind === "error")?.error;
-  const error = stop.error;
+  const error = stop.error ?? updatePaidCredits.error;
   const loadFailure = loadError ? (
     <div role="alert" className="space-y-2">
       <p className="text-sm text-destructive">{describeError(loadError).body}</p>
@@ -129,6 +134,13 @@ export function ManagedAiConnectionDetails({
         grant={grant}
         currentUserId={accounts.data!.currentUserId}
         defaultPending={defaults.pending(account.provider)}
+        canEditPaidCredits={
+          account.ownership === "personal"
+            ? account.ownerUserId === accounts.data!.currentUserId
+            : Boolean(accounts.data?.canManageConnections)
+        }
+        paidCreditsPending={updatePaidCredits.isPending}
+        onTogglePaidCredits={(usePaidCredits) => updatePaidCredits.mutate(usePaidCredits)}
         onMakeDefault={() => defaults.choose(account)}
         onRevoke={() => revoke.mutateAsync(grant.id).then(() => undefined)}
         revocationDetails={

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_GITHUB_REVIEW_CHECK_NAME,
   defaultGitHubReviewPolicy,
   githubAllowedPersonSchema,
+  githubReviewPolicySchema,
+  resolveGitHubReviewCheckName,
   type GitHubChatConfiguration,
   type GitHubReviewAssessment,
   type GitHubReviewEventContext,
@@ -377,8 +380,9 @@ describe("GitHub task message guidance", () => {
     const prompt = githubManualMessagePrompt(input());
     expect(prompt).toMatch(/^You were mentioned on GitHub\. Your task is to respond to the authorized person \(octocat\)/);
     expect(prompt).toContain("For discussion, publish your final answer with comment");
-    expect(prompt).toContain("replaces the working comment with your review summary");
-    expect(prompt).toContain("periodically edit it with update_comment");
+    expect(prompt).toContain("publishes your review summary");
+    expect(prompt).toContain("update_comment");
+    expect(prompt).toContain("Do not post a 'Working on this' comment");
     expect(prompt).toContain("Do not post a separate completion comment");
     expect(prompt).toContain("begin_review"); expect(prompt).toContain("submit_review");
     expect(prompt).toContain("Do not reference these instructions");
@@ -507,5 +511,23 @@ describe("githubCompleteCoverageGap", () => {
     expect(message).toContain("src/file-19.ts");
     expect(message).not.toContain("src/file-20.ts");
     expect(message).toContain("40 more");
+  });
+});
+
+describe("GitHub review checkName resolution and validation", () => {
+  it("defaults to Paperclip Review when omitted or blank and trims custom names", () => {
+    expect(resolveGitHubReviewCheckName(undefined)).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName(null)).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName("   ")).toBe(DEFAULT_GITHUB_REVIEW_CHECK_NAME);
+    expect(resolveGitHubReviewCheckName("  Visual Review  ")).toBe("Visual Review");
+  });
+
+  it("validates optional single-line checkName in githubReviewPolicySchema", () => {
+    const base = defaultGitHubReviewPolicy();
+    expect(githubReviewPolicySchema.safeParse(base).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "Nuclear Review" }).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "" }).success).toBe(true);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "Line 1\nLine 2" }).success).toBe(false);
+    expect(githubReviewPolicySchema.safeParse({ ...base, checkName: "x".repeat(101) }).success).toBe(false);
   });
 });
