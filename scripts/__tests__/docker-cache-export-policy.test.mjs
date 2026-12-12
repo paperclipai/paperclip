@@ -205,6 +205,7 @@ test("every pre-app context COPY in Dockerfile is covered by isCacheableInputPat
     ["tailscale-client", stageBody("tailscale-client")],
     ["runner-lockfile", stageBody("runner-lockfile")],
     ["deps", stageBody("deps")],
+    ["cloud-server-deps", stageBody("cloud-server-deps")],
     ["production (pre-app)", preAppProduction],
   ];
 
@@ -251,4 +252,46 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
   assert.match(buildStep, /cache-from: type=registry,ref=ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
   assert.match(buildStep, /cache-to: \$\{\{ steps\.cache-policy\.outputs\.cache_to \}\}/);
   assert.match(buildStep, /\$\{\{ steps\.cache-policy\.outputs\.cache_label \}\}/);
+});
+
+test("Dockerfile keeps stable provider-pack archives and cloud deps in linked layers", () => {
+  const dockerfile = readFileSync(path.join(repoRoot, "Dockerfile"), "utf8");
+  const froms = [...dockerfile.matchAll(/^FROM .*$/gm)];
+  const stageBody = (stageName) => {
+    const idx = froms.findIndex((m) => new RegExp(`\\bAS ${stageName}\\s*$`).test(m[0]));
+    assert.ok(idx >= 0, `missing stage ${stageName}`);
+    return dockerfile.slice(froms[idx].index, froms[idx + 1]?.index ?? dockerfile.length);
+  };
+
+  const buildStage = stageBody("build");
+  assert.match(buildStage, /RUN rm -rf tests doc docs maps packages\/paperclip-runner\/runner/);
+
+  const packStage = stageBody("runner-provider-pack");
+  assert.match(packStage, /\/provider-pack-archives-stable\/provider-pack\.archives/);
+  assert.match(packStage, /find \/provider-pack-large -exec touch -h -d @0/);
+  assert.match(packStage, /find \/provider-pack-archives-stable -exec touch -h -d @0/);
+
+  const productionStage = stageBody("production");
+  assert.match(
+    productionStage,
+    /COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-large\/ \/opt\/paperclip-runner\/provider-pack\//,
+  );
+  assert.match(
+    productionStage,
+    /COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-archives-stable\/ \/opt\/paperclip-runner\//,
+  );
+
+  const cloudServerDepsStage = stageBody("cloud-server-deps");
+  assert.match(cloudServerDepsStage, /^FROM base AS cloud-server-deps/m);
+  assert.match(cloudServerDepsStage, /find \/app\/\.cloud-server-deps\/node_modules -exec touch -h -d @0/);
+
+  const cloudStage = stageBody("cloud");
+  assert.match(
+    cloudStage,
+    /COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=cloud-plugins \/app\/packages\/plugins\/sandbox-providers \/app\/packages\/plugins\/sandbox-providers/,
+  );
+  assert.match(
+    cloudStage,
+    /COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=cloud-server-deps \/app\/\.cloud-server-deps\/node_modules \/app\/server\/node_modules/,
+  );
 });

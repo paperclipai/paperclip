@@ -284,7 +284,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ? {
             type: "board",
             userId: "local-board",
-            userName: "Local Board",
+            userName: "Local user",
             userEmail: null,
             isInstanceAdmin: true,
             source: "local_implicit",
@@ -1068,7 +1068,7 @@ const LEGACY_PROVISIONED_DESCRIPTION_PREFIX = "Provisioned by Paperclip Cloud fo
  *
  * Those companies carry an opaque hash prefix and a placeholder description
  * that the operator never chose. Re-derive the prefix from the company's
- * current name, re-key the stored issue and case identifiers onto it, and drop
+ * current name, re-key the stored issue identifiers onto it, and drop
  * the placeholder. Both guards stop matching once the repair lands, so a later
  * pass is a no-op.
  */
@@ -1146,7 +1146,6 @@ async function repairCloudTenantCompanyProvisionDefaults(
           issuePrefix: candidate,
           descriptionCleared: legacyDescription !== null,
           issuesRekeyed: rekeyed.issues,
-          casesRekeyed: rekeyed.cases,
         },
       });
     });

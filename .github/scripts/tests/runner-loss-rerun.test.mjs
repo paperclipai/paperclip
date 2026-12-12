@@ -445,9 +445,14 @@ test("summary cells cannot break the table", () => {
   assert.match(summary, /\| ci \/ a\\\|b \| no \| line one line \\\| two \|/);
 });
 
-test("workflow acts only on failed or cancelled first attempts of the canonical PR workflow", () => {
-  const condition = workflow.match(/^ {4}if: >-\n((?: {6}.+\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
-  assert.equal(condition, [
+test("workflow acts only on failed or cancelled first attempts of the canonical PR and merge-queue workflows", () => {
+  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR, Merge queue checks\]\n {4}types: \[completed\]$/m);
+  assert.match(workflow, /^permissions: \{\}$/m);
+  assert.match(workflow, /^ {2}group: ci-runner-loss-rerun-\$\{\{ github\.event\.workflow_run\.id \}\}$/m);
+
+  const [rerunJob, requeueJob] = workflow.split(/^ {2}requeue:\n/m);
+  const rerunCondition = rerunJob.match(/^ {4}if: >-\n((?: {6}.+\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
+  assert.equal(rerunCondition, [
     "github.repository == 'paperclipai/paperclip' &&",
     "github.repository_id == '1170821064' &&",
     "github.event.workflow_run.event == 'pull_request' &&",
@@ -456,16 +461,229 @@ test("workflow acts only on failed or cancelled first attempts of the canonical 
     "github.event.workflow_run.conclusion == 'cancelled') &&",
     "github.event.workflow_run.run_attempt == 1",
   ].join(" "));
-  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR\]\n {4}types: \[completed\]$/m);
-  assert.match(workflow, /^ {2}group: ci-runner-loss-rerun-\$\{\{ github\.event\.workflow_run\.id \}\}$/m);
-  const permissions = workflow.match(/^permissions:\n((?: {2}.+\n)+)/m)[1]
-    .split("\n").filter((line) => /^ {2}[a-z-]+:/.test(line)).map((line) => line.trim());
-  assert.deepEqual(permissions, ["actions: write", "checks: read", "contents: read", "pull-requests: read"]);
+  const rerunPermissions = rerunJob.match(/^ {4}permissions:\n((?: {6}.+\n)+)/m)[1]
+    .split("\n").filter((line) => /^ {6}[a-z-]+:/.test(line)).map((line) => line.trim());
+  assert.deepEqual(rerunPermissions, ["actions: write", "checks: read", "contents: read", "pull-requests: read"]);
+
+  const requeueCondition = requeueJob.match(/^ {4}if: >-\n((?: {6}.+\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
+  assert.equal(requeueCondition, [
+    "github.repository == 'paperclipai/paperclip' &&",
+    "github.repository_id == '1170821064' &&",
+    "github.event.workflow_run.event == 'merge_group' &&",
+    "github.event.workflow_run.path == '.github/workflows/merge-queue-checks.yml' &&",
+    "github.event.workflow_run.conclusion == 'failure' &&",
+    "github.event.workflow_run.run_attempt == 1",
+  ].join(" "));
+  const requeuePermissions = requeueJob.match(/^ {4}permissions:\n((?: {6}.+\n)+)/m)[1]
+    .split("\n").filter((line) => /^ {6}[a-z-]+:/.test(line)).map((line) => line.trim());
+  assert.deepEqual(requeuePermissions, ["actions: read", "checks: read", "contents: write", "pull-requests: write"]);
 });
 
 test("workflow runs only trusted default-branch code", () => {
-  assert.match(workflow, /ref: \$\{\{ github\.sha \}\}\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/scripts\n/);
+  assert.equal([...workflow.matchAll(/ref: \$\{\{ github\.sha \}\}\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/scripts\n/g)].length, 2);
   assert.doesNotMatch(workflow, /head_sha|head_branch|download-artifact|secrets\.|pull_request_target/);
-  assert.equal([...workflow.matchAll(/uses: /g)].length, 1);
-  assert.match(workflow, /runs-on: ubuntu-latest/);
+  assert.equal([...workflow.matchAll(/uses: /g)].length, 2);
+  assert.equal([...workflow.matchAll(/runs-on: ubuntu-latest/g)].length, 2);
+});
+
+function fakeMergeQueueGithub(data, {
+  prState = {},
+  queueRuns,
+  mutateRun = (run) => run,
+} = {}) {
+  const calls = [];
+  const headOid = "d".repeat(40);
+  const run = mutateRun({
+    ...structuredClone(data.run),
+    event: "merge_group",
+    path: ".github/workflows/merge-queue-checks.yml",
+    head_branch: `gh-readonly-queue/master/pr-24542-${"e".repeat(40)}`,
+    created_at: "2026-12-11T18:59:33Z",
+  });
+  const basePr = {
+    id: "PR_node_24542",
+    number: 24542,
+    state: "OPEN",
+    isDraft: false,
+    baseRefName: "master",
+    headRefOid: headOid,
+    mergeQueueEntry: null,
+    autoMergeRequest: null,
+    timelineItems: {
+      pageInfo: { hasPreviousPage: false },
+      nodes: [
+        { __typename: "PullRequestCommit", commit: { oid: headOid, committedDate: "2026-12-11T18:00:00Z" } },
+        { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
+        { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:03:20Z", reason: "failed_checks" },
+      ],
+    },
+  };
+  let graphqlReads = 0;
+  const fetcher = async (href, init) => {
+    const url = new URL(href);
+    const parsedBody = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method: init.method, path: url.pathname, body: parsedBody });
+    if (url.pathname === "/graphql") {
+      if (parsedBody.query.includes("enablePullRequestAutoMerge")) {
+        return json({
+          data: {
+            enablePullRequestAutoMerge: {
+              pullRequest: { number: basePr.number, mergeQueueEntry: { id: "MQE_new" }, autoMergeRequest: { enabledAt: "2026-12-11T19:03:25Z" } },
+            },
+          },
+        });
+      }
+      graphqlReads += 1;
+      const resolved = typeof prState === "function" ? prState(graphqlReads, structuredClone(basePr)) : { ...basePr, ...prState };
+      return json({ data: { repository: { pullRequest: resolved } } });
+    }
+    const base = "/repos/paperclipai/paperclip";
+    const route = url.pathname.slice(base.length);
+    if (route === `/actions/runs/${run.id}`) return json(run);
+    if (route === `/actions/runs/${run.id}/attempts/1/jobs`) return json({ total_count: data.total_count, jobs: data.jobs });
+    if (route === "/actions/workflows/merge-queue-checks.yml/runs") {
+      const runs = queueRuns ?? [{ id: run.id, conclusion: "failure", head_branch: run.head_branch }];
+      return json({ total_count: runs.length, workflow_runs: runs });
+    }
+    let match = route.match(/^\/check-runs\/(\d+)\/annotations$/);
+    if (match) return json(data.annotations[match[1]] ?? []);
+    match = route.match(/^\/actions\/jobs\/(\d+)\/logs$/);
+    if (match) return new Response(data.logs[match[1]] ?? "", { status: 200 });
+    return new Response("not found", { status: 404 });
+  };
+  return { calls, fetcher, run, headOid };
+}
+
+async function runQueueMain(data, options = {}) {
+  const github = fakeMergeQueueGithub(data, options);
+  const directory = mkdtempSync(path.join(tmpdir(), "runner-loss-requeue-"));
+  try {
+    const eventPath = path.join(directory, "event.json");
+    const summaryPath = path.join(directory, "summary.md");
+    writeFileSync(eventPath, JSON.stringify({ workflow_run: { id: github.run.id, run_attempt: 1 } }));
+    writeFileSync(summaryPath, "");
+    const decision = await main({
+      env: { GITHUB_TOKEN: "test-token", GITHUB_EVENT_PATH: eventPath, GITHUB_STEP_SUMMARY: summaryPath },
+      argv: [],
+      fetcher: github.fetcher,
+      log: () => {},
+      settleDelayMs: 1,
+    });
+    return { decision, calls: github.calls, summary: readFileSync(summaryPath, "utf8"), headOid: github.headOid };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("merge_group: re-enqueues evicted PR when every failed job lost its runner", async () => {
+  const { decision, calls, summary, headOid } = await runQueueMain(fixture(ALL_LOST));
+  assert.equal(decision.mode, "requeue");
+  assert.equal(decision.requeue, true);
+  assert.equal(decision.rerun, false);
+  const mutations = calls.filter((call) => call.path === "/graphql" && call.body?.query?.includes("enablePullRequestAutoMerge"));
+  assert.equal(mutations.length, 1);
+  assert.deepEqual(mutations[0].body.variables, { pullRequestId: "PR_node_24542", expectedHeadOid: headOid });
+  assert.match(summary, /\*\*Re-enqueued PR #24542\*\*/);
+});
+
+test("merge_group: does not re-enqueue on real test failures, cancelled runs, manual removals, or retry cap", async () => {
+  const mixed = await runQueueMain(fixture(MIXED));
+  assert.equal(mixed.decision.requeue, false);
+  assert.equal(mixed.calls.filter((c) => c.body?.query?.includes("enablePullRequestAutoMerge")).length, 0);
+
+  const cancelled = await runQueueMain(fixture(ALL_LOST), { mutateRun: (r) => ({ ...r, conclusion: "cancelled" }) });
+  assert.equal(cancelled.decision.requeue, false);
+  assert.match(cancelled.decision.reason, /not completed\/failure/);
+
+  const manual = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:03:20Z", reason: "manually_removed" },
+        ],
+      },
+    },
+  });
+  assert.equal(manual.decision.requeue, false);
+  assert.match(manual.decision.reason, /manually_removed/);
+
+  const alreadyQueued = await runQueueMain(fixture(ALL_LOST), {
+    prState: { mergeQueueEntry: { id: "MQE_existing", state: "AWAITING_CHECKS" } },
+  });
+  assert.equal(alreadyQueued.decision.requeue, false);
+  assert.match(alreadyQueued.decision.reason, /already in the merge queue/);
+
+  const capped = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: false },
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:50:00Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T18:52:00Z", reason: "failed_checks" },
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:53:00Z", actor: { login: "github-actions" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T18:56:00Z", reason: "failed_checks" },
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:57:00Z", actor: { login: "github-actions[bot]" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:03:20Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(capped.decision.requeue, false);
+  assert.match(capped.decision.reason, /re-enqueue limit/);
+
+  // Newer queue attempt or newer commit after this run started must not be retried by old runner-loss evidence
+  const newerEnqueue = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: false },
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:01:00Z", reason: "failed_checks" },
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T19:02:00Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:05:00Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(newerEnqueue.decision.requeue, false);
+  assert.match(newerEnqueue.decision.reason, /re-enqueued after run/);
+
+  const newerCommit = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: false },
+        nodes: [
+          { __typename: "PullRequestCommit", commit: { oid: "f".repeat(40), committedDate: "2026-12-11T19:01:00Z" } },
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T19:02:00Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:05:00Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(newerCommit.decision.requeue, false);
+  assert.match(newerCommit.decision.reason, /newer commit or force-push/);
+
+  const newerRun = await runQueueMain(fixture(ALL_LOST), {
+    queueRuns: [
+      { id: ALL_LOST + 100, conclusion: "failure", head_branch: `gh-readonly-queue/master/pr-24542-${"f".repeat(40)}` },
+      { id: ALL_LOST, conclusion: "failure", head_branch: `gh-readonly-queue/master/pr-24542-${"e".repeat(40)}` },
+    ],
+  });
+  assert.equal(newerRun.decision.requeue, false);
+  assert.match(newerRun.decision.reason, /newer merge-queue run/);
+
+  const truncatedTimeline = await runQueueMain(fixture(ALL_LOST), {
+    prState: {
+      timelineItems: {
+        pageInfo: { hasPreviousPage: true },
+        nodes: [
+          { __typename: "AddedToMergeQueueEvent", createdAt: "2026-12-11T18:59:14Z", actor: { login: "cryppadotta" } },
+          { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-11T19:03:20Z", reason: "failed_checks" },
+        ],
+      },
+    },
+  });
+  assert.equal(truncatedTimeline.decision.requeue, false);
+  assert.match(truncatedTimeline.decision.reason, /timeline history is incomplete/);
 });

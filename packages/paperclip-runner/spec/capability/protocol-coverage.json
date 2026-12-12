@@ -7,8 +7,8 @@
     "src/scenarios/scenario-plan.ts"
   ],
   "counts": {
-    "actions": 83,
-    "legacyRequirements": 106
+    "actions": 73,
+    "legacyRequirements": 103
   },
   "actions": [
     {
@@ -791,158 +791,6 @@
       ]
     },
     {
-      "id": "handoff_case",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:handoff_case",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::handoff_case has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:handoff_case"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::handoff_case has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "read_case",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:read_case",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::read_case has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:read_case"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::read_case has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "update_case",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:update_case",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::update_case has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:update_case"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::update_case has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "create_case",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:create_case",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::create_case has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:create_case"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::create_case has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "list_workflows",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:list_workflows",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::list_workflows has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:list_workflows"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::list_workflows has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "read_workflow",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:read_workflow",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::read_workflow has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:read_workflow"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::read_workflow has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "create_workflow",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:create_workflow",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::create_workflow has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:create_workflow"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::create_workflow has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "update_workflow",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "live"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:update_workflow",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::update_workflow has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [],
-      "deterministicCases": [
-        "protocol-action:update_workflow"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::update_workflow has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
       "id": "decide_approval",
       "ownership": "optional_agent_tool",
       "surfaces": [
@@ -1190,9 +1038,6 @@
         "rf-api-mgr-heartbeat-01",
         "rf-api-review-changes-01",
         "rf-art-attachment-wp-01",
-        "rf-case-child-01",
-        "rf-case-lifecycle-link-01",
-        "rf-case-upsert-doc-01",
         "rf-cskill-audit-01",
         "rf-cskill-install-attach-01",
         "rf-cskill-self-sync-01",
@@ -1299,9 +1144,6 @@
         "rf-api-mgr-heartbeat-01",
         "rf-api-review-changes-01",
         "rf-art-attachment-wp-01",
-        "rf-case-child-01",
-        "rf-case-lifecycle-link-01",
-        "rf-case-upsert-doc-01",
         "rf-cskill-audit-01",
         "rf-cskill-install-attach-01",
         "rf-cskill-self-sync-01",
@@ -1517,32 +1359,6 @@
       "legacyRequirementCases": [],
       "deterministicOwners": [
         "src/catalog/protocol-action-contracts.test.ts::list_approvals has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "list_cases",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "scenario"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:list_cases",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::list_cases has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [
-        "rf-case-child-01",
-        "rf-case-lifecycle-link-01",
-        "rf-case-upsert-doc-01"
-      ],
-      "deterministicCases": [
-        "protocol-action:list_cases",
-        "rf-case-child-01",
-        "rf-case-lifecycle-link-01",
-        "rf-case-upsert-doc-01"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::list_cases has a schema-valid canonical example and every declared projection",
         "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
       ]
     },
@@ -2148,32 +1964,6 @@
       "legacyRequirementCases": [],
       "deterministicOwners": [
         "src/catalog/protocol-action-contracts.test.ts::sync_company_skills has a schema-valid canonical example and every declared projection",
-        "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-      ]
-    },
-    {
-      "id": "upsert_case",
-      "ownership": "optional_agent_tool",
-      "surfaces": [
-        "scenario"
-      ],
-      "legacyAliases": [],
-      "contractCase": "protocol-action:upsert_case",
-      "contractOwner": "src/catalog/protocol-action-contracts.test.ts::upsert_case has a schema-valid canonical example and every declared projection",
-      "legacyBehavioralCases": [
-        "rf-case-child-01",
-        "rf-case-lifecycle-link-01",
-        "rf-case-upsert-doc-01"
-      ],
-      "deterministicCases": [
-        "protocol-action:upsert_case",
-        "rf-case-child-01",
-        "rf-case-lifecycle-link-01",
-        "rf-case-upsert-doc-01"
-      ],
-      "legacyRequirementCases": [],
-      "deterministicOwners": [
-        "src/catalog/protocol-action-contracts.test.ts::upsert_case has a schema-valid canonical example and every declared projection",
         "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
       ]
     },
@@ -3456,66 +3246,6 @@
         "route_wake"
       ],
       "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/rf-art-attachment-wp-01.yaml",
-      "assertionClasses": [
-        "authorization_policy",
-        "combined_multi_hop"
-      ],
-      "deterministicOwner": "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-    },
-    {
-      "id": "rf-case-child-01",
-      "title": "Bounded sub-output becomes a child case under the parent record",
-      "fixture": "baseline",
-      "operations": [
-        "append_audit_record",
-        "checkout_task",
-        "get_task_context",
-        "list_cases",
-        "persist_run",
-        "route_wake",
-        "upsert_case"
-      ],
-      "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/rf-case-child-01.yaml",
-      "assertionClasses": [
-        "authorization_policy",
-        "combined_multi_hop"
-      ],
-      "deterministicOwner": "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-    },
-    {
-      "id": "rf-case-lifecycle-link-01",
-      "title": "Move a case to in_progress and link its driving issue as reference context",
-      "fixture": "baseline",
-      "operations": [
-        "append_audit_record",
-        "checkout_task",
-        "get_task_context",
-        "list_cases",
-        "persist_run",
-        "route_wake",
-        "upsert_case"
-      ],
-      "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/rf-case-lifecycle-link-01.yaml",
-      "assertionClasses": [
-        "authorization_policy",
-        "combined_multi_hop"
-      ],
-      "deterministicOwner": "src/scenarios/scenario-explorer.test.ts::renders every scenario with exposure, control plane, authorization, diff, and parity"
-    },
-    {
-      "id": "rf-case-upsert-doc-01",
-      "title": "Create a retry-safe case with a stable key and write its document body",
-      "fixture": "baseline",
-      "operations": [
-        "append_audit_record",
-        "checkout_task",
-        "get_task_context",
-        "list_cases",
-        "persist_run",
-        "route_wake",
-        "upsert_case"
-      ],
-      "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/skills/paperclip/tests/cases/rf-case-upsert-doc-01.yaml",
       "assertionClasses": [
         "authorization_policy",
         "combined_multi_hop"

@@ -20,7 +20,7 @@ env:
   PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
 
 concurrency:
-  group: pr-${{ github.event.pull_request.number }}
+  group: ${{ github.event_name == 'merge_group' && format('merge-group-{0}', github.ref) || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: true
 
 jobs:
@@ -166,6 +166,7 @@ jobs:
       # pull request cannot rewrite the check that judges it.
       - name: Block untrusted lockfile edits
         id: lockfile_writer
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -233,11 +234,30 @@ jobs:
           version: 9.15.4
           run_install: false
 
+      - name: Verify merge-queue candidate freshness and master source anchor
+        if: github.event_name == 'merge_group'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_PLAN: ${{ needs.gate.outputs.plan }}
+        run: |
+          # Execute only protected master admission scripts so a queued candidate
+          # cannot rewrite merge-queue-health.mjs or cloud-source-verification.mjs.
+          trusted_dir="$RUNNER_TEMP/trusted-master-admission"
+          rm -rf "$trusted_dir"
+          mkdir -p "$trusted_dir"
+          git archive origin/master scripts .github/scripts | tar -x -C "$trusted_dir"
+          node "$trusted_dir/scripts/ci/merge-queue-health.mjs" --verify-master-anchor
+
       - name: Validate migration ordering against target branch
-        run: >-
-          node .github/scripts/check-pr-migration-order.mjs
-          "${{ github.event.pull_request.base.sha }}"
-          "${{ github.event.pull_request.head.sha }}"
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || github.event.pull_request.base.sha }}"
+          if [[ "${{ github.event_name }}" == 'merge_group' ]]; then
+            base_sha="$(git rev-parse origin/master)"
+          fi
+          node .github/scripts/check-pr-migration-order.mjs \
+            "$base_sha" \
+            "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
 
       - name: Validate Dockerfile deps stage
         run: |
@@ -280,7 +300,7 @@ jobs:
       - name: Check CI test budget policy
         run: |
           if [[ -f ./scripts/check-test-budget.mjs ]]; then
-            base_sha="${{ github.event.pull_request.base.sha }}"
+            base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}"
             if [[ -n "$base_sha" ]]; then
               node ./scripts/check-test-budget.mjs --base "$base_sha"
             else
@@ -317,9 +337,13 @@ jobs:
         run: node ./scripts/release-package-map.mjs check
 
       - name: Verify release package bootstrap for changed manifests
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BOOTSTRAP_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}
+          BOOTSTRAP_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
-          mapfile -t changed_paths < <(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
-          PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${{ github.event.pull_request.base.sha }}" \
+          mapfile -t changed_paths < <(git diff --name-only "${BOOTSTRAP_BASE_SHA}...${BOOTSTRAP_HEAD_SHA}")
+          PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${BOOTSTRAP_BASE_SHA}" \
             node ./scripts/check-release-package-bootstrap.mjs "${changed_paths[@]}"
 
       # Each lane resolves a stale lockfile inline; this early check still
@@ -347,7 +371,7 @@ jobs:
 
     env:
       CI_PLAN: ${{ needs.gate.outputs.plan }}
-      PAPERCLIP_CI_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || github.event.pull_request.base.sha }}
+      PAPERCLIP_CI_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
       PAPERCLIP_CI_PROFILE_JOB: Typecheck + Release Registry
@@ -358,6 +382,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+
+      - name: Ensure merge-group base commit is available for diff guards
+        if: github.event_name == 'merge_group' && env.PAPERCLIP_CI_BASE_SHA != ''
+        run: |
+          git cat-file -e "${PAPERCLIP_CI_BASE_SHA}^{commit}" 2>/dev/null || \
+            git fetch --quiet --no-tags --filter=blob:none --depth=1 origin "${PAPERCLIP_CI_BASE_SHA}"
 
       - name: Initialize CI profile
         continue-on-error: true
@@ -561,7 +591,7 @@ jobs:
           path: |
             server/node_modules/.cache/paperclip-typecheck
             ui/node_modules/.cache/paperclip-ui.tsbuildinfo
-          key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-${{ github.event.pull_request.base.sha }}
+          key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           restore-keys: |
             typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-
 
@@ -968,6 +998,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
@@ -1999,6 +2030,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           for (const job of ["e2e_shards"]) {

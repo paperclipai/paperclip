@@ -19,7 +19,7 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
+import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -2194,6 +2194,9 @@ function normalizeQuestionAnswers(args: {
     const otherText = args.textQuestionIds?.has(answer.questionId)
       ? answer.otherText ?? ""
       : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+    if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
+      throw unprocessable(`Question ${answer.questionId} only allows listed options`);
+    }
     answerByQuestionId.set(answer.questionId, {
       questionId: answer.questionId,
       optionIds: uniqueOptionIds,
@@ -6047,9 +6050,25 @@ export function issueThreadInteractionService(
             userId: actor.userId, agentId: actor.agentId,
           });
           if (interaction.sourceRunId) {
-            const [sourceRun] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+            const [sourceRun] = await tx.select({
+              context: heartbeatRuns.contextSnapshot,
+              issueId: heartbeatRuns.issueId,
+              nativeIssueId: heartbeatRuns.nativeIssueId,
+            }).from(heartbeatRuns)
               .where(and(eq(heartbeatRuns.id, interaction.sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)));
-            if (sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration) {
+            const sourceRunIssueId = sourceRun?.nativeIssueId ?? sourceRun?.issueId
+              ?? (typeof sourceRun?.context?.issueId === "string" ? sourceRun.context.issueId : null)
+              ?? (typeof sourceRun?.context?.taskId === "string" ? sourceRun.context.taskId : null);
+            const runScopedToOtherTask = Boolean(
+              sourceRun
+              && sourceRunIssueId
+              && sourceRunIssueId !== sourceConversation.id
+              && typeof sourceRun.context?.conversationSessionGeneration !== "number",
+            );
+            if (
+              !runScopedToOtherTask
+              && sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration
+            ) {
               throw conflict("The originating conversation was reset; request a new task suggestion");
             }
           }
@@ -7169,7 +7188,10 @@ export function issueThreadInteractionService(
       ) as AskUserQuestionsInteraction;
       const welcome = interaction.idempotencyKey === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`
         && !current.createdByAgentId && !current.createdByUserId;
-      const payload = welcome ? onboardingWelcomeQuestionPayload() : interaction.payload;
+      const payload = pendingReviewQuestionPayload(
+        welcome ? onboardingWelcomeQuestionPayload() : interaction.payload,
+        interaction.idempotencyKey,
+      );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
@@ -7225,7 +7247,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            ...(welcome ? { payload } : {}),
+            payload,
             status: "answered",
             result: {
               version: 1,

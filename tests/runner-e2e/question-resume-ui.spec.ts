@@ -25,10 +25,13 @@ test.beforeAll(async () => {
           import { createRoot } from "react-dom/client";
           import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
           import { QuestionForm } from "/src/components/task-chat/QuestionForm.tsx";
+          import { ThemeProvider } from "/src/context/ThemeContext.tsx";
           const root = createRoot(document.getElementById("root"));
           const client = new QueryClient();
           window.showQuestion = questionSet => root.render(<QueryClientProvider client={client}>
-            <QuestionForm id="reference" questionSet={questionSet} onSubmit={response => { window.submitted = response; }} />
+            <ThemeProvider>
+              <QuestionForm id="reference" questionSet={questionSet} onSubmit={response => { window.submitted = response; }} />
+            </ThemeProvider>
           </QueryClientProvider>);`;
       },
       configureServer(vite: ViteDevServer) {

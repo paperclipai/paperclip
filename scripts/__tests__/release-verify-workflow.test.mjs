@@ -379,7 +379,7 @@ test("published canaries are confirmed, tagged and onboarding-smoked outside the
   assert.match(smoke, /name: Smoke exact published canary through onboarding\n\s+env:\n\s+PAPERCLIP_CANARY_SMOKE_SERVER_LOG: \$\{\{ runner\.temp \}\}\/canary-onboarding-server\.log/);
   assert.match(smoke, /uses: actions\/upload-artifact@[0-9a-f]{40} # v7/);
   assert.match(smoke, /tests\/canary-onboarding\/playwright-report/);
-  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "180"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
+  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "450"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
 });
 
 test("canary smoke consumes its publisher's source-bound lockfile before frozen installation", () => {

@@ -1695,8 +1695,8 @@ export function bridgedCodexQuestionParams(
               }),
             }
           : {}),
-        ...(record(question.customAnswer).enabled === true
-          ? { isOther: true }
+        ...(question.answerMode === "single_select" || question.answerMode === "multi_select"
+          ? { isOther: record(question.customAnswer).enabled === true }
           : {}),
         ...(typeof validation.minLength === "number"
           ? { minLength: validation.minLength }
@@ -10136,13 +10136,13 @@ export function resolveRunnerdCodexSkillInputs(
 
 /**
  * Controller admission budget; ordinary command and turn deadlines are independent.
- * A cold ACPX Claude session.open timed out at the old 30 s bound on a loaded
- * host (1-minute load 17-43), so it shares Pi's and OpenCode's 60 s cold budget.
+ * Cold ACPX Claude and Antigravity session.open handshakes exceeded the old 30 s
+ * bound on loaded hosts, so they share Pi's and OpenCode's 60 s cold budget.
  * The runner's sidecar session.open bound matches.
  */
 export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, coldProcess: boolean): number {
   if (!coldProcess) return 30_000;
-  return (provider === "acpx" && (agent === "pi" || agent === "claude")) || provider === "opencode" ? 60_000 : 30_000;
+  return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" ? 60_000 : 30_000;
 }
 
 export interface RunnerCommandFailure extends Error {

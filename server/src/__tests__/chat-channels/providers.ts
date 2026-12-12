@@ -641,7 +641,10 @@ export function fakeSlackFetch(botId = `U-BOT-${randomUUID()}`) {
     if (url === "https://slack.com/api/users.info") {
       return Promise.resolve(Response.json({ ok: true, user: { id: args.get("user"), team_id: "T-PAPERCLIP" } }));
     }
-    if (url === "https://slack.com/api/agents.sessions.setStatus") {
+    if (
+      url === "https://slack.com/api/agents.sessions.setStatus" ||
+      url === "https://slack.com/api/assistant.threads.setStatus"
+    ) {
       return Promise.resolve(Response.json({ ok: true }));
     }
     throw new Error(`Unexpected provider request: ${url}`);

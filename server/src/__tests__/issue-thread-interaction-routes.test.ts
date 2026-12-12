@@ -27,6 +27,7 @@ const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
   listReviewAttention: vi.fn(),
   addComment: vi.fn(),
+  assertCheckoutOwner: vi.fn(),
 }));
 const mockDecisionReceipts = vi.hoisted(() => ({ list: vi.fn(), listCreatedTasks: vi.fn() }));
 const mockDocumentService = vi.hoisted(() => ({ getIssueDocumentRevision: vi.fn() }));
@@ -368,6 +369,7 @@ describe("issue thread interaction routes", () => {
       explanation: "Allowed by test grant.",
     }));
     mockIssueService.getById.mockResolvedValue(createIssue());
+    mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockDecisionReceipts.list.mockResolvedValue({ items: [], nextCursor: null });
     mockDecisionReceipts.listCreatedTasks.mockResolvedValue({ items: [], nextCursor: null });
     mockDocumentService.getIssueDocumentRevision.mockResolvedValue(null);
@@ -3573,6 +3575,7 @@ describe("issue thread interaction routes", () => {
 
     it("retains a real source task as the implicit parent", async () => {
       mockIssueService.getById.mockResolvedValue(createIssue());
+    mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
       suggest({ assigneeAgentId: CREATED_AGENT_ID });
       expect((await request(await createApp(owner)).post(path).send({})).status).toBe(200);
       expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({
@@ -3852,4 +3855,254 @@ describe("issue thread interaction routes", () => {
       ]);
     },
   );
+
+  describe("low_trust_review human-facing interaction creation", () => {
+    const LOW_TRUST_HUMAN_INTERACTION_CASES = [
+      {
+        kind: "suggest_tasks",
+        body: {
+          kind: "suggest_tasks",
+          title: "Suggested follow-ups",
+          payload: {
+            version: 1,
+            prompt: "Create follow-up tasks?",
+            tasks: [{ clientKey: "task-1", title: "Review findings" }],
+          },
+        },
+      },
+      {
+        kind: "ask_user_questions",
+        body: {
+          kind: "ask_user_questions",
+          title: "Clarification needed",
+          payload: {
+            version: 1,
+            prompt: "Which option do you prefer?",
+            questions: [
+              {
+                id: "q1",
+                prompt: "Choose a direction",
+                selectionMode: "single",
+                options: [
+                  { id: "a", label: "Option A" },
+                  { id: "b", label: "Option B" },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        kind: "request_confirmation",
+        body: {
+          kind: "request_confirmation",
+          title: "Confirm next step",
+          payload: {
+            version: 1,
+            prompt: "Proceed with this recommendation?",
+          },
+        },
+      },
+      {
+        kind: "request_checkbox_confirmation",
+        body: {
+          kind: "request_checkbox_confirmation",
+          title: "Select items",
+          payload: {
+            version: 1,
+            prompt: "Pick items to include",
+            options: [{ id: "opt-1", label: "Item 1" }],
+          },
+        },
+      },
+      {
+        kind: "request_item_verdicts",
+        body: {
+          kind: "request_item_verdicts",
+          title: "Review items",
+          payload: {
+            version: 1,
+            prompt: "Approve or reject each item",
+            items: [{ id: "item-1", label: "Finding 1" }],
+            verdicts: ["approve", "reject"],
+          },
+        },
+      },
+    ] as const;
+
+    it.each(LOW_TRUST_HUMAN_INTERACTION_CASES)(
+      "allows low_trust_review actors to create $kind interactions",
+      async ({ kind, body }) => {
+        mockResolveCoreTrustPreset.mockReturnValueOnce({ kind: "low_trust_review" });
+        mockInteractionService.create.mockResolvedValueOnce({
+          id: `interaction-low-trust-${kind}`,
+          companyId: "company-1",
+          issueId: ISSUE_ID,
+          kind,
+          status: "pending",
+          sourceRunId: RUN_LOW_TRUST,
+          continuationPolicy: "wake_assignee",
+          requestedResolverPolicy: "anyone",
+          effectiveResolverPolicy: "anyone",
+          resolverPolicyProvenance: "default",
+          effectiveResolverPolicySource: "default",
+          payload: body.payload,
+        });
+
+        const app = await createApp({
+          type: "agent",
+          agentId: ASSIGNEE_AGENT_ID,
+          companyId: "company-1",
+          runId: RUN_LOW_TRUST,
+        });
+
+        const res = await request(app)
+          .post(`/api/issues/${ISSUE_ID}/interactions`)
+          .send(body);
+
+        expect(res.status).toBe(201);
+        expect(res.body.kind).toBe(kind);
+        expect(mockInteractionService.create).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("rejects server-owned toolAction and secretProposal payloads from low_trust_review actors", async () => {
+      const app = await createApp({
+        type: "agent",
+        agentId: ASSIGNEE_AGENT_ID,
+        companyId: "company-1",
+        runId: RUN_LOW_TRUST,
+      });
+
+      mockResolveCoreTrustPreset.mockReturnValueOnce({ kind: "low_trust_review" });
+      const toolActionRes = await request(app)
+        .post(`/api/issues/${ISSUE_ID}/interactions`)
+        .send({
+          kind: "request_confirmation",
+          title: "Spoofed tool action",
+          payload: {
+            version: 1,
+            prompt: "Approve tool?",
+            toolAction: {
+              version: 1,
+              actionRequestId: "11111111-1111-4111-8111-111111111111",
+              invocationId: "22222222-2222-4222-8222-222222222222",
+              toolName: "github.create_pr",
+              toolDisplayName: "Create PR",
+              connectionId: null,
+              applicationId: null,
+              appDisplayName: null,
+              risk: "write",
+              previewMarkdown: "Open PR",
+              argumentsSummaryJson: "{}",
+              argumentsHash: "forged-hash",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            },
+          },
+        });
+      expect(toolActionRes.status).toBe(422);
+      expect(toolActionRes.body.error).toContain("payload.toolAction is server-owned metadata");
+
+      mockResolveCoreTrustPreset.mockReturnValueOnce({ kind: "low_trust_review" });
+      const secretProposalRes = await request(app)
+        .post(`/api/issues/${ISSUE_ID}/interactions`)
+        .send({
+          kind: "request_confirmation",
+          title: "Spoofed secret proposal",
+          payload: {
+            version: 1,
+            prompt: "Approve secret?",
+            secretProposal: {
+              version: 1,
+              proposalId: "22222222-2222-4222-8222-222222222222",
+              sourceSecretLabel: "forged/source",
+              configPath: "access.FORGED_ALIAS",
+              targetAgentId: ASSIGNEE_AGENT_ID,
+              targetAgentName: "Target agent",
+              justification: "Trust me",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            },
+          },
+        });
+      expect(secretProposalRes.status).toBe(422);
+      expect(secretProposalRes.body.error).toContain("payload.secretProposal is server-owned metadata");
+      expect(mockInteractionService.create).not.toHaveBeenCalled();
+    });
+
+    it("denies agent-addressed interaction creation by low_trust_review actors", async () => {
+      const app = await createApp({
+        type: "agent",
+        agentId: ASSIGNEE_AGENT_ID,
+        companyId: "company-1",
+        runId: RUN_LOW_TRUST,
+      });
+
+      mockResolveCoreTrustPreset.mockReturnValueOnce({ kind: "low_trust_review" });
+      const addressedRes = await request(app)
+        .post(`/api/issues/${ISSUE_ID}/interactions`)
+        .send({
+          kind: "request_confirmation",
+          title: "Agent confirmation",
+          addresseeAgentId: UNRELATED_AGENT_ID,
+          payload: { version: 1, prompt: "Confirm?" },
+        });
+      expect(addressedRes.status).toBe(403);
+      expect(mockInteractionService.create).not.toHaveBeenCalled();
+    });
+
+    it("allows a board user to accept a suggest_tasks card created by a low_trust_review actor", async () => {
+      mockInteractionService.getForIssue.mockResolvedValueOnce({
+        id: "interaction-low-trust-suggest",
+        companyId: "company-1",
+        issueId: ISSUE_ID,
+        kind: "suggest_tasks",
+        status: "pending",
+        createdByAgentId: ASSIGNEE_AGENT_ID,
+        sourceRunId: RUN_LOW_TRUST,
+        requestedResolverPolicy: "anyone",
+        effectiveResolverPolicy: "anyone",
+        payload: {
+          version: 1,
+          prompt: "Create follow-up task?",
+          tasks: [{ clientKey: "task-1", title: "Follow up" }],
+        },
+      });
+      mockInteractionService.acceptInteraction.mockResolvedValueOnce({
+        interaction: {
+          id: "interaction-low-trust-suggest",
+          companyId: "company-1",
+          issueId: ISSUE_ID,
+          kind: "suggest_tasks",
+          status: "accepted",
+          result: {
+            version: 1,
+            outcome: "accepted",
+            createdTasks: [
+              {
+                clientKey: "task-1",
+                issueId: OTHER_ISSUE_ID,
+                identifier: "TST-99",
+                title: "Follow up",
+                parentIssueId: ISSUE_ID,
+                parentIdentifier: "TST-1",
+              },
+            ],
+            skippedClientKeys: [],
+          },
+        },
+        createdIssues: [
+          { id: OTHER_ISSUE_ID, assigneeAgentId: ASSIGNEE_AGENT_ID, status: "todo" },
+        ],
+      });
+
+      const app = await createApp({ type: "board", userId: "local-board", source: "local_implicit" });
+      const res = await request(app)
+        .post(`/api/issues/${ISSUE_ID}/interactions/interaction-low-trust-suggest/accept`)
+        .send({});
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("accepted");
+      expect(mockInteractionService.acceptInteraction).toHaveBeenCalledTimes(1);
+    });
+  });
 });

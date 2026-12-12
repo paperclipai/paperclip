@@ -230,6 +230,10 @@ leading copied score headings for the current bot, with a plain or Markdown-esca
 name, or the legacy **Paperclip Review** name. Other review sections and the saved
 assessment remain intact.
 
+Each `coverage.limitations` entry can contain up to 256 characters after
+trimming. Check each entry before submitting and shorten any longer note
+while preserving what could not be verified.
+
 | Score | Assessment rubric |
 | --- | --- |
 | 0 | No usable assessment; explain what prevented evaluation. |
