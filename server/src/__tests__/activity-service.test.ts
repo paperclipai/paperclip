@@ -316,6 +316,35 @@ describeEmbeddedPostgres("activity service", () => {
     expect(ids(retryRunId)).toBeNull();
   });
 
+  it("marks a system wake the queued-run gate cancelled before it started, and only that", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stale dispatch", issuePrefix: `D${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Reassigned", status: "todo", priority: "medium" });
+    const cancelled = async (step: number, context: Record<string, unknown> = {}) => {
+      const id = randomUUID();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+        triggerDetail: "system", reason: "issue_assigned", payload: { issueId }, status: "skipped",
+        requestedByActorType: "system", runId: id }).returning();
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, runtimeMode: "legacy", status: "cancelled",
+        errorCode: "issue_assignee_changed", invocationSource: "automation", triggerDetail: "system", wakeupRequestId: wake!.id,
+        contextSnapshot: { issueId, ...context },
+        resultJson: { stopReason: "issue_assignee_changed", timeoutSource: "stale_queued_run_gate" },
+        createdAt: new Date(Date.now() - (10 - step) * 1000), finishedAt: new Date(Date.now() - (9 - step) * 1000) });
+      return id;
+    };
+    const stale = await cancelled(1);
+    const withMessage = await cancelled(3, { wakeCommentId: randomUUID() });
+    const failedId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: failedId, companyId, agentId, issueId, runtimeMode: "legacy", status: "failed",
+      errorCode: "adapter_failed", invocationSource: "assignment", contextSnapshot: { issueId }, finishedAt: new Date() });
+    const runs = await activityService(db).runsForIssue(companyId, issueId, null, undefined, undefined, { skipLivenessBackfill: true });
+    const marked = (id: string) => runs.find(run => run.runId === id)?.systemCancellationWithoutExecution;
+    expect(marked(stale)).toBe(true);
+    expect(marked(withMessage)).toBe(false);
+    expect(marked(failedId)).toBe(false);
+  });
+
   it("tells the task view whether a failed /swarm needs the person before Retry, and nothing more", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Paperclip",

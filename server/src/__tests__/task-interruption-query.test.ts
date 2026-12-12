@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, approvals, chatActions, chatEndpoints, companies, createDb, applyPendingMigrations, environmentLeases, heartbeatRuns, issueRecoveryActions,
+import { agents, agentWakeupRequests, approvals, chatActions, chatEndpoints, companies, createDb, applyPendingMigrations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
   issueApprovals, issueComments, issueRelations, issues, issueThreadInteractions,
   toolApplications, toolConnections,
   nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
+import { loadLatestAttemptRunIdsForIssues } from "../services/task-retry-eligibility.js";
 import { readNativeSessionResumptionAgent } from "../services/native-runtime/native-session-resumption-admission.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -883,5 +884,72 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     });
     const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
     expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+  describe("a system wake the queued-run gate cancelled before it started", () => {
+    const at = (step: number) => new Date(Date.UTC(2026, 10, 1, 0, 0, step));
+    async function seed(previous: "succeeded" | "failed") {
+      const companyId = randomUUID(), agentId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Stale dispatch", issuePrefix: `S${companyId.slice(0, 7)}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+      const [issue] = await db.insert(issues).values({ companyId, title: "Stale dispatch",
+        status: "in_progress", assigneeAgentId: agentId }).returning();
+      const base = { companyId, agentId, issueId: issue!.id, runtimeMode: "legacy" as const };
+      const [prior] = await db.insert(heartbeatRuns).values({ ...base, status: previous, createdAt: at(0), startedAt: at(1),
+        finishedAt: previous === "failed" ? new Date() : at(2), contextSnapshot: { issueId: issue!.id },
+        ...(previous === "failed" ? { errorCode: "adapter_failed" } : {}) }).returning();
+      const cancelled = async (errorCode: string, step: number) => {
+        const id = randomUUID();
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+          triggerDetail: "system", reason: "issue_assigned", payload: { issueId: issue!.id }, status: "skipped",
+          requestedByActorType: "system", runId: id }).returning();
+        const [run] = await db.insert(heartbeatRuns).values({ ...base, id, status: "cancelled", errorCode,
+          invocationSource: "automation", triggerDetail: "system", wakeupRequestId: wake!.id,
+          contextSnapshot: { issueId: issue!.id }, resultJson: { stopReason: errorCode, timeoutSource: "stale_queued_run_gate" },
+          createdAt: at(step), finishedAt: at(step + 1) }).returning();
+        return { run: run!, wake: wake! };
+      };
+      return { companyId, agentId, issue: issue!, prior: prior!, cancelled };
+    }
+
+    it.each(["issue_terminal_status", "issue_assignee_changed"])("is not shown as a failed attempt (%s)", async (errorCode) => {
+      const { companyId, issue, prior, cancelled } = await seed("succeeded");
+      await cancelled(errorCode, 4);
+      expect(await taskInterruptionPresentation(db, issue))
+        .toMatchObject({ state: "resolved", canRetry: false, observedRunId: prior.id });
+      expect((await loadLatestAttemptRunIdsForIssues(db, companyId, [issue.id])).get(issue.id)).toBe(prior.id);
+    });
+
+    it("keeps an earlier real failure and its Retry as the latest attempt", async () => {
+      const { companyId, issue, prior, cancelled } = await seed("failed");
+      await cancelled("issue_assignee_changed", 4);
+      expect(await taskInterruptionPresentation(db, issue))
+        .toMatchObject({ state: "failed", canRetry: true, observedRunId: prior.id });
+      expect((await loadLatestAttemptRunIdsForIssues(db, companyId, [issue.id])).get(issue.id)).toBe(prior.id);
+    });
+
+    it("still shows the cancellation when it carried input, started, or was not system-only", async () => {
+      const { companyId, agentId, issue, cancelled } = await seed("succeeded");
+      const shown = async (runId: string) => {
+        expect(await taskInterruptionPresentation(db, issue)).toMatchObject({ state: "failed", observedRunId: runId });
+        expect((await loadLatestAttemptRunIdsForIssues(db, companyId, [issue.id])).get(issue.id)).toBe(runId);
+      };
+      const withComment = await cancelled("issue_assignee_changed", 4);
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, wakeCommentId: randomUUID() } })
+        .where(eq(heartbeatRuns.id, withComment.run.id));
+      await shown(withComment.run.id);
+
+      const byUser = await cancelled("issue_assignee_changed", 6);
+      await db.update(agentWakeupRequests).set({ requestedByActorType: "user", requestedByActorId: "board" })
+        .where(eq(agentWakeupRequests.id, byUser.wake.id));
+      await shown(byUser.run.id);
+
+      const executed = await cancelled("issue_assignee_changed", 8);
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: executed.run.id,
+        seq: 1, stream: "system", level: "info", eventType: "adapter.invoke" });
+      await shown(executed.run.id);
+
+      const otherCode = await cancelled("issue_not_found", 10);
+      await shown(otherCode.run.id);
+    });
   });
 });
