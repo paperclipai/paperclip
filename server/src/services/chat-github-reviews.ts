@@ -71,6 +71,7 @@ import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, record
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
+import { traceGitHubPublication, traceGitHubPublicationFetch } from "./chat-github-publication-tracing.js";
 
 type Session = {
   companyId: string;
@@ -616,10 +617,10 @@ export function githubChatReviewService(
     return action.id;
   }
   async function receipt(actionId: string) {
-    const [action] = await db
+    const [action] = await traceGitHubPublication("receipt.read", async () => db
       .select({ status: chatActions.status, result: chatActions.result })
       .from(chatActions)
-      .where(eq(chatActions.id, actionId));
+      .where(eq(chatActions.id, actionId)));
     return {
       actionId,
       status: action?.status ?? "received",
@@ -633,13 +634,14 @@ export function githubChatReviewService(
   async function publishAndWait(actionId: string, deadline: number) {
     let failures = 0;
     while (Date.now() < deadline) {
-      await processPublication(actionId);
+      await traceGitHubPublication("attempt", () => processPublication(actionId));
       const result = await receipt(actionId);
       if (result.status !== "received" && !(result.status === "failed" && result.receipt?.retryable === true)) return result;
       if (result.status === "failed") failures++;
       const delay = result.status === "received" ? 1000 : Math.max(0, Date.parse(String(result.receipt?.retryAt)) - Date.now());
       if (!Number.isFinite(delay) || Date.now() + delay >= deadline || failures >= GITHUB_INLINE_MAX_ATTEMPTS) return result;
-      await new Promise(resolve => setTimeout(resolve, delay));
+      await traceGitHubPublication(result.status === "received" ? "wait.pending" : "wait.retry",
+        () => new Promise<void>(resolve => setTimeout(resolve, delay)));
     }
     return receipt(actionId);
   }
@@ -672,7 +674,9 @@ export function githubChatReviewService(
     invocationId?: string,
   ) {
     const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
-    const source = await scope(session);
+    const tracePreflight = <T>(work: () => Promise<T>) =>
+      name === "submit_review" ? traceGitHubPublication("preflight", work) : work();
+    const source = await tracePreflight(() => scope(session));
     if (invocationId && ["comment", "update_comment", "submit_review"].includes(name)) {
       const [existing] = await db.select().from(chatActions).where(and(
         eq(chatActions.companyId, session.companyId), eq(chatActions.endpointId, source.endpoint.id),
@@ -695,7 +699,8 @@ export function githubChatReviewService(
         return { reviewId: review.id, ...result, score: review.assessment.score, conclusion: review.conclusion };
       }
     }
-    const api = await client(source);
+    const api = await tracePreflight(() => client(source,
+      name === "submit_review" ? traceGitHubPublicationFetch(fetchImpl) : fetchImpl));
     if (name === "comment" || name === "update_comment") {
       const parsed = commentSchema.parse(input);
       const actionId = await stage(
@@ -714,7 +719,7 @@ export function githubChatReviewService(
         "This task is bound to a GitHub issue. Pull request review tools require a PR conversation.",
         { reasonCode: "github_review_requires_pull_request" },
       );
-    const pull = await api.request<Pull>(`/pulls/${source.number}`);
+    const pull = await tracePreflight(() => api.request<Pull>(`/pulls/${source.number}`));
     const automatic = source.delivery.normalizedEvent.githubAutomatic as
       { context: GitHubReviewEventContext } | undefined;
     if (automatic && (automatic.context.headSha !== pull.head.sha || pull.state === "closed"))
@@ -869,7 +874,7 @@ export function githubChatReviewService(
       };
     }
     if (name === "submit_review") {
-      const review = await reviewForHead(source, pull);
+      const review = await tracePreflight(() => reviewForHead(source, pull));
       const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
         ...review.policySnapshot,
         ignoredPaths: [
@@ -879,9 +884,9 @@ export function githubChatReviewService(
       });
       const files: File[] = [];
       for (let page = 1; page <= 30; page++) {
-        const batch = await api.request<File[]>(
+        const batch = await tracePreflight(() => api.request<File[]>(
           `/pulls/${source.number}/files?per_page=100&page=${page}`,
-        );
+        ));
         files.push(...batch);
         if (batch.length < 100) break;
         if (page === 30 && assessment.complete)
@@ -936,7 +941,7 @@ export function githubChatReviewService(
         });
       // Commit the immutable assessment and its publication together. A restart
       // must never leave a stored result with no durable publication intent.
-      const actionId = await db.transaction(async (tx) => {
+      const actionId = await traceGitHubPublication("stage", () => db.transaction(async (tx) => {
         const [current] = await tx
           .select()
           .from(chatGitHubReviews)
@@ -977,7 +982,7 @@ export function githubChatReviewService(
           input,
           tx,
         );
-      });
+      }));
       return {
         reviewId: review.id,
         ...(await publishAndWait(actionId, deadline)),
@@ -1172,7 +1177,7 @@ export function githubChatReviewService(
         repositoryId: String(binding.repository.providerRepositoryId),
         number: Number(number),
       },
-      fetchImpl,
+      traceGitHubPublicationFetch(fetchImpl),
       async (lease) => {
         const [fresh] = await db
           .select()
@@ -1555,7 +1560,7 @@ export function githubChatReviewService(
               summaryUrl: summaryReceipt?.html_url ?? null,
             };
           } else throw forbidden("Unknown GitHub publication");
-          await lease.commit(async (tx) => {
+          await traceGitHubPublication("receipt.commit", () => lease.commit(async (tx) => {
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
             await tx
               .update(chatActions)
@@ -1616,7 +1621,7 @@ export function githubChatReviewService(
               runId: source.run.id,
               details: { actionId: action.id, operation, ...receipt },
             });
-          });
+          }));
         } catch (error) {
           if (error instanceof GitHubPublicationLeaseLost) return;
           const attempts = Number(fresh.result?.attempts ?? 0) + 1;
