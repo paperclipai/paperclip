@@ -201,8 +201,19 @@ export function captureException(error: unknown, reference?: SentryRunReference)
           ...(oauthProviderFailure.responseBody ? { oauth_provider_response: oauthProviderFailure.responseBody } : {}),
           ...(oauthProviderFailure.responseContentType ? { oauth_provider_content_type: oauthProviderFailure.responseContentType } : {}),
           ...(oauthProviderFailure.connector ? { oauth_connector: oauthProviderFailure.connector } : {}),
+          ...(oauthProviderFailure.dcrResponseInvalid ? {
+            oauth_dcr_invalid_field: oauthProviderFailure.dcrResponseInvalid.field,
+            oauth_dcr_invalid_reason: oauthProviderFailure.dcrResponseInvalid.reason,
+            oauth_dcr_requested_auth_method: oauthProviderFailure.dcrResponseInvalid.requestedAuthMethod,
+            oauth_dcr_registered_auth_method: oauthProviderFailure.dcrResponseInvalid.registeredAuthMethod,
+          } : {}),
         },
-        contexts: { oauth_provider_failure: { ...oauthProviderFailure } },
+        contexts: {
+          oauth_provider_failure: {
+            ...oauthProviderFailure,
+            ...(oauthProviderFailure.dcrResponseInvalid ? { dcrResponseInvalid: { ...oauthProviderFailure.dcrResponseInvalid } } : {}),
+          },
+        },
         fingerprint: ["{{ default }}"],
       });
     } else if (reference) {

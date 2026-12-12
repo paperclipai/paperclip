@@ -71,4 +71,76 @@ describe("captureException OAuth provider failures", () => {
     expect(JSON.stringify(captureException.mock.calls[0]![1])).not.toContain("private");
     expect(captureException.mock.calls[1]).toEqual([unrelated]);
   });
+
+  it("tags an unusable registration response with the failing field and auth-method labels", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
+    const captureException = vi.fn((_error: unknown, _hint?: unknown) => "event-id");
+    vi.doMock("@sentry/node", () => ({
+      getClient: () => ({ on: vi.fn() }),
+      init: vi.fn(),
+      captureException,
+      close: vi.fn(async () => true),
+      httpIntegration: vi.fn((options: unknown) => ({ name: "Http", ...(options as object) })),
+      onUnhandledRejectionIntegration: vi.fn((options: unknown) => ({ name: "OnUnhandledRejection", ...(options as object) })),
+    }));
+    vi.doMock("../peer-version-check.js", () => ({ checkExactPeerVersions: () => ({ ok: true }) }));
+    vi.resetModules();
+    const sentry = await import("../sentry.js");
+    const { recordOAuthProviderFailure } = await import("../services/tool-access/oauth/provider-failure-diagnostics.js");
+    await sentry.sentryReady;
+
+    const error = recordOAuthProviderFailure(
+      new HttpError(502, "OAuth provider returned incompatible dynamic client metadata", {
+        code: "oauth_dcr_response_invalid",
+        field: "token_endpoint_auth_method",
+        reason: "registered_value_mismatch",
+      }),
+      {
+        operation: "dynamic_client_registration",
+        httpStatus: 201,
+        providerError: null,
+        responseContentType: "json",
+        connector: "custom",
+        dcrResponseInvalid: {
+          field: "token_endpoint_auth_method",
+          reason: "registered_value_mismatch",
+          requestedAuthMethod: "none",
+          registeredAuthMethod: "client_secret_post",
+        },
+      },
+    );
+    sentry.captureException(error);
+
+    expect(captureException.mock.calls[0]).toEqual([
+      error,
+      {
+        tags: {
+          oauth_operation: "dynamic_client_registration",
+          oauth_provider_status: "201",
+          oauth_provider_content_type: "json",
+          oauth_connector: "custom",
+          oauth_dcr_invalid_field: "token_endpoint_auth_method",
+          oauth_dcr_invalid_reason: "registered_value_mismatch",
+          oauth_dcr_requested_auth_method: "none",
+          oauth_dcr_registered_auth_method: "client_secret_post",
+        },
+        contexts: {
+          oauth_provider_failure: {
+            operation: "dynamic_client_registration",
+            httpStatus: 201,
+            providerError: null,
+            responseContentType: "json",
+            connector: "custom",
+            dcrResponseInvalid: {
+              field: "token_endpoint_auth_method",
+              reason: "registered_value_mismatch",
+              requestedAuthMethod: "none",
+              registeredAuthMethod: "client_secret_post",
+            },
+          },
+        },
+        fingerprint: ["{{ default }}"],
+      },
+    ]);
+  });
 });
