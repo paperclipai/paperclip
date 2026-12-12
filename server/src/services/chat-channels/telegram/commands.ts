@@ -317,6 +317,7 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
         // Telegram privacy mode does not deliver an ordinary @mention in a
         // group. /task@bot <request> is therefore the provider-native root
         // activation path; direct replies and later /task commands can
+        // continue the same active group/topic task.
         text: syntheticText,
         formatted: { type: "root", children: [] },
         raw: event.event.raw,

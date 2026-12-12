@@ -94,6 +94,7 @@ export async function migrateTelegramResourceConversations(
     )
     .for("update");
   // Migration restores the binding before generic resource availability runs.
+  // Register the wake here, within the same owning transaction as that change.
   for (const issueId of new Set(
     migrated.filter((row) => row.state === "active").map((row) => row.issueId),
   )) {
