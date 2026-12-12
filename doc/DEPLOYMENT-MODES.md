@@ -85,6 +85,8 @@ Paperclip now treats **bind** as a separate concern from auth:
 - optimized for fastest local startup
 - implicit board access belongs to the operator's own local processes. On Linux and macOS, a request that comes from inside an agent run's process tree receives no implicit board access and must authenticate with the run's own credentials. On Linux, a request whose process the server cannot inspect receives implicit board access only when every same-user process that the server cannot inspect has a readable operator parent chain outside any agent run. Requests over IPv4 and IPv6 loopback are covered. If the platform has no process inspection, or `/proc/net/tcp` and `/proc/net/tcp6` cannot be read, the server keeps the previous behavior and logs a warning. Other platforms keep the previous behavior.
 
+- On WSL 2, operators can [select one Windows client](../docs/deploy/deployment-modes.md#use-a-windows-browser-with-a-wsl-server) with `PAPERCLIP_WSL_TRUSTED_PROCESS`. Windows verification requires mirrored networking and a direct IPv4 loopback connection. Both Linux TCP tables must be readable and have no client row for this connection. The Windows socket owner must match the selected PID and creation time and belong to the same Windows user and session as the WSL interop helper. With this option set, failure to read both tables denies implicit access instead of using the unsupported-platform fallback.
+
 ## `authenticated + private`
 
 - login required
