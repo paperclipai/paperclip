@@ -1,5 +1,35 @@
 import { z } from "zod";
 
+function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  if (octets.some((octet) => octet < 0 || octet > 255)) return null;
+  return octets as [number, number, number, number];
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  if (normalized === "localhost" || normalized === "[::1]") return true;
+  const ipv4 = parseIpv4Octets(normalized);
+  return ipv4 !== null && ipv4[0] === 127;
+}
+
+function isPrivateNetworkHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  if (isLoopbackHost(normalized)) return true;
+  const ipv4 = parseIpv4Octets(normalized);
+  if (ipv4) {
+    const [a, b] = ipv4;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  if (normalized === "[fd00:ec2::254]") return false;
+  return /^\[f[cd][0-9a-f]{2}:[0-9a-f:]+\]$/.test(normalized);
+}
+
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
@@ -54,19 +84,22 @@ export const aiProviderRoutingSchema = z
     if (route.kind === "gateway" || route.kind === "local") {
       try {
         const url = new URL(route.baseUrl ?? "");
-        const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(
-          url.hostname,
-        );
         if (
           url.username ||
           url.password ||
           url.search ||
           url.hash ||
-          (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
+          (url.protocol !== "https:" && url.protocol !== "http:")
         )
           throw new Error();
-        if (route.kind === "local" && !loopback)
-          invalid("A local endpoint must use localhost or a loopback address.");
+        if (route.kind === "local") {
+          if (!isPrivateNetworkHost(url.hostname))
+            invalid(
+              "A local endpoint must use localhost, a loopback address, or a private network address.",
+            );
+        } else if (url.protocol !== "https:" && !isLoopbackHost(url.hostname)) {
+          throw new Error();
+        }
       } catch {
         invalid(
           "Enter an HTTPS base URL without credentials, query parameters, or a fragment. Local endpoints may use HTTP.",

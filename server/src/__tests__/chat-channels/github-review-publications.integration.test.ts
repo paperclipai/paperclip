@@ -12,6 +12,8 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  toolCatalogEntries,
+  toolInvocations,
   toolPolicies,
 } from "@paperclipai/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
@@ -24,6 +26,8 @@ import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
+import { formatAssignedToolGatewayError } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { ToolGatewayHttpError } from "../../services/tool-gateway.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { conflict } from "../../errors.js";
@@ -356,6 +360,164 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(review.assessment?.coverage.limitations).toEqual([limitation]);
       expect((await f.action()).status).toBe("processed");
       expect([...f.responseComments.values()][0].body).toContain(limitation);
+    });
+
+    it("surfaces stable 4xx reason codes for submit_review coverage/validation refusals without exposing 5xx upstream errors", async () => {
+      const f = await publicationRetryFixture();
+      let failPullReadWith502 = false;
+      const wrappedFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (failPullReadWith502 && url.includes("/pulls/")) {
+          return new Response("upstream internal secret detail", { status: 502 });
+        }
+        if (url.includes("/files?")) {
+          return Response.json([
+            { filename: "src/math.ts", status: "modified", additions: 2, deletions: 1, patch: "@@ -1,1 +1,2 @@\n+export const x = 1;" },
+            { filename: "server/backend.ts", status: "modified", additions: 1, deletions: 0, patch: "@@ -1,1 +1,2 @@\n+export const y = 2;" },
+          ]);
+        }
+        return f.providerFetch(input, init);
+      };
+      vi.stubGlobal("fetch", wrappedFetch);
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const { createToolGatewayService } = await import("../../services/tool-gateway.js");
+      const gateway = createToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
+      const tool = (await githubBotToolsForSession(db, f.session)).find(t => t.upstreamToolName === "submit_review")!;
+
+      // 1. Complete assessment omitting a changed file -> 409 github_review_coverage_incomplete, prefixed for ACPX.
+      const incompleteKey = randomUUID();
+      const coverageError = await gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: incompleteKey,
+        parameters: {
+          ...f.assessment,
+          complete: true,
+          coverage: {
+            reviewedPaths: ["src/math.ts"],
+            omittedPaths: ["server/backend.ts"],
+            limitations: ["Backend file out of scope."],
+          },
+        },
+      }).catch((err) => err);
+      expect(coverageError).toBeInstanceOf(ToolGatewayHttpError);
+      expect(coverageError).toMatchObject({
+        status: 409,
+        reasonCode: "github_review_coverage_incomplete",
+      });
+      expect(coverageError.message).toContain("A complete assessment must cover every non-excluded changed file");
+      const formattedCoverage = formatAssignedToolGatewayError(coverageError) as ToolGatewayHttpError;
+      expect(formattedCoverage).toBeInstanceOf(ToolGatewayHttpError);
+      expect(formattedCoverage.message).toMatch(/^github_review_coverage_incomplete: /);
+      const [coverageInvocation] = await db
+        .select()
+        .from(toolInvocations)
+        .where(and(eq(toolInvocations.companyId, f.companyId), eq(toolInvocations.idempotencyKey, incompleteKey)));
+      expect(coverageInvocation).toMatchObject({ status: "failed", errorCode: "github_review_coverage_incomplete" });
+
+      // 2. Schema validation failure -> 400 github_review_assessment_invalid, prefixed for ACPX.
+      const invalidKey = randomUUID();
+      const validationError = await gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: invalidKey,
+        parameters: { ...f.assessment, score: 99 },
+      }).catch((err) => err);
+      expect(validationError).toBeInstanceOf(ToolGatewayHttpError);
+      expect(validationError).toMatchObject({
+        status: 400,
+        reasonCode: "github_review_assessment_invalid",
+      });
+      const formattedValidation = formatAssignedToolGatewayError(validationError) as ToolGatewayHttpError;
+      expect(formattedValidation.message).toMatch(/^github_review_assessment_invalid: /);
+
+      // 3. Safety regression: 502 upstream response never leaks raw upstream body, and 5xx gateway errors stay unprefixed.
+      failPullReadWith502 = true;
+      const upstreamError = await gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: randomUUID(),
+        parameters: f.assessment,
+      }).catch((err) => err);
+      failPullReadWith502 = false;
+      expect(upstreamError).toBeInstanceOf(ToolGatewayHttpError);
+      expect(upstreamError).toMatchObject({
+        status: 422,
+        reasonCode: "github_bot_operation_failed",
+        details: { providerStatus: 502, retryable: true },
+      });
+      const formattedUpstream = formatAssignedToolGatewayError(upstreamError) as ToolGatewayHttpError;
+      expect(formattedUpstream.message).not.toContain("upstream internal secret detail");
+      const serverError = new ToolGatewayHttpError(502, "Internal upstream failure", "github_operation_rejected");
+      expect(formatAssignedToolGatewayError(serverError)).toBe(serverError);
+
+      // 4. Sibling success path: once coverage.reviewedPaths covers all changed files, submission succeeds.
+      await expect(gateway.executeTool({
+        sessionToken: session.token,
+        tool: tool.name,
+        idempotencyKey: randomUUID(),
+        parameters: {
+          ...f.assessment,
+          coverage: { reviewedPaths: ["src/math.ts", "server/backend.ts"], omittedPaths: [], limitations: [] },
+        },
+      })).resolves.toMatchObject({
+        status: "completed",
+        result: { data: { status: "processed", score: 3 } },
+      });
+    });
+
+    it("serves updated canonical submit_review guidance during discovery for pre-existing catalog entries without mutating permissions or quarantine", async () => {
+      const f = await publicationRetryFixture();
+      const [existing] = await db
+        .select()
+        .from(toolCatalogEntries)
+        .where(
+          and(
+            eq(toolCatalogEntries.connectionId, f.endpoint.connectionId),
+            eq(toolCatalogEntries.name, "github_bot:submit_review"),
+          ),
+        );
+      expect(existing).toBeDefined();
+
+      // Simulate an already-configured bot whose stored catalog entry predates this change.
+      const reviewedSchema = { type: "object", properties: { reviewedCommit: { type: "string" } } };
+      await db
+        .update(toolCatalogEntries)
+        .set({
+          description: "Legacy submit_review description without complete: true guidance.",
+          inputSchema: reviewedSchema,
+        })
+        .where(eq(toolCatalogEntries.id, existing!.id));
+
+      const discovered = (await githubBotToolsForSession(db, f.session)).find(
+        (tool) => tool.upstreamToolName === "submit_review",
+      );
+      expect(discovered).toBeDefined();
+      expect(discovered!.catalogEntryId).toBe(existing!.id);
+      expect(discovered!.description).toContain("complete: true");
+      expect(discovered!.description).toContain("coverage.omittedPaths must be empty");
+      expect(discovered!.description).toContain("complete: false");
+      // Keep parametersSchema pinned to the reviewed catalog entry so it matches stored schemaHash.
+      expect(discovered!.parametersSchema).toEqual(reviewedSchema);
+
+      // Discovery must remain read-only on the catalog entry and respect quarantine.
+      const [afterDiscovery] = await db
+        .select()
+        .from(toolCatalogEntries)
+        .where(eq(toolCatalogEntries.id, existing!.id));
+      expect(afterDiscovery!.status).toBe(existing!.status);
+      expect(afterDiscovery!.reviewedByUserId).toBe(existing!.reviewedByUserId);
+      expect(afterDiscovery!.quarantinedAt).toBeNull();
+
+      await db
+        .update(toolCatalogEntries)
+        .set({ quarantinedAt: new Date() })
+        .where(eq(toolCatalogEntries.id, existing!.id));
+      const quarantinedDiscovery = (await githubBotToolsForSession(db, f.session)).find(
+        (tool) => tool.upstreamToolName === "submit_review",
+      );
+      expect(quarantinedDiscovery).toBeUndefined();
     });
 
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {

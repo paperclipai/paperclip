@@ -5,6 +5,9 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { ensureNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { nativeStatusReassessmentWork } from "../services/native-runtime/native-status-reassessment-work.js";
 import { reassessNativeStatusFromSource } from "../services/native-runtime/native-status-reassessment.js";
+import { pendingNativeRecoveryNotices, resolveCommittedNativeRecoveryNotices } from "../services/native-runtime/native-recovery-notices.js";
+import { projectCommittedRun } from "../services/native-runtime/native-run-projection.js";
+import { scheduledIssueMonitorWait } from "../services/issue-monitors.js";
 import { NativeRunCoordinatorStore } from "../services/native-runtime/native-run-coordinator-store.js";
 import { registerNativePendingEffectWork } from "../services/native-runtime/native-pending-effect-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -20,8 +23,6 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agents,
   assets,
-  caseHandoffs,
-  cases,
   chatConversations,
   chatEndpointResources,
   chatEndpoints,
@@ -2810,11 +2811,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     }, 30_000,
   );
 
-  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event", "handoff"] as const)(
+  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event"] as const)(
     "fences reassessment against changed evidence: %s", async kind => {
       const seeded = await seedAutomaticReview();
       await dismissAutomaticCompletionReviews(db, seeded.issueId);
-      const evidenceId = randomUUID(), assetId = randomUUID(), caseId = randomUUID();
+      const evidenceId = randomUUID(), assetId = randomUUID();
       let ref = `work_product:${seeded.workProductId}`;
       const attachment = { id: evidenceId, companyId, issueId: seeded.issueId, assetId };
       const event = { companyId, agentId, runId: seeded.runId, seq: 90001, eventType: "evidence.recorded",
@@ -2836,16 +2837,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         await db.insert(issueAttachments).values(attachment);
       }
       if (kind === "event") { ref = "event:90001"; await db.insert(heartbeatRunEvents).values(event); }
-      if (kind === "handoff") {
-        ref = `case-handoff:${evidenceId}`;
-        const existing = await db.select({ id: cases.id }).from(cases).where(eq(cases.companyId, companyId));
-        await db.insert(cases).values({ id: caseId, companyId, caseNumber: existing.length + 1,
-          identifier: caseId, caseType: "evidence", title: "Handoff evidence" });
-        await db.insert(caseHandoffs).values({ id: evidenceId, companyId, caseId, issueId: seeded.issueId,
-          version: 1, destinationKind: "done", phase: "complete", instructions: "Complete", actorType: "system",
-          actorId: "test", sourceRunId: seeded.runId, wakeupRequestId: randomUUID(), idempotencyKey: evidenceId,
-          inputFingerprint: evidenceId, state: "completed" });
-      }
       const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
       const result = storedResult.resultJson.result as Record<string, unknown>;
       await db.update(nativeRunResults).set({ resultJson: { ...storedResult.resultJson, result: { ...result,
@@ -2866,7 +2857,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
           .set({ reviewState: revoke ? "rejected" : "approved" }).where(eq(issueWorkProducts.id, seeded.workProductId));
         if (kind === "approval") await database.update(approvals).set({ status: revoke ? "rejected" : "approved" }).where(eq(approvals.id, evidenceId));
         if (kind === "interaction") await database.update(issueThreadInteractions).set({ status: revoke ? "rejected" : "accepted" }).where(eq(issueThreadInteractions.id, evidenceId));
-        if (kind === "handoff") await database.update(caseHandoffs).set({ state: revoke ? "cancelled" : "completed" }).where(eq(caseHandoffs.id, evidenceId));
         if (kind === "attachment") {
           if (revoke) await database.delete(issueAttachments).where(eq(issueAttachments.id, evidenceId));
           else await database.insert(issueAttachments).values(attachment);
@@ -3076,6 +3066,293 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         expect(select).not.toHaveBeenCalled();
       } finally { select.mockRestore(); }
     });
+
+    it.each(["workspace_finalization_failed", "native_workspace_sync_out_failed", "native_plugin_workspace_branch_mismatch"] as const)(
+      "defers reassessment while %s is retrying so finalization commits the accepted result and resolves its notice",
+      async (failureKind) => {
+      const template = corpus.fixtures.find((candidate) => candidate.mode === "native")!;
+      const seeded = await seedFixture({
+        ...template,
+        id: `workspace-finalize-reassessment-${failureKind}-${randomUUID()}`,
+        given: { ...template.given, priorIssueStatus: "in_progress" },
+      });
+      const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
+      const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+      await db.update(nativeRunResults).set({
+        resultJson: {
+          ...storedResult!.resultJson,
+          result: {
+            ...(storedResult!.resultJson.result as object),
+            reportedWorkDisposition: "yielded",
+            continuation: { kind: "monitor", summary: "Wait for scheduled monitor", idempotencyKey: "monitor-check-1" },
+          },
+          terminal: {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "completed",
+            runTerminalState: "succeeded",
+            reportedWorkDisposition: "yielded",
+          },
+        },
+      }).where(eq(nativeRunResults.id, seeded.resultId!));
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: new Date(),
+        errorCode: "adapter_failed",
+        error: "native_session_lease_lost",
+        livenessState: "failed",
+        livenessReason: "Run ended with failed (adapter_failed)",
+        resultJson: {
+          semanticToolReceipts: {
+            "monitor-receipt": {
+              operationId: "set_task_monitor",
+              result: { taskId: seeded.issueId, monitor: { status: "scheduled", nextCheckAt } },
+            },
+          },
+        },
+      }).where(eq(heartbeatRuns.id, seeded.runId));
+      await db.update(issues).set({
+        status: "in_progress",
+        statusVersion: 1,
+        executionRunId: null,
+        checkoutRunId: null,
+        monitorNextCheckAt: new Date(nextCheckAt),
+        monitorScheduledBy: "assignee",
+        executionPolicy: { monitor: { kind: "external_service", nextCheckAt, notes: "Check PR status", scheduledBy: "assignee" } },
+      }).where(eq(issues.id, seeded.issueId));
+      await db.insert(workspaceOperations).values({
+        companyId,
+        heartbeatRunId: seeded.runId,
+        issueId: seeded.issueId,
+        phase: "workspace_finalize",
+        status: "failed",
+        exitCode: 1,
+        cwd: process.cwd(),
+        finishedAt: new Date(),
+      });
+
+      const failedFinalization = failureKind === "workspace_finalization_failed"
+        ? await finalizeNativeRun({
+            db,
+            runId: seeded.runId,
+            workspaceFinalizeStatus: "failed",
+          })
+        : await recordNativeFinalizationFailure({
+            db,
+            runId: seeded.runId,
+            error: new Error(failureKind),
+            projectRunStatus: true,
+            failureScope: "workspace",
+          });
+      expect(failedFinalization.phase).toBe("retryable_failure");
+      if (failureKind !== "workspace_finalization_failed") {
+        expect(failedFinalization.failureCode).toBe(failureKind);
+      }
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      await db.update(issues).set({ statusVersion: 2 }).where(eq(issues.id, seeded.issueId));
+
+      const work = nativeStatusReassessmentWork(db);
+      const scope = selectedScope(seeded);
+      expect(await work.load(scope)).toEqual([]);
+
+      const [source] = await db.select({
+        runId: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        issueId: issues.id,
+        issueStatus: issues.status,
+        issueStatusVersion: issues.statusVersion,
+        issueDecisionId: issues.lastStatusDecisionId,
+        coordinatorPhase: nativeRunFinalizations.phase,
+        assessmentId: nativeRunFinalizations.assessmentId,
+        decisionId: nativeRunFinalizations.decisionId,
+      }).from(nativeRunFinalizations)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
+        .innerJoin(issues, eq(issues.id, nativeRunFinalizations.issueId))
+        .where(eq(nativeRunFinalizations.runId, seeded.runId));
+      expect(
+        await reassessNativeStatusFromSource(db, { ...source, assessmentId: source.assessmentId!, nativeStatusWakeIntentId: null }, { onlyWhenDue: true }),
+      ).toEqual({ kind: "unchanged" });
+
+      await reconcileNativeFinalizations(db, [seeded.runId]);
+
+      const [settledCoordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      expect(settledCoordinator.phase).toBe("committed");
+      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId));
+      expect(decisions.map((decision) => decision.reasonCode)).not.toContain("prior_status_terminal_preserved");
+      expect(decisions.map((decision) => decision.reasonCode)).toContain("scheduled_monitor_preserved");
+      const [settledRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(settledRun).toMatchObject({ status: "succeeded", error: null, errorCode: null, livenessState: null, livenessReason: null });
+      const [settledIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+      expect(settledIssue.status).toBe("in_progress");
+      expect(scheduledIssueMonitorWait(settledIssue, agentId)).toBe(nextCheckAt);
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
+      expect(actions).toEqual([expect.objectContaining({ cause: failureKind, status: "resolved", outcome: "restored" })]);
+    });
+
+    it.each(["owned", "owned-todo", "owned-in-review", "human-status-change", "dependency-blocked", "agent-reported-blocked"] as const)(
+      "recovers pre-upgrade workspace_finalization_failed holds after committed reassessment (%s)",
+      async (scenario) => {
+        const priorIssueStatus = scenario === "owned-todo" ? "todo" : scenario === "owned-in-review" ? "in_review" : "in_progress";
+        const template = corpus.fixtures.find((candidate) => candidate.mode === "native")!;
+        const seeded = await seedFixture({
+          ...template,
+          id: `pre-upgrade-workspace-finalize-${scenario}-${randomUUID()}`,
+          given: { ...template.given, priorIssueStatus },
+        });
+        const nextCheckAt = new Date(Date.now() + 180_000).toISOString();
+        const disposition = scenario === "agent-reported-blocked" ? "blocked" : "yielded";
+        const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+        await db.update(nativeRunResults).set({
+          resultJson: {
+            ...storedResult!.resultJson,
+            result: {
+              ...(storedResult!.resultJson.result as object),
+              reportedWorkDisposition: disposition,
+              continuation: disposition === "yielded"
+                ? { kind: "monitor", summary: "Wait for scheduled monitor", idempotencyKey: "monitor-check-1" }
+                : null,
+            },
+            terminal: {
+              schema: "paperclip.prp.terminal.v1",
+              turnTerminalState: "completed",
+              runTerminalState: "succeeded",
+              reportedWorkDisposition: disposition,
+            },
+          },
+        }).where(eq(nativeRunResults.id, seeded.resultId!));
+
+        const [preservedDecision] = await db.insert(statusDecisions).values({
+          companyId,
+          runId: seeded.runId,
+          issueId: seeded.issueId,
+          assessmentId: seeded.assessmentId,
+          decisionVersion: 2,
+          policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+          fromStatus: "blocked",
+          toStatus: "blocked",
+          reasonCode: "prior_status_terminal_preserved",
+          decisionJson: { statusAction: "preserve", priorStatusVersion: 2, projectedStatusVersion: 2 },
+          decisionDigest: `pre-upgrade-preserved:${seeded.issueId}`,
+          applicationState: "applied",
+          appliedAt: new Date(),
+        }).returning();
+        await db.update(nativeRunFinalizations).set({
+          phase: "committed",
+          decisionId: preservedDecision!.id,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          nextAttemptAt: null,
+        }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        await db.update(heartbeatRuns).set({
+          status: "succeeded",
+          finishedAt: new Date(),
+          nativePhase: "committed",
+          error: null,
+          errorCode: null,
+          livenessState: "failed",
+          livenessReason: "Run ended with failed (adapter_failed)",
+          resultJson: {
+            finalizationPhase: "committed",
+            recoveredExecutionFailure: {
+              schema: "paperclip.recovered_execution_failure.v1",
+              errorCode: "adapter_failed",
+              error: "native_session_lease_lost",
+            },
+            semanticToolReceipts: {
+              "monitor-receipt": {
+                operationId: "set_task_monitor",
+                result: { taskId: seeded.issueId, monitor: { status: "scheduled", nextCheckAt } },
+              },
+            },
+          },
+        }).where(eq(heartbeatRuns.id, seeded.runId));
+        const [blockedIssue] = await db.update(issues).set({
+          status: "blocked",
+          lastStatusDecisionId: null,
+          executionRunId: null,
+          checkoutRunId: null,
+          blockedTransitionAt: new Date(),
+          monitorNextCheckAt: new Date(nextCheckAt),
+          monitorScheduledBy: "assignee",
+          executionPolicy: { monitor: { kind: "external_service", nextCheckAt, notes: "Check PR status", scheduledBy: "assignee" } },
+        }).where(eq(issues.id, seeded.issueId)).returning();
+        const failureBlockStatusVersion = blockedIssue!.statusVersion;
+        if (scenario === "human-status-change") {
+          await db.update(issues).set({ statusVersion: failureBlockStatusVersion + 1 }).where(eq(issues.id, seeded.issueId));
+        }
+        if (scenario === "dependency-blocked") {
+          const blockerId = randomUUID();
+          await db.insert(issues).values({ id: blockerId, companyId, title: "Open prerequisite", status: "todo" });
+          await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: seeded.issueId, type: "blocks" });
+        }
+        await db.insert(workspaceOperations).values([
+          {
+            companyId,
+            heartbeatRunId: seeded.runId,
+            issueId: seeded.issueId,
+            phase: "workspace_finalize",
+            status: "failed",
+            exitCode: 1,
+            cwd: process.cwd(),
+            finishedAt: new Date(Date.now() - 1000),
+          },
+          {
+            companyId,
+            heartbeatRunId: seeded.runId,
+            issueId: seeded.issueId,
+            phase: "workspace_finalize",
+            status: "succeeded",
+            exitCode: 0,
+            cwd: process.cwd(),
+            finishedAt: new Date(),
+          },
+        ]);
+        const [hold] = await db.insert(issueRecoveryActions).values({
+          companyId,
+          sourceIssueId: seeded.issueId,
+          kind: "active_run_watchdog",
+          status: "active",
+          ownerType: "agent",
+          ownerAgentId: agentId,
+          cause: "workspace_finalization_failed",
+          fingerprint: `pre-upgrade-finalize:${seeded.runId}`,
+          evidence: {
+            runId: seeded.runId,
+            decisionId: randomUUID(),
+            nativeFailureBlock: { runId: seeded.runId, statusVersion: failureBlockStatusVersion },
+          },
+          nextAction: "Repair and re-run workspace finalization for the persisted native result.",
+          wakePolicy: null,
+          attemptCount: 1,
+          maxAttempts: 3,
+        }).returning();
+
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+        const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        await projectCommittedRun({ db, run: run!, coordinator: coordinator! });
+        const [repairedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+        expect(repairedRun).toMatchObject({ status: "succeeded", livenessState: null, livenessReason: null });
+
+        const scope = selectedScope(seeded);
+        expect(await pendingNativeRecoveryNotices(db, scope)).toEqual([
+          { id: seeded.runId, companyId, issueId: seeded.issueId },
+        ]);
+        await resolveCommittedNativeRecoveryNotices(db, scope, true);
+        expect(await pendingNativeRecoveryNotices(db, scope)).toEqual([]);
+
+        const [resolvedHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+        expect(resolvedHold).toMatchObject({ status: "resolved", outcome: "restored" });
+        const [afterIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+        if (scenario.startsWith("owned")) {
+          expect(afterIssue.status).toBe(priorIssueStatus);
+          if (priorIssueStatus === "in_progress") {
+            expect(scheduledIssueMonitorWait(afterIssue, agentId)).toBe(nextCheckAt);
+          }
+        } else {
+          expect(afterIssue.status).toBe("blocked");
+        }
+      },
+    );
   });
 
   it.each(["invalid", "done"] as const)("validates a new %s result before retiring an existing automatic review", async disposition => {

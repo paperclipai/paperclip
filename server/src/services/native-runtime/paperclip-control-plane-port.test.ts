@@ -1266,7 +1266,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(result.data.credentials).toBe("private-history-fixture-value");
   });
 
-  it.each(["call_api", "create_case"])("retains bounded %s schema-denial guidance through persistence and replay", async operationId => {
+  it.each(["call_api", "save_api_response"])("retains bounded %s schema-denial guidance through persistence and replay", async operationId => {
     const identity = { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, runId: randomUUID(), sessionId: randomUUID() };
     const runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({

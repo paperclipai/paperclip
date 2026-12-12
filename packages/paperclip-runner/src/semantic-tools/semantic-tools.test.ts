@@ -113,9 +113,8 @@ describe("Capability semantic catalog and authorization", () => {
   it("publishes a stable narrow catalog without credentials or control-plane-owned tools", () => {
     const names = CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toHaveLength(72);
+    expect(names).toHaveLength(64);
     expect(names).toContain("send_chat_message");
-    expect(names).toEqual(expect.arrayContaining(["list_workflows", "read_workflow", "create_workflow", "update_workflow"]));
     expect(names).toContain("set_task_monitor");
     expect(names).toEqual(expect.arrayContaining(["submit_complaint", "submit_suggestion"]));
     expect(names).toContain("get_task_context");
@@ -189,7 +188,7 @@ describe("Capability semantic catalog and authorization", () => {
     expect(found.operations).toEqual([]);
     expect(JSON.stringify(found.operations)).not.toMatch(/create_task|approval|secret|administer_company/);
     const before = adapter.snapshot().revision;
-    for (const operationId of ["create_project", "list_project_repositories", "list_projects", "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "handoff_case", "create_case", "read_case", "update_case"] as const) {
+    for (const operationId of ["create_project", "list_project_repositories", "list_projects", "get_workspace", "list_workspaces", "select_workspace", "prepare_repository"] as const) {
       expect(dispatcher.listTools(OPEN.identity.runId).map((tool) => tool.name)).not.toContain(operationId);
       expect(await dispatcher.dispatch({
         runId: OPEN.identity.runId, callId: `unbound-${operationId}`, operationId,
@@ -370,6 +369,41 @@ describe("Capability semantic catalog and authorization", () => {
     });
     expect(JSON.stringify(result)).not.toContain(secret);
     expect(JSON.stringify(result)).toContain("[REDACTED]");
+  });
+
+  it("preserves short-lived transfer capabilities on live semantic reads while redacting authorization records and login JWTs", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const loginJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "user-123", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+      "login_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=1`;
+    const genericLoginUrl = `https://example.com/files?token=${loginJwt}`;
+    const adapter = await running([], {
+      comments: [{
+        id: "comment-transfer",
+        taskId: "task-1",
+        authorActorId: "actor-1",
+        body: `Download link: ${supabaseUrl} Login link: ${genericLoginUrl}`,
+        createdAt: "2026-08-09T00:00:00.000Z",
+      }],
+    });
+    const dispatcher = new CapabilitySemanticDispatcher(adapter);
+    const result = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "history-transfer",
+      operationId: "get_task_history",
+      input: {},
+    });
+    expect(JSON.stringify(result)).toContain(supabaseUrl);
+    expect(JSON.stringify(result)).not.toContain(loginJwt);
+    expect(JSON.stringify(dispatcher.authorizationRecords())).not.toContain(expiringJwt);
   });
 
   it("applies always-tool commands and records authorization for every invocation", async () => {

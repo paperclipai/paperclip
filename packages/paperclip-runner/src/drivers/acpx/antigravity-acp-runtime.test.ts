@@ -7,6 +7,7 @@ import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
+import { acpxTerminalResult } from "./provider-failure.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import { AcpxRuntimeHost, type AcpxRuntimePortOpenOptions } from "./runtime-host.js";
@@ -170,6 +171,12 @@ rl.on('line', line => {
     }
     if (scenario === 'quota') {
       write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded\\n' } } } });
+      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (scenario === 'individual-quota-late') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Completed step 1 and ran regression checks.\\n'.repeat(150) } } } });
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m41s.\\n' } } } });
       write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
@@ -356,6 +363,30 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     expect(quotaRes.status).toBe("failed");
     expect(onTerminalSessionFailure).toHaveBeenCalledWith(expect.objectContaining({ category: "limit" }));
     await quotaRt.close({ reason: "test" });
+
+    const lateQuotaFx = await makeFixture("individual-quota-late");
+    const lateQuotaRt = await openAntigravityAcpRuntime(lateQuotaFx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    const onLateTerminalSessionFailure = vi.fn();
+    const beforeMs = Date.now();
+    const lateQuotaTurn = lateQuotaRt.startTurn({ requestId: "req-late-quota", text: "hi", onTerminalSessionFailure: onLateTerminalSessionFailure });
+    for await (const _ of lateQuotaTurn.events) { /* drain */ }
+    const lateQuotaRes = await lateQuotaTurn.result;
+    expect(lateQuotaRes.status).toBe("failed");
+    expect(onLateTerminalSessionFailure).toHaveBeenCalledWith(expect.objectContaining({
+      category: "limit",
+      provider: expect.objectContaining({ kind: "quota_exhausted", retryAfterSeconds: 19 * 60 + 41 }),
+    }));
+    const terminal = acpxTerminalResult(lateQuotaRes, "antigravity", {}, onLateTerminalSessionFailure.mock.calls[0]?.[0]);
+    const providerFailure = (terminal.error as Record<string, unknown> | undefined)?.providerFailure as Record<string, unknown> | undefined;
+    expect(providerFailure).toMatchObject({
+      provider: "antigravity",
+      phase: "turn",
+      category: "quota_exhausted",
+    });
+    const retryAtMs = Date.parse(String(providerFailure?.retryAt ?? ""));
+    expect(retryAtMs).toBeGreaterThanOrEqual(beforeMs + (19 * 60 + 41) * 1000 - 5_000);
+    expect(retryAtMs).toBeLessThanOrEqual(Date.now() + (19 * 60 + 41) * 1000 + 5_000);
+    await lateQuotaRt.close({ reason: "test" });
 
     const cancelFx = await makeFixture("cancel");
     const cancelRt = await openAntigravityAcpRuntime(cancelFx.openOptions(), { awaitProviderOwnership: async () => undefined });

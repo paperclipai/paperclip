@@ -16,14 +16,18 @@ import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
+import { retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { cn } from "@/lib/utils";
 import {
   TaskChatComposerTakeoverControls,
   useTaskChatComposerTakeoverActions,
 } from "./TaskChatComposerTakeoverContext";
+import { questionImages } from "./question-images";
+import { hasTextConstraints } from "@/lib/question-card";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
+
+export { QuestionResponseSummary } from "./QuestionAnswerValue";
 
 type Question = PaperclipQuestionSet["questions"][number];
 type Answer = PaperclipQuestionResponse["answers"][string];
@@ -48,6 +52,7 @@ export interface QuestionFormProps {
   questionSet: PaperclipQuestionSet;
   initialResponse?: PaperclipQuestionResponse | null;
   implicitCustomAnswer?: boolean;
+  inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
   draftView?: QuestionView;
   disabled?: boolean;
@@ -197,47 +202,19 @@ function SelectOption({
   );
 }
 
-export function QuestionResponseSummary({
-  questionSet,
-  response,
-}: {
-  questionSet: PaperclipQuestionSet;
-  response: PaperclipQuestionResponse;
-}) {
-  return (
-    <dl className="grid grid-cols-1 gap-2 text-sm wrap-anywhere">
-      {questionSet.questions.map((question) => {
-        const answer = response.answers[question.id];
-        const selectedLabels = (answer?.selectedOptionIds ?? []).map(
-          (optionId) =>
-            question.options?.find((option) => option.id === optionId)?.label ??
-            optionId,
-        );
-        const values = [
-          ...selectedLabels,
-          answer?.text,
-          answer?.customText,
-        ].filter((value): value is string => Boolean(value));
-        return (
-          <div key={question.id}>
-            <dt>
-              {question.header ? (
-                <span className="block text-xs font-medium text-muted-foreground">
-                  {question.header}
-                </span>
-              ) : null}
-              <span className="block text-sm text-foreground">
-                {question.prompt}
-              </span>
-            </dt>
-            <dd className="mt-0.5 text-foreground">
-              {values.length > 0 ? values.join(", ") : "No answer"}
-            </dd>
-          </div>
-        );
-      })}
-    </dl>
-  );
+function restoreInlineTaskDraft(draft: QuestionDraft, inlineOption?: QuestionFormProps["inlineTextOption"]): QuestionDraft {
+  if (!inlineOption) return draft;
+  const { questionId, optionId, followUp } = inlineOption;
+  if (draft.answers[followUp.id] || !draft.customActive[questionId]) return draft;
+  return {
+    ...draft,
+    answers: {
+      ...draft.answers,
+      [questionId]: { selectedOptionIds: [optionId] },
+      [followUp.id]: { text: draft.answers[questionId]?.customText ?? "" },
+    },
+    customActive: { ...draft.customActive, [questionId]: false },
+  };
 }
 
 export function QuestionForm(props: QuestionFormProps) {
@@ -254,6 +231,7 @@ function QuestionFormForRequest({
   questionSet,
   initialResponse,
   implicitCustomAnswer = false,
+  inlineTextOption,
   draftKey,
   draftView,
   disabled = false,
@@ -262,11 +240,13 @@ function QuestionFormForRequest({
   onSubmit,
   onCancel,
 }: QuestionFormProps) {
+  const imageKey = draftKey ?? id;
+  const images = useMemo(() => questionImages(imageKey), [imageKey]);
   const takeoverActions = useTaskChatComposerTakeoverActions();
   // A provider default is an editable draft only. An existing response or
   // saved draft, including an explicitly cleared value, always wins. State
   // initialization runs once so request refreshes cannot replace user edits.
-  const { draft: { page, answers, customActive }, latestDraft, update } = useQuestionDraft(
+  const sharedDraft = useQuestionDraft(
     draftKey, draftView, questionSet.questions.length, () => ({
       page: 0,
       answers: initialResponse?.answers ?? Object.fromEntries(questionSet.questions
@@ -277,6 +257,14 @@ function QuestionFormForRequest({
         .map(([id]) => [id, true])),
     }),
   );
+  const { page, answers, customActive } = restoreInlineTaskDraft(sharedDraft.draft, inlineTextOption);
+  function latestDraft() {
+    return restoreInlineTaskDraft(sharedDraft.latestDraft(), inlineTextOption);
+  }
+  function update(change: (draft: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
+    return sharedDraft.update(current => change(restoreInlineTaskDraft(current, inlineTextOption)), isAnswerEdit);
+  }
+
   function setPage(page: number) {
     update(current => ({ ...current, page }), false);
   }
@@ -318,7 +306,7 @@ function QuestionFormForRequest({
   const multiple = question.answerMode === "multi_select";
   const allowsCustom =
     question.answerMode !== "text" &&
-    (question.customAnswer?.enabled === true || implicitCustomAnswer);
+    (question.customAnswer?.enabled ?? implicitCustomAnswer);
   const isCustomActive = customActive[question.id] === true;
   const optionFilter = filters[question.id]?.trim().toLowerCase() ?? "";
   const visibleOptions = (question.options ?? []).filter(
@@ -328,10 +316,14 @@ function QuestionFormForRequest({
       option.description?.toLowerCase().includes(optionFilter),
   );
 
-  function updateAnswer(next: Answer, active = isCustomActive) {
+  function updateAnswer(next: Answer, active = isCustomActive, keepInlineText = true) {
     update(current => ({
       ...current,
-      answers: { ...current.answers, [question.id]: next },
+      answers: {
+        ...current.answers,
+        ...(keepInlineText || !inlineTextOption ? {} : { [inlineTextOption.followUp.id]: { text: "" } }),
+        [question.id]: next,
+      },
       customActive: { ...current.customActive, [question.id]: active },
     }));
     if (answerError(question, activeAnswer(next, active)) == null) {
@@ -350,7 +342,7 @@ function QuestionFormForRequest({
       ...answer,
       selectedOptionIds: optionIds,
     };
-    updateAnswer(nextAnswer, multiple && isCustomActive);
+    updateAnswer(nextAnswer, multiple && isCustomActive, !inlineTextOption || optionIds.includes(inlineTextOption.optionId));
     if (!multiple) {
       // Picking an option answers the question; it does not navigate. Moving on
       // stays an explicit act — Next, the pagination arrows, or Submit — so a
@@ -370,7 +362,7 @@ function QuestionFormForRequest({
       ...answer,
       ...(!multiple && active ? { selectedOptionIds: [] } : {}),
       ...(active ? { customText: answer.customText ?? "" } : {}),
-    }, active);
+    }, active, false);
   }
 
   async function submit(draft = latestDraft()) {
@@ -396,11 +388,16 @@ function QuestionFormForRequest({
     setWorking("submit");
     setError(null);
     try {
-      await onSubmit({
-        schema: "paperclip.question_response.v1",
-        answers: structuredClone(responseAnswers),
-      });
+      await images.send(async () => {
+        const prepared = structuredClone(responseAnswers);
+        for (const answer of Object.values(prepared)) {
+          if (answer.text) answer.text = await images.prepare(answer.text, imageUploadHandler);
+          if (answer.customText) answer.customText = await images.prepare(answer.customText, imageUploadHandler);
+        }
+        return { schema: "paperclip.question_response.v1" as const, answers: prepared };
+      }, onSubmit);
       retireQuestionDraft(draftKey);
+      await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
       setError({
@@ -421,6 +418,7 @@ function QuestionFormForRequest({
     try {
       await onCancel();
       retireQuestionDraft(draftKey);
+      await images.clear();
     } catch (cause) {
       setError({
         message:
@@ -433,7 +431,10 @@ function QuestionFormForRequest({
     }
   }
 
-  const currentError = validationErrors[question.id];
+  const inlineField = inlineTextOption?.questionId === question.id && selected.includes(inlineTextOption.optionId)
+    ? inlineTextOption.followUp : undefined;
+  const currentError = inlineField && !answers[inlineField.id]?.text?.trim()
+    ? inlineField.prompt : validationErrors[question.id];
   const errorMessage = error?.message ?? null;
   const isLastPage = page === questionSet.questions.length - 1;
   const busy = disabled || working != null || inputUploading;
@@ -467,7 +468,7 @@ function QuestionFormForRequest({
           size="icon-xs"
           variant="ghost"
           aria-label="Previous question"
-          disabled={disabled || working != null || page === 0}
+          disabled={busy || page === 0}
           onClick={() => setPage(page - 1)}
         >
           <ChevronLeft aria-hidden />
@@ -482,7 +483,7 @@ function QuestionFormForRequest({
           aria-label="Next question"
           // The arrows browse; they do not validate. A send that finds an
           // earlier answer missing returns to that question (see submit).
-          disabled={disabled || working != null || isLastPage}
+          disabled={busy || isLastPage}
           onClick={() => setPage(page + 1)}
         >
           <ChevronRight aria-hidden />
@@ -555,13 +556,15 @@ function QuestionFormForRequest({
         <div className={decision ? undefined : "mt-3"}>
           <TaskChatRichInput
             questionAnswer
+            plainText={hasTextConstraints(question)}
             ariaLabelledBy={`${id}-${question.id}-prompt`}
             testId="question-text-answer-composer"
             value={answer.text ?? ""}
             disabled={disabled || working != null}
             onChange={(value) => updateAnswer({ text: value })}
             placeholder={decision ? "Add context for the agent…" : "Write your answer"}
-            imageUploadHandler={imageUploadHandler}
+            imageUploadHandler={imageUploadHandler && images.stage}
+            imagePreviewHandler={images.preview}
             mentions={mentions}
             autoFocus={!decision}
             onUploadingChange={setInputUploading}
@@ -610,6 +613,25 @@ function QuestionFormForRequest({
               onClick={() => toggleOption(option.id)}
             />
           ))}
+          {inlineField ? (
+            <TaskChatRichInput
+              questionAnswer
+              plainText={hasTextConstraints(inlineField)}
+              ariaLabelledBy={`${id}-${question.id}-${inlineTextOption!.optionId}`}
+              testId="question-option-answer-composer"
+              value={answers[inlineField.id]?.text ?? ""}
+              placeholder={inlineField.prompt}
+              disabled={busy}
+              onChange={text => update(current => ({ ...current, answers: { ...current.answers, [inlineField.id]: { text } } }))}
+              autoFocus
+              imageUploadHandler={imageUploadHandler && images.stage}
+              imagePreviewHandler={images.preview}
+              mentions={mentions}
+              onUploadingChange={setInputUploading}
+              onSubmit={progressOrSubmit}
+              attachAriaLabel={`Attach image to answer for ${inlineField.prompt}`}
+            />
+          ) : null}
           {allowsCustom ? (
             <div className="space-y-1.5">
               <SelectOption
@@ -623,6 +645,7 @@ function QuestionFormForRequest({
               {isCustomActive ? (
                 <TaskChatRichInput
                   questionAnswer
+                  plainText={hasTextConstraints(question)}
                   ariaLabelledBy={`${id}-${question.id}-prompt`}
                   testId="question-other-answer-composer"
                   value={answer.customText ?? ""}
@@ -634,7 +657,8 @@ function QuestionFormForRequest({
                     updateAnswer({ ...answer, customText: value })
                   }
                   autoFocus
-                  imageUploadHandler={imageUploadHandler}
+                  imageUploadHandler={imageUploadHandler && images.stage}
+                  imagePreviewHandler={images.preview}
                   mentions={mentions}
                   onUploadingChange={setInputUploading}
                   onSubmit={() => {
