@@ -66,6 +66,6 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const result = publishRefresh({ repository: process.env.GITHUB_REPOSITORY, headSha: process.env.PREPARED_HEAD_SHA,
     bodyFile: `${process.env.RUNNER_TEMP}/lockfile-pr-body.md` });
-  appendFileSync(process.env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\nreused=${result.reused}\n`);
   console.log(result.prUrl ? `${result.reused ? 'Reused' : 'Published'} refresh ${result.headSha}: ${result.prUrl}` : 'No refresh is needed.');
 }

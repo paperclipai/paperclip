@@ -76,6 +76,15 @@ test("the bot requests ordinary auto-merge for the published head without bypass
   assert.doesNotMatch(merge, /--admin|--delete-branch/);
 });
 
+test("an eligible reused head retries its age-policy failure before auto-merge", () => {
+  const retry = step("Retry eligible refresh policy");
+  assert.equal(condition("Retry eligible refresh policy"), "steps.release-age.outputs.eligible == 'true' && steps.upsert-pr.outputs.reused == 'true'");
+  assert.match(retry, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(retry, /HEAD_SHA: \$\{\{ steps\.upsert-pr\.outputs\.head_sha \}\}/);
+  assert.match(workflow, /^      actions: write$/m);
+  assert.ok(stepNames.indexOf("Retry eligible refresh policy") < stepNames.indexOf("Merge lockfile PR"));
+});
+
 test("a refresh that renews only the reporting-lock proof still opens a pull request", () => {
   const upsert = step("Prepare lockfile commit");
   const check = upsert.match(/^          if (git diff --quiet -- [^;]+); then$/m)?.[1];

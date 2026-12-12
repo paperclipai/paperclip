@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     environment: lockfile-refresh
     permissions:
-      actions: read
+      actions: write
       contents: read
       pull-requests: write
     env:
@@ -285,6 +285,16 @@ jobs:
           path: ${{ runner.temp }}/held-upload/
           if-no-files-found: error
           retention-days: 7
+
+      - name: Retry eligible refresh policy
+        if: steps.release-age.outputs.eligible == 'true' && steps.upsert-pr.outputs.reused == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
+          PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
+          AGE_ELIGIBLE: ${{ steps.release-age.outputs.eligible }}
+          REUSED_HEAD: ${{ steps.upsert-pr.outputs.reused }}
+        run: node .github/scripts/lockfile-refresh-ci.mjs
 
       - name: Merge lockfile PR
         if: steps.release-age.outputs.eligible == 'true'
