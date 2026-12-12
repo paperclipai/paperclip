@@ -343,7 +343,7 @@ describeEmbeddedPostgres("heartbeat worktree suppression", () => {
       .orderBy(heartbeatRuns.createdAt);
     expect(runs.map((entry) => entry.contextSnapshot?.wakeReason)).toEqual([
       "issue_assigned",
-      "issue_review_path_lost",
+      "issue_disposition_repair",
     ]);
   }, 10_000);
 
