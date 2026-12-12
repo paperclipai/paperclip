@@ -514,6 +514,59 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(await retryGate(replacement)).toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
   });
 
+  it("delivers a pending question to its addressee while the issue has an unresolved blocker", async () => {
+    const companyId = randomUUID();
+    const ownerId = randomUUID();
+    const recipientId = randomUUID();
+    const blockerId = randomUUID();
+    const dependentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+    await db.insert(agents).values([ownerId, recipientId].map((id, index) => ({
+      id, companyId, name: index === 0 ? "TaskOwner" : "Recipient", role: "engineer", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {},
+    })));
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Open blocker", status: "todo", priority: "high", responsibleUserId: "responsible-user" },
+      { id: dependentId, companyId, title: "Waiting dependent", status: "blocked", priority: "medium", assigneeAgentId: ownerId,
+        responsibleUserId: "responsible-user" },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: dependentId, type: "blocks" });
+    const question = (addresseeAgentId: string) => db.insert(issueThreadInteractions).values({ companyId, issueId: dependentId,
+      kind: "ask_user_questions", status: "pending", addresseeAgentId, createdByAgentId: ownerId,
+      effectiveResolverPolicy: "not_creator", payload: { version: 1, questions: [] } }).returning().then(rows => rows[0]!);
+    const questionWake = (interactionId: string) => heartbeat.wakeup(recipientId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "interaction_pending",
+      payload: { issueId: dependentId, interactionId, interactionKind: "ask_user_questions",
+        sourceCommentId: null, sourceRunId: null, mutation: "interaction" },
+      idempotencyKey: `interaction-pending:${interactionId}`,
+      requestedByActorType: "agent",
+      requestedByActorId: ownerId,
+      contextSnapshot: { issueId: dependentId, taskId: dependentId, interactionId, interactionKind: "ask_user_questions",
+        sourceCommentId: null, sourceRunId: null, wakeReason: "interaction_pending", source: "issue.interaction.created" },
+    });
+
+    const other = await question(ownerId);
+    expect(await questionWake(other.id)).toBeNull();
+
+    const addressed = await question(recipientId);
+    const wake = await questionWake(addressed.id);
+    expect(wake).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [run] = await db.select({ status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+    expect(run?.status).toBe("succeeded");
+    expect(run?.contextSnapshot).toMatchObject({ dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [blockerId] });
+    const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status })
+      .from(issues).where(eq(issues.id, dependentId));
+    expect(issue).toMatchObject({ assigneeAgentId: ownerId, status: "blocked" });
+  });
+
   it("defers issue_blockers_resolved as a follow-up when the same issue is already running", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

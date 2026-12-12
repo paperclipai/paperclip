@@ -109,6 +109,7 @@ export type ScheduledRetryFacts = {
 };
 
 export type QueuedRunStalenessErrorCode =
+  | "interaction_recipient_stale"
   | "issue_waiting_for_response"
   | "execution_reconciliation_required"
   | "issue_dependencies_blocked"
@@ -132,6 +133,7 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  pendingInteractionRecipient?: "authorized" | "stale" | null;
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -517,6 +519,15 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  if (facts.pendingInteractionRecipient === "stale") {
+    return {
+      stale: true,
+      errorCode: "interaction_recipient_stale",
+      reason: "Cancelled because the addressed question no longer authorizes this recipient run",
+      details: { issueId: facts.issueId },
+    };
+  }
+
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
     // A todo task that has never started has no parked execution to protect.
     const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
@@ -585,7 +596,7 @@ export function decideQueuedRunStaleness(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
-    isInteractionWake: facts.isInteractionWake,
+    isInteractionWake: facts.isInteractionWake || facts.pendingInteractionRecipient === "authorized",
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.participantIsAgent &&
@@ -690,7 +701,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    bypass: facts.wakeCommentIdPresent || facts.pendingInteractionRecipient === "authorized",
   });
   if (participantOutcome === "participant_changed") {
     return {
