@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
@@ -47,6 +48,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: linkedInRisk, isCurrent: isCurrentLinkedInCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       linkedInClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "dropbox", name: "Dropbox",
+    matches: isDropboxConnection, tools: DROPBOX_TOOLS,
+    risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      dropboxClient(headers, request, signal, deadlineAt),
   },
 ];
 
