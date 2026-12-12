@@ -1,9 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ChatSdkStatePersistence,
   ChatSdkStateRecord,
 } from "../../chat-sdk-state.js";
-import { createTelegramCardState } from "./card-state.js";
+import {
+  createTelegramCardState,
+  TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS,
+} from "./card-state.js";
 import type { TelegramCardState } from "./interaction-cards.js";
 
 function createMemoryPersistence(
@@ -332,5 +335,58 @@ describe("Telegram card state under overlapping callback delivery", () => {
       first.render("pub-later", earlier, failingThread),
     ).rejects.toThrow("timed out");
     expect(await first.selected("pub-later")).toEqual(["tok_a", "tok_b"]);
+  });
+
+  describe("with an abandoned render attempt", () => {
+    const telegramEditWorstCaseMs = 3 * 45_000;
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function crashMidRender(publicationId: string) {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-12T12:00:00.000Z"));
+      const persistence = createMemoryPersistence();
+      const crashed = instance(persistence);
+      const survivor = instance(persistence);
+      const applied = await crashed.apply(publicationId, "cb-1");
+      const hungEdit = gatedThread();
+      void crashed.render(publicationId, applied, hungEdit.thread);
+      await hungEdit.started;
+      return { survivor };
+    }
+
+    it("rolls back an unseen choice once the attempt outlives the live render window", async () => {
+      const { survivor } = await crashMidRender("pub-abandoned");
+      vi.setSystemTime(
+        Date.now() + TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS + 1_000,
+      );
+
+      const redelivery = await survivor.apply("pub-abandoned", "cb-1");
+      expect(redelivery.alreadyApplied).toBe(true);
+      await expect(
+        survivor.render("pub-abandoned", redelivery, failingThread),
+      ).rejects.toThrow("timed out");
+      expect(await survivor.selected("pub-abandoned")).toEqual([]);
+
+      const retry = await survivor.apply("pub-abandoned", "cb-1");
+      expect(retry.alreadyApplied).toBe(false);
+      expect(await survivor.selected("pub-abandoned")).toEqual(["tok_a"]);
+    });
+
+    it("keeps the choice while another instance's edit can still be within Telegram's worst-case edit time", async () => {
+      expect(TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS).toBeGreaterThan(
+        telegramEditWorstCaseMs,
+      );
+      const { survivor } = await crashMidRender("pub-live");
+      vi.setSystemTime(Date.now() + telegramEditWorstCaseMs);
+
+      const redelivery = await survivor.apply("pub-live", "cb-1");
+      await expect(
+        survivor.render("pub-live", redelivery, failingThread),
+      ).rejects.toThrow("timed out");
+      expect(await survivor.selected("pub-live")).toEqual(["tok_a"]);
+    });
   });
 });

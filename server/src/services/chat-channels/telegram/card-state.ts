@@ -16,6 +16,10 @@ const TELEGRAM_CARD_APPLIED_CALLBACKS_MAX = 64;
 
 const TELEGRAM_CARD_RENDERED_ENTRIES_MAX = 128;
 const TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS = 8;
+const TELEGRAM_API_REQUEST_TIMEOUT_MS = 45_000;
+const TELEGRAM_EDIT_MAX_REQUESTS = 3;
+export const TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS =
+  TELEGRAM_API_REQUEST_TIMEOUT_MS * (TELEGRAM_EDIT_MAX_REQUESTS + 1);
 
 export function cardCallbackMarker(callbackId: string): string {
   return createHash("sha256")
@@ -298,12 +302,34 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     return false;
   }
 
-  function attemptsFor(entries: string[], attemptId: string): string[] {
-    return entries.map((entry) => `${entry}|${attemptId}`);
+  function parseAttempt(
+    attempt: string,
+  ): { entry: string; attemptId: string; startedAt: number } | null {
+    const parts = attempt.split("|");
+    if (parts.length !== 3) return null;
+    const startedAt = Number(parts[2]);
+    if (!Number.isSafeInteger(startedAt)) return null;
+    return { entry: parts[0]!, attemptId: parts[1]!, startedAt };
   }
 
-  function isAttemptForEntry(attempt: string, entry: string): boolean {
-    return attempt.startsWith(`${entry}|`);
+  function isLiveAttempt(attempt: string, now: number): boolean {
+    const parsed = parseAttempt(attempt);
+    return (
+      parsed !== null &&
+      now - parsed.startedAt < TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS
+    );
+  }
+
+  function isAttemptBy(attempt: string, attemptId: string): boolean {
+    return parseAttempt(attempt)?.attemptId === attemptId;
+  }
+
+  function isLiveAttemptForEntry(
+    attempt: string,
+    entry: string,
+    now: number,
+  ): boolean {
+    return parseAttempt(attempt)?.entry === entry && isLiveAttempt(attempt, now);
   }
 
   async function beginRenderAttempt(
@@ -315,12 +341,14 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
   ): Promise<void> {
     if (entries.length === 0) return;
     await updateRenderRecord(companyId, endpointId, publicationId, (record) => {
+      const now = Date.now();
       const pending = entries.filter((entry) => !record.entries.includes(entry));
-      const added = attemptsFor(pending, attemptId).filter(
-        (item) => !record.attempts.includes(item),
+      if (pending.length === 0) return null;
+      const kept = record.attempts.filter(
+        (item) => isLiveAttempt(item, now) && !isAttemptBy(item, attemptId),
       );
-      if (added.length === 0) return null;
-      return { entries: record.entries, attempts: [...record.attempts, ...added] };
+      const added = pending.map((entry) => `${entry}|${attemptId}|${now}`);
+      return { entries: record.entries, attempts: [...kept, ...added] };
     });
   }
 
@@ -332,10 +360,11 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     attemptId: string,
   ): Promise<void> {
     await updateRenderRecord(companyId, endpointId, publicationId, (record) => {
+      const now = Date.now();
       const known = new Set(record.entries);
       const added = rendered.filter((entry) => !known.has(entry));
       const attempts = record.attempts.filter(
-        (item) => !item.endsWith(`|${attemptId}`),
+        (item) => isLiveAttempt(item, now) && !isAttemptBy(item, attemptId),
       );
       if (added.length === 0 && attempts.length === record.attempts.length) {
         return null;
@@ -362,9 +391,12 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
           input.endpointId,
           input.publicationId,
         );
+        const now = Date.now();
         mayBeVisible =
           record.entries.includes(entry) ||
-          record.attempts.some((item) => isAttemptForEntry(item, entry));
+          record.attempts.some((item) =>
+            isLiveAttemptForEntry(item, entry, now),
+          );
       } catch {
         mayBeVisible = update.alreadyApplied;
       }
@@ -443,31 +475,35 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       let targetState = input.initialState;
       let targetVersion = input.initialVersion;
 
-      const beforeEdit = await loadCardState(
-        input.companyId,
-        input.endpointId,
-        input.publicationId,
-      );
-      if (
-        beforeEdit.state &&
-        beforeEdit.version !== null &&
-        beforeEdit.version > targetVersion
-      ) {
-        targetState = beforeEdit.state;
-        targetVersion = beforeEdit.version;
-      }
-
       for (let pass = 0; pass < TELEGRAM_CARD_RECONCILE_MAX_PASSES; pass += 1) {
+        let entries = targetState.appliedCallbacks ?? [];
+        for (let refresh = 0; ; refresh += 1) {
+          await beginRenderAttempt(
+            input.companyId,
+            input.endpointId,
+            input.publicationId,
+            entries,
+            attemptId,
+          ).catch(() => undefined);
+          const beforeEdit = await loadCardState(
+            input.companyId,
+            input.endpointId,
+            input.publicationId,
+          );
+          if (
+            !beforeEdit.state ||
+            beforeEdit.version === null ||
+            beforeEdit.version <= targetVersion ||
+            refresh + 1 >= TELEGRAM_CARD_RECONCILE_MAX_PASSES
+          ) {
+            break;
+          }
+          targetState = beforeEdit.state;
+          targetVersion = beforeEdit.version;
+          entries = targetState.appliedCallbacks ?? [];
+        }
         const card = telegramPublicationCard(input.payload, targetState);
         if (!card) return;
-        const entries = targetState.appliedCallbacks ?? [];
-        await beginRenderAttempt(
-          input.companyId,
-          input.endpointId,
-          input.publicationId,
-          entries,
-          attemptId,
-        ).catch(() => undefined);
         try {
           await input.runtimeThread.adapter.editMessage(
             input.runtimeThread.id,
