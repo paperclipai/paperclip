@@ -3,7 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { ApiError } from "@/api/client";
+import { MARKDOWN_REVIEW_DOCUMENT_MAX_BYTES } from "@paperclipai/shared";
+import { ApiUnavailableError } from "@/api/response";
+import { ApiError, apiErrorFromResponse } from "@/api/client";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { TaskAttachmentAuthoring } from "./TaskAttachmentAuthoring";
 
@@ -59,6 +61,7 @@ it("marks the saved comparison as replay work content", async () => {
   calls.read.mockResolvedValue(document);
   await withDraft(async (host, click) => {
     await click("Save as task document");
+    expect(host.textContent).toContain("The draft was kept. Conflict");
     expect(host.querySelector("pre")?.textContent).toBe(document.body);
     expect(host.querySelector("pre")?.closest(`.${ANALYTICS_WORK_CONTENT_CLASS}`)).not.toBeNull();
   });
@@ -126,5 +129,65 @@ it("reopens this tab's draft after returning to preview without replacing the ot
     await click("Continue editing");
     expect(host.querySelector("textarea")?.value).toBe("Tab A edit");
     expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual(other);
+  });
+});
+
+it.each([
+  [415, "Attachment is not Markdown"],
+  [413, "Attachment or draft exceeds the Markdown size limit"],
+] as const)("shows the rejection reason for %i and keeps the draft for retry", async (status, reason) => {
+  const body = status === 413 ? "x".repeat(MARKDOWN_REVIEW_DOCUMENT_MAX_BYTES + 1) : "Edited body";
+  calls.save.mockRejectedValueOnce(apiErrorFromResponse(new Response(null, { status }), { error: reason }))
+    .mockResolvedValueOnce(document);
+  await withDraft(async (host, click) => {
+    await typeAttachment(host, body);
+    await click("Save as task document");
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(`The draft was kept. ${reason}`);
+    expect(host.querySelector("textarea")?.value).toBe(body);
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toMatchObject({ body });
+    expect(calls.openDocument).not.toHaveBeenCalled();
+    expect(calls.read).toHaveBeenCalledOnce();
+
+    await typeAttachment(host, "Short draft");
+    await click("Save as task document");
+    expect(calls.save).toHaveBeenLastCalledWith("issue", document.key, expect.objectContaining({ body: "Short draft" }));
+    expect(calls.openDocument).toHaveBeenCalledWith(document);
+    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(localStorage.getItem(storageKey)).toBeNull();
+  });
+});
+
+it.each([new TypeError("Failed to fetch"), new ApiUnavailableError(201)])(
+  "keeps the draft and checks for a saved copy after $name",
+  async (failure) => {
+    calls.save.mockRejectedValueOnce(failure);
+    calls.read.mockResolvedValue(document);
+    await withDraft(async (host, click) => {
+      await click("Save as task document");
+      expect(host.querySelector('[role="status"]')?.textContent).toBe("Could not confirm the save. The draft was kept.");
+      expect(host.querySelector("textarea")?.value).toBe("Submitted body");
+      expect(host.querySelector("pre")?.textContent).toBe(document.body);
+      expect(calls.openDocument).not.toHaveBeenCalled();
+    });
+  },
+);
+
+it("keeps the draft when the creation receipt does not match the attachment", async () => {
+  calls.save.mockResolvedValueOnce({ ...document, sourceAttachmentId: null });
+  await withDraft(async (host, click) => {
+    await click("Save as task document");
+    expect(host.textContent).toContain("Could not confirm the save.");
+    expect(localStorage.getItem(storageKey)).not.toBeNull();
+    expect(calls.openDocument).not.toHaveBeenCalled();
+  });
+});
+
+it("keeps the permission message for a denied save", async () => {
+  calls.save.mockRejectedValueOnce(new ApiError("Forbidden", 403, null));
+  await withDraft(async (host, click) => {
+    await click("Save as task document");
+    expect(host.textContent).toContain("You do not have permission to save this attachment.");
+    expect(localStorage.getItem(storageKey)).not.toBeNull();
+    expect(calls.read).toHaveBeenCalledOnce();
   });
 });

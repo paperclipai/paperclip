@@ -132,6 +132,7 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
     if (!loadStructuredDraft<AttachmentDraft | null>(storageKey, null)) saveStructuredDraft(storageKey, draft);
     const submitted = draft;
     rememberTabDraft(submitted);
+    let creationReturned = false;
     try {
       const document = await issuesApi.createAttachmentDocument(issueId, key, {
         format: "markdown",
@@ -140,6 +141,7 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
         sourceAttachmentId: attachmentId,
         baseRevisionId: null,
       });
+      creationReturned = true;
       await verify();
       if (!isCurrent()) return;
       if (!isSourceDocument(document) || document.latestRevisionNumber !== 1) throw new Error();
@@ -159,7 +161,12 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
         setError("You do not have permission to save this attachment. The draft was kept.");
         return;
       }
-      setError("Could not confirm the save. The draft was kept.");
+      if (!creationReturned && failure instanceof ApiError) {
+        setError(`The draft was kept. ${failure.message}`);
+        if (failure.status !== 409) return;
+      } else {
+        setError("Could not confirm the save. The draft was kept.");
+      }
       const document = await readDocument().catch(() => null);
       if (!document) return;
       await verify();
