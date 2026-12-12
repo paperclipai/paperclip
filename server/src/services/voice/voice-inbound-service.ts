@@ -13,7 +13,7 @@ import { environmentService } from "../environments.js";
 import { assertEnvironmentSelectionForCompany } from "../../routes/environment-selection.js";
 import { issueService } from "../issues.js";
 import type { VoiceInboundCall, VoicePhoneConfiguration, VoiceSession } from "@paperclipai/shared";
-import { conflict, forbidden, notFound } from "../../errors.js";
+import { conflict, forbidden, HttpError, notFound } from "../../errors.js";
 import { authorizationService } from "../authorization.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { voiceSessionStore, voiceTokenHash, type VoiceCaller, type VoiceTransaction } from "./voice-session-store.js";
@@ -119,10 +119,12 @@ export function voiceInboundService(db: Db, options: {
       const capability = token(row, providerSessionId, context.generation, credentials.signingSecret);
       const fingerprint = createHash("sha256").update(JSON.stringify(event)).digest("hex");
       const existing = await db.transaction(async tx => {
-        // Serialize admission per endpoint so concurrent rings cannot bypass quotas.
+        // Serialize admission per endpoint with a transaction advisory lock so
+        // concurrent rings cannot bypass quotas without blocking FOR SHARE NOWAIT
+        // authority checks on chat_endpoints during active tool calls.
         await tx.execute(sql`set local lock_timeout = '500ms'`);
         await tx.execute(sql`set local statement_timeout = '2000ms'`);
-        await tx.select({id: chatEndpoints.id}).from(chatEndpoints).where(eq(chatEndpoints.id, row.id)).for("update");
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice-inbound-admission:${row.id}`}, 0))`);
         const [prior] = await tx.select().from(chatVoiceInboundCalls).where(and(eq(chatVoiceInboundCalls.companyId, row.companyId), eq(chatVoiceInboundCalls.endpointId, row.id), eq(chatVoiceInboundCalls.providerSessionId, providerSessionId)));
         if (prior) return prior;
         const recent = await tx.select({state: chatVoiceInboundCalls.state, expiresAt: chatVoiceInboundCalls.expiresAt}).from(chatVoiceInboundCalls).where(and(eq(chatVoiceInboundCalls.companyId, row.companyId), eq(chatVoiceInboundCalls.endpointId, row.id), gte(chatVoiceInboundCalls.createdAt, new Date(Date.now() - 3_600_000)))).limit(60);
@@ -144,7 +146,19 @@ export function voiceInboundService(db: Db, options: {
     }
     const [session] = await db.select().from(chatVoiceSessions).where(and(eq(chatVoiceSessions.companyId, row.companyId), eq(chatVoiceSessions.endpointId, row.id), eq(chatVoiceSessions.providerSessionId, providerSessionId)));
     const [admission] = await db.select().from(chatVoiceInboundCalls).where(and(eq(chatVoiceInboundCalls.companyId, row.companyId), eq(chatVoiceInboundCalls.endpointId, row.id), eq(chatVoiceInboundCalls.providerSessionId, providerSessionId)));
-    if (!session && !admission) throw forbidden("Unknown voice call");
+    if (!session && !admission) {
+      // A signed lifecycle webhook for an outbound or browser call can race
+      // start() before providerSessionId is committed. Return 503 so Speko
+      // retries once creation settles instead of permanently dropping on 403.
+      const [initializing] = await db.select({ id: chatVoiceSessions.id }).from(chatVoiceSessions).where(and(
+        eq(chatVoiceSessions.companyId, row.companyId),
+        eq(chatVoiceSessions.endpointId, row.id),
+        isNull(chatVoiceSessions.providerSessionId),
+        inArray(chatVoiceSessions.state, ["reserved", "creating"]),
+      )).limit(1);
+      if (initializing) throw new HttpError(503, "Voice call is still initializing");
+      throw forbidden("Unknown voice call");
+    }
     // Store a digest for replay checks, never arbitrary provider payloads.
     const eventFingerprint = createHash("sha256").update(body).digest("hex");
     const acceptedEvent = await db.transaction(async tx => {
@@ -152,17 +166,22 @@ export function voiceInboundService(db: Db, options: {
       await tx.execute(sql`set local statement_timeout = '2000ms'`);
       // Approval and guest tools lock admission before session; keep that order.
       if (admission) await tx.select({id: chatVoiceInboundCalls.id}).from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, admission.id)).for("update");
-      const [receipt] = await tx.insert(chatActions).values({companyId: row.companyId, endpointId: row.id, kind: "speko_lifecycle_receipt", providerActionId: `speko_event:${webhookId}`, status: "completed", payload: {type: event.type, sessionId: session?.id ?? null, fingerprint: eventFingerprint}, result: {accepted: true}}).onConflictDoNothing().returning({id: chatActions.id});
+      const [lockedSession] = session
+        ? await tx.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, session.id)).for("update")
+        : [];
+      const [receipt] = await tx.insert(chatActions).values({companyId: row.companyId, endpointId: row.id, kind: "speko_lifecycle_receipt", providerActionId: `speko_event:${webhookId}`, status: "completed", payload: {type: event.type, sessionId: lockedSession?.id ?? null, fingerprint: eventFingerprint}, result: {accepted: true}}).onConflictDoNothing().returning({id: chatActions.id});
       if (!receipt) {
         const [prior] = await tx.select().from(chatActions).where(and(eq(chatActions.companyId, row.companyId), eq(chatActions.endpointId, row.id), eq(chatActions.providerActionId, `speko_event:${webhookId}`)));
         if (prior?.payload.fingerprint !== eventFingerprint) throw conflict("Voice callback identity was reused for different content");
         return false;
       }
       if (event.type === "call.report" || event.status && ["ended", "failed"].includes(event.status)) {
-        if (session) {
-          await notifyVoiceChange(tx, { kind: "session", id: session.id });
-          await tx.update(chatVoiceSessions).set({state: event.status === "failed" ? "failed" : "ended", endedAt: session.endedAt ?? new Date(), updatedAt: new Date()}).where(eq(chatVoiceSessions.id, session.id));
-          await tx.insert(chatVoiceReports).values({companyId: row.companyId, sessionId: session.id}).onConflictDoUpdate({target: chatVoiceReports.sessionId, set: {nextCheckAt: new Date()}});
+        if (lockedSession) {
+          await notifyVoiceChange(tx, { kind: "session", id: lockedSession.id });
+          const alreadyTerminal = ["ended", "failed", "expired"].includes(lockedSession.state);
+          const nextState = alreadyTerminal ? lockedSession.state : event.status === "failed" ? "failed" : "ended";
+          await tx.update(chatVoiceSessions).set({state: nextState, endedAt: lockedSession.endedAt ?? new Date(), updatedAt: new Date()}).where(eq(chatVoiceSessions.id, lockedSession.id));
+          await tx.insert(chatVoiceReports).values({companyId: row.companyId, sessionId: lockedSession.id}).onConflictDoUpdate({target: chatVoiceReports.sessionId, set: {nextCheckAt: new Date()}});
         }
         if (admission) {
           await notifyVoiceInbound(tx, { kind: "admission", id: admission.id });
