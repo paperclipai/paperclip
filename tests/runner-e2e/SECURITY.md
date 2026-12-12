@@ -616,22 +616,6 @@ before examining history. The existing credential redactor, private evidence
 packager and task-only screenshot allowlist remain authoritative. Each cell has a
 single attempt, three requested turns and company/agent budget hard stops.
 
-The explicit local case-handoff subscription cells accept `CODEX_AUTH_JSON`
-only as a private subscription fixture input. The launcher redaction set includes its individual
-JSON token values; the server process environment excludes the raw input.
-Fixture setup validates a subscription-shaped payload and writes only a new
-mode-0600 `auth.json` inside the isolated company's mode-0700 production Codex
-home. It rejects redirected roots, API-key payloads and existing login files.
-Teardown removes refreshed company login state along with the disposable
-instance. Login bytes, account identity, provider sessions and raw native event
-payloads are not workflow evidence. The separate API-key receipt cell accepts
-`OPENAI_API_KEY` through the ordinary encrypted company-secret fixture and binds
-only secret references to both provider key aliases. It neither stages nor
-inherits an operator subscription login. The raw key is excluded from child
-server environments and public attempt evidence by the existing credential
-boundary; do not print it or store it in tracked configuration. The original
-arithmetic cell remains subscription-only.
-
 Upstream Codex also records its subscription account ID in `logs_N.sqlite`,
 `state_N.sqlite` (thread ownership), and their WAL/SHM companions. The isolated-home persistence scan permits only that
 identity value in those exact managed runtime log paths, inside an owner-only
@@ -829,3 +813,11 @@ unknown outside heartbeat accounting, never zero. This candidate includes only
 the focused local native-probe prerequisite from core PR18103; all candidate
 outcomes are separate from frozen39e qualification. Source acceptance is not
 permission to run the unused initial.
+
+
+The hiring journey retains `hire-user-message-checks.json` before grading each
+submitted message. Its private receipt contains comment IDs, exact byte counts,
+SHA-256 body hashes and comparison results. It contains no raw message bodies or
+provider session state. Mention insertion uses ordinary keyboard editing to
+remove the editor-added space before typing the next exact source slice. The
+exact saved-body check and single-message count remain required.

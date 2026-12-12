@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NPM_PUBLISH_VERIFY_ATTEMPTS: "180"
+  NPM_PUBLISH_VERIFY_ATTEMPTS: "450"
   NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
     name: Confirm canary on npm and tag it
     if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     permissions:
       contents: write
       actions: write

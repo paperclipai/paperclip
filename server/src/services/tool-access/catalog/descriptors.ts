@@ -18,6 +18,8 @@ function asRecord(value: unknown): Record<string, unknown> {
 export type McpToolDescriptor = {
   name: string;
   title?: string | null;
+  /** Raw upstream title before Paperclip substitutes a local display title; in-memory only. */
+  upstreamTitle?: string | null;
   description?: string | null;
   inputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
@@ -74,8 +76,10 @@ const NOTION_READ_TOOLS = new Set([
 
 const NOTION_WRITE_TOOLS = new Set([
   "notion-convert-page-to-skill",
+  "notion-create-attachment",
   "notion-create-comment",
   "notion-create-database",
+  "notion-create-file-upload",
   "notion-create-folder",
   "notion-create-pages",
   "notion-create-view",

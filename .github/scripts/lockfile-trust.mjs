@@ -2,10 +2,6 @@
 /**
  * lockfile-trust.mjs
  *
- * Decides who may change the dependency locks (LOCKFILES). Only trusted environments write them:
- * - the lockfile refresh workflow (`chore/refresh-lockfile`, opened by github-actions[bot]),
- * - Dependabot, when the exact bytes of each lockfile it changes come from a verified Dependabot commit.
- *
  * The reporting-lock proof (`tests/runner-e2e/report-lock.json` and `.patch`) can rewrite the
  * lock that paid evaluation jobs install, so it counts as lock content too. Only the refresh
  * workflow writes it. After a verified Dependabot lockfile merges, the refresh workflow renews
@@ -38,6 +34,8 @@ export const REPORT_LOCK_FILES = ['tests/runner-e2e/report-lock.json', 'tests/ru
 export const DEPENDABOT_LOGIN = 'dependabot[bot]';
 export const REFRESH_BRANCH = 'chore/refresh-lockfile';
 export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
+export const REFRESH_APP_PR_AUTHOR = 'paperclip-lockfile-bot[bot]';
+export const isRefreshPrAuthor = (author) => author === REFRESH_PR_AUTHOR || author === REFRESH_APP_PR_AUTHOR;
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
@@ -82,7 +80,7 @@ export function classifyPullRequest({ changedPaths, author, headRepo, baseRepo, 
   }
 
   const sameRepo = Boolean(headRepo) && headRepo === baseRepo;
-  if (sameRepo && author === REFRESH_PR_AUTHOR && headRef === REFRESH_BRANCH) {
+  if (sameRepo && isRefreshPrAuthor(author) && headRef === REFRESH_BRANCH) {
     return { allowed: true, writer: 'refresh-bot', reason: 'The lockfile refresh workflow opened this pull request.' };
   }
 

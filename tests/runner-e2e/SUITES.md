@@ -1661,6 +1661,116 @@ pnpm test:e2e:runner -- --list --suite kimi-qualification
 pnpm test:e2e:runner -- --id kimi-qualification.runner-acpx-kimi.local.message-marker --max-automatic-retries 0
 ```
 
+### Google Antigravity qualification
+
+`antigravity-qualification` is the explicit-only, unattended suite for the
+native Runner Antigravity harness with a Gemini API key. It follows the Kimi
+template: twelve journeys on local and on Daytona (24 cells), one attempt each,
+profile `runner-acpx-antigravity`, credential `GEMINI_API_KEY`, acceptance model
+`gemini-3.8-flash-low`. It is not part of `--all`, `extended-harnesses` or the
+attended [Antigravity journey](ANTIGRAVITY-AGENT-JOURNEY.md), which stays a
+separate saved-subscription cell refused by CI matrix jobs.
+
+While the Antigravity release declaration is `pending`, the supervisor stages a
+company-bound candidate grant (company, exact model, profile digest, closure
+digest, platform, architecture, one-hour expiry) when each cell's disposable
+company is created, exactly as Kimi did. Ambient grants are discarded. When the
+declaration is flipped to qualified, `antigravityCandidateAdmissionForExecution`
+returns nothing and the same cells prove ordinary admission without a grant;
+the suite definition does not change. Daytona lifecycle cases use per-turn
+leases; the other Daytona cases use the warm environment.
+
+Each case maps to one row of the
+[playbook section 13 acceptance matrix](../../doc/RUNNER-INTEGRATION-PLAYBOOK.md#13-run-the-product-acceptance-matrix):
+
+| Case | Fixture reused | Acceptance row |
+| --- | --- | --- |
+| `message-marker` | core runner task | Task completion |
+| `plan-revise-accept` | core runner task | Plans |
+| `ask-question`, `structured-question-resume` | core runner tasks | Questions (semantic forms) |
+| `structured-question-restart-resume` | local-integrity task | Pending input + controller restart |
+| `file-edit-validate` | extended-harness file task | File/edit/validate/deliver |
+| `warm-three-turn` | warm workspace continuity (workspace-file variant) | Warm follow-ups |
+| `stop-new-resume` | chat hardening | Stop (active real work) |
+| `continuity-restart` | chat hardening | Continuity after controller restart |
+| `pending-permission-stop` | shared `native_active_stop` (Cursor/Copilot) | Stop (pending native permission) |
+| `permission-deny-stop` | shared `native_active_stop` with a browser Deny first | Permission denial |
+| `pending-permission-provider-loss` | shared `native_provider_loss` (Cursor) | Provider death |
+
+Antigravity emits no provider tool-evidence notice, so the shared Stop and loss
+oracles read the canonical stream for it: one `runtime_request.created`
+permission card with the native ACPX origin, its tool execution (an edit or
+write on the exact target, never completed), only completed read/search
+operations before it, then a cancelled (Stop) or expired (loss) closure and one
+turn terminal. A stale Allow must return 409 in both cases.
+
+`permission-deny-stop` follows the same pending boundary, then the operator
+clicks Deny in the browser and stops the task. It passes only when the browser's
+POST declines that exact run, turn and request; the canonical stream records a
+`runtime_request.resolved` `decline` for it before the one turn terminal; the
+mutation never completes and nothing runs after the terminal; the target stays
+absent through cleanup; and there is one run. When Stop wins (the expected
+branch) the run is cancelled with the caller's acknowledged Stop; when the
+provider ended its turn after the denial first, the task must not be done.
+
+Instructions and assigned skills use the shared `native-completion` cells; the
+Antigravity profile there is opt-in (`--profile runner-acpx-antigravity`).
+Normal setup through the picker is covered by the attended journey. Native
+questions, plans, steering, agent files and accounting are not claimed.
+
+```sh
+pnpm test:e2e:runner -- --list --suite antigravity-qualification
+pnpm test:e2e:runner -- --id antigravity-qualification.runner-acpx-antigravity.local.message-marker --max-automatic-retries 0
+pnpm test:e2e:runner -- --suite antigravity-qualification --environment daytona --max-automatic-retries 0
+```
+
+### Google Antigravity swarm
+
+`antigravity-swarm` (5 cells, local only) lists the native `/swarm` behaviours
+on the Antigravity CLI route: `two-helpers-and-verifier`, `stop-mid-swarm`,
+`process-loss-retry`, `follow-up-after-swarm` and `flag-off-refusal`. It needs
+the experimental flag, `paperclipai runtime setup antigravity-cli` and the
+Antigravity CLI's own Google sign-in on the computer. It is explicit-only,
+never part of `--all` or CI matrix jobs, and has no automated executor yet: the
+launcher refuses its cells and points at the attended
+[live recipe](../../doc/plans/2026-11-22-antigravity-qualification.md#swarm-live-proof).
+Deterministic coverage lives in the Runner's fake-CLI tests
+(`packages/paperclip-runner/test-fixtures/antigravity-cli/fake-agy-acp.mjs`).
+
+```sh
+pnpm test:e2e:runner -- --list --suite antigravity-swarm
+```
+
+### Google Antigravity model lineups
+
+`antigravity-model-lineup` (14 cells) and `antigravity-model-lineup-gemini4`
+(14 cells) are local, explicit-only suites with one cell per exact model ID,
+case `model-receipt`, generated from the pinned server's catalog. Model IDs
+are `<family>-<level>`. The API-key lineup is Flash 3.5 to 3.8 at `low`,
+`medium` and `high`, plus 3.1 Pro at `low` and `high`. The Gemini 4 lineup is
+each family at the levels it offers: Neon and Hydrogen at `low` to
+`extra_high`, Carbon and Argon at `low` to `high`. Both lineups bind
+`GEMINI_API_KEY`. The 1.5.2 server's own catalog lists Gemini 4 only for Agent
+Platform, but patch `1.5.2-paperclip.2` admits an exact requested model ID
+under an API key, so the Gemini 4 lineup runs on the same API-key route. It
+needs a paid Gemini key: a free-tier key has no Gemini 4 quota, so its cells
+reach the exact-model receipt but no reply. Each
+cell admits its own model, sends the ordinary one-reply prompt, and grades the
+run's native input model plus the Runner's requested and effective model
+receipt against the requested ID; a reply alone does not pass. Profile IDs
+replace dots, for example
+`antigravity-model-lineup.runner-acpx-antigravity-gemini-3-8-flash-low.local.model-receipt`.
+`buildAntigravityModelLineupSuite` takes any other list.
+
+### Antigravity in shared eval suites
+
+`chat-features` and `native-completion` include an Antigravity profile that is
+selected only when named, so existing suite selections are unchanged:
+
+```sh
+pnpm test:e2e:runner -- --list --suite chat-features --profile runner-acpx-antigravity
+```
+
 ### Grok branch qualification on EC2
 
 The trusted default-branch workflow can run the explicit `grok-qualification`
@@ -2497,108 +2607,6 @@ context; an arbitrary cache directory does not qualify. Git blob hashes, sizes a
 tracked file in the imported commit, including sibling skills, shared agents,
 binary assets and upstream credits. Both distinct discovery wrappers must point
 to their canonical entrypoints. The task must finish successfully in the UI.
-
-## Persistent case handoffs (explicit only)
-
-For case-page acceptance without any inference, use
-[`cases-read-only.spec.ts`](../e2e/cases-read-only.spec.ts) in the existing browser
-suite. It seeds passive records and linked-task document revisions through production APIs,
-creates no agents, and checks the shipped UI against a fresh server/database:
-
-```sh
-env -u DATABASE_URL -u DATABASE_MIGRATION_URL pnpm exec playwright test --config tests/e2e/playwright.config.ts tests/e2e/cases-read-only.spec.ts --project chromium
-```
-
-This covers record browsing, not agent execution. Use the cells below for the
-same-task agent workflow.
-
-The suite has four separately selectable local Codex cells. Receipt smoke and
-the reusable arithmetic workflow each have an API-key profile and a subscription
-profile. Each cell retains its own single-attempt bound.
-
-| Cell | Durable result | Work-run bounds |
-|---|---|---|
-| `receipt-smoke` | Case receipt corrected from `{total:6}` to `{total:6,currency:"USD"}` after an independent review | Exactly four task work runs, 90 seconds each, low reasoning effort, one five-minute attempt, 100-cent company and agent budgets for accounted work |
-| `same-task-roundtrip` | Verified arithmetic answer `5` from inputs `2` and `3` | Four to six task work runs, one twelve-minute attempt, 1,000-cent company and agent budgets |
-
-`case-handoffs.runner-codex.local.receipt-smoke` and
-`case-handoffs.runner-codex-subscription.local.receipt-smoke` use one ordinary
-task across triage, builder, verifier and the returning builder. Agents save the
-ordinary primary-task documents `receipt` and `review` through native task tools.
-Kickoff requires `workflow_document_text`, stored on the primary task as `workflow`;
-each phase reads its recipe on demand. Authoring guidance recommends both a
-Mermaid `stateDiagram-v2` map and prose defining every transition; diagrams remain
-advisory and the small test fixture may use prose only. It also seeds a task-owned `brief` through `initialDocuments`; triage must read
-its persisted revision before continuing. Triage uses `read_case` and
-`update_case` to persist input validation; the other phases use `read_document`
-and `write_document`. The verifier checks
-the total and requests the missing currency; the returning builder reads that
-persisted review and updates the same receipt. The oracle requires attributed
-document revisions, four ordered delivered agent handoffs, fresh phase/version context,
-native API/tool receipts, four nonoverlapping successful task runs and task completion.
-The final builder also calls `handoff_case` with `to: "done"`; the fifth ledger
-entry is terminal and completes with the task, closing the case without another
-provider run. Two passive cases exercise browser list filters, and
-Chromium reads back the primary case, its rolled-up task documents and its task. Daily run caps
-are installed before kickoff: triage one, builder two, verifier one.
-
-Production lifecycle setup also performs hello inference outside heartbeat run
-counts and budget accounting. Up to three initial hello probes are expected,
-one per agent. Receipt smoke waits for readiness serially, for at most 45 seconds
-per agent, fails immediately on a reported lifecycle error, and pauses agents
-on failure to prevent the routine 60-second setup retry loop. A readiness timeout
-does not immediately cancel an in-flight probe, so four task runs is not an
-absolute inference cap. The work-run usage report excludes setup probes; their
-detailed tokens and cost are unavailable. Unknown usage does not mean free usage.
-
-`case-handoffs.runner-codex-subscription.local.same-task-roundtrip` uses three
-native Codex agents with the production hire instructions. Public REST kickoff
-creates one case and its task; the agents use the real `handoff_case` tool to
-route that task through triage, implementation, verification and revision.
-The independent oracle requires result `5` for inputs `2` and `3`, saved phase
-observations with fresh handoff versions, four delivered ledger entries, native
-tool lifecycle receipts, and the unchanged primary task. Final case history and
-task completion are inspected in Chromium. No database writes or private runner
-hooks manufacture the outcome.
-
-The local subscription profile requires explicit `CODEX_AUTH_JSON` containing
-only the selected operator login's `auth.json` bytes. Load this value privately
-into the launcher environment; never print it or place it in tracked config.
-Setup stages only that file in the disposable company's normal production
-Codex login slot. The API-key receipt profile instead requires `OPENAI_API_KEY`
-and uses the ordinary encrypted company-secret references for both provider key
-aliases. It stages no subscription login and preserves the same model and
-workflow limits. Credentials must be loaded privately into the launcher, never
-printed or written into tracked configuration. The arithmetic cell permits
-four to six accounted task runs, one attempt, a twelve-minute deadline,
-and 1,000-cent company/agent hard stops. The isolated instance and login are
-removed during ordinary harness cleanup. Usage coverage remains explicit for
-subscription runs; unavailable dollar accounting does not mean zero cost.
-
-```sh
-pnpm test:e2e:runner -- --list --suite case-handoffs
-pnpm test:e2e:runner -- --id case-handoffs.runner-codex.local.receipt-smoke --max-automatic-retries 0
-pnpm test:e2e:runner -- --id case-handoffs.runner-codex-subscription.local.receipt-smoke
-pnpm test:e2e:runner -- --id case-handoffs.runner-codex-subscription.local.same-task-roundtrip
-```
-
-The suite is excluded from `--all`. Its presence is not live qualification;
-inspect the packaged attempt evidence and normal Product E2E report.
-
-The `same-task-roundtrip` arithmetic cell now creates two reusable name-and-prompt
-workflows through production APIs and kicks off using `workflowId`. Its existing
-four-phase journey adopts A → B → A, then preserves A. Every phase reads the
-effective task document and persists its distinct procedure marker; the oracle
-requires the captured workflow identities and effective revision references.
-Case Work and expanded history show the names and arbitrary phases. This changes
-the definition/grader digest; historical passes do not qualify this extension.
-The receipt cells continue exercising inline kickoff compatibility. Provider-turn,
-timeout, credentials and cleanup bounds are unchanged.
-
-The arithmetic journey records four delivered agent handoffs and one completed
-terminal intent. The final case is `done` at handoff version 5, while the same
-four provider work runs and unchanged workflow document revision finish the task.
-The oracle rejects a missing or pending terminal intent.
 
 ### Complaints and suggestions
 

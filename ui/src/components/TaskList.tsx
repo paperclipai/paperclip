@@ -1,17 +1,18 @@
-import { Fragment, useId, useState, type ReactNode } from "react";
-import type { Issue } from "@paperclipai/shared";
+import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
+import { buildUnifiedLabelCatalogIndex, type Issue } from "@paperclipai/shared";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import { buildIssueTree } from "../lib/issue-tree";
-import { issueFilterLabel } from "../lib/issue-filters";
+import { issueFilterLabel, issueUpdatedTime } from "../lib/issue-filters";
 import { paperclipHumanAvatarUrl } from "../lib/issue-chat-human-author";
 import { defaultTaskListColumns, defaultTaskListSort, isTaskListColumnSort, taskListOrderToIssueSort, type TaskListColumnId, type TaskListSort, type TaskListOrder } from "../lib/task-list";
 import { sortIssues } from "../lib/issue-sort";
 import { timeAgo } from "../lib/timeAgo";
-import { IssueRow, type IssueRowDensity } from "./IssueRow";
+import { IssueRow, type IssueRowArchiveAction, type IssueRowDensity } from "./IssueRow";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { TaskListColumnHeader, TaskListColumnSettings, TaskListViewport } from "./TaskListColumns";
 import { TaskRowGroup } from "./TaskRowGroup";
-import { Badge } from "./ui/badge";
+import { UnifiedRowLabelsCell } from "./UnifiedLabels";
+import { useOptionalCompanyLabelCatalog } from "../hooks/useOptionalCompanyLabelCatalog";
 import { Button } from "./ui/button";
 import { useTaskRowBudget } from "../hooks/useTaskRowBudget";
 import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
@@ -19,7 +20,7 @@ import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { useTaskListColumnPreferences } from "../hooks/useTaskListColumnPreferences";
 import { usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
-import { CHAT_BOOTSTRAP_PRELOAD_LIMIT } from "../lib/issue-chat-bootstrap";
+import { CHAT_BOOTSTRAP_PRELOAD_LIMIT, type ChatBootstrapTarget } from "../lib/issue-chat-bootstrap";
 import type { TaskCollectionPreferenceLocation } from "../lib/task-collection-preferences";
 
 export type TaskListItem = {
@@ -48,28 +49,36 @@ export function includeTaskListAncestors(items: readonly TaskListItem[], matches
 }
 
 /**
+ * The id + identifier targets of the first `limit` rendered rows. Rows that
+ * are not rendered are skipped; no row after the last one returned is read.
+ */
+export function topRenderedTaskTargets(rows: Iterable<Pick<Issue, "id" | "identifier">>, rendered: ReadonlySet<string>, limit: number) {
+  const targets: { id: string; identifier: string | null }[] = [];
+  if (limit <= 0) return targets;
+  for (const issue of rows) {
+    if (!rendered.has(issue.id)) continue;
+    targets.push({ id: issue.id, identifier: issue.identifier });
+    if (targets.length >= limit) break;
+  }
+  return targets;
+}
+
+/**
  * The route refs of the first `limit` rendered rows. Rows that are not
  * rendered are skipped; no row after the last one returned is read.
  */
 export function topRenderedTaskRefs(rows: Iterable<Pick<Issue, "id" | "identifier">>, rendered: ReadonlySet<string>, limit: number) {
-  const refs: string[] = [];
-  if (limit <= 0) return refs;
-  for (const issue of rows) {
-    if (!rendered.has(issue.id)) continue;
-    refs.push(issue.identifier ?? issue.id);
-    if (refs.length >= limit) break;
-  }
-  return refs;
+  return topRenderedTaskTargets(rows, rendered, limit).map((issue) => issue.identifier ?? issue.id);
 }
 
 /** Preloads the chats of a list's top rows. A component, so lists without it need no query client. */
-function TaskChatPreload({ companyId, refs }: { companyId: string; refs: readonly string[] }) {
-  usePreloadTaskChats(companyId, refs, true);
+function TaskChatPreload({ companyId, targets }: { companyId: string; targets: readonly ChatBootstrapTarget[] }) {
+  usePreloadTaskChats(companyId, targets, true);
   return null;
 }
 
 /** Opt-in collection built from the reviewed row, hierarchy and column primitives. */
-export function TaskList({ items, allItems = items, initialColumns = defaultTaskListColumns, density = "comfortable", collapsedIds, onCollapsedIdsChange, groupBy = "none", emptyState, issueLinkState, collectionKey, preferenceLocation, sort: controlledSort, onSortChange, preloadCompanyId }: {
+export function TaskList({ items, allItems = items, initialColumns = defaultTaskListColumns, density = "comfortable", collapsedIds, onCollapsedIdsChange, groupBy = "none", emptyState, issueLinkState, collectionKey, preferenceLocation, sort: controlledSort, onSortChange, preloadCompanyId, getArchiveAction }: {
   items: readonly TaskListItem[];
   allItems?: readonly TaskListItem[];
   initialColumns?: readonly TaskListColumnId[];
@@ -86,6 +95,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   onSortChange?: (sort: TaskListSort | undefined) => void;
   /** Preload the chat of the top rows for this company. Only a page's main task list sets this. */
   preloadCompanyId?: string | null;
+  getArchiveAction?: (issue: Issue) => IssueRowArchiveAction | undefined;
 }) {
   const localKey = useId();
   const { columns, order: columnOrder, setColumns, setOrder: setColumnOrder } = useTaskListColumnPreferences(preferenceLocation, initialColumns);
@@ -98,12 +108,18 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   const [localCollapsed, setLocalCollapsed] = useState<ReadonlySet<string>>(new Set());
   const collapsed = collapsedIds ?? localCollapsed;
   const setCollapsed = onCollapsedIdsChange ?? setLocalCollapsed;
+  const catalogCompanyId = preloadCompanyId ?? items[0]?.issue.companyId ?? null;
+  const companyLabelCatalog = useOptionalCompanyLabelCatalog(catalogCompanyId);
+  const companyLabelCatalogIndex = useMemo(
+    () => (companyLabelCatalog.length > 0 ? buildUnifiedLabelCatalogIndex(companyLabelCatalog) : undefined),
+    [companyLabelCatalog],
+  );
   const byId = new Map(allItems.map(item => [item.issue.id, item]));
   const visibleById = new Map(items.map(item => [item.issue.id, item]));
   const ordered = sortIssues(items.map(item => item.issue), taskListOrderToIssueSort(sort ?? defaultTaskListSort), issue => {
     const item = byId.get(issue.id)!;
     const parent = issue.parentId ? byId.get(issue.parentId)?.issue : null;
-    return { createdBy: item.createdBy, assignee: item.assignee, parentTask: parent ? `${parent.identifier} ${parent.title}` : null };
+    return { createdBy: item.createdBy, assignee: item.assignee, parentTask: parent ? `${parent.identifier} ${parent.title}` : null, updated: issueUpdatedTime(issue) };
   });
   const { roots, childMap } = buildIssueTree(ordered);
   const rowIds: string[] = [];
@@ -131,6 +147,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
       <Fragment key={issue.id}>
         <IssueRow
           issue={issue} presentation="task" appearance="refreshed" density={density} issueLinkState={issueLinkState}
+          archiveAction={getArchiveAction?.(issue)}
           unreadState={item.unread ? "visible" : "hidden"}
           treeGuides={depth} chevronInGuide={depth > 0 && children.length > 0}
           leadingControl={children.length ? (
@@ -153,9 +170,9 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
             ) : null,
             project: issue.project?.name,
             parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> {parent.title}</span> : undefined,
-            tags: issue.labels?.length ? <span className="inline-flex items-center gap-1">{issue.labels.map(label => <Badge key={label.id} variant="secondary" className="shrink-0 px-1.5 py-0">{label.name}</Badge>)}</span> : undefined,
+            tags: <UnifiedRowLabelsCell issue={issue} catalogIndex={companyLabelCatalogIndex} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
-            lastUpdated: timeAgo(issue.updatedAt),
+            lastUpdated: timeAgo(issueUpdatedTime(issue)),
           }}
         />
         {expanded ? children.map(child => renderBranch(child, depth + 1)) : null}
@@ -176,7 +193,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
     }
     for (const groupRoots of groups.values()) for (const root of groupRoots) yield* branch(root);
   }
-  const preloadRefs = preloadCompanyId ? topRenderedTaskRefs(displayedRows(), renderedIds, CHAT_BOOTSTRAP_PRELOAD_LIMIT) : [];
+  const preloadTargets = preloadCompanyId ? topRenderedTaskTargets(displayedRows(), renderedIds, CHAT_BOOTSTRAP_PRELOAD_LIMIT) : [];
   return (
     <TaskListViewport visibleColumns={columns} columnOrder={columnOrder} controls={<TaskListColumnSettings visibleColumns={columns} onVisibleColumnsChange={updateColumns} onColumnOrderChange={setColumnOrder} onResetDefaults={() => setSort(undefined)} />}>
       <TaskListColumnHeader sort={sort && isTaskListColumnSort(sort) ? sort : undefined} onSortChange={setSort} onColumnOrderChange={setColumnOrder} />
@@ -195,7 +212,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
         <span>Rendering {Math.min(limit, rowIds.length)} of {rowIds.length} tasks</span>
         <Button variant="outline" size="sm" onClick={loadMore}>Show more tasks</Button>
       </div> : null}
-      {preloadCompanyId && preloadRefs.length ? <TaskChatPreload companyId={preloadCompanyId} refs={preloadRefs} /> : null}
+      {preloadCompanyId && preloadTargets.length ? <TaskChatPreload companyId={preloadCompanyId} targets={preloadTargets} /> : null}
     </TaskListViewport>
   );
 }

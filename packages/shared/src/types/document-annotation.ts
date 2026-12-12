@@ -1,6 +1,7 @@
 import type {
   DocumentAnnotationAnchorConfidence,
   DocumentAnnotationAnchorState,
+  DocumentAnnotationCommentReactionName,
   DocumentAnnotationThreadStatus,
   IssueCommentAuthorType,
   IssueThreadInteractionContinuationPolicy,
@@ -60,7 +61,6 @@ export interface DocumentAnnotationThread {
   companyId: string;
   issueId: string | null;
   routineId?: string | null;
-  caseId?: string | null;
   documentId: string;
   documentKey: string;
   status: DocumentAnnotationThreadStatus;
@@ -93,7 +93,6 @@ export interface DocumentAnnotationComment {
   threadId: string;
   issueId: string | null;
   routineId?: string | null;
-  caseId?: string | null;
   documentId: string;
   body: string;
   authorType: IssueCommentAuthorType;
@@ -101,8 +100,22 @@ export interface DocumentAnnotationComment {
   authorUserId: string | null;
   createdByRunId: string | null;
   issueCommentId?: string | null;
+  reactions?: DocumentAnnotationCommentReactionSummary[];
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface DocumentAnnotationCommentReactionActor {
+  actorType: "agent" | "user";
+  agentId: string | null;
+  userId: string | null;
+}
+
+export interface DocumentAnnotationCommentReactionSummary {
+  reaction: DocumentAnnotationCommentReactionName;
+  count: number;
+  reactedByMe: boolean;
+  actors: DocumentAnnotationCommentReactionActor[];
 }
 
 export interface DocumentAnnotationAnchorRemapSnapshot {

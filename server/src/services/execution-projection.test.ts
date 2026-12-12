@@ -42,7 +42,7 @@ describe("execution truth projection", () => {
   it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
     const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
       resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },
-        reason: "Cancelled by a board operator", recordedAt: now.toISOString() }, executionCancellation: { state, proof: "preparation_settled" } } });
+        reason: "Cancelled by a user", recordedAt: now.toISOString() }, executionCancellation: { state, proof: "preparation_settled" } } });
     if (state === "acknowledged") {
       expect(project(stopped, undefined)).toMatchObject({ phase: "completed", label: "Stopped", cause: null,
         nextAction: "Send a new message to continue from saved work." });
@@ -191,12 +191,12 @@ describe("execution truth projection", () => {
       scheduledRetryAttempt: 12, contextSnapshot: { failureRetriesBeforeAiConnectionWait: 0 } }), undefined, [], undefined, now))
       .toMatchObject({ label: "Waiting for AI subscription", phase: "retry_scheduled", attempt: 1, recoveryOwner: null });
   });
-  it("shows a provider usage limit wait with its reset time", () => {
+  it("shows a provider usage limit recheck without promising work will start then", () => {
     const scheduledRetryAt = new Date("2026-11-05T13:47:50.375Z");
     expect(projectExecution(run({ runtimeMode: "native", status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait",
       scheduledRetryAt, scheduledRetryAttempt: 3, contextSnapshot: { wakeReason: "provider_limit_retry", failureRetriesBeforeAiConnectionWait: 0 } }),
     undefined, [], undefined, now)).toMatchObject({
-      label: "Waiting for usage limit reset", phase: "retry_scheduled", attempt: 1, recoveryOwner: null,
+      label: "Waiting for provider usage", phase: "retry_scheduled", attempt: 1, recoveryOwner: null,
       nextAction: expect.stringContaining(scheduledRetryAt.toISOString()),
     });
   });

@@ -45,6 +45,7 @@ export function calendarProbeRequest(): GoogleRequest {
 export const listCalendars = defineTool({
   definition: {
     name: "list_calendars",
+    title: "List calendars",
     description: "Lists the calendars the signed-in user owns or has subscribed to, as shown in Google Calendar's calendar list. Use it to turn a name such as \"my family calendar\" into a calendar ID. Other calendars shared with the user can still be read by their ID.",
     inputSchema: {
       type: "object",
@@ -72,6 +73,7 @@ export const listCalendars = defineTool({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   args,
+  whenTooLarge: "Ask for fewer calendars with a smaller pageSize.",
   async run(input, http) {
     return listCalendarsResult(await http.send<RestCalendarList>(listCalendarsRequest(input)));
   },

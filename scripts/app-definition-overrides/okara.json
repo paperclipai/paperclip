@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "slug": "okara",
+  "name": "Okara",
+  "description": "Run SEO and AI visibility audits, find Reddit threads, and draft marketing posts and campaigns with Okara AI CMO.",
+  "categories": [
+    "analytics",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/okara.svg",
+    "darkLogoUrl": "/brands/apps/okara-dark.svg"
+  },
+  "urlPatterns": [
+    "https://okara.ai/api/mcp*",
+    "https://okara.ai/*"
+  ],
+  "docsUrl": "https://okara.ai/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Okara",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for Okara's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://okara.ai/api/mcp",
+        "scopesHint": [
+          "mcp:read",
+          "mcp:write"
+        ]
+      },
+      "guidanceMd": "Sign in to Okara and approve read and draft access for your projects. Paperclip requests mcp:read and mcp:write by default so agents can run audits and prepare drafts without external publishing or paid ad spend.",
+      "warnings": [
+        "The connection reaches every Okara project owned by or shared with the signed-in user.",
+        "External publishing (mcp:publish) and paid ad spend (mcp:spend) are omitted from the default OAuth request. New connections start write and destructive actions on Ask first, and newly added tools are quarantined on refresh until reviewed."
+      ],
+      "consoleLinks": {
+        "docs": "https://okara.ai/mcp"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and draft",
+        "description": "Inspect SEO, GEO, and Reddit opportunities and draft content or paused campaigns without requesting external publishing or paid ad spend scopes."
+      }
+    }
+  ]
+}

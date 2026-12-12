@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 /** Provider-neutral semantic completion tools and their strict model-facing schemas. */
 export const PRP_COMPLETION_TOOL_NAME = "paperclip_finish" as const;
 export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
@@ -17,7 +19,19 @@ export const PRP_BLOCKER_ALREADY_REPORTED_MESSAGE =
 export const PRP_ENVIRONMENT_BLOCKER_ALREADY_REPORTED_MESSAGE = PRP_BLOCKER_ALREADY_REPORTED_MESSAGE +
   " Paperclip continues this environment or tool blocker automatically in a fresh session that checks the saved work.";
 
-const PRP_ENVIRONMENT_BLOCKER_REASON_CODES: ReadonlySet<string> = new Set(["environment_unavailable", "tool_unavailable"]);
+export const PRP_ENVIRONMENT_BLOCKER_REASON_CODES: ReadonlySet<string> = new Set(["environment_unavailable", "tool_unavailable"]);
+export const PRP_PERSON_BLOCKER_REASON_CODES: ReadonlySet<string> = new Set(["permission_denied", "credential_missing", "policy_restricted", "budget_exhausted"]);
+
+export function isPrpAutomaticallyContinuedBlocker(result: {
+  reportedWorkDisposition?: unknown;
+  blocker?: { owner?: { kind?: unknown } | null; reasonCode?: unknown } | null;
+} | null | undefined): boolean {
+  if (result?.reportedWorkDisposition !== "blocked") return false;
+  const ownerKind = result.blocker?.owner?.kind;
+  const reasonCode = typeof result.blocker?.reasonCode === "string" ? result.blocker.reasonCode : "";
+  return (ownerKind === "system" && !PRP_PERSON_BLOCKER_REASON_CODES.has(reasonCode))
+    || (ownerKind === "agent" && PRP_ENVIRONMENT_BLOCKER_REASON_CODES.has(reasonCode));
+}
 
 /** Feedback for a later report in a turn that already committed a different one. */
 export function prpSemanticResultConflictMessage(committed: {
@@ -25,7 +39,7 @@ export function prpSemanticResultConflictMessage(committed: {
   blocker?: { owner?: { kind?: string } | null; reasonCode?: string } | null;
 } | null | undefined): string {
   if (committed?.reportedWorkDisposition !== "blocked") return PRP_RESULT_ALREADY_ACCEPTED_MESSAGE;
-  return committed.blocker?.owner?.kind === "system" && PRP_ENVIRONMENT_BLOCKER_REASON_CODES.has(committed.blocker.reasonCode ?? "")
+  return isPrpAutomaticallyContinuedBlocker(committed)
     ? PRP_ENVIRONMENT_BLOCKER_ALREADY_REPORTED_MESSAGE : PRP_BLOCKER_ALREADY_REPORTED_MESSAGE;
 }
 export const PRP_SEMANTIC_TOOL_NAMES = [
@@ -166,14 +180,14 @@ const artifactsSchema = {
   },
 } as const;
 
-const waitContinuationSchema = {
+const waitContinuationProperties = {
   type: "object",
   description:
     "Required when reportedWorkDisposition is yielded. Use response_wake for a response wait, or monitor only after a real monitor is persisted on the current task. Include kind, summary, and a stable idempotencyKey.",
   additionalProperties: false,
   required: ["kind", "summary", "idempotencyKey"],
   properties: {
-    kind: { type: "string", enum: ["response_wake", "monitor", "case_handoff"] },
+    kind: { type: "string", enum: ["response_wake", "monitor"] },
     summary: {
       type: "string",
       minLength: 1,
@@ -181,10 +195,12 @@ const waitContinuationSchema = {
         "Internal control-plane reason to wait for the next response. Keep routine waiting and continuation bookkeeping here, not in the top-level user-facing summary. This field is not the answer to the user's request.",
     },
     idempotencyKey: { type: "string", minLength: 1 },
-    handoffId: { type: "string", minLength: 1, description: "Exact server-issued handoff ID; required for case_handoff." },
   },
-  allOf: [{ if: { properties: { kind: { const: "case_handoff" } }, required: ["kind"] }, then: { required: ["handoffId"] } }],
 } as const;
+
+const waitContinuationSchema = waitContinuationProperties;
+
+const providerWaitContinuationSchema = waitContinuationProperties;
 
 const commonResultProperties = {
   schema: { type: "string", const: "paperclip.run_result.v1" },
@@ -391,7 +407,7 @@ export const PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA = {
     // tool calls. Give non-yielding results an explicit absence value instead
     // of forcing callers to invent a response-wake continuation.
     continuation: {
-      ...waitContinuationSchema,
+      ...providerWaitContinuationSchema,
       type: ["object", "null"],
       description:
         "For yielded, omit or use null to reuse this run's authorized published-review wait, eligible saved monitor, or repository-preparation continuation; the controller reads current task state. Otherwise provide a real response_wake or monitor with summary and idempotencyKey. Use null or omit for done, completed, or needs_review.",
@@ -436,3 +452,123 @@ export const PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA = {
     blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
   },
 } as const;
+
+const advertisedVerificationSchema = {
+  type: "array",
+  description: verificationSchema.description,
+  items: {
+    type: "object",
+    additionalProperties: true,
+    required: ["status"],
+    properties: {
+      commandOrCheck: verificationSchema.items.properties.commandOrCheck,
+      status: {
+        enum: verificationSchema.items.properties.status.enum,
+        description: providerVerificationCompatibilitySchema.items.properties.status.description,
+      },
+      reasonCode: verificationSchema.items.properties.reasonCode,
+      detail: verificationSchema.items.properties.detail,
+      artifactRef: providerVerificationCompatibilitySchema.items.properties.artifactRef,
+    },
+  },
+} as const;
+
+const advertisedCommonResultProperties = {
+  summary: commonResultProperties.summary,
+  completionClaim: completionClaimSchema,
+  evidence: commonResultProperties.evidence,
+  verification: advertisedVerificationSchema,
+  artifacts: commonResultProperties.artifacts,
+} as const;
+
+/**
+ * Slimmer canonical-only schemas advertised to models in `tools/list`.
+ * Derived from the canonical output schemas so property/enum lists do not
+ * drift, while legacy aliases (extra status/disposition enums, optional
+ * `schema`, legacy verification keys, and empty `attentionRequests` on block)
+ * remain validated and normalized via `PRP_*_PROVIDER_INPUT_SCHEMA`.
+ */
+export const PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  required: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.required,
+  properties: {
+    ...advertisedCommonResultProperties,
+    reportedWorkDisposition: PRP_COMPLETION_RESULT_OUTPUT_SCHEMA.properties.reportedWorkDisposition,
+    attentionRequests: providerAttentionCompatibilitySchema,
+    continuation: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.properties.continuation,
+  },
+} as const;
+
+export const PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  required: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA.required,
+  properties: {
+    ...advertisedCommonResultProperties,
+    reportedWorkDisposition: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.reportedWorkDisposition,
+    blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
+  },
+} as const;
+
+const RESERVED_ADVERTISED_INPUT_SCHEMAS: ReadonlyMap<
+  string,
+  { provider: Record<string, unknown>; advertised: Record<string, unknown> }
+> = new Map([
+  [
+    PRP_COMPLETION_TOOL_NAME,
+    {
+      provider: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
+      advertised: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
+    },
+  ],
+  [
+    PRP_BLOCK_TOOL_NAME,
+    {
+      provider: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
+      advertised: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
+    },
+  ],
+]);
+
+/**
+ * Return the model-facing `tools/list` schema for a runner tool without
+ * weakening `tools/call` validation:
+ * - `paperclip_finish` / `paperclip_block`: canonical-only advertised schema
+ *   when the tool uses the standard provider compatibility schema (matched
+ *   structurally so cloned/caller-supplied schemas get the same savings while
+ *   custom synthetic schemas stay untouched).
+ * - `request_human_input`: omits legacy `payload.questions` from `tools/list`
+ *   while AJV call validation continues to validate both `questionSet` and
+ *   legacy `questions` shapes.
+ */
+export function advertisedRunnerToolInputSchema(
+  toolName: string,
+  inputSchema: Record<string, unknown>,
+): Record<string, unknown> {
+  const reserved = RESERVED_ADVERTISED_INPUT_SCHEMAS.get(toolName);
+  if (reserved) {
+    return inputSchema === reserved.provider || isDeepStrictEqual(inputSchema, reserved.provider)
+      ? reserved.advertised
+      : inputSchema;
+  }
+  if (toolName !== "request_human_input") return inputSchema;
+  const properties = inputSchema.properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return inputSchema;
+  const payload = (properties as Record<string, unknown>).payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return inputSchema;
+  const payloadProperties = (payload as Record<string, unknown>).properties;
+  if (!payloadProperties || typeof payloadProperties !== "object" || Array.isArray(payloadProperties)) return inputSchema;
+  if (!Object.hasOwn(payloadProperties, "questions")) return inputSchema;
+  const { questions: _legacyQuestions, ...canonicalPayloadProperties } = payloadProperties as Record<string, unknown>;
+  return {
+    ...inputSchema,
+    properties: {
+      ...(properties as Record<string, unknown>),
+      payload: {
+        ...(payload as Record<string, unknown>),
+        properties: canonicalPayloadProperties,
+      },
+    },
+  };
+}

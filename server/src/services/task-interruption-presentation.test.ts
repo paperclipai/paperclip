@@ -1,11 +1,47 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
+import { taskAttemptCondition } from "./task-retry-eligibility.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
 const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: null,
   errorCode: "project_access_denied", error: null, livenessState: null,
   resultJson: { projectAccessDenied: { projectId: "22222222-2222-4222-8222-222222222222" } } };
 const agent = { status: "idle", pauseReason: null };
+
+describe("pending question presentation", () => {
+  const failed = { ...run, errorCode: "native_session_interrupted", resultJson: null };
+  const input = { run: failed, agent, paused: false, approval: false, question: true };
+  it("names the unanswered question instead of a historical failure, preserving an available manual Retry", () => {
+    for (const previousRun of [failed, { ...failed, status: "succeeded" }, undefined]) {
+      const presentation = projectTaskInterruption(issue, { ...input, run: previousRun });
+      expect(presentation).toMatchObject({ responsibility: "user", state: "waiting_for_user", userAction: "question",
+        canRetry: previousRun?.status === "failed" });
+      expect(presentation?.providerFailure).toBeUndefined();
+    }
+  });
+  it("does not offer another Retry while saved input or a Retry is pending", () => {
+    const wait = { id: "saved-input", requestedAt: new Date(), sourceRunId: failed.id };
+    for (const pending of [{ wait }, { retryWait: wait }])
+      expect(projectTaskInterruption(issue, { ...input, ...pending })).toMatchObject({ canRetry: false });
+  });
+  it("shows the question while automatic continuation waits, without offering to move it forward", () => {
+    for (const pendingSince of [undefined, Date.now() - 16 * 60_000])
+      expect(projectTaskInterruption(issue, { ...input, freshContinuation: { state: "continuing", pendingSince } }))
+        .toMatchObject({ state: "waiting_for_user", userAction: "question", canRetry: false });
+  });
+  it("preserves other current user gates", () => {
+    for (const [gate, userAction] of [[{ approval: true }, "approval"], [{ paused: true }, "resume"],
+      [{ ownerStopRequired: true }, "confirm_owner_stop"]] as const)
+      expect(projectTaskInterruption(issue, { ...input, ...gate })).toMatchObject({ state: "waiting_for_user", userAction, canRetry: false });
+  });
+  it("preserves live work and terminal task states", () => {
+    expect(projectTaskInterruption(issue, { ...input, run: { ...run, status: "running", errorCode: null } }))
+      .toMatchObject({ state: "working", observedRunId: run.id, observedRunStatus: "running" });
+    expect(projectTaskInterruption({ ...issue, status: "done" }, input)).toMatchObject({ state: "resolved" });
+  });
+});
 
 describe("saved governed wait shutdown", () => {
   const now = Date.parse("2026-11-09T12:00:00Z");
@@ -64,6 +100,88 @@ describe("queued dependency wait presentation", () => {
     expect(projectTaskInterruption(issue, { run: waitingRun, agent, paused: false, approval: false,
       retryWait: { id: "retry", sourceRunId: waitingRun.id, requestedAt: new Date(), preparationStatus: "failed" } }))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("suppressed disposition-repair cancellation presentation", () => {
+  const suppressedLegacyRun = {
+    ...run,
+    status: "cancelled",
+    runtimeMode: "legacy" as const,
+    startedAt: new Date("2026-12-01T10:00:00Z"),
+    finishedAt: new Date("2026-12-01T10:00:01Z"),
+    errorCode: "legacy_disposition_repair_suppressed",
+    error: "Disposition repair suppressed: recorded_disposition",
+    resultJson: null,
+  };
+  const supersededRetryRun = {
+    ...run,
+    status: "cancelled",
+    runtimeMode: "legacy" as const,
+    startedAt: null,
+    finishedAt: new Date("2026-12-01T10:00:01Z"),
+    errorCode: "issue_disposition_repair_superseded",
+    error: "Scheduled disposition repair suppressed because the source state changed or gained a durable path",
+    resultJson: null,
+  };
+
+  it("keeps suppressed legacy and unstarted superseded disposition-repair cancellations neutral", () => {
+    for (const cancelledRun of [suppressedLegacyRun, supersededRetryRun]) {
+      for (const wait of [undefined, { id: "saved-input", requestedAt: new Date(0) }]) {
+        expect(projectTaskInterruption(issue, { run: cancelledRun, agent, wait, paused: false, approval: false }))
+          .toMatchObject({ state: "resolved", canRetry: false });
+      }
+    }
+  });
+
+  it("preserves failure presentation if superseded repair somehow started or has active recovery/retry failures", () => {
+    expect(projectTaskInterruption(issue, {
+      run: { ...supersededRetryRun, startedAt: new Date() },
+      agent,
+      paused: false,
+      approval: false,
+    })).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, {
+      run: suppressedLegacyRun,
+      agent,
+      paused: false,
+      approval: false,
+      action: { evidence: {}, status: "active" } as never,
+    })).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, {
+      run: suppressedLegacyRun,
+      agent,
+      paused: false,
+      approval: false,
+      retryWait: { id: "retry", sourceRunId: suppressedLegacyRun.id, requestedAt: new Date(), preparationStatus: "failed" },
+    })).toMatchObject({ state: "failed", canRetry: true });
+  });
+
+  it("excludes suppressed and unstarted superseded disposition-repair runs in taskAttemptCondition", () => {
+    const query = new PgDialect().sqlToQuery(taskAttemptCondition());
+    const boundParams: Array<string | number | bigint | null> = [];
+    const sqliteSql = query.sql.replace(/\$(\d+)/g, (_m, idx) => {
+      const value = query.params[Number(idx) - 1];
+      boundParams.push(value == null ? null : String(value));
+      return "?";
+    });
+    const mem = new DatabaseSync(":memory:");
+    try {
+      mem.exec('CREATE TABLE "heartbeat_runs" ("id" TEXT, "status" TEXT, "started_at" TEXT, "error_code" TEXT)');
+      const insert = mem.prepare('INSERT INTO "heartbeat_runs" ("id", "status", "started_at", "error_code") VALUES (?, ?, ?, ?)');
+      insert.run("r1", "succeeded", "2026-12-01T10:00:00Z", null);
+      insert.run("r2", "cancelled", null, "issue_disposition_repair_superseded");
+      insert.run("r3", "cancelled", "2026-12-01T10:01:00Z", "legacy_disposition_repair_suppressed");
+      insert.run("r4", "cancelled", null, "recovery_no_longer_needed");
+      insert.run("r5", "cancelled", "2026-12-01T10:02:00Z", "recovery_no_longer_needed");
+      insert.run("r6", "cancelled", "2026-12-01T10:03:00Z", "issue_disposition_repair_superseded");
+      const rows = mem
+        .prepare(`SELECT "id" FROM "heartbeat_runs" WHERE ${sqliteSql} ORDER BY "id" ASC`)
+        .all(...boundParams) as Array<{ id: string }>;
+      expect(rows.map((row) => row.id)).toEqual(["r1", "r5", "r6"]);
+    } finally {
+      mem.close();
+    }
   });
 });
 
@@ -334,6 +452,35 @@ it("preserves a provider explanation on a failed task without changing retry aut
     .not.toHaveProperty("providerFailure");
 });
 
+it("shows a refused /swarm's plain reason without a Retry that would meet the same refusal", () => {
+  const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+    category: "model_unavailable", retryability: "requires_action",
+    message: "Swarm is not available with Gemini 4 Neon (Low) yet, so nothing was changed: choose another model for this agent, such as Gemini 4 Argon, and send /swarm again." };
+  const refused = { ...run, errorCode: "antigravity_swarm_unavailable", error: providerFailure.message, resultJson: { providerFailure } };
+  expect(projectTaskInterruption(issue, { run: refused, agent, paused: false, approval: false }))
+    .toMatchObject({ state: "failed", canRetry: false, providerFailure });
+  // A swarm verification failure that may not repeat keeps its Retry.
+  const mismatch = { ...providerFailure, category: "unknown", retryability: "unknown", message: "Swarm stopped before it started: the provider did not confirm auto mode. Nothing was changed." };
+  expect(projectTaskInterruption(issue, { run: { ...refused, resultJson: { providerFailure: mismatch } }, agent, paused: false, approval: false }))
+    .toMatchObject({ state: "failed", canRetry: true });
+});
+
+it("asks for billing action for an exhausted provider quota without inventing a retry time", () => {
+  const failed = { ...run, errorCode: "native_provider_usage_limit", resultJson: { providerFailure: {
+    schema: "paperclip.provider-failure.v1", provider: "openai", phase: "turn",
+    category: "quota_exhausted", providerCode: "insufficient_quota", message: "Check your plan and billing details.",
+    retryability: "requires_action",
+  } } };
+  const input = { run: failed, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, input)).toMatchObject({ state: "waiting_for_user", responsibility: "user",
+    userAction: "provider_billing", nextRetryAt: null });
+  expect(projectTaskInterruption(issue, { ...input, paused: true })).toMatchObject({ userAction: "resume" });
+  expect(projectTaskInterruption(issue, { ...input, approval: true })).toMatchObject({ userAction: "approval" });
+  expect(projectTaskInterruption(issue, { ...input, run: { ...failed, resultJson: { providerFailure: {
+    ...failed.resultJson.providerFailure, retryAt: new Date(Date.now() + 60_000).toISOString(),
+  } } } })).not.toMatchObject({ userAction: "provider_billing" });
+});
+
 describe("task project-access interruption", () => {
   it("explains a project denial without offering a futile retry", () => {
     expect(projectTaskInterruption(issue, { run, agent, paused: false, approval: false })).toMatchObject({
@@ -436,8 +583,9 @@ describe("scheduled resource wait presentation", () => {
   });
 
   it("keeps failure retries, user gates and failed Retry preparation authoritative", () => {
-    expect(projectTaskInterruption(issue, { run: { ...waiting, scheduledRetryReason: "transient_failure" },
-      agent, paused: false, approval: false }, now)).toMatchObject({ state: "failed", canRetry: true });
+    expect(projectTaskInterruption(issue, { run: { ...waiting, scheduledRetryReason: "transient_failure",
+      scheduledRetryAt: new Date(now - 10 * 60_000) }, agent, paused: false, approval: false }, now))
+      .toMatchObject({ state: "failed", canRetry: true });
     expect(projectTaskInterruption(issue, { run: waiting, agent, paused: true, approval: false }, now))
       .toMatchObject({ state: "waiting_for_user", userAction: "resume" });
     expect(projectTaskInterruption(issue, { run: waiting, agent, paused: false, approval: false,
@@ -570,6 +718,15 @@ describe("automatic scheduled retry", () => {
       .toMatchObject({ state: "retry_scheduled", canRetry: false, nextRetryAt: new Date(now + 60_000).toISOString() });
   });
 
+  it.each(["transient_failure", "native_environment_blocker"])(
+    "keeps a just-due %s retry working while the dispatcher promotes it", scheduledRetryReason => {
+      for (const overdueMs of [0, 1_000, 30_000, 119_000]) {
+        expect(projectTaskInterruption({ ...issue, status: "in_progress" }, { run: { ...scheduled, runtimeMode: "native",
+          scheduledRetryReason, scheduledRetryAt: new Date(now - overdueMs) }, agent, paused: false, approval: false }, now))
+          .toMatchObject({ state: "working", canRetry: false });
+      }
+    });
+
   it("offers Retry once the scheduled retry is past due with nothing else pending", () => {
     expect(projectTaskInterruption(issue, { run: { ...scheduled, scheduledRetryAt: new Date(now - 10 * 60_000) }, agent,
       paused: false, approval: false }, now)).toMatchObject({ state: "failed", canRetry: true });
@@ -608,5 +765,45 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
     expect(projectTaskInterruption(inProgress, { run: { ...failed, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("missing low-trust boundary setup failure", () => {
+  it.each([
+    ["typed error code", { errorCode: "missing_low_trust_boundary_scope", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+    ["historical setup_failed", { errorCode: "setup_failed", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+  ])("surfaces actionable agent-settings guidance for %s", (_label, failure) => {
+    const presentation = projectTaskInterruption(issue, {
+      run: { ...run, status: "failed", ...failure },
+      agent,
+      paused: false,
+      approval: false,
+    });
+    expect(presentation).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "missing_low_trust_boundary_scope",
+      },
+    });
+    expect(presentation?.retryWait?.message).toMatch(/low-trust review/i);
+    expect(presentation?.retryWait?.message).toMatch(/boundary|Standard/i);
+  });
+
+  it("preserves pending Retry working state after a missing-boundary failure", () => {
+    const now = Date.parse("2026-12-08T20:15:00Z");
+    const presentation = projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "missing_low_trust_boundary_scope",
+        error: "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+      },
+      agent,
+      wait: { id: "retry-1", requestedAt: new Date(now - 2_000), sourceRunId: run.id },
+      paused: false,
+      approval: false,
+    }, now);
+    expect(presentation).toMatchObject({ state: "working", canRetry: false });
   });
 });

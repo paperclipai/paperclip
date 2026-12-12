@@ -2,7 +2,10 @@ import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifica
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import { slackSetupState } from "./slack/setup.js";
-import { assertChatExecutionDefaultsAccess } from "../chat-execution-defaults.js";
+import {
+  assertChatExecutionDefaultsAccess,
+  normalizeChatExecutionDefaultsForProvider,
+} from "../chat-execution-defaults.js";
 
 import type { EndpointRow } from "./runtime-types.js";
 
@@ -128,6 +131,10 @@ function providerSetupState(
     case "telegram":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        telegramTransport: endpoint.setup.telegramTransport ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
@@ -161,7 +168,7 @@ function providerSetupState(
       botLabel: endpoint.botDisplayName ?? row.assignedAgentName,
       botAvatarUrl: endpoint.botAvatarUrl,
       communicationInstructions: endpoint.communicationInstructions,
-      executionDefaults: endpoint.executionDefaults,
+      executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, endpoint.executionDefaults),
       ...(endpoint.provider === "imessage-photon" && endpoint.botExternalId ? { photonAllocation: endpoint.botExternalId.startsWith("photon-project:") ? "shared" as const : "dedicated" as const } : {}),
       allowDirectMessages: endpoint.allowDirectMessages,
       requireAtMention: endpoint.requireAtMention,
@@ -406,8 +413,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (existing.endpoint.provider !== "slack") {
-            throw unprocessable("Communication instructions are currently supported for Slack connections");
+          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
@@ -461,13 +468,17 @@ function providerSetupState(
             await notifyChatCompanyAuthorityChange(tx, { companyId: existing.endpoint.companyId });
           }
           if (input.executionDefaults !== undefined) {
+            const normalizedExecutionDefaults = normalizeChatExecutionDefaultsForProvider(
+              existing.endpoint.provider,
+              input.executionDefaults,
+            );
             await assertChatExecutionDefaultsAccess(db, {
               companyId: existing.endpoint.companyId,
               assigneeAgentId: values.assignedAgentId ?? existing.endpoint.assignedAgentId,
               actor: managementContext?.actor ?? { type: "board", userId: actorUserId, source: actorUserId ? "session" : "local_implicit" },
-              defaults: input.executionDefaults,
+              defaults: normalizedExecutionDefaults,
             }, tx);
-            values.executionDefaults = input.executionDefaults;
+            values.executionDefaults = normalizedExecutionDefaults;
           }
           await tx
             .update(chatEndpoints)

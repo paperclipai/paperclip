@@ -72,19 +72,6 @@ const states: Record<string, Record<string, State>> = {
       text: "Budget data could not be loaded. Please try again shortly.",
     },
   },
-  // Cases currently uses its empty presentation after a failed list query.
-  "feature-case-browse": {
-    loading: skeleton,
-    empty: { text: "No cases yet" },
-    failed: { text: "No cases yet" },
-    "permission-denied": { text: "No cases yet" },
-  },
-  "feature-case-detail": {
-    loading: skeleton,
-    failed: { text: "Case not found." },
-    "permission-denied": { text: "Case not found." },
-    "arbitrary-fields": { text: "0.3.1" },
-  },
   "feature-channel-attachments": {
     "no-files": { text: "Here is the release report.", absent: /Files ·/ },
     "multiple-files": { text: "Files · 2" },
@@ -185,7 +172,7 @@ const states: Record<string, Record<string, State>> = {
   },
   "feature-plugin-management": {
     installed: { text: "Preview plugin" },
-    empty: { text: "No plugins installed" },
+    empty: { text: "No system plugins installed" },
     loading: { text: "Loading plugins..." },
     failed: { text: "Failed to load plugins." },
     "permission-denied": { text: "Failed to load plugins." },
