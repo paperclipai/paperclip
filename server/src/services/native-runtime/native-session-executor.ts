@@ -142,7 +142,7 @@ import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { createNativeProviderFailureObservation, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
@@ -14152,7 +14152,16 @@ async function executePaperclipNativeSessionAttempt(
       const providerRefusedResume = sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE && !input.restartRecovery
         && error instanceof Error && runAttachRefusedSavedSession(error.message)
         && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false);
-      const providerFailure = providerFailureFromError(error);
+      // A later error (a busy agent-directory checkpoint, say) can end an
+      // attempt whose turn already failed with a typed usage limit. Keep that
+      // limit as the run's failure so its hold, report filter and message hold.
+      const attemptFailure = nativeAttemptProviderFailure({
+        sourceFailureCode,
+        errorFailure: providerFailureFromError(error),
+        observedUsageLimit: providerFailureObservation.usageLimitFailure(),
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      const providerFailure = attemptFailure.providerFailure;
       const startupFailureSignature = recoveryEvidence.recoveryMode === "bootstrap_retry" || remoteStartupRejection
         ? nativeStartupFailureSignature(providerFailure) : null;
       const startupRejectedAction = repeatedRemoteStartupFailure && providerFailure
@@ -14220,7 +14229,9 @@ async function executePaperclipNativeSessionAttempt(
       const originalMessage = redactOutputText(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
-      const message = nativeStartupFailureMessage(sourceFailureCode, originalMessage, providerFailure);
+      const message = nativeStartupFailureMessage(sourceFailureCode,
+        redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
+      // The stderr tail keeps the error that ended the attempt for diagnostics.
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
       const pluginTaskError = readPluginTaskError(error);
