@@ -776,4 +776,72 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(finalRendered).toContain("☑ Beta");
     expect(finalRendered).toContain("☑ Gamma");
   });
+  it("applies one Telegram callback to card state once and lets a rolled-back callback apply again", async () => {
+    const persistence = createMemoryPersistence();
+    const cardState = createTelegramCardState(persistence);
+    const toggleA = (state: { page: number; selectedActionIds?: string[] }) => {
+      const selected = new Set(state.selectedActionIds ?? []);
+      if (selected.has("tok_a")) selected.delete("tok_a");
+      else selected.add("tok_a");
+      return { ...state, selectedActionIds: [...selected] };
+    };
+    const apply = (callbackId: string) =>
+      cardState.applyCardCallbackCas({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId: "pub-once",
+        callbackId,
+        initialState: () => ({ page: 0, selectedActionIds: [] }),
+        apply: toggleA,
+        revert: toggleA,
+      });
+
+    // First delivery saves the toggle together with its callback marker.
+    const first = await apply("cb-1");
+    expect(first.alreadyApplied).toBe(false);
+    expect(first.nextState.selectedActionIds).toEqual(["tok_a"]);
+
+    // An overlapping redelivery keeps the selection and takes over the render.
+    const redelivery = await apply("cb-1");
+    expect(redelivery.alreadyApplied).toBe(true);
+    expect(redelivery.nextState.selectedActionIds).toEqual(["tok_a"]);
+    expect(redelivery.writtenVersion).toBe(first.writtenVersion + 1);
+
+    // The slower first delivery can no longer roll back what the redelivery rendered.
+    expect(
+      await cardState.rollbackCardState({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId: "pub-once",
+        previousState: first.rollback!.state,
+        writtenVersion: first.writtenVersion,
+      }),
+    ).toBe(false);
+
+    // If the redelivery render fails, its rollback undoes the tap and clears the marker.
+    expect(redelivery.rollback?.state?.selectedActionIds).toEqual([]);
+    expect(
+      await cardState.rollbackCardState({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId: "pub-once",
+        previousState: redelivery.rollback!.state,
+        writtenVersion: redelivery.writtenVersion,
+      }),
+    ).toBe(true);
+
+    // A retry after the rollback applies the tap again exactly once.
+    const retry = await apply("cb-1");
+    expect(retry.alreadyApplied).toBe(false);
+    expect(retry.nextState.selectedActionIds).toEqual(["tok_a"]);
+
+    // A different tap on the same option still toggles normally.
+    const secondTap = await apply("cb-2");
+    expect(secondTap.alreadyApplied).toBe(false);
+    expect(secondTap.nextState.selectedActionIds).toEqual([]);
+    expect(
+      (await cardState.loadCardState("c1", "e1", "pub-once")).state
+        ?.selectedActionIds,
+    ).toEqual([]);
+  });
 });

@@ -14,6 +14,7 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  chatSdkState,
   issueThreadInteractions,
 } from "@paperclipai/db";
 import {
@@ -22,6 +23,8 @@ import {
 } from "../../services/chat-interaction-publications.js";
 import { inboundWakePublicationKey } from "../../services/chat-inbound-wakeup-publications.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
+import { callbackDedupeKey } from "../../services/chat-channels/telegram/callback-dedupe.js";
+import { cardStateStorageKey } from "../../services/chat-channels/telegram/card-state.js";
 import { createChatChannelHarness } from "./harness.js";
 import {
   describeEmbeddedPostgres,
@@ -551,6 +554,180 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
       (answeredQ01?.result as { answers?: Array<{ otherText?: string }> })
         ?.answers?.[0]?.otherText,
     ).toBe("/etc/hosts");
+  });
+
+  it("changes a checkbox once when Telegram redelivers a tap after the dedupe lease expires during a slow edit", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const interactions = issueThreadInteractionService(db);
+    const q04 = await interactions.create(
+      { id: ctx.conversation.issueId, companyId: ctx.fixture.companyId },
+      {
+        kind: "ask_user_questions",
+        title: "Select regions",
+        summary: "Pick deployment regions",
+        payload: {
+          version: 1,
+          questionSet: {
+            schema: "paperclip.question_set.v1",
+            questions: [
+              {
+                id: "regions",
+                prompt: "Deployment regions",
+                answerMode: "multi_select",
+                required: true,
+                options: [
+                  { id: "us", label: "US East" },
+                  { id: "eu", label: "EU West" },
+                ],
+              },
+            ],
+          },
+        },
+        continuationPolicy: "wake_assignee",
+      },
+      { agentId: ctx.fixture.assignedAgentId },
+    );
+    await enqueueIssueInteractionChatPublications(db, q04);
+    await ctx.service.processPendingPublications();
+    const [pub] = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        eq(
+          chatPublications.idempotencyKey,
+          `interaction:${q04.id}:${ctx.endpoint.id}`,
+        ),
+      );
+    const actions = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, ctx.endpoint.id),
+          eq(chatActions.status, "issued"),
+        ),
+      );
+    const submitAction = actions.find((a) => a.kind === "question_answer");
+    const toggleUs = actions.find(
+      (a) =>
+        a.kind === "telegram_card_control" &&
+        a.payload.control === "toggle",
+    );
+    expect(submitAction).toBeDefined();
+    expect(toggleUs).toBeDefined();
+
+    const callbackEvent = (actionId: string, callbackId: string) => ({
+      endpointId: ctx.endpoint.id,
+      provider: "telegram" as const,
+      event: {
+        actionId,
+        threadId: ctx.thread.thread.id,
+        messageId: pub!.providerMessageId!,
+        thread: ctx.thread.thread,
+        user: {
+          userId: ctx.chatId,
+          userName: "chaos_user",
+          fullName: "Chaos User",
+          isBot: false,
+          isMe: false,
+          isSystem: false,
+        },
+        raw: {
+          id: callbackId,
+          data: telegramChatSdkCallbackData(actionId),
+        },
+      } as never,
+    });
+
+    // The first delivery saves the toggle and then waits on a slow Telegram edit.
+    let releaseFirstEdit!: () => void;
+    let firstEditStarted!: () => void;
+    const firstEditGate = new Promise<void>((resolve) => {
+      releaseFirstEdit = resolve;
+    });
+    const firstEditStartedPromise = new Promise<void>((resolve) => {
+      firstEditStarted = resolve;
+    });
+    let editHookCalls = 0;
+    ctx.providerRuntime.editHook = async () => {
+      editHookCalls += 1;
+      if (editHookCalls === 1) {
+        firstEditStarted();
+        await firstEditGate;
+      }
+    };
+    ctx.providerRuntime.edits.length = 0;
+    const tap = callbackEvent(toggleUs!.providerActionId, "cb-slow-toggle-1");
+    const firstDelivery = ctx.callbacks.onAction!(tap);
+    await firstEditStartedPromise;
+
+    // The in-flight dedupe lease expires before the slow edit finishes.
+    await db
+      .update(chatSdkState)
+      .set({ expiresAt: new Date(Date.now() - 1_000) })
+      .where(
+        and(
+          eq(chatSdkState.endpointId, ctx.endpoint.id),
+          eq(chatSdkState.stateKey, callbackDedupeKey("cb-slow-toggle-1")),
+        ),
+      );
+
+    const cardVersion = async () => {
+      const [row] = await db
+        .select({ version: chatSdkState.version })
+        .from(chatSdkState)
+        .where(
+          and(
+            eq(chatSdkState.endpointId, ctx.endpoint.id),
+            eq(chatSdkState.stateKey, cardStateStorageKey(pub!.id)),
+          ),
+        );
+      return row?.version ?? 0;
+    };
+    const versionAfterFirstSave = await cardVersion();
+    expect(versionAfterFirstSave).toBeGreaterThan(0);
+
+    // Telegram redelivers the same callback_query.id and reclaims the lease.
+    // Its card edit queues behind the slow first edit, so release that edit
+    // once the redelivery has written the card state.
+    const redelivery = ctx.callbacks.onAction!(tap);
+    for (let i = 0; i < 200 && (await cardVersion()) <= versionAfterFirstSave; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    releaseFirstEdit();
+    await Promise.all([firstDelivery, redelivery]);
+    ctx.providerRuntime.editHook = undefined;
+
+    const [savedCard] = await db
+      .select()
+      .from(chatSdkState)
+      .where(
+        and(
+          eq(chatSdkState.endpointId, ctx.endpoint.id),
+          eq(chatSdkState.stateKey, cardStateStorageKey(pub!.id)),
+        ),
+      );
+    const usToken = toggleUs!.payload.optionToken as string;
+    expect(
+      (savedCard?.value as { selectedActionIds?: string[] }).selectedActionIds,
+    ).toEqual([usToken]);
+    const lastEdit = ctx.providerRuntime.edits.at(-1)?.text ?? "";
+    expect(lastEdit).toContain("☑ US East");
+    expect(lastEdit).not.toContain("☑ EU West");
+
+    // A later redelivery after completion stays deduplicated.
+    await ctx.callbacks.onAction!(tap);
+
+    await ctx.callbacks.onAction!(
+      callbackEvent(submitAction!.providerActionId, "cb-slow-toggle-submit-1"),
+    );
+    const [answered] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, q04.id));
+    expect(answered?.status).toBe("answered");
+    expect(JSON.stringify(answered?.result)).toContain('"us"');
+    expect(JSON.stringify(answered?.result)).not.toContain('"eu"');
   });
 
   it("falls back to post() on Telegram 400 message-to-edit-not-found and treats message-is-not-modified as published", async () => {

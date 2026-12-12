@@ -29,6 +29,7 @@
     "server/src/__tests__/chat-channels/slack-setup-and-registration.integration.test.ts": 91332,
     "server/src/__tests__/chat-channels/teams-authority-and-transfer.integration.test.ts": 70577,
     "server/src/__tests__/chat-channels/teams-ingress-and-media.integration.test.ts": 57795,
+    "server/src/__tests__/chat-channels/telegram-chaos-and-stress.integration.test.ts": 12000,
     "server/src/__tests__/chat-channels/telegram-drafts-and-progress.integration.test.ts": 59100,
     "server/src/__tests__/chat-channels/telegram-first-seen-controls.integration.test.ts": 27400,
     "server/src/__tests__/chat-channels/telegram-ingress-and-callbacks.integration.test.ts": 43737,

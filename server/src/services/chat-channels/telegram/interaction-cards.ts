@@ -14,6 +14,12 @@ export const TELEGRAM_UNPAGINATED_MAX_OPTIONS = 8;
 export interface TelegramCardState {
   page: number;
   selectedActionIds?: string[];
+  /**
+   * Digests of the Telegram callback queries whose change is part of this
+   * state. Saved together with the change so a redelivered callback never
+   * applies the same tap twice. Never rendered or submitted.
+   */
+  appliedCallbacks?: string[];
 }
 
 export function nativeTelegramTextQuestion(

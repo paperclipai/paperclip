@@ -30,7 +30,10 @@ import {
   createTelegramCallbackDedupe,
   telegramCallbackQueryId,
 } from "./callback-dedupe.js";
-import { createTelegramCardState } from "./card-state.js";
+import {
+  createTelegramCardState,
+  type TelegramCardCallbackUpdate,
+} from "./card-state.js";
 import { telegramIgnoresInboundMessage } from "./messages.js";
 import { handleTelegramCustomAnswerPrompt } from "./reply-prompt.js";
 import {
@@ -113,7 +116,7 @@ export function createTelegramInteractions(
   const { claimCallback } = createTelegramCallbackDedupe(persistence);
   const {
     loadCardState,
-    updateCardStateCas,
+    applyCardCallbackCas,
     rollbackCardState,
     syncCardMessage,
   } = createTelegramCardState(persistence);
@@ -225,25 +228,38 @@ export function createTelegramInteractions(
           Math.ceil(selection.options.length / pageSize),
         );
 
-        let casResult: {
-          previousState: TelegramCardState | null;
-          nextState: TelegramCardState;
-          writtenVersion: number;
+        const optionToken =
+          typeof tokenPayload.optionToken === "string"
+            ? tokenPayload.optionToken
+            : event.event.actionId;
+        const toggleOption = (state: TelegramCardState): TelegramCardState => {
+          const selected = new Set(
+            state.selectedActionIds ?? defaultSelectionTokens(selection),
+          );
+          if (selected.has(optionToken)) selected.delete(optionToken);
+          else selected.add(optionToken);
+          return { ...state, selectedActionIds: [...selected] };
         };
+
+        let casResult: TelegramCardCallbackUpdate;
         try {
-          casResult = await updateCardStateCas(
-            record.endpoint.companyId,
-            record.endpoint.id,
-            publication.id,
-            (saved) => {
-              const current: TelegramCardState = saved ?? {
-                page: 0,
-                selectedActionIds: selection.multiple
-                  ? defaultSelectionTokens(selection)
-                  : undefined,
-              };
+          // The callback marker is saved with the change, so a redelivered
+          // callback whose dedupe lease expired during a slow Telegram edit
+          // never toggles the same option a second time.
+          casResult = await applyCardCallbackCas({
+            companyId: record.endpoint.companyId,
+            endpointId: record.endpoint.id,
+            publicationId: publication.id,
+            callbackId: telegramCallbackQueryId(event),
+            initialState: () => ({
+              page: 0,
+              selectedActionIds: selection.multiple
+                ? defaultSelectionTokens(selection)
+                : undefined,
+            }),
+            apply: (current) => {
               const nextState: TelegramCardState = {
-                page: current.page,
+                ...current,
                 ...(current.selectedActionIds
                   ? { selectedActionIds: [...current.selectedActionIds] }
                   : {}),
@@ -253,21 +269,13 @@ export function createTelegramInteractions(
               } else if (control === "page_next") {
                 nextState.page = Math.min(pageCount - 1, current.page + 1);
               } else if (control === "toggle") {
-                const optionToken =
-                  typeof tokenPayload.optionToken === "string"
-                    ? tokenPayload.optionToken
-                    : event.event.actionId;
-                const selected = new Set(
-                  nextState.selectedActionIds ??
-                    defaultSelectionTokens(selection),
-                );
-                if (selected.has(optionToken)) selected.delete(optionToken);
-                else selected.add(optionToken);
-                nextState.selectedActionIds = [...selected];
+                return toggleOption(nextState);
               }
               return nextState;
             },
-          );
+            // A toggle is its own inverse; page moves are not reverted.
+            revert: control === "toggle" ? toggleOption : undefined,
+          });
         } catch {
           await callbackClaim.release();
           await sendTelegramCallbackAlert(
@@ -299,13 +307,15 @@ export function createTelegramInteractions(
           } catch {
             // Roll back our version if nobody else updated the card since, so
             // Submit never applies hidden choices that failed to render.
-            const rolledBack = await rollbackCardState({
-              companyId: record.endpoint.companyId,
-              endpointId: record.endpoint.id,
-              publicationId: publication.id,
-              previousState: casResult.previousState,
-              writtenVersion: casResult.writtenVersion,
-            });
+            const rolledBack = casResult.rollback
+              ? await rollbackCardState({
+                  companyId: record.endpoint.companyId,
+                  endpointId: record.endpoint.id,
+                  publicationId: publication.id,
+                  previousState: casResult.rollback.state,
+                  writtenVersion: casResult.writtenVersion,
+                })
+              : false;
             if (rolledBack) {
               await callbackClaim.release();
             } else {

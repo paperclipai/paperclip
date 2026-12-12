@@ -12,6 +12,51 @@ import {
 const TELEGRAM_CARD_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const TELEGRAM_CARD_STATE_CAS_ATTEMPTS = 16;
 const TELEGRAM_CARD_RECONCILE_MAX_PASSES = 6;
+const TELEGRAM_CARD_APPLIED_CALLBACKS_MAX = 64;
+
+/** Short, stable marker for a callback_query.id saved in card state. */
+export function cardCallbackMarker(callbackId: string): string {
+  return createHash("sha256")
+    .update(`telegram-card-callback:${callbackId}`)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function withoutCallbackMarker(
+  state: TelegramCardState,
+  marker: string,
+): TelegramCardState {
+  const { appliedCallbacks, ...rest } = state;
+  const remaining = (appliedCallbacks ?? []).filter((item) => item !== marker);
+  return remaining.length > 0 ? { ...rest, appliedCallbacks: remaining } : rest;
+}
+
+function withCallbackMarker(
+  state: TelegramCardState,
+  marker: string,
+): TelegramCardState {
+  const previous = (state.appliedCallbacks ?? []).filter(
+    (item) => item !== marker,
+  );
+  return {
+    ...state,
+    appliedCallbacks: [...previous, marker].slice(
+      -TELEGRAM_CARD_APPLIED_CALLBACKS_MAX,
+    ),
+  };
+}
+
+export type TelegramCardCallbackUpdate = {
+  /** True when an earlier delivery of this callback already saved its change. */
+  alreadyApplied: boolean;
+  nextState: TelegramCardState;
+  writtenVersion: number;
+  /**
+   * State to restore if rendering fails, or null when the change cannot be
+   * reverted safely. `state: null` deletes the saved card state.
+   */
+  rollback: { state: TelegramCardState | null } | null;
+};
 
 export function cardStateStorageKey(publicationId: string): string {
   const digest = createHash("sha256")
@@ -22,7 +67,11 @@ export function cardStateStorageKey(publicationId: string): string {
 
 export function decodeCardState(raw: unknown): TelegramCardState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const record = raw as { page?: unknown; selectedActionIds?: unknown };
+  const record = raw as {
+    page?: unknown;
+    selectedActionIds?: unknown;
+    appliedCallbacks?: unknown;
+  };
   return {
     page:
       typeof record.page === "number" &&
@@ -33,6 +82,11 @@ export function decodeCardState(raw: unknown): TelegramCardState | null {
     ...(Array.isArray(record.selectedActionIds) &&
     record.selectedActionIds.every((item) => typeof item === "string")
       ? { selectedActionIds: record.selectedActionIds as string[] }
+      : {}),
+    ...(Array.isArray(record.appliedCallbacks) &&
+    record.appliedCallbacks.length > 0 &&
+    record.appliedCallbacks.every((item) => typeof item === "string")
+      ? { appliedCallbacks: record.appliedCallbacks as string[] }
       : {}),
   };
 }
@@ -103,6 +157,59 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     throw new Error(
       "Could not update Telegram card state after concurrent clicks",
     );
+  }
+
+  /**
+   * Applies one Telegram callback to the card state exactly once.
+   *
+   * The callback marker is saved in the same CAS write as the change, so a
+   * redelivered callback (webhook retry after the in-flight dedupe lease
+   * expired while the first handler still waits on Telegram) sees its change
+   * already saved and does not apply it again. A redelivery still rewrites the
+   * unchanged state to take ownership of the render: the slower first handler
+   * then cannot roll back a state that the redelivery already rendered.
+   *
+   * `revert` undoes `apply` for an already-saved change (for example a
+   * checkbox toggle). Without it, an already-saved change is kept on render
+   * failure.
+   */
+  async function applyCardCallbackCas(input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    callbackId: string | null;
+    initialState: () => TelegramCardState;
+    apply: (current: TelegramCardState) => TelegramCardState;
+    revert?: (current: TelegramCardState) => TelegramCardState;
+  }): Promise<TelegramCardCallbackUpdate> {
+    const marker = input.callbackId ? cardCallbackMarker(input.callbackId) : null;
+    let alreadyApplied = false;
+    let rollback: TelegramCardCallbackUpdate["rollback"] = null;
+    const result = await updateCardStateCas(
+      input.companyId,
+      input.endpointId,
+      input.publicationId,
+      (saved) => {
+        const current = saved ?? input.initialState();
+        if (marker && current.appliedCallbacks?.includes(marker)) {
+          alreadyApplied = true;
+          rollback = input.revert
+            ? { state: withoutCallbackMarker(input.revert(current), marker) }
+            : null;
+          return current;
+        }
+        alreadyApplied = false;
+        rollback = { state: saved };
+        const next = input.apply(current);
+        return marker ? withCallbackMarker(next, marker) : next;
+      },
+    );
+    return {
+      alreadyApplied,
+      nextState: result.nextState,
+      writtenVersion: result.writtenVersion,
+      rollback,
+    };
   }
 
   async function rollbackCardState(input: {
@@ -226,6 +333,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
   return {
     loadCardState,
     updateCardStateCas,
+    applyCardCallbackCas,
     rollbackCardState,
     syncCardMessage,
   };
