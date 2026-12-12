@@ -50,7 +50,7 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
           if (!sources) throw new NativePullRequestCompletionError(
             "A declared PR artifact work product is unavailable. Cite a registered PR on this task or its canonical GitHub URL.",
           );
-          if (extractGitHubPullRequestReferences(sources).length === 1) return []; // Included with the registered PRs below.
+          if (extractGitHubPullRequestReferences(sources).length === 1) return [];
         } else if (extractGitHubPullRequestReferences([ref]).length === 1) {
           return [ref];
         }
