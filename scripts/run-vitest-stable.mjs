@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import {
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
 import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
+import { removeTestRoot, trackRunRoots } from "./vitest-temp-cleanup.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
 
 const repoRoot = process.cwd();
@@ -450,56 +451,7 @@ function selectSerializedSuites(routeTests, shardIndex, shardCount) {
   return shardFiles.map((file) => byRepoPath.get(file));
 }
 
-function findRetainedPostgresDir(directory) {
-  let entries;
-  try {
-    entries = readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-  if (entries.some((entry) => entry.isFile() && entry.name === "postmaster.pid")) return directory;
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const found = findRetainedPostgresDir(path.join(directory, entry.name));
-    if (found) return found;
-  }
-  return null;
-}
-
-function removeTestRoot(testRoot) {
-  const retained = findRetainedPostgresDir(testRoot);
-  if (retained) {
-    console.warn(`[test:run] keeping ${testRoot}: it contains a retained PostgreSQL data directory at ${retained}`);
-    return;
-  }
-  const makeWritable = (directory) => {
-    chmodSync(directory, 0o700);
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isDirectory()) makeWritable(path.join(directory, entry.name));
-    }
-  };
-  try {
-    makeWritable(testRoot);
-    rmSync(testRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  } catch (error) {
-    if (error?.code !== "ENOENT") console.warn(`[test:run] could not remove ${testRoot}: ${error.message}`);
-  }
-}
-
-let stopSignal = null;
-const activeRuns = new Set();
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.once(signal, () => {
-    stopSignal = signal;
-    const children = [...activeRuns].filter((run) => run.child);
-    if (children.length > 0) {
-      for (const run of children) run.child.kill(signal);
-      return;
-    }
-    for (const run of activeRuns) removeTestRoot(run.testRoot);
-    process.kill(process.pid, signal);
-  });
-}
+const runRoots = trackRunRoots();
 
 function isolatedTestEnv() {
   invocationIndex += 1;
@@ -530,15 +482,15 @@ function isolatedTestEnv() {
 }
 
 async function runVitest(args, label, exactFiles = false) {
-  if (stopSignal) throw new Error(`stopped by ${stopSignal}`);
+  if (runRoots.stopSignal) throw new Error(`stopped by ${runRoots.stopSignal}`);
   console.log(`\n[test:run] ${label}`);
   const isolated = isolatedTestEnv();
   const run = { testRoot: isolated.testRoot, child: null };
-  activeRuns.add(run);
+  runRoots.activeRuns.add(run);
   try {
     await runVitestInRoot(run, isolated, args, label, exactFiles);
   } finally {
-    activeRuns.delete(run);
+    runRoots.activeRuns.delete(run);
     removeTestRoot(run.testRoot);
   }
 }
@@ -1033,4 +985,4 @@ try {
   process.exitCode = 1;
 }
 
-if (stopSignal) process.kill(process.pid, stopSignal);
+if (runRoots.stopSignal) process.kill(process.pid, runRoots.stopSignal);

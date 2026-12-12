@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { findRetainedPostgresDir, removeTestRoot, trackRunRoots } from "../vitest-temp-cleanup.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const vitest = path.join(root, "node_modules/vitest/vitest.mjs");
@@ -179,4 +180,86 @@ test("the wrapper keeps a run root that holds a retained Postgres data directory
   const normal = runWrapperWithFakeVitest(t, { retainCluster: false });
   assert.equal(normal.result.status, 0, normal.output);
   assert.equal(existsSync(normal.testRoot), false, normal.output);
+});
+
+function scratchDir(t, prefix) {
+  const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)));
+  t.after(() => removeTree(directory));
+  return directory;
+}
+
+test("findRetainedPostgresDir finds a nested postmaster.pid and ignores missing directories", (t) => {
+  const scratch = scratchDir(t, "pc-cleanup-find-");
+  const data = path.join(scratch, "tmp", "paperclip-pg-x", "data");
+  mkdirSync(data, { recursive: true });
+  assert.equal(findRetainedPostgresDir(scratch), null);
+  writeFileSync(path.join(data, "postmaster.pid"), "4242\n");
+  assert.equal(findRetainedPostgresDir(scratch), data);
+  assert.equal(findRetainedPostgresDir(path.join(scratch, "missing")), null);
+});
+
+test("removeTestRoot removes read-only trees, keeps symlink targets and keeps retained clusters", (t) => {
+  const scratch = scratchDir(t, "pc-cleanup-remove-");
+  const outside = path.join(scratch, "outside");
+  mkdirSync(outside);
+  writeFileSync(path.join(outside, "keep.txt"), "keep");
+  const testRoot = path.join(scratch, "root");
+  const locked = path.join(testRoot, "tmp", "locked");
+  mkdirSync(locked, { recursive: true });
+  writeFileSync(path.join(locked, "file.txt"), "x");
+  symlinkSync(outside, path.join(testRoot, "tmp", "link"), "dir");
+  chmodSync(locked, 0o500);
+  removeTestRoot(testRoot);
+  assert.equal(existsSync(testRoot), false);
+  assert.equal(readFileSync(path.join(outside, "keep.txt"), "utf8"), "keep");
+
+  const retainedRoot = path.join(scratch, "retained");
+  mkdirSync(path.join(retainedRoot, "data"), { recursive: true });
+  writeFileSync(path.join(retainedRoot, "data", "postmaster.pid"), "4242\n");
+  const warn = t.mock.method(console, "warn", () => {});
+  removeTestRoot(retainedRoot);
+  assert.ok(existsSync(path.join(retainedRoot, "data", "postmaster.pid")));
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /keeping .*retained/);
+  removeTestRoot(path.join(scratch, "missing"));
+  assert.equal(warn.mock.calls.length, 1);
+});
+
+function fakeProcess() {
+  const handlers = new Map();
+  const kills = [];
+  return {
+    pid: 4242,
+    handlers,
+    kills,
+    once(signal, handler) { handlers.set(signal, handler); },
+    kill(pid, signal) { kills.push([pid, signal]); },
+  };
+}
+
+test("trackRunRoots forwards a stop signal to every active child", () => {
+  const proc = fakeProcess();
+  const tracker = trackRunRoots(proc);
+  assert.deepEqual([...proc.handlers.keys()], ["SIGINT", "SIGTERM", "SIGHUP"]);
+  const sent = [];
+  const child = (name) => ({ kill: (signal) => sent.push([name, signal]) });
+  tracker.activeRuns.add({ testRoot: "/nonexistent-a", child: child("a") });
+  tracker.activeRuns.add({ testRoot: "/nonexistent-b", child: null });
+  tracker.activeRuns.add({ testRoot: "/nonexistent-c", child: child("c") });
+  proc.handlers.get("SIGTERM")();
+  assert.equal(tracker.stopSignal, "SIGTERM");
+  assert.deepEqual(sent, [["a", "SIGTERM"], ["c", "SIGTERM"]]);
+  assert.deepEqual(proc.kills, []);
+});
+
+test("trackRunRoots removes active run roots and re-raises when no child is running", (t) => {
+  const scratch = scratchDir(t, "pc-cleanup-signal-");
+  const testRoot = path.join(scratch, "root");
+  mkdirSync(path.join(testRoot, "tmp"), { recursive: true });
+  const proc = fakeProcess();
+  const tracker = trackRunRoots(proc);
+  tracker.activeRuns.add({ testRoot, child: null });
+  proc.handlers.get("SIGINT")();
+  assert.equal(tracker.stopSignal, "SIGINT");
+  assert.equal(existsSync(testRoot), false);
+  assert.deepEqual(proc.kills, [[4242, "SIGINT"]]);
 });
