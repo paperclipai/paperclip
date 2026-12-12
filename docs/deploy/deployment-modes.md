@@ -53,6 +53,13 @@ interop, `/usr/bin/wslinfo`, and Windows PowerShell on the standard `/mnt/c`
 mount. If the check fails, the client gets no implicit access. Linux clients
 still use the Linux process checks.
 
+Paperclip reuses one PowerShell process until it has been idle for 30 seconds.
+It accepts at most 64 outstanding Windows checks. New connections get no
+implicit access when the queue is full or a check takes over 6.5 seconds
+including queue time. A failed helper pauses lookups for five seconds.
+Retry with a new connection after the pause. A successful check applies
+only to the original connection.
+
 Repeat the steps if the network process restarts. To remove this access,
 restart Paperclip without the variable.
 

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { logger } from "./logger.js";
-import { findTrustedWindowsPeers } from "./wsl-windows-peer.js";
+import { createWindowsPeerCheck } from "./wsl-windows-peer.js";
 
 export const AGENT_RUN_ENVIRONMENT_MARKERS = [
   "PAPERCLIP_RUN_ID",
@@ -42,7 +42,7 @@ export type LocalPeerOwner = number | null | "unsupported" | "windows_candidate"
 
 export interface LocalProcessInspector {
   findPeerPids(sockets: readonly LocalPeerEndpoints[]): Promise<LocalPeerOwner[] | "unsupported">;
-  findTrustedWindowsPeers?(sockets: readonly LocalPeerEndpoints[]): Promise<ReadonlySet<LocalPeerEndpoints>>;
+  isTrustedWindowsPeer?(socket: LocalPeerEndpoints): Promise<boolean>;
   ancestries(pids: readonly number[], stopAt: ReadonlySet<number>): Promise<Map<number, LocalProcessInfo[] | null>>;
   ancestorPids(pid: number): Promise<number[] | null>;
 }
@@ -189,9 +189,7 @@ async function linuxProcessInfo(pid: number): Promise<LocalProcessInfo | null> {
 
 function createLinuxInspector(env: NodeJS.ProcessEnv): LocalProcessInspector {
   const windowsProcess = env.PAPERCLIP_WSL_TRUSTED_PROCESS;
-  const checkWindows = windowsProcess && env.WSL_INTEROP
-    ? (sockets: readonly LocalPeerEndpoints[]) => findTrustedWindowsPeers(windowsProcess, sockets, runCommand)
-    : undefined;
+  const checkWindows = windowsProcess && env.WSL_INTEROP ? createWindowsPeerCheck(windowsProcess) : undefined;
   const findPeerPids: LocalProcessInspector["findPeerPids"] = async (sockets) => {
     const tables = await readProcNetTables();
     if (!tables) return windowsProcess ? sockets.map(() => null) : "unsupported";
@@ -229,7 +227,7 @@ function createLinuxInspector(env: NodeJS.ProcessEnv): LocalProcessInspector {
       return { candidates: hidden };
     });
   };
-  return { findPeerPids, findTrustedWindowsPeers: checkWindows, ...linuxProcessTree };
+  return { findPeerPids, isTrustedWindowsPeer: checkWindows, ...linuxProcessTree };
 }
 
 const linuxProcessTree: Pick<LocalProcessInspector, "ancestorPids" | "ancestries"> = {
@@ -376,13 +374,11 @@ export interface LocalAgentProcessBoundaryOptions {
 
 type LocalCheckResult = LocalPeerClassification | "windows_candidate";
 
-// Each queue batches concurrent requests and runs at most one scan at a time.
-// A slow host command must never hold the queue that scans Linux processes.
-function createPeerQueue<T extends LocalCheckResult>(
-  scan: (sockets: readonly LocalPeerEndpoints[]) => Promise<T[]>,
+// Host commands never hold the queue that scans Linux processes.
+function createPeerQueue(
+  scan: (sockets: readonly LocalPeerEndpoints[]) => Promise<LocalCheckResult[]>,
 ) {
-  type Result = T | "agent_run";
-  let queued: { socket: LocalPeerEndpoints; resolve: (result: Result) => void }[] = [];
+  let queued: { socket: LocalPeerEndpoints; resolve: (result: LocalCheckResult) => void }[] = [];
   let scanning = false;
 
   async function drain() {
@@ -403,7 +399,7 @@ function createPeerQueue<T extends LocalCheckResult>(
     }
   }
 
-  return (socket: LocalPeerEndpoints) => new Promise<Result>((resolve) => {
+  return (socket: LocalPeerEndpoints) => new Promise<LocalCheckResult>((resolve) => {
     queued.push({ socket, resolve });
     if (!scanning) {
       scanning = true;
@@ -428,7 +424,7 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
     return serverAncestors;
   }
 
-  const checkLocal = createPeerQueue<LocalCheckResult>(async (sockets) => {
+  const checkLocal = createPeerQueue(async (sockets) => {
     if (!inspector) return sockets.map(() => "unsupported");
     const owners = await inspector.findPeerPids(sockets);
     if (owners === "unsupported") return sockets.map(() => "unsupported");
@@ -450,18 +446,14 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
     });
   });
 
-  const checkWindows = createPeerQueue<LocalPeerClassification>(async (sockets) => {
-    const trusted = await inspector?.findTrustedWindowsPeers?.(sockets);
-    return sockets.map((socket) => trusted?.has(socket) ? "operator" : "agent_run");
-  });
-
   async function classifyUncached(socket: LocalPeerSocket): Promise<LocalPeerClassification> {
     if (!inspector) return "unsupported";
     const { remoteAddress, remotePort, localAddress, localPort } = socket;
     if (!remoteAddress || !remotePort || !localAddress || !localPort) return "agent_run";
     const endpoints = { remoteAddress, remotePort, localAddress, localPort };
     const local = await checkLocal(endpoints);
-    return local === "windows_candidate" ? checkWindows(endpoints) : local;
+    if (local !== "windows_candidate") return local;
+    return await inspector.isTrustedWindowsPeer?.(endpoints) ? "operator" : "agent_run";
   }
 
   async function classify(socket: LocalPeerSocket & object): Promise<LocalPeerClassification> {
