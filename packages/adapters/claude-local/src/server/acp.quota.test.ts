@@ -124,6 +124,29 @@ it("classifies quota without a reset time for the existing recovery backoff", as
 it.each([
   ["0.22.0", "oneshot"],
   ["0.22.0", "persistent"],
+])("waits for the hyphenated 5-hour Claude quota title with ACPX %s in %s mode", async (_version, mode) => {
+  const title = "You've hit your 5-hour limit · resets 6:40pm (America/New_York)";
+  const { result, logs } = await executeFailure(title, "limit", mode);
+  expect(result).toMatchObject({
+    exitCode: 1,
+    errorCode: "provider_quota",
+    errorFamily: "provider_quota",
+    retryNotBefore: "2026-07-15T22:40:00.000Z",
+    resultJson: {
+      errorFamily: "provider_quota",
+      retryNotBefore: "2026-07-15T22:40:00.000Z",
+      providerQuotaRetryNotBefore: "2026-07-15T22:40:00.000Z",
+    },
+  });
+  expect(result.errorMessage).toContain(title);
+  expect(result.resultJson?.terminalSessionFailure).toMatchObject({ title });
+  expect(result.summary).not.toContain(title);
+  expect(logs).toContain(title);
+});
+
+it.each([
+  ["0.22.0", "oneshot"],
+  ["0.22.0", "persistent"],
 ])("recognizes the Claude bridge quota fallback with ACPX %s in %s mode", async (_version, mode) => {
   // @agentclientprotocol/claude-agent-acp's quota_exhausted fallback title.
   const title = "The Claude account has no available quota.";
