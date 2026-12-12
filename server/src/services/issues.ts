@@ -2977,6 +2977,127 @@ async function listUnresolvedBlockerIssueIds(
     )
     .then((rows) => rows.map((row) => row.id));
 }
+
+type IssueAssignmentPatch = {
+  assigneeAgentId?: string | null;
+  assigneeUserId?: string | null;
+  status?: string | null;
+  blockedByIssueIds?: string[];
+  projectWorkspaceId?: unknown;
+  conversationAgentId?: unknown;
+  conversationUserId?: unknown;
+  conversationState?: unknown;
+  conversationSessionGeneration?: unknown;
+  conversationBoundaryCommentId?: unknown;
+  scope?: string | null;
+};
+
+export function assertConversationIdentityPatchAllowed(
+  existing: Pick<typeof issues.$inferSelect, "conversationAgentId">,
+  patch: IssueAssignmentPatch,
+) {
+  if (!existing.conversationAgentId) {
+    if (patch.scope === "chat") throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+    return;
+  }
+  if (patch.scope !== undefined && patch.scope !== "chat") {
+    throw unprocessable("Conversation issues must keep scope 'chat'");
+  }
+  if ((patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== existing.conversationAgentId)
+    || patch.assigneeUserId || patch.conversationAgentId !== undefined || patch.conversationUserId !== undefined
+    || patch.conversationState !== undefined || patch.conversationSessionGeneration !== undefined
+    || patch.conversationBoundaryCommentId !== undefined || patch.status === "done" || patch.status === "cancelled") {
+    throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
+  }
+}
+
+export async function assertIssueAssignmentPatchAllowed(
+  dbOrTx: Pick<Db, "select">,
+  existing: Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId" | "assigneeUserId">,
+  patch: IssueAssignmentPatch,
+) {
+  const nextAssigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
+  const nextAssigneeUserId = patch.assigneeUserId !== undefined ? patch.assigneeUserId : existing.assigneeUserId;
+  if (nextAssigneeAgentId && nextAssigneeUserId) {
+    throw unprocessable("Issue can only have one assignee");
+  }
+  if (
+    patch.status === "in_progress" &&
+    !nextAssigneeAgentId &&
+    !nextAssigneeUserId
+  ) {
+    throw unprocessable("in_progress issues require an assignee");
+  }
+  if (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== existing.assigneeAgentId) {
+    const externalBinding = await dbOrTx
+      .select({ id: chatConversations.id })
+      .from(chatConversations)
+      .where(
+        and(
+          eq(chatConversations.companyId, existing.companyId),
+          eq(chatConversations.issueId, existing.id),
+        ),
+      )
+      .limit(1)
+      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+    if (externalBinding) {
+      throw conflict(
+        "Agent assignment cannot change while this task is bound to an external channel",
+        {
+          code: "chat_binding_agent_locked",
+          conversationId: externalBinding.id,
+        },
+      );
+    }
+  }
+  if (patch.status !== "in_progress") return;
+  const dependencyReadiness = patch.blockedByIssueIds === undefined
+    ? (await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [existing.id])).get(existing.id)
+    : null;
+  const unresolvedBlockerIssueIds = patch.blockedByIssueIds !== undefined
+    ? await listUnresolvedBlockerIssueIds(dbOrTx, existing.companyId, patch.blockedByIssueIds)
+    : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+  if (unresolvedBlockerIssueIds.length > 0) {
+    const unresolvedBlockers = await listUnresolvedBlockerDetails(
+      dbOrTx,
+      existing.companyId,
+      unresolvedBlockerIssueIds,
+      dependencyReadiness?.pendingFinalizeBlockerIssueIds,
+    );
+    throw unprocessable("Issue is blocked by unresolved blockers", {
+      unresolvedBlockerIssueIds,
+      unresolvedBlockers,
+    });
+  }
+}
+
+export async function assertIssueWorkspacePatchAllowed(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  patch: Pick<IssueAssignmentPatch, "projectWorkspaceId">,
+) {
+  const projectWorkspaceId = patch.projectWorkspaceId;
+  if (typeof projectWorkspaceId !== "string" || !projectWorkspaceId) return;
+  const workspace = await dbOrTx
+    .select({ id: projectWorkspaces.id, companyId: projectWorkspaces.companyId })
+    .from(projectWorkspaces)
+    .where(eq(projectWorkspaces.id, projectWorkspaceId))
+    .then((rows: Array<{ id: string; companyId: string }>) => rows[0] ?? null);
+  if (!workspace) throw notFound("Project workspace not found");
+  if (workspace.companyId !== companyId) throw unprocessable("Project workspace must belong to same company");
+}
+
+export async function assertIssueReassignmentAllowed(
+  dbOrTx: Pick<Db, "select">,
+  existing: Pick<typeof issues.$inferSelect,
+    "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "conversationAgentId">,
+  patch: IssueAssignmentPatch,
+) {
+  assertConversationIdentityPatchAllowed(existing, patch);
+  if (patch.status) assertTransition(existing.status, patch.status);
+  await assertIssueAssignmentPatchAllowed(dbOrTx, existing, patch);
+  await assertIssueWorkspacePatchAllowed(dbOrTx, existing.companyId, patch);
+}
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
   companyId: string,
@@ -11902,19 +12023,7 @@ export function issueService(db: Db) {
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
-      if (existing.conversationAgentId) {
-        if (data.scope !== undefined && data.scope !== "chat") {
-          throw unprocessable("Conversation issues must keep scope 'chat'");
-        }
-        if ((data.assigneeAgentId !== undefined && data.assigneeAgentId !== existing.conversationAgentId)
-          || data.assigneeUserId || data.conversationAgentId !== undefined || data.conversationUserId !== undefined
-          || data.conversationState !== undefined || data.conversationSessionGeneration !== undefined
-          || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
-          throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
-        }
-      } else if (data.scope === "chat") {
-        throw unprocessable("Non-conversation issues cannot have scope 'chat'");
-      }
+      assertConversationIdentityPatchAllowed(existing, data);
 
       const {
         labelIds: nextLabelIds,
@@ -11954,31 +12063,6 @@ export function issueService(db: Db) {
           companyId: existing.companyId, title: issueData.title, issueId: existing.id,
           runIds: [actorRunId],
         });
-      }
-      if (
-        issueData.assigneeAgentId !== undefined &&
-        issueData.assigneeAgentId !== existing.assigneeAgentId
-      ) {
-        const externalBinding = await dbOrTx
-          .select({ id: chatConversations.id })
-          .from(chatConversations)
-          .where(
-            and(
-              eq(chatConversations.companyId, existing.companyId),
-              eq(chatConversations.issueId, existing.id),
-            ),
-          )
-          .limit(1)
-          .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-        if (externalBinding) {
-          throw conflict(
-            "Agent assignment cannot change while this task is bound to an external channel",
-            {
-              code: "chat_binding_agent_locked",
-              conversationId: externalBinding.id,
-            },
-          );
-        }
       }
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
@@ -12062,48 +12146,12 @@ export function issueService(db: Db) {
           ? issueData.assigneeUserId
           : existing.assigneeUserId;
 
-      if (nextAssigneeAgentId && nextAssigneeUserId) {
-        throw unprocessable("Issue can only have one assignee");
-      }
-      if (
-        patch.status === "in_progress" &&
-        !nextAssigneeAgentId &&
-        !nextAssigneeUserId
-      ) {
-        throw unprocessable("in_progress issues require an assignee");
-      }
-      if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
-          blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
-                dbOrTx,
-                existing.companyId,
-                blockedByIssueIds,
-              )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
-        if (unresolvedBlockerIssueIds.length > 0) {
-          const unresolvedBlockers = await listUnresolvedBlockerDetails(
-            dbOrTx,
-            existing.companyId,
-            unresolvedBlockerIssueIds,
-            dependencyReadiness?.pendingFinalizeBlockerIssueIds,
-          );
-          throw unprocessable("Issue is blocked by unresolved blockers", {
-            unresolvedBlockerIssueIds,
-            unresolvedBlockers,
-          });
-        }
-      }
+      await assertIssueAssignmentPatchAllowed(dbOrTx, existing, {
+        assigneeAgentId: issueData.assigneeAgentId,
+        assigneeUserId: issueData.assigneeUserId,
+        status: patch.status,
+        blockedByIssueIds,
+      });
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
@@ -12151,7 +12199,9 @@ export function issueService(db: Db) {
           ? { ...nextExecutionWorkspaceSettings }
           : null;
       }
-      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId);
+      await assertIssueWorkspacePatchAllowed(dbOrTx, existing.companyId, {
+        projectWorkspaceId: nextProjectWorkspaceId,
+      });
       if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId);
       if (
         isolatedWorkspacesEnabled &&

@@ -49,10 +49,11 @@ import { currentControllerProcessStamp } from "../services/controller-process-id
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
+import { issueRoutes } from "../routes/issues.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, or, inArray, sql } from "drizzle-orm";
+import { and, eq, ne, or, inArray, sql } from "drizzle-orm";
 import {
   afterAll,
   afterEach,
@@ -2087,6 +2088,94 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
     expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.reason, "missing_issue_comment")))).toHaveLength(0);
+  });
+
+  it("does not queue recovery for the outgoing assignee when an owned adapter settles a reassignment Stop", async () => {
+    const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+    await db.update(agents).set({ adapterConfig: { env: { OPENAI_API_KEY: "sk-test" } } }).where(eq(agents.id, agentId));
+    const heartbeat = heartbeatService(db);
+    let cancellation: ReturnType<typeof heartbeat.cancelRun> | null = null;
+    mockAdapterExecute.mockImplementationOnce(async (input?: unknown) => {
+      const invocation = input as { onCancellationReady: () => Promise<void>; onDispatch: () => void };
+      await invocation.onCancellationReady();
+      invocation.onDispatch();
+      expect(adapterExecutionControls.has(runId)).toBe(true);
+      cancellation = heartbeat.cancelRun(runId, "Cancelled before issue reassignment", {
+        errorCode: "issue_reassigned", suppressImmediateRecovery: true,
+        resultJson: { reassignmentStopConfirmed: true, issueMutationStopId: randomUUID() },
+        eventMessage: "run cancelled before issue reassignment", eventPayload: { issueId },
+      });
+      void cancellation.catch(() => undefined);
+      await waitForValue(async () => adapterExecutionControls.get(runId)?.controller.signal.aborted);
+      return { exitCode: null, signal: "SIGTERM", timedOut: false, errorMessage: "Cancelled",
+        resultJson: { executionCancellation: { state: "acknowledged" } },
+        summary: "Stopped turn", provider: "test", model: "test-model" };
+    });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(cancellation).not.toBeNull();
+    expect(await cancellation).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task).toMatchObject({ assigneeAgentId: agentId, executionRunId: null });
+    const others = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId)));
+    expect(others).toEqual([]);
+  });
+
+  it.each(["board", "other_agent", "self"] as const)("saves a reassignment made while an owned adapter runs the task (%s)", async actorKind => {
+    const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+    await db.update(agents).set({ adapterConfig: { env: { OPENAI_API_KEY: "sk-test" } } }).where(eq(agents.id, agentId));
+    const [target] = await db.insert(agents).values({ companyId, name: "New assignee", role: "engineer", status: "idle",
+      adapterType: "codex_local", adapterConfig: { env: { OPENAI_API_KEY: "sk-test" } },
+      runtimeConfig: { heartbeat: { wakeOnDemand: false } }, permissions: {} }).returning();
+    const [manager] = actorKind === "other_agent" ? await db.insert(agents).values({ companyId, name: "Manager", role: "ceo",
+      status: "idle", adapterType: "codex_local", adapterConfig: {}, permissions: { canCreateAgents: true } }).returning() : [];
+    const managerRunId = randomUUID();
+    if (manager) await db.insert(heartbeatRuns).values({ id: managerRunId, companyId, agentId: manager.id, status: "running",
+      startedAt: new Date(), contextSnapshot: { issueId: randomUUID() } });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = actorKind === "self"
+        ? { type: "agent", source: "agent_jwt", agentId, companyId, runId }
+        : manager
+        ? { type: "agent", source: "agent_jwt", agentId: manager.id, companyId, runId: managerRunId }
+        : { type: "board", source: "session", userId: "responsible-user", companyIds: [companyId],
+          memberships: [{ companyId, status: "active", membershipRole: "owner" }], isInstanceAdmin: false };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any, {}));
+    app.use(errorHandler);
+    if (actorKind === "board") await db.insert(companyMemberships).values({ companyId, principalType: "user",
+      principalId: "responsible-user", status: "active", membershipRole: "owner" }).onConflictDoNothing();
+    const heartbeat = heartbeatService(db);
+    let patch: Promise<request.Response> | null = null;
+    mockAdapterExecute.mockImplementationOnce(async (input?: unknown) => {
+      const invocation = input as { onCancellationReady: () => Promise<void>; onDispatch: () => void };
+      await invocation.onCancellationReady();
+      invocation.onDispatch();
+      let answered = false;
+      patch = request(app).patch(`/api/issues/${issueId}`).send({ assigneeAgentId: target!.id })
+        .then(res => { answered = true; return res; });
+      await waitForValue(async () => answered || adapterExecutionControls.get(runId)?.controller.signal.aborted);
+      if (!adapterExecutionControls.get(runId)?.controller.signal.aborted) {
+        return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+          summary: "Handed off.", provider: "test", model: "test-model" };
+      }
+      return { exitCode: null, signal: "SIGTERM", timedOut: false, errorMessage: "Cancelled",
+        resultJson: { executionCancellation: { state: "acknowledged" } },
+        summary: "Stopped turn", provider: "test", model: "test-model" };
+    });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(patch).not.toBeNull();
+    const res = await patch!;
+    expect({ status: res.status, body: res.status === 200 ? null : res.body }).toEqual({ status: 200, body: null });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task!.assigneeAgentId).toBe(target!.id);
+    const stopped = await heartbeat.getRun(runId);
+    if (actorKind !== "self") expect(stopped).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    if (stopped?.errorCode === "issue_reassigned") expect(task!.assigneeAgentId).not.toBe(agentId);
   });
 
   it("persists the normalized failure without permanently blocking the conversation", async () => {
