@@ -16,6 +16,7 @@ import {
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
 import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
+import { removeTestRoot, trackRunRoots } from "./vitest-temp-cleanup.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
 
 const repoRoot = process.cwd();
@@ -450,6 +451,8 @@ function selectSerializedSuites(routeTests, shardIndex, shardCount) {
   return shardFiles.map((file) => byRepoPath.get(file));
 }
 
+const runRoots = trackRunRoots();
+
 function isolatedTestEnv() {
   invocationIndex += 1;
   const tempRootParent = process.platform === "win32" ? os.tmpdir() : "/tmp";
@@ -479,8 +482,20 @@ function isolatedTestEnv() {
 }
 
 async function runVitest(args, label, exactFiles = false) {
+  if (runRoots.stopSignal) throw new Error(`stopped by ${runRoots.stopSignal}`);
   console.log(`\n[test:run] ${label}`);
   const isolated = isolatedTestEnv();
+  const run = { testRoot: isolated.testRoot, child: null };
+  runRoots.activeRuns.add(run);
+  try {
+    await runVitestInRoot(run, isolated, args, label, exactFiles);
+  } finally {
+    runRoots.activeRuns.delete(run);
+    removeTestRoot(run.testRoot);
+  }
+}
+
+async function runVitestInRoot(run, isolated, args, label, exactFiles) {
   const { env } = isolated;
   await new Promise((resolve, reject) => {
     const command = exactFiles ? process.execPath : "pnpm";
@@ -490,6 +505,7 @@ async function runVitest(args, label, exactFiles = false) {
       env: invocationEnv("vitest", env),
       stdio: "inherit",
     });
+    run.child = child;
     child.once("error", reject);
     child.once("close", (code, signal) => {
       if (code === 0) resolve();
@@ -968,3 +984,5 @@ try {
   console.error(`[test:run] ${error.message}`);
   process.exitCode = 1;
 }
+
+if (runRoots.stopSignal) process.kill(process.pid, runRoots.stopSignal);
