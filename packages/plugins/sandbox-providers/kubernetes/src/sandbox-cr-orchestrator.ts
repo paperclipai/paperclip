@@ -46,17 +46,32 @@ function mapSandboxPhase(cr: Record<string, unknown>): SandboxStatus {
   const conditions = Array.isArray(status.conditions) ? status.conditions as SandboxCondition[] : [];
   const ready = conditions.find((condition) => condition?.type === "Ready");
   const finished = conditions.find((condition) => condition?.type === "Finished" && condition.status === "True");
-  const failed = conditions.find((condition) => condition?.type === "Failed" && condition.status !== "False");
-  const failure = finished ?? failed ?? (ready?.status === "False" && ready.reason === "PodFailed" ? ready : undefined);
+  const failed = conditions.find((condition) => condition?.type === "Failed" && condition.status === "True");
+  const metadata = cr.metadata as { deletionTimestamp?: unknown } | undefined;
+  const terminating = Boolean(metadata?.deletionTimestamp)
+    || status.phase === "Terminating"
+    || ready?.reason === "PodTerminating";
 
+  if (terminating) {
+    return { phase: "Running", complete: false, active: 0, succeeded: 0, failed: 0, reason: "Terminating" };
+  }
+
+  const failure = failed
+    ?? (ready?.status === "False" && ready.reason === "PodFailed" ? ready : undefined)
+    ?? (finished?.reason === "PodFailed" ? finished : undefined);
   if (failure || status.phase === "Failed") {
     return {
       phase: "Failed", complete: false, active: 0, succeeded: 0, failed: 1,
-      reason: failure?.reason, message: failure?.message,
+      reason: failure?.reason ?? (typeof status.reason === "string" ? status.reason : undefined),
+      message: failure?.message ?? (typeof status.message === "string" ? status.message : undefined),
     };
   }
-  if ((cr.metadata && typeof cr.metadata === "object" && "deletionTimestamp" in cr.metadata) || status.phase === "Terminating") {
-    return { phase: "Running", complete: false, active: 0, succeeded: 0, failed: 0, reason: "Terminating" };
+  if (finished?.reason === "PodSucceeded" || status.phase === "Succeeded") {
+    return {
+      phase: "Succeeded", complete: true, active: 0, succeeded: 1, failed: 0,
+      reason: finished?.reason ?? (typeof status.reason === "string" ? status.reason : undefined),
+      message: finished?.message ?? (typeof status.message === "string" ? status.message : undefined),
+    };
   }
   if (ready?.status === "True" || (!ready && status.phase === "Ready")) {
     return { phase: "Running", complete: false, active: 1, succeeded: 0, failed: 0 };
@@ -258,6 +273,11 @@ export async function waitForSandboxReady(
     if (status.phase === "Failed") {
       throw new Error(
         `Sandbox ${namespace}/${name} failed: ${status.reason ?? "unknown reason"} — ${status.message ?? ""}`,
+      );
+    }
+    if (status.phase === "Succeeded") {
+      throw new Error(
+        `Sandbox ${namespace}/${name} completed successfully before becoming Ready`,
       );
     }
     if (status.reason === "Terminating") {

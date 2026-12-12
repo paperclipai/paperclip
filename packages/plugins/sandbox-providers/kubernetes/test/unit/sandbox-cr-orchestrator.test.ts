@@ -95,6 +95,27 @@ describe("getSandboxCrStatus", () => {
     expect(status.reason).toBe("ImagePullFailed");
   });
 
+  it("maps a v1beta1 PodSucceeded condition to a successful terminal status", async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: {
+        conditions: [
+          { type: "Ready", status: "False", reason: "PodSucceeded" },
+          { type: "Finished", status: "True", reason: "PodSucceeded" },
+        ],
+      },
+    });
+    const clients = { custom: { getNamespacedCustomObject: get } };
+    const status = await getSandboxCrStatus(clients as never, "ns", "pc-abc");
+    expect(status).toMatchObject({
+      phase: "Succeeded",
+      complete: true,
+      active: 0,
+      succeeded: 1,
+      failed: 0,
+      reason: "PodSucceeded",
+    });
+  });
+
   it("maps phase=Terminating to SandboxStatus.phase=Running with reason=Terminating", async () => {
     const get = vi.fn().mockResolvedValue(makeCr("Terminating"));
     const clients = { custom: { getNamespacedCustomObject: get } };
@@ -241,6 +262,19 @@ describe("waitForSandboxReady", () => {
     const clients = { custom: { getNamespacedCustomObject: get } };
     await expect(waitForSandboxReady(clients as never, "ns", "pc-abc"))
       .rejects.toThrow("PodFailed — Container exited");
+  });
+
+  it("does not report a successful terminal pod as a failure while waiting for Ready", async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: { conditions: [
+        { type: "Ready", status: "False", reason: "PodSucceeded" },
+        { type: "Finished", status: "True", reason: "PodSucceeded" },
+      ] },
+    });
+    const clients = { custom: { getNamespacedCustomObject: get } };
+    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc"))
+      .rejects.toThrow("Sandbox ns/pc-abc completed successfully before becoming Ready");
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it("uses the v1beta1 selector and ignores pods owned by a different Sandbox", async () => {
