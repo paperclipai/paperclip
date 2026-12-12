@@ -154,8 +154,9 @@ obligations across follow-up comments. Agents register their delivery PR as a
 `pull_request`. The `ref` accepts a GitHub PR URL or a reference in the form
 `work_product:<id>`, `work-product:<id>`, or `artifact:<id>`. The referenced
 record must be a non-archived PR work product on the same task and company
-with one verifiable GitHub identity. Creating a local commit or opening a PR
-does not complete that delivery.
+with one verifiable GitHub identity. If the record gives conflicting identities,
+correct its URL and metadata so they identify the same PR. Creating a local
+commit or opening a PR does not complete that delivery.
 
 Before accepting Done, the server verifies each non-archived PR work product and
 GitHub PR artifact with the company-scoped GitHub resolver. Only a verified merge

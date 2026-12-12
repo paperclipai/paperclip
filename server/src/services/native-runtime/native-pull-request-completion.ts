@@ -4,6 +4,7 @@ import { isConversation } from "../agent-conversations.js";
 import { createPullRequestMergeStateResolver, extractGitHubPullRequestReferences } from "../github-pull-request-merge.js";
 import { GIT_CREDENTIAL_TOKEN_ENV_KEY, resolveGitHubApiCredential, type GitHubApiCredential } from "../git-credentials.js";
 import { resolveGitHubCompletionCredentials } from "../github-operation-credentials.js";
+import { parseWorkProductReference } from "../work-product-references.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 export class NativePullRequestCompletionError extends Error {}
@@ -44,13 +45,17 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
       const artifact = record(value);
       const ref = typeof value === "string" ? value : artifact.ref;
       if (artifact.kind === "pull_request") {
-        const productId = typeof ref === "string" ? /^(?:work[_-]product|artifact):(.*)$/su.exec(ref.trim())?.[1] : undefined;
+        const productId = typeof ref === "string" ? parseWorkProductReference(ref.trim()) : undefined;
         if (productId !== undefined) {
           const sources = sourcesById.get(productId.trim().toLowerCase());
           if (!sources) throw new NativePullRequestCompletionError(
             "A declared PR artifact work product is unavailable. Cite a registered PR on this task or its canonical GitHub URL.",
           );
-          if (extractGitHubPullRequestReferences(sources).length === 1) return [];
+          const identities = extractGitHubPullRequestReferences(sources);
+          if (identities.length > 1) throw new NativePullRequestCompletionError(
+            "A declared PR artifact work product has conflicting GitHub identities. Correct the registered URL and metadata so they identify the same PR.",
+          );
+          if (identities.length === 1) return [];
         } else if (extractGitHubPullRequestReferences([ref]).length === 1) {
           return [ref];
         }

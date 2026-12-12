@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
+import { workProductReferenceForms } from "../work-product-references.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 
 export class NativeDeliverableEvidenceError extends Error {}
@@ -436,7 +437,7 @@ export async function validateNativeDeliverableEvidence(
       // its current bytes nor keeps them alive after workspace cleanup. Requested
       // files need a published URL or the verified attachment receipt above.
       const accessible = typeof product.url === "string" && /^https?:\/\//iu.test(product.url);
-      return accessible && [product.url, `work_product:${product.id}`, `work-product:${product.id}`, `artifact:${product.id}`]
+      return accessible && [product.url, ...workProductReferenceForms(product.id)]
         .some(ref => typeof ref === "string" && refs.has(ref));
     });
     if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. Continue publishing or report a concrete blocker; no human completion approval was created.");
