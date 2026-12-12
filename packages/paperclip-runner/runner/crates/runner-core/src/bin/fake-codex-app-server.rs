@@ -2368,6 +2368,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let duplicate_burst = args
                                 .iter()
                                 .any(|arg| arg == "--late-accounting-duplicate-burst");
+                            let replay = args.iter().any(|arg| arg == "--replay-late-accounting");
                             thread::spawn(move || {
                                 let deadline = std::time::Instant::now() + TEST_GATE_TIMEOUT;
                                 while !gate.is_file() && std::time::Instant::now() < deadline {
@@ -2398,10 +2399,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             );
                                         }
                                     }
-                                    let _ = send(
-                                        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":turn_id,
-                                    "tokenUsage":{"total":{"inputTokens":120,"outputTokens":12},"last":{"inputTokens":20,"outputTokens":2}}}}),
-                                    );
+                                    let usage = json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":turn_id,
+                                        "tokenUsage":{"total":{"inputTokens":120,"outputTokens":12},"last":{"inputTokens":20,"outputTokens":2}}}});
+                                    let _ = send(usage.clone());
+                                    if replay {
+                                        let _ = fs::write(gate.with_extension("sent"), "sent");
+                                        let deadline =
+                                            std::time::Instant::now() + TEST_GATE_TIMEOUT;
+                                        while gate.is_file() && std::time::Instant::now() < deadline
+                                        {
+                                            thread::sleep(Duration::from_millis(3));
+                                            let _ = send(usage.clone());
+                                        }
+                                        let _ = fs::write(gate.with_extension("done"), "done");
+                                    }
                                     if unsafe_tail {
                                         let _ = send(
                                             json!({"method":"turn/started","params":{"threadId":thread_id,"turn":{"id":"unsafe-next-turn"}}}),

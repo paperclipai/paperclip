@@ -5732,6 +5732,104 @@ fn durable_backend_drains_completed_turn_usage_and_passive_tail_during_warm_atta
 }
 
 #[test]
+fn warm_attach_retains_replayed_usage_for_the_previous_run() {
+    let directory = temporary_directory("warm-attach-accounting-replay");
+    let gate = directory.join("replay-usage");
+    let config = provider_config(
+        &directory,
+        &[
+            "--durable-turn-ids",
+            "--warm-tail-accounting",
+            "--late-accounting-tail-gate",
+            gate.to_str().unwrap(),
+            "--replay-late-accounting",
+        ],
+    );
+    let mut runner_config = durable_config(&directory);
+    let mut executor = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": task_context_tool_set()}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "old-turn",
+            3,
+            "turn.start",
+            json!({"text": "Finish the old run."}),
+        ))
+        .unwrap();
+    let events = wait_for_executor_event_batch(&mut executor, "turn.completed");
+    assert!(events.iter().any(|event| {
+        event.event_type == "usage.reported" && event.payload["runDelta"]["inputTokens"] == 100
+    }));
+
+    fs::write(&gate, "replay").unwrap();
+    let deadline = event_deadline();
+    while !gate.with_extension("sent").is_file() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let attached = executor.execute(&command(
+        "attach",
+        4,
+        "run.attach",
+        json!({"authorizedTools": task_context_tool_set()}),
+    ));
+    fs::remove_file(&gate).unwrap();
+    assert!(attached
+        .unwrap()
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "run.attached"));
+
+    let retained = executor.retained_events().unwrap();
+    let old_usage = retained
+        .iter()
+        .filter(|event| event.event_type == "usage.reported")
+        .collect::<Vec<_>>();
+    assert_eq!(old_usage.len(), 1);
+    assert_eq!(old_usage[0].payload["runDelta"]["inputTokens"], 120);
+    assert_eq!(old_usage[0].payload["runDeltaAvailable"], true);
+    assert!(old_usage[0].payload.get("reconciliation").is_none());
+    executor.acknowledge_events(retained.len()).unwrap();
+
+    runner_config.run_id = "run-2".to_owned();
+    executor.rotate_authority(&runner_config);
+    let deadline = event_deadline();
+    while !gate.with_extension("done").is_file() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    executor
+        .execute(&command(
+            "next-turn",
+            5,
+            "turn.start",
+            json!({"text": "Finish the next run."}),
+        ))
+        .unwrap();
+    let events = wait_for_executor_event_batch(&mut executor, "turn.completed");
+    let next_usage = events
+        .iter()
+        .filter(|event| event.event_type == "usage.reported")
+        .collect::<Vec<_>>();
+    assert_eq!(next_usage.len(), 1);
+    assert_eq!(next_usage[0].payload["runDelta"]["inputTokens"], 30);
+    assert_eq!(next_usage[0].payload["runDelta"]["outputTokens"], 3);
+    assert_eq!(next_usage[0].payload["runDeltaAvailable"], true);
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn durable_backend_rejects_new_work_in_a_completed_turn_tail() {
     let directory = temporary_directory("durable-warm-attach-foreign-turn");
     let notification_gate = directory.join("emit-foreign-turn");

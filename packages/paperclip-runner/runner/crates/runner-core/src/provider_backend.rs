@@ -3510,9 +3510,9 @@ impl CodexCommandExecutor {
     /// settled as expired.
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
-        let mut next_state = self
+        let state = self
             .state
-            .clone()
+            .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider has not been prepared"))?;
         // execute() restores the durable provider before dispatching run.attach.
         // Attachment asks one question: is anything live or waiting right now?
@@ -3523,19 +3523,19 @@ impl CodexCommandExecutor {
             .as_ref()
             .map(CodexProvider::run_attachment_live_work)
             .unwrap_or_default();
-        if next_state.thread_id.is_none() {
+        if state.thread_id.is_none() {
             blockers.push("no_provider_thread");
         }
-        if next_state.lifecycle == "closed" {
+        if state.lifecycle == "closed" {
             blockers.push("session_closed");
         }
-        if next_state.lifecycle == "reconciliation_required" {
+        if state.lifecycle == "reconciliation_required" {
             blockers.push("reconciliation_required");
         }
-        if next_state.active_provider_turn_id.is_some() {
+        if state.active_provider_turn_id.is_some() {
             blockers.push("durable_active_turn");
         }
-        if next_state.ambiguous_turn_start_pending {
+        if state.ambiguous_turn_start_pending {
             blockers.push("durable_ambiguous_turn_start");
         }
         // A call left pending by a closed provider turn can never be answered:
@@ -3543,30 +3543,28 @@ impl CodexCommandExecutor {
         // controller never delivers the old run's results. Record it as an
         // expired failure with an unknown outcome so the session continues.
         // A call the live provider still waits on keeps blocking attachment.
+        let mut tool_bridge = state.tool_bridge.clone();
         let expired_tool_calls = if blockers.is_empty() {
-            next_state
-                .tool_bridge
-                .expire_closed_turn_calls()
-                .map_err(|error| {
-                    DurableRunnerError::invalid(format!(
-                        "run.attach could not settle tool calls left by a closed turn: {error}"
-                    ))
-                })?
+            tool_bridge.expire_closed_turn_calls().map_err(|error| {
+                DurableRunnerError::invalid(format!(
+                    "run.attach could not settle tool calls left by a closed turn: {error}"
+                ))
+            })?
         } else {
             Vec::new()
         };
-        if next_state.tool_bridge.pending_calls().next().is_some() {
+        if tool_bridge.pending_calls().next().is_some() {
             blockers.push("durable_pending_tool_calls");
         }
         // An active goal lets a running provider start its next turn at any moment.
         // A stopped provider starts nothing, and `working_now` can be stale after a
         // stop, so only the goal's status with a live process counts.
         let goal_active = self.provider.is_some()
-            && next_state
+            && state
                 .goal
                 .as_ref()
                 .is_some_and(|goal| goal.status == "active");
-        if goal_continues_after_turn(&next_state, goal_active) {
+        if goal_continues_after_turn(state, goal_active) {
             blockers.push("durable_active_goal");
         }
         if !blockers.is_empty() {
@@ -3589,6 +3587,7 @@ impl CodexCommandExecutor {
             .map_err(|_| {
                 DurableRunnerError::invalid("run.attach runtime launch arguments are invalid")
             })?;
+        let mut next_config = state.config.clone();
         let mut upgraded_skill_config = false;
         if let Some(provider) = payload.get("provider") {
             let mut config: CodexProviderConfig = serde_json::from_value(provider.clone())
@@ -3604,29 +3603,29 @@ impl CodexCommandExecutor {
             if runtime_launch_args.is_some()
                 && config.provider == "codex"
                 && Self::stable_launch_args(&config.args)
-                    == Self::stable_launch_args(&next_state.config.args)
+                    == Self::stable_launch_args(&next_config.args)
             {
-                config.args = next_state.config.args.clone();
+                config.args = next_config.args.clone();
             }
             // Pre-fix checkpoints dropped this field. A fresh settled run may
             // adopt the explicit controller setting once, then must reopen the
             // same thread so the provider receives it. Known settings remain
             // immutable within this profile, like the other durable fields.
-            if next_state.config.provider == "codex"
-                && next_state.config.include_skill_instructions.is_none()
+            if next_config.provider == "codex"
+                && next_config.include_skill_instructions.is_none()
                 && config.include_skill_instructions.is_some()
             {
-                next_state.config.include_skill_instructions = config.include_skill_instructions;
+                next_config.include_skill_instructions = config.include_skill_instructions;
                 upgraded_skill_config = true;
             }
-            if next_state.config.provider == "cursor_cloud"
+            if next_config.provider == "cursor_cloud"
                 && config.provider == "cursor_cloud"
                 && self.provider.is_none()
-                && next_state.lifecycle == "prepared"
+                && state.lifecycle == "prepared"
             {
-                next_state.config.instructions = config.instructions.clone();
+                next_config.instructions = config.instructions.clone();
             }
-            if config != next_state.config {
+            if config != next_config {
                 return Err(DurableRunnerError::invalid(
                     "run.attach cannot change the durable Codex provider profile",
                 )
@@ -3634,19 +3633,17 @@ impl CodexCommandExecutor {
             }
         }
         let runtime_launch_changed = if let Some(args) = runtime_launch_args {
-            if next_state.config.provider != "codex"
-                || Self::stable_launch_args(&args)
-                    != Self::stable_launch_args(&next_state.config.args)
+            if next_config.provider != "codex"
+                || Self::stable_launch_args(&args) != Self::stable_launch_args(&next_config.args)
             {
                 return Err(DurableRunnerError::invalid(
                     "run.attach cannot change protected launch arguments",
                 )
                 .with_classification(PROVIDER_ATTACH_REFUSED));
             }
-            let changed = args != next_state.config.args;
-            next_state.config.args = args;
-            next_state
-                .config
+            let changed = args != next_config.args;
+            next_config.args = args;
+            next_config
                 .validate()
                 .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
             changed
@@ -3655,14 +3652,67 @@ impl CodexCommandExecutor {
         };
         let completion_contract = completion_contract(payload)?;
         let tool_set = authorized_tool_set(payload)?;
-        next_state
-            .tool_bridge
-            .attach_run(tool_set)
-            .map_err(|error| {
-                DurableRunnerError::invalid(format!(
-                    "run.attach tool contract could not be rebound: {error}"
-                ))
-            })?;
+        tool_bridge.attach_run(tool_set).map_err(|error| {
+            DurableRunnerError::invalid(format!(
+                "run.attach tool contract could not be rebound: {error}"
+            ))
+        })?;
+        let mut attachment_accounting = Vec::new();
+        let retention = if let Some(provider) = self.provider.as_mut() {
+            if runtime_launch_changed || upgraded_skill_config {
+                Ok(None)
+            } else {
+                provider
+                    .prepare_run_attachment(
+                        tool_bridge.authorized_tools().cloned(),
+                        completion_contract.as_ref().map(|contract| {
+                            (
+                                contract.revision.as_str(),
+                                contract.criterion_ids.as_slice(),
+                            )
+                        }),
+                        &mut attachment_accounting,
+                    )
+                    .map_err(|error| {
+                        DurableRunnerError::invalid(format!(
+                            "failed to retain Codex for warm run attachment: {error}"
+                        ))
+                    })
+            }
+        } else if (state.lifecycle == "prepared"
+            || (self.awaiting_new_run_attach
+                && matches!(state.lifecycle.as_str(), "session_open" | "provider_exited")))
+            && state.provider_process_generation > 0
+        {
+            // turn.stop deliberately terminates the exact old process and
+            // retains a prepared, settled thread checkpoint. Rebind only its
+            // validated run-scoped settings here; open_session then restores
+            // that same thread under the new authority. Never restart during
+            // drain/suspend or require the stopped process to still exist.
+            Ok(None)
+        } else {
+            return Err(DurableRunnerError::invalid(
+                "run.attach requires the restored Codex provider process",
+            ));
+        };
+        self.persist_completed_accounting_tail(attachment_accounting, retention.is_err())?;
+        let prepared_attachment = retention?;
+        let mut next_state = self
+            .state
+            .clone()
+            .ok_or_else(|| DurableRunnerError::invalid("Codex provider has not been prepared"))?;
+        let goal_active = self.provider.is_some()
+            && next_state
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.status == "active");
+        if goal_continues_after_turn(&next_state, goal_active) {
+            return Err(DurableRunnerError::invalid(
+                "run.attach requires a settled Codex provider session: durable_active_goal",
+            ));
+        }
+        next_state.config = next_config;
+        next_state.tool_bridge = tool_bridge;
         if let Some(usage) = next_state.codex_usage.as_mut() {
             usage.begin_run();
         }
@@ -3687,53 +3737,7 @@ impl CodexCommandExecutor {
         next_state.active_provider_result_disposition = None;
         next_state.clear_terminal_tool_rejection();
         next_state.last_agent_message = None;
-        let mut attachment_accounting = Vec::new();
-        let retention = if let Some(provider) = self.provider.as_mut() {
-            if runtime_launch_changed || upgraded_skill_config {
-                Ok(false)
-            } else {
-                provider
-                    .attach_run_in_place(
-                        next_state.tool_bridge.authorized_tools().cloned(),
-                        next_state.completion_contract.as_ref().map(|contract| {
-                            (
-                                contract.revision.as_str(),
-                                contract.criterion_ids.as_slice(),
-                            )
-                        }),
-                        &mut attachment_accounting,
-                    )
-                    .map_err(|error| {
-                        DurableRunnerError::invalid(format!(
-                            "failed to retain Codex for warm run attachment: {error}"
-                        ))
-                    })
-            }
-        } else if (next_state.lifecycle == "prepared"
-            || (self.awaiting_new_run_attach
-                && matches!(
-                    next_state.lifecycle.as_str(),
-                    "session_open" | "provider_exited"
-                )))
-            && next_state.provider_process_generation > 0
-        {
-            // turn.stop deliberately terminates the exact old process and
-            // retains a prepared, settled thread checkpoint. Rebind only its
-            // validated run-scoped settings here; open_session then restores
-            // that same thread under the new authority. Never restart during
-            // drain/suspend or require the stopped process to still exist.
-            Ok(false)
-        } else {
-            return Err(DurableRunnerError::invalid(
-                "run.attach requires the restored Codex provider process",
-            ));
-        };
-        self.persist_completed_accounting_tail(attachment_accounting, retention.is_err())?;
-        let retained_provider = match retention {
-            Ok(retained) => retained,
-            Err(error) => return Err(error),
-        };
-        if !retained_provider {
+        if prepared_attachment.is_none() {
             if let Some(provider) = self.provider.as_mut() {
                 provider.shutdown().map_err(|error| {
                     DurableRunnerError::invalid(format!(
@@ -3750,7 +3754,7 @@ impl CodexCommandExecutor {
             .pending_events
             .retain(|event| event.event_type != "session.resumed");
         next_state.awaiting_run_attach = false;
-        next_state.lifecycle = if retained_provider {
+        next_state.lifecycle = if prepared_attachment.is_some() {
             "session_open".to_owned()
         } else {
             // The next provider command restores the same checkpointed session
@@ -3758,6 +3762,12 @@ impl CodexCommandExecutor {
             "prepared".to_owned()
         };
         self.persist_state(&next_state)?;
+        if let Some(attachment) = prepared_attachment {
+            self.provider
+                .as_mut()
+                .expect("a prepared warm attachment retains its provider")
+                .finish_run_attachment(attachment);
+        }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
         Ok(expired_tool_calls)
