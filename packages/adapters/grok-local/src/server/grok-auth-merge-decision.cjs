@@ -5,13 +5,41 @@ const fs = require("fs");
 // packages/adapters/grok-local/src/server/grok-home.ts. If the auth format
 // changes (new shape, renamed field), update both sites together.
 
-// Matches the composite `<issuer>::<uuid>` top-level key. See grok-home.ts
+// Matches the composite `<issuer>::<suffix>` top-level key. See grok-home.ts
 // for the full rationale (the greedy `.+` backtracks to the last `::`).
 const GROK_IDENTITY_KEY_RE =
-  /^.+::[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+  /^.+::[0-9A-Za-z][0-9A-Za-z._-]*$/;
+
+// A UUID suffix identifies one account's stored session slot, so two equal
+// `<issuer>::<uuid>` keys prove the same credential entry. A named suffix
+// such as `cursor::session` is a constant every account of that issuer
+// writes — equal keys then prove nothing about which account signed in, and
+// a later `expires_at` must not let one account's login overwrite another
+// account's saved credential. Named keys therefore merge only when the
+// stored access tokens carry a matching account claim (see `readJwtSubject`).
+const GROK_UUID_SUFFIX_RE =
+  /::[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i;
+
+// Decodes the account claim of a JWT-shaped access token without verifying
+// the signature — both tokens were already trusted when stored, and the
+// claim only proves two stored logins name the same account. Returns null
+// for non-JWT values and payloads without `sub`/`email`.
+function readJwtSubject(token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    const subject = payload.sub ?? payload.email;
+    return typeof subject === "string" && subject.length > 0 ? subject : null;
+  } catch {
+    return null;
+  }
+}
 
 // Parses one already-decoded JSON value into `{ kind: "unusable" }` or
-// `{ kind: "usable", identityKey, expiresAtRaw }`. `expiresAtRaw` is the raw,
+// `{ kind: "usable", identityKey, expiresAtRaw, accountSubject }`.
+// `expiresAtRaw` is the raw,
 // still-undecoded `expires_at` field (or `undefined` when absent) — decoding
 // it is `readExpiry`'s job, kept separate so a caller can compare two already
 // -parsed shapes without touching the filesystem (see `decide` below).
@@ -31,7 +59,7 @@ function parseAuthValue(raw) {
     typeof refreshToken === "string" &&
     refreshToken.trim().length > 0;
   if (!hasUsableValue) return { kind: "unusable" };
-  return { kind: "usable", identityKey, expiresAtRaw: value.expires_at };
+  return { kind: "usable", identityKey, expiresAtRaw: value.expires_at, accountSubject: readJwtSubject(key) };
 }
 
 function parseAuthFile(filePath) {
@@ -97,16 +125,22 @@ const MAX_PLAUSIBLE_EXPIRY_MS = 400 * 24 * 60 * 60 * 1000;
 // bound without spawning a process and racing wall-clock drift. Guard order,
 // first match wins:
 //   1. Either side unusable, or the identity keys differ -> KEEP_DESTINATION.
-//   2. Either side's expiry is absent -> KEEP_DESTINATION.
-//   3. Either side's expiry is present but unreadable -> UNREADABLE_EXPIRY.
-//   4. The source expiry sits further ahead of `nowMs` than
+//   2. The shared identity key's suffix is a named (non-UUID) session id and
+//      the two sides' account claims cannot be proven equal ->
+//      KEEP_DESTINATION. A constant like `cursor::session` is written by
+//      every account of that issuer, so key equality alone would let one
+//      account's fresher login silently replace another account's
+//      credential.
+//   3. Either side's expiry is absent -> KEEP_DESTINATION.
+//   4. Either side's expiry is present but unreadable -> UNREADABLE_EXPIRY.
+//   5. The source expiry sits further ahead of `nowMs` than
 //      MAX_PLAUSIBLE_EXPIRY_MS -> IMPLAUSIBLE_EXPIRY. Only the source is
 //      bounded, and only against the caller's clock: the source is the
 //      sandbox-supplied side, so it must never be allowed to supply the
 //      reference time.
-//   5. The source expiry is strictly later than the destination expiry
+//   6. The source expiry is strictly later than the destination expiry
 //      -> USE_SOURCE.
-//   6. Otherwise (a tie, or the source is older) -> KEEP_DESTINATION.
+//   7. Otherwise (a tie, or the source is older) -> KEEP_DESTINATION.
 //
 // The predicate only ever reads the two files and exits with a code; it
 // never prints token bytes.
@@ -117,6 +151,12 @@ function decide(source, destination, nowMs) {
     source.identityKey !== destination.identityKey
   ) {
     return KEEP_DESTINATION;
+  }
+
+  if (!GROK_UUID_SUFFIX_RE.test(source.identityKey)) {
+    if (!source.accountSubject || !destination.accountSubject || source.accountSubject !== destination.accountSubject) {
+      return KEEP_DESTINATION;
+    }
   }
 
   const sourceExpiry = readExpiry(source.expiresAtRaw);

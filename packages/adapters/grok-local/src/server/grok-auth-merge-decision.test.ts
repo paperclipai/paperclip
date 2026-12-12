@@ -46,13 +46,24 @@ describe("grok-auth-merge-decision predicate", () => {
     }
   });
 
-  function usableAuthJson(input: { identityKey?: string; expiresAt?: unknown; marker: string }): string {
+  function usableAuthJson(input: {
+    identityKey?: string;
+    expiresAt?: unknown;
+    marker: string;
+    key?: string;
+    refreshToken?: string;
+  }): string {
     const value: Record<string, unknown> = {
-      key: `key-${input.marker}`,
-      refresh_token: `refresh-${input.marker}`,
+      key: input.key ?? `key-${input.marker}`,
+      refresh_token: input.refreshToken ?? `refresh-${input.marker}`,
     };
     if (input.expiresAt !== undefined) value.expires_at = input.expiresAt;
     return JSON.stringify({ [input.identityKey ?? IDENTITY_A]: value });
+  }
+
+  function jwtKey(subject: string): string {
+    const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+    return `${b64({ alg: "none", typ: "JWT" })}.${b64({ sub: subject })}.sig`;
   }
 
   const ABSENT = Symbol("absent");
@@ -126,6 +137,55 @@ describe("grok-auth-merge-decision predicate", () => {
       extra: { key: "k2", refresh_token: "r2" },
     });
     expect(await runDecision({ sourceAuth: multiKeySource, destinationAuth })).toBe(KEEP_DESTINATION);
+  });
+
+  it("treats a cursor::session identity key as usable", async () => {
+    const now = Date.now();
+    const sourceAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "src",
+      key: jwtKey("account-1"),
+      expiresAt: new Date(now + 2 * 60_000).toISOString(),
+    });
+    const destinationAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "dst",
+      key: jwtKey("account-1"),
+      expiresAt: new Date(now + 60_000).toISOString(),
+    });
+    expect(await runDecision({ sourceAuth, destinationAuth })).toBe(USE_SOURCE);
+  });
+
+  it("keeps the destination when a shared named session key cannot prove the same account", async () => {
+    const now = Date.now();
+    const sourceAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "src",
+      key: jwtKey("account-2"),
+      expiresAt: new Date(now + 2 * 60_000).toISOString(),
+    });
+    const destinationAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "dst",
+      key: jwtKey("account-1"),
+      expiresAt: new Date(now + 60_000).toISOString(),
+    });
+    expect(await runDecision({ sourceAuth, destinationAuth })).toBe(KEEP_DESTINATION);
+  });
+
+  it("keeps the destination when a named session key carries no decodable account claim", async () => {
+    const now = Date.now();
+    const sourceAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "src",
+      expiresAt: new Date(now + 2 * 60_000).toISOString(),
+    });
+    const destinationAuth = usableAuthJson({
+      identityKey: "cursor::session",
+      marker: "dst",
+      expiresAt: new Date(now + 60_000).toISOString(),
+    });
+    expect(await runDecision({ sourceAuth, destinationAuth })).toBe(KEEP_DESTINATION);
   });
 
   it("reads an ISO-8601 expiry, an epoch-seconds expiry, and an epoch-milliseconds expiry", async () => {
