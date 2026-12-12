@@ -653,6 +653,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
   "configuration_incomplete",
+  "sandbox_configuration_invalid",
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
