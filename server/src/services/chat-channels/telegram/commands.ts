@@ -1,4 +1,4 @@
-import { commandTargetsBot, linearControlCommand, type chatSurfaceKind } from "../inbound/surfaces.js";
+import { linearControlCommand, type chatSurfaceKind } from "../inbound/surfaces.js";
 import type { DbTransaction, EndpointRow, LifecycleRuntimeFence, RuntimeContext } from "../runtime-types.js";
 import { createProviderEffects, type ProviderEffectTarget } from "../provider-effects.js";
 
@@ -37,15 +37,26 @@ import type {
 
 import type { EndpointRecord } from "../runtime-types.js";
 
+function telegramCommandForThisBot(
+  text: string,
+  botUsername?: string | null,
+): string | null {
+  const trimmed = text.trim();
+  const match = /^(\/[a-z][\w-]*)@([\w.-]+)(?=\s|$)/i.exec(trimmed);
+  if (!match) return trimmed;
+  const ownBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
+  if (!ownBot || match[2]!.toLowerCase() !== ownBot) return null;
+  return `${match[1]}${trimmed.slice(match[0].length)}`;
+}
+
 export function telegramGuidanceCommand(
   text: string,
   botUsername?: string | null,
 ): "start" | "task" | "unknown" | null {
-  const match = /^\/([a-z][\w-]*)(?:@([\w.-]+))?(?:\s|$)/i.exec(text.trim());
+  const commandText = telegramCommandForThisBot(text, botUsername);
+  if (commandText === null) return null;
+  const match = /^\/([a-z][\w-]*)(?:\s|$)/i.exec(commandText);
   const command = match?.[1]?.toLowerCase();
-  if (!commandTargetsBot(match?.[2], botUsername)) {
-    return null;
-  }
   if (
     !command ||
     command === "new" ||
@@ -397,7 +408,9 @@ export function telegramInboundControls(
   // A forum topic is a native provider thread and therefore stays bound to
   // one immutable Paperclip task, but the command must still be consumed
   // as control-plane input instead of becoming a task comment/wakeup.
-  const controlCommand = linearControlCommand(text, options?.botUsername);
+  const commandText = telegramCommandForThisBot(text, options?.botUsername);
+  const controlCommand =
+    commandText === null ? null : linearControlCommand(commandText);
   const guidanceCommand = telegramGuidanceCommand(text, options?.botUsername);
   const bypassesControlChronology = controlCommand === "status" ||
     (controlCommand === "new" && isForumTopic) || guidanceCommand !== null;

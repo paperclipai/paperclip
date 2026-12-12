@@ -35,7 +35,6 @@ import {
   TELEGRAM_POLLING_OFFSET_KEY,
   TelegramPollingLoop,
 } from "./polling.js";
-import { linearControlCommand } from "../inbound/surfaces.js";
 
 function createMemoryPersistence(): ChatSdkStatePersistence {
   const store = new Map<string, ChatSdkStateRecord>();
@@ -379,9 +378,14 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     expect(textChild?.type === "text" && textChild.content.length).toBeLessThanOrEqual(3200);
   });
 
+  const telegramControl = (text: string, botUsername: string | null) =>
+    telegramInboundControls(text, "linear_group", { botUsername }).controlCommand;
+
   it("ignores @otherbot commands and preserves /task bodies starting with slash or carrying media", () => {
-    expect(linearControlCommand("/close@otherbot", "my_bot")).toBeNull();
-    expect(linearControlCommand("/close@my_bot", "my_bot")).toBe("close");
+    expect(telegramControl("/close@otherbot", "my_bot")).toBeNull();
+    expect(telegramControl("/close@my_bot", "my_bot")).toBe("close");
+    expect(telegramControl("/Close@My_Bot", "@my_bot")).toBe("close");
+    expect(telegramControl("/status", "my_bot")).toBe("status");
     expect(telegramGuidanceCommand("/help@otherbot", "my_bot")).toBeNull();
     expect(telegramGuidanceCommand("/help@my_bot", "my_bot")).toBe("unknown");
 
@@ -610,10 +614,10 @@ describe("Telegram chaos & stress regressions (unit)", () => {
   });
 
   it("fails closed on @otherbot commands when own botUsername is null or empty", () => {
-    expect(linearControlCommand("/close@otherbot", null)).toBeNull();
-    expect(linearControlCommand("/status@otherbot", "")).toBeNull();
-    expect(linearControlCommand("/close", null)).toBe("close");
-    expect(linearControlCommand("/close@mybot", "mybot")).toBe("close");
+    expect(telegramControl("/close@otherbot", null)).toBeNull();
+    expect(telegramControl("/status@otherbot", "")).toBeNull();
+    expect(telegramControl("/close", null)).toBe("close");
+    expect(telegramControl("/close@mybot", "mybot")).toBe("close");
     expect(telegramGuidanceCommand("/start@otherbot", null)).toBeNull();
     expect(telegramGuidanceCommand("/task@otherbot do x", "")).toBeNull();
     expect(telegramGuidanceCommand("/start", null)).toBe("start");

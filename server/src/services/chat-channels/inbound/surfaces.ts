@@ -167,26 +167,11 @@ function isIgnorableAuthor(author: {
   );
 }
 
-function commandTargetsBot(
-  targetBot: string | undefined,
-  botUsername?: string | null,
-): boolean {
-  if (!targetBot) return true;
-  const normalizedOwnBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
-  return Boolean(normalizedOwnBot) && targetBot.toLowerCase() === normalizedOwnBot;
-}
-
-function linearControlCommand(
-  text: string,
-  botUsername?: string | null,
-): "new" | "close" | "status" | null {
-  const match = /^\/(new|close|status)(?:@([\w.-]+))?\s*$/i.exec(text.trim());
-  if (!match) return null;
-  if (!commandTargetsBot(match[2], botUsername)) {
-    return null;
-  }
+function linearControlCommand(text: string): "new" | "close" | "status" | null {
+  const match = /^\/(new|close|status)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
   return (
-    (match[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ?? null
+    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ??
+    null
   );
 }
 
@@ -206,5 +191,5 @@ function actionThreadMatchesConversation(
   );
 }
 
-export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, isIgnorableAuthor, commandTargetsBot, linearControlCommand, actionThreadMatchesConversation };
+export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation };
 export type { ChatSurfaceKind };

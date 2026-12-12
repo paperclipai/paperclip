@@ -1180,6 +1180,7 @@
     "server/src/services/chat-channels/github/review-instructions.test.ts": 1835,
     "server/src/services/chat-channels/github/webhook-ingress.test.ts": 10592,
     "server/src/services/chat-channels/inbound/resource-admission.test.ts": 7160,
+    "server/src/services/chat-channels/inbound/surfaces.test.ts": 400,
     "server/src/services/chat-channels/inbound/wakeup-authorization-error.test.ts": 719,
     "server/src/services/chat-channels/slack/adapter.test.ts": 2482,
     "server/src/services/chat-channels/slack/cards.test.ts": 2156,
