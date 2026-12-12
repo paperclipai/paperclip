@@ -73,6 +73,18 @@ describe("resolveBundledPluginInstalls", () => {
     }]);
     expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("boxd");
   });
+  it("resolves the optional Upstash Box sandbox provider without making it a self-hosted default", () => {
+    expect(resolveBundledPluginInstalls(["upstash-box"], {
+      catalogRoot: CATALOG_ROOT,
+      env: {},
+      enforceCatalogRoot: true,
+    })).toEqual([{
+      key: "upstash-box",
+      pluginKey: "paperclip.upstash-box-sandbox-provider",
+      localPath: path.join(CATALOG_ROOT, "sandbox-providers/upstash-box"),
+    }]);
+    expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("upstash-box");
+  });
   it("resolves known keys to paths inside the catalog root", () => {
     const resolved = resolveBundledPluginInstalls(["kubernetes", "daytona"], {
       catalogRoot: CATALOG_ROOT,
