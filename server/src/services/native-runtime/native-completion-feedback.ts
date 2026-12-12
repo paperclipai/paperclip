@@ -13,6 +13,7 @@ import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
+import { assertGitHubInlineReplyComplete } from "../chat-channels/github/inline-reply-completion.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { assertCurrentWakeCommentsRead, NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ, NATIVE_CURRENT_WAKE_COMMENTS_UNREAD, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
@@ -250,6 +251,9 @@ export async function nativeCompletionFeedback(
   }
   if (issue.executionRunId && issue.executionRunId !== runId) {
     return "Report accepted; a newer run owns the task. Do not claim this report changed its status.";
+  }
+  if (result.reportedWorkDisposition === "done") {
+    await assertGitHubInlineReplyComplete(db, run, issue.id);
   }
   if (result.reportedWorkDisposition === "done" && !await onboardingFirstTaskCompletionAllowed(db, {
     companyId: run.companyId, issueId: issue.id, runId,

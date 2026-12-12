@@ -22,6 +22,8 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "../../services/native-runtime/current-wake-comments.js";
+import { nativeCompletionFeedback } from "../../services/native-runtime/native-completion-feedback.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { createAssignedMcpTools } from "../../services/native-runtime/assigned-mcp-tools.js";
@@ -47,6 +49,7 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
     readIssuesById,
     readChatGitHubReviewsByEndpointId,
     readHeartbeatRunsByCompanyId,
+    chatWakeContext,
     deliverMessage,
   } = h;
   const { signedGitHubWebhookRequest } = gh;
@@ -204,6 +207,77 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         for (const run of runs) expect(run).toMatchObject({ status: "failed", errorCode: "setup_failed" });
         expect(f.execute).not.toHaveBeenCalled();
       });
+    });
+
+    it("requires a published reply before completing a signed author follow-up on a merged PR", async () => {
+      const f = await subscribedGitHubFixture("github:paperclipai/paperclip:418:rc:83000");
+      const author = { id: 42, login: "octocat", type: "User" };
+      const pull = { number: 418, title: "Fix", state: "closed", merged: true, user: author,
+        head: { sha: "b".repeat(40) }, base: { sha: "a".repeat(40), ref: "master" }, labels: [] };
+      const replyTargets: string[] = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/418")) return Response.json(pull);
+        if (init?.method === "POST" && url.endsWith("/replies")) replyTargets.push(new URL(url).pathname);
+        return undefined;
+      });
+      const payload = { action: "created", installation: { id: 2468 },
+        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+        sender: author, pull_request: pull, comment: { id: 83001, body: "Fixed the earlier finding.", user: author,
+          in_reply_to_id: 83000, created_at: new Date().toISOString(), updated_at: new Date().toISOString() } };
+      f.runtime.endpoints.get(f.endpoint.id)!.webhookHook = async (request) => {
+        const event = await request.clone().json() as typeof payload;
+        const thread = makeThread({ channelId: event.repository.full_name,
+          id: `github:${event.repository.full_name}:${event.pull_request.number}:rc:${event.comment.in_reply_to_id}` }).thread;
+        await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
+          trigger: "subscribed_message", message: makeMessage({ id: String(event.comment.id), text: event.comment.body,
+            userId: String(event.sender.id), userName: event.sender.login }) });
+      };
+      const response = await f.service.handleWebhook(f.endpoint.publicId, "github", signedGitHubWebhookRequest({
+        event: "pull_request_review_comment", delivery: randomUUID(), payload, webhookSecret: f.webhookSecret,
+      }));
+      expect(response.status).toBeLessThan(300);
+      const issueId = f.conversation.issueId!;
+      const wake = await vi.waitFor(() => chatWakeContext({ issueId, endpointId: f.endpoint.id,
+        provider: "github", providerMessageId: "83001" }), { timeout: 10_000 });
+      const [delivery] = await db.select().from(chatDeliveries).where(and(eq(chatDeliveries.endpointId, f.endpoint.id),
+        eq(chatDeliveries.conversationId, f.conversation.id), eq(chatDeliveries.eventKind, "message")));
+      expect(delivery.normalizedEvent).toHaveProperty("githubManual.event", "comment");
+      expect(delivery.normalizedEvent).not.toHaveProperty("githubAutomatic");
+
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        nativeIssueId: issueId, status: "running", runtimeMode: "native", contextSnapshot: { ...wake,
+          paperclipExternalChatExecutionBound: true, paperclipWake: {
+            externalChatProvider: "github", externalChatExecutionBound: true, fallbackFetchNeeded: true,
+            commentIds: [wake.wakeCommentId], latestCommentId: wake.wakeCommentId, commentWindow: { requestedCount: 1 },
+          } } }).returning();
+      await db.update(issues).set({ status: "in_progress", executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+      const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId: run.id };
+      const binding = await resolveCurrentWakeCommentsBinding(db, session);
+      let cursor: string | null = null;
+      let wakeBody = "";
+      do {
+        const page = await readCurrentWakeComments(db, binding!, { cursor });
+        wakeBody += page.comments.map(comment => comment.bodyChunk).join("");
+        cursor = page.nextCursor;
+      } while (cursor);
+      expect(wakeBody).toContain("Fixed the earlier finding.");
+      const review = githubChatReviewService(db, f.providerFetch);
+      expect(await review.execute(session, "read_pull_request", { section: "metadata" })).toMatchObject({ pull: { merged: true } });
+      const finish = (summary: string) => nativeCompletionFeedback(db, run.id, {
+        schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary,
+        completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+        evidence: [], verification: [], attentionRequests: [], artifacts: [],
+      });
+      await expect(finish("The PR merged. No new review or comment was posted.")).rejects.toThrow(/publish.*inline.*GitHub/i);
+      const reply = { body: "Thanks, the change addresses the finding.", idempotencyKey: "merged-author-reply" };
+      await expect(review.execute(session, "comment", reply)).resolves.toMatchObject({ status: "processed" });
+      await expect(finish("Replied in the original thread.")).resolves.toContain("Completion report accepted");
+      expect(replyTargets).toEqual(["/repos/paperclipai/paperclip/pulls/418/comments/83000/replies"]);
+      expect(f.responseWrites.filter(write => write.body.startsWith(reply.body))).toEqual([
+        expect.objectContaining({ method: "PATCH" }),
+      ]);
+      expect(await readChatGitHubReviewsByEndpointId(f.endpoint.id)).toHaveLength(0);
     });
 
     it.each([
