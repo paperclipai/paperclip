@@ -262,7 +262,7 @@ function hasConstraintName(error: unknown, constraintName: string): boolean {
     || hasConstraintName(candidate.cause, constraintName);
 }
 
-function toEnvironment(row: EnvironmentRow): Environment {
+export function toEnvironment(row: EnvironmentRow): Environment {
   const driver = readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local";
   const config = cloneRecord(row.config) ?? {};
   let metadata = cloneRecord(row.metadata);
