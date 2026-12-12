@@ -57,6 +57,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     client: (connection, headers, request, signal, deadlineAt) =>
       trelloClient(headers, request, settings(connection).consumerKey, signal, deadlineAt),
   },
+  {
+    sourceTemplateKey: "figma", name: "Figma",
+    matches: isFigmaConnection, tools: FIGMA_TOOLS,
+    risk: figmaRisk, isCurrent: isCurrentFigmaCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      figmaClient(headers, request, signal, deadlineAt),
+  },
 ];
 
 export function restConnectorFor(connection: Connection): RestConnector | undefined {

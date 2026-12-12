@@ -9,6 +9,7 @@ import {
   isFigmaConnection,
 } from "./index.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
+import { restConnectorFor } from "../rest-registry.js";
 
 const VALID_TOKEN = "figd_test_secret_token_value";
 const AUTH_HEADERS = { Authorization: `Bearer ${VALID_TOKEN}` };
@@ -23,10 +24,12 @@ function jsonResponse(body: unknown, status = 200) {
 
 describe("figma REST connector", () => {
   it("matches only figma rest_api connections on the canonical base URL", () => {
-    expect(isFigmaConnection({
+    const conn = {
       transport: "rest_api",
       config: { sourceTemplateKey: "figma", connectionMethodKey: FIGMA_METHOD, url: FIGMA_API_URL },
-    })).toBe(true);
+    };
+    expect(isFigmaConnection(conn)).toBe(true);
+    expect(restConnectorFor(conn)?.sourceTemplateKey).toBe("figma");
     expect(isFigmaConnection({
       transport: "rest_api",
       config: { sourceTemplateKey: "figma", connectionMethodKey: FIGMA_METHOD, url: "https://evil.example/v1" },
@@ -96,6 +99,17 @@ describe("figma REST connector", () => {
     expect((await client.invoke("figma_get_file_versions", { fileKey: FILE_KEY }) as { versions: unknown[] }).versions).toHaveLength(1);
     expect((await client.invoke("figma_get_images", { fileKey: FILE_KEY, ids: ["0:1"], format: "svg", scale: 2 }) as { images: Record<string, string> }).images["0:1"]).toContain("img.png");
     expect((await client.invoke("figma_get_project_files", { projectId: "42" }) as { files: unknown[] }).files).toHaveLength(1);
+    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual([
+      "GET https://api.figma.com/v1/me",
+      "GET https://api.figma.com/v1/me",
+      `GET https://api.figma.com/v1/files/${FILE_KEY}?depth=2`,
+      `GET https://api.figma.com/v1/files/${FILE_KEY}/nodes?ids=0%3A1`,
+      `GET https://api.figma.com/v1/files/${FILE_KEY}/comments`,
+      `POST https://api.figma.com/v1/files/${FILE_KEY}/comments`,
+      `GET https://api.figma.com/v1/files/${FILE_KEY}/versions`,
+      `GET https://api.figma.com/v1/images/${FILE_KEY}?ids=0%3A1&format=svg&scale=2`,
+      "GET https://api.figma.com/v1/projects/42/files",
+    ]);
   });
 
   it("rejects missing token and invalid arguments", async () => {
