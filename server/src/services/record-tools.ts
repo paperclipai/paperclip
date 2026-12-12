@@ -16,6 +16,7 @@ import {
 import type { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
 import { fetchPaperclipApi, fetchPaperclipApiMultipart } from "./paperclip-api-loopback.js";
+import { deriveUniqueColumnKey } from "./records/common.js";
 import {
   attachRecordFileToolInput,
   createDatabaseToolInput,
@@ -294,9 +295,9 @@ function prevalidateDatabaseUpdates(
     const trimmedAgent = callerAgentId.trim();
     const retainsManageSchema = parsed.permissions.some(
       (grant) =>
-        grant.principalType === "agent" &&
-        grant.principalId.trim() === trimmedAgent &&
-        Boolean(grant.canManageSchema),
+        Boolean(grant.canManageSchema) &&
+        ((grant.principalType === "agent" && grant.principalId.trim() === trimmedAgent) ||
+          grant.principalType === "role"),
     );
     if (!retainsManageSchema) {
       throw badRequest(
@@ -344,11 +345,22 @@ function prevalidateDatabaseUpdates(
       }
     } else {
       projectedCounter += 1;
-      const projectedKey = (colMut.payload.key ?? slugifyRecordColumnKey(colMut.payload.name)).toLowerCase();
-      if (projectedCols.some((col) => !col.archived && col.key === projectedKey)) {
-        throw badRequest(
-          `Column key "${projectedKey}" already exists on record database "${initialDb.path}"; specify a distinct explicit key.`,
+      let projectedKey: string;
+      if (colMut.payload.key) {
+        projectedKey = colMut.payload.key.toLowerCase();
+        if (projectedCols.some((col) => !col.archived && col.key === projectedKey)) {
+          throw badRequest(
+            `Column key "${projectedKey}" already exists on record database "${initialDb.path}"; specify a distinct explicit key.`,
+          );
+        }
+      } else {
+        const activeKeys = new Set(
+          projectedCols.filter((col) => !col.archived).map((col) => col.key),
         );
+        projectedKey = deriveUniqueColumnKey(
+          slugifyRecordColumnKey(colMut.payload.name),
+          activeKeys,
+        ).toLowerCase();
       }
       projectedCols.push({
         id: `__projected_${projectedCounter}__`,

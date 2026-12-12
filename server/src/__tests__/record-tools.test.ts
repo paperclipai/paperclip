@@ -339,9 +339,16 @@ describe("record tools", () => {
     ).rejects.toThrow(/create-only field\(s\): kind/);
     expect(strictCheckApi.calls).toHaveLength(0);
 
-    // Rejects projected column-key collisions (via shared slugifyRecordColumnKey) before sending any mutation
+    // Rejects explicit column-key collisions upfront while allowing auto-suffixed keys (e.g. status_2) when key is omitted
     const collisionApi = fakeApi({
       [`GET /companies/${COMPANY}/record-databases/marketing%2Fcampaigns?includeArchivedColumns=true`]: {
+        body: dbDetail(),
+      },
+      [`POST /companies/${COMPANY}/record-databases/${DB_ID}/columns`]: {
+        status: 201,
+        body: { column: { id: "col-status-2", key: "status_2", kind: "text" }, database: dbDetail() },
+      },
+      [`PATCH /companies/${COMPANY}/record-databases/${DB_ID}`]: {
         body: dbDetail(),
       },
     });
@@ -352,13 +359,27 @@ describe("record tools", () => {
           name: "update_record_database",
           arguments: {
             database: "marketing/campaigns",
-            columns: [{ name: "Status", kind: "text" }],
+            columns: [{ key: "status", name: "Duplicate Status", kind: "text" }],
           },
         },
         collisionApi.fetcher,
       ),
     ).rejects.toThrow(/Column key "status" already exists/);
     expect(collisionApi.calls).toHaveLength(1);
+
+    await callRecordTool(
+      {
+        ...base,
+        name: "update_record_database",
+        arguments: {
+          database: "marketing/campaigns",
+          columns: [{ name: "Status", kind: "text" }],
+          naturalKeyColumns: ["status_2"],
+        },
+      },
+      collisionApi.fetcher,
+    );
+    expect(collisionApi.calls).toHaveLength(4);
 
     const renamed = (await callRecordTool(
       { ...base, name: "update_record_database", arguments: { renameFolder: { fromPrefix: "aeo", toPrefix: "growth" } } },
