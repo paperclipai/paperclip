@@ -33,6 +33,7 @@ const BOARD_ROUTE_ROOTS = new Set([
   "settings",
   "timeline",
   "status",
+  "records",
 ]);
 
 const GLOBAL_ROUTE_ROOTS = new Set(["auth", "invite", "board-claim", "cli-auth", "mcp-connect", "dot-connect", "assistant-connections", "docs", "instance"]);
