@@ -183,6 +183,35 @@ describe("ACPX runtime sandbox", () => {
     expect(JSON.stringify(sandbox.persistedEnvironment)).not.toContain("bound-key");
   });
 
+  it("writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in", async () => {
+    const fixture = await sandboxFixture("antigravity");
+    const defaultSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({ refresh_token: "fixture-token" }),
+      },
+    });
+    await defaultSandbox.initializeOwnedConfiguration?.();
+    const defaultCliSettings = join(defaultSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
+    expect((await stat(defaultCliSettings)).mode & 0o777).toBe(0o600);
+
+    const disabledSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({
+          refresh_token: "fixture-token",
+          paperclip: { usePaidCredits: false },
+        }),
+      },
+    });
+    await disabledSandbox.initializeOwnedConfiguration?.();
+    const disabledCliSettings = join(disabledSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(disabledCliSettings, "utf8"))).toEqual({ useG1Credits: false });
+  });
+
   it.each(["claude-sonnet-5", "sonnet", "custom-deployment-id"])(
     "preserves the requested Claude model %s in its isolated settings",
     async (model) => {
