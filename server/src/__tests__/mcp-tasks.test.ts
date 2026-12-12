@@ -365,9 +365,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(row!.lastInvocationId).toBe(row!.invocationId);
   });
 
-  it("attaches a keyed retry that carries a snapshot handle to its task", async () => {
+  it("attaches a keyed retry that carries a snapshot handle to its task after a restart", async () => {
     const server = taskServer();
-    const { call } = await setup(server);
+    const { call, restart } = await setup(server);
     const read = await call("read_draft");
     const handle = (read.result as { data: { structuredContent: { snapshot: { token: string } } } }).data.structuredContent.snapshot.token;
     expect(handle).toMatch(/^paperclip_snapshot_ref_[0-9a-f]{32}$/);
@@ -377,8 +377,14 @@ const support = await getEmbeddedPostgresTestSupport();
     // The provider gets the real token; saved identities keep the handle form.
     expect(builds).toHaveLength(1);
     expect(builds[0]!.body.params.arguments.snapshot.token).toBe("draft-rev-7");
+    restart();
     server.finish();
     expect(await call("build", { timeoutMs: 2_000, idempotencyKey: "draft-7", parameters })).toMatchObject({ status: "completed", result: { content: "build finished" } });
+    // A different call still needs a live handle and must not reach the provider.
+    await expect(call("build", { parameters: { ...parameters, ref: "other" } })).rejects.toMatchObject({
+      reasonCode: "snapshot_reference_expired",
+      details: { execution: { request: { dispatched: false } } },
+    });
     expect(server.requests.filter((request) => request.method === "tools/call" && request.body.params.name === "build")).toHaveLength(1);
   });
 

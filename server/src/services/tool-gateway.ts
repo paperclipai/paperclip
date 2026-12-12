@@ -8492,8 +8492,7 @@ export function createToolGatewayService(
     // Saved identities (tasks, question rounds, continuations) use the
     // arguments as the agent sent them, snapshot handles included, so a keyed
     // retry hashes the same form. Only the outbound request carries raw tokens.
-    const identityParameters = parameters;
-    parameters = resolveMcpParametersWithSnapshotHandles(session, tool, parameters);
+    const outboundParameters = () => resolveMcpParametersWithSnapshotHandles(session, tool, parameters);
     await assertApplicationFeatureAvailable(tool.applicationKey);
     // Recheck immediately before dispatch, including previously approved calls
     // and connections whose stored grant/catalog predates scope reduction.
@@ -8512,7 +8511,7 @@ export function createToolGatewayService(
       const client = restConnector.client(connection, await resolveCredentialHeaders(session, connection, grant),
         (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()), signal, deadlineAt);
-      const data = await client.invoke(entry.toolName, parameters);
+      const data = await client.invoke(entry.toolName, outboundParameters());
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     const nativeProvider = nativeProviderCatalogFor(connection);
@@ -8524,11 +8523,11 @@ export function createToolGatewayService(
         headers: await resolveCredentialHeaders(session, connection, grant),
         request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
-        toolName: entry.toolName, parameters, signal, deadlineAt });
+        toolName: entry.toolName, parameters: outboundParameters(), signal, deadlineAt });
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
-      const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
+      const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, outboundParameters());
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     const workspaceTarget = connection.config.sourceTemplateKey === "google-workspace"
@@ -8644,20 +8643,6 @@ export function createToolGatewayService(
           { connectionId: connection.id, catalogEntryId: entry.id, execution },
         );
       };
-      if (workspaceTarget?.transport === "google_mcp") {
-        const refusal = await googleWorkspaceMcpPreflightRefusal({
-          toolName: entry.toolName, arguments: parameters, inputSchema: entry.inputSchema,
-          callTool: (toolName, args) => callConnectionToolForCheck(session, tool, connection.id, toolName, args,
-            Math.max(1, deadlineAt - Date.now()), invocationId, callerHeaders, { run: taskSignals.run, caller: taskSignals.caller }),
-        });
-        if (refusal) {
-          execution.request.dispatched = false;
-          return {
-            result: normalizeMcpToolResult({ isError: true, content: [{ type: "text", text: refusal.message }] }, "mcp_http", false, sourceTemplateKey),
-            errorDetails: { toolCode: refusal.code, paperclipRefusal: refusal.message }, headerSummary, execution,
-          };
-        }
-      }
       if (workspaceTarget?.transport === "paperclip_rest") {
         execution.request.protocol = "Google Workspace REST";
         delete execution.request.mcpMethod;
@@ -8667,7 +8652,7 @@ export function createToolGatewayService(
         const outcome = await callGoogleWorkspaceRest({
           service: workspaceTarget.service,
           toolName: workspaceTarget.leaf,
-          arguments: parameters,
+          arguments: outboundParameters(),
           maxResultBytes: GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES,
           credentialHeaders,
           signal,
@@ -8713,7 +8698,7 @@ export function createToolGatewayService(
               })
             : undefined,
         });
-        const data = await client.call(entry.toolName, parameters);
+        const data = await client.call(entry.toolName, outboundParameters());
         const record = asRecord(data);
         const failedCommand = entry.toolName === `${RAILWAY_TOOL_PREFIX}run-command` && (record?.exitCode !== 0 || record?.timedOut === true || record?.truncated === true);
         return {
@@ -8768,7 +8753,7 @@ export function createToolGatewayService(
       }
       // The server's "try again" state from the previous identical call, if any.
       // Tied to the server that issued the state: a changed URL starts fresh.
-      const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(JSON.stringify(identityParameters ?? {})).digest("hex")}`;
+      const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(JSON.stringify(parameters ?? {})).digest("hex")}`;
       const continuation = mcpContinuations.get(continuationKey);
       // A person can answer the app's questions only when the call belongs to a task.
       const elicitationCall: McpElicitationCall | null = session.issueId ? {
@@ -8777,7 +8762,7 @@ export function createToolGatewayService(
         // Forwarded routing headers (such as a tenant) are part of the call:
         // one tenant's answers never go out with another tenant's headers.
         callIdentity: mcpElicitationCallIdentity(continuationKey, mcpTaskArgumentsIdentity(mcpTaskCallerHeaders(connection, callerHeaders))),
-        argumentsIdentity: mcpTaskArgumentsIdentity(identityParameters),
+        argumentsIdentity: mcpTaskArgumentsIdentity(parameters),
         appName: tool.applicationDisplayName?.trim() || connection.name.trim() || "The app",
       } : null;
       // A question round this exact call left for a person (stateless MCP).
@@ -8841,37 +8826,11 @@ export function createToolGatewayService(
           await cancel();
         }
       };
-      let callRequestId = requestId;
-      let callParams: Record<string, unknown> = {
-        name: upstreamToolName,
-        arguments: parameters,
-        ...(elicitationClaim
-          ? { inputResponses: elicitationClaim.responses, ...(elicitationClaim.requestState !== null ? { requestState: elicitationClaim.requestState } : {}) }
-          : continuation ? { requestState: continuation.requestState } : {}),
-      };
-      // The guard runs inside this call and the connection is pinned to the
-      // address it approved, so an operator-supplied hostname cannot be rebound
-      // onto a loopback or metadata address between validation and dispatch
-      // (PAP-17098).
-      // MCP Tasks are off unless the experimental setting is on; off, the call is exactly as before.
       const tasksOn = await mcpTasksEnabled();
-      const toolCallInit = (): RequestInit => ({
-        ...mcpHttpRequestInit(requestHeaders, { id: callRequestId, method: "tools/call", params: callParams }, {
-          toolInputSchema: entry.inputSchema ?? undefined,
-          // Paperclip can wait on a task here, durably (see waitForMcpTask).
-          declareTasks: tasksOn,
-          progressToken: progressReporter?.token,
-          // A person can answer the app's form questions in the task chat.
-          elicitationForm: Boolean(elicitationCall),
-          declareClientCredentials: usesClientCredentials(connection),
-        }),
-        redirect: "manual",
-        signal: controller.signal,
-      });
       // A stateless server may answer with a task. The same call (request,
       // grant, agent, and task) attaches to an undelivered one instead of
       // sending tools/call again, so retries and recovered runs never repeat work.
-      const taskArgumentsIdentity = mcpTaskArgumentsIdentity(identityParameters);
+      const taskArgumentsIdentity = mcpTaskArgumentsIdentity(parameters);
       // Forwarded caller headers the connection allows (such as a tenant)
       // route the call too, so they are part of a task's identity. Per-run
       // metadata headers and credentials are not: they change on recovery.
@@ -8933,6 +8892,48 @@ export function createToolGatewayService(
         // endpoint changed): report it rather than start the work again.
         throw mcpTaskExpiredError();
       }
+      // An existing task can outlive the in-memory handle store. Only a
+      // new tools/call needs the original snapshot token.
+      parameters = outboundParameters();
+      if (workspaceTarget?.transport === "google_mcp") {
+        const refusal = await googleWorkspaceMcpPreflightRefusal({
+          toolName: entry.toolName, arguments: parameters, inputSchema: entry.inputSchema,
+          callTool: (toolName, args) => callConnectionToolForCheck(session, tool, connection.id, toolName, args,
+            Math.max(1, deadlineAt - Date.now()), invocationId, callerHeaders, { run: taskSignals.run, caller: taskSignals.caller }),
+        });
+        if (refusal) {
+          execution.request.dispatched = false;
+          return {
+            result: normalizeMcpToolResult({ isError: true, content: [{ type: "text", text: refusal.message }] }, "mcp_http", false, sourceTemplateKey),
+            errorDetails: { toolCode: refusal.code, paperclipRefusal: refusal.message }, headerSummary, execution,
+          };
+        }
+      }
+      let callRequestId = requestId;
+      const callParams: Record<string, unknown> = {
+        name: upstreamToolName,
+        arguments: parameters,
+        ...(elicitationClaim
+          ? { inputResponses: elicitationClaim.responses, ...(elicitationClaim.requestState !== null ? { requestState: elicitationClaim.requestState } : {}) }
+          : continuation ? { requestState: continuation.requestState } : {}),
+      };
+      // The guard runs inside this call and the connection is pinned to the
+      // address it approved, so an operator-supplied hostname cannot be rebound
+      // onto a loopback or metadata address between validation and dispatch
+      // (PAP-17098).
+      const toolCallInit = (): RequestInit => ({
+        ...mcpHttpRequestInit(requestHeaders, { id: callRequestId, method: "tools/call", params: callParams }, {
+          toolInputSchema: entry.inputSchema ?? undefined,
+          // Paperclip can wait on a task here, durably (see waitForMcpTask).
+          declareTasks: tasksOn,
+          progressToken: progressReporter?.token,
+          // A person can answer the app's form questions in the task chat.
+          elicitationForm: Boolean(elicitationCall),
+          declareClientCredentials: usesClientCredentials(connection),
+        }),
+        redirect: "manual",
+        signal: controller.signal,
+      });
       let response = await dispatchRemote(endpoint, toolCallInit());
       // A stateless server rejects a request it cannot accept before running
       // anything (wrong version, or legacy request shape), so one retry with a
@@ -9339,6 +9340,9 @@ export function createToolGatewayService(
       // The app never got the answers this call carried: the next identical call sends them.
       if (elicitationClaim) await releaseElicitationRound(elicitationClaim.row).catch(() => undefined);
       for (const used of legacyAnswered.splice(0)) await releaseElicitationRound(used.row).catch(() => undefined);
+      if (error instanceof ToolGatewayHttpError && error.reasonCode === "snapshot_reference_expired") {
+        execution.request.dispatched = false;
+      }
       execution.error = remoteHttpErrorEvidence(error);
       execution.deadline = { timeoutMs: ms, aborted: controller.signal.aborted };
       if (execution.response && execution.stream) execution.response.bodySizeBytes = execution.stream.bytesReceived;
