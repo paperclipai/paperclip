@@ -31,9 +31,21 @@ describe("ElevenLabs TTS REST connector", () => {
           sourceTemplateKey: "elevenlabs",
           connectionMethodKey: ELEVENLABS_REST_METHOD,
           url: ELEVENLABS_EU_API_URL,
+          methodConfig: { residency: "api.eu.residency.elevenlabs.io" },
         },
       }),
     ).toBe(true);
+    expect(
+      isElevenLabsRestConnection({
+        transport: "rest_api",
+        config: {
+          sourceTemplateKey: "elevenlabs",
+          connectionMethodKey: ELEVENLABS_REST_METHOD,
+          url: ELEVENLABS_API_URL,
+          methodConfig: { residency: "api.eu.residency.elevenlabs.io" },
+        },
+      }),
+    ).toBe(false);
     expect(
       isElevenLabsRestConnection({
         transport: "rest_api",
@@ -212,5 +224,166 @@ describe("ElevenLabs TTS REST connector", () => {
       const msg = err instanceof Error ? err.message : String(err);
       return !msg.includes(canaryKey) && msg.includes("denied access");
     });
+  });
+
+  it("maps paid TTS 408 and 5xx responses to outcome_unknown with credit warning without retrying", async () => {
+    for (const status of [408, 500, 503]) {
+      const request = vi.fn<ElevenLabsRequest>(async () => new Response("upstream error", { status }));
+      const client = elevenLabsClient({ "xi-api-key": "sk_test_elevenlabs_key" }, request);
+      await expect(
+        client.invoke("elevenlabs_text_to_speech", {
+          voiceId: "JBFqnCBsd6RMkjVDRZzb",
+          text: "Do not double charge me.",
+        }),
+      ).rejects.toMatchObject({
+        status: 502,
+        details: { code: "elevenlabs_outcome_unknown" },
+      });
+      await expect(
+        client.invoke("elevenlabs_text_to_speech", {
+          voiceId: "JBFqnCBsd6RMkjVDRZzb",
+          text: "Do not double charge me.",
+        }),
+      ).rejects.toThrow(/check credit usage before retrying/i);
+      expect(request).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("enforces request deadlines, stalled stream cancellation, and byte limits without repeating paid synthesis", async () => {
+    // 1. Stalled request before response headers arrive
+    const stalledRequest = vi.fn<ElevenLabsRequest>(() => new Promise<Response>(() => {}));
+    const stalledClient = elevenLabsClient(
+      { "xi-api-key": "sk_test_elevenlabs_key" },
+      stalledRequest,
+      "global",
+      new AbortController().signal,
+      Date.now() + 25,
+    );
+    await expect(
+      stalledClient.invoke("elevenlabs_text_to_speech", {
+        voiceId: "JBFqnCBsd6RMkjVDRZzb",
+        text: "Stalled synthesis request",
+      }),
+    ).rejects.toMatchObject({
+      status: 504,
+      details: { code: "elevenlabs_deadline_exceeded" },
+    });
+    expect(stalledRequest).toHaveBeenCalledTimes(1);
+
+    // 2. Stalled response stream on a read cancels the reader and reports deadline_exceeded
+    const cancelReadStall = vi.fn(async () => {});
+    const readStallRequest = vi.fn<ElevenLabsRequest>(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
+          cancel: cancelReadStall,
+        }),
+      } as unknown as ReadableStream<Uint8Array>,
+    }) as unknown as Response);
+    const readStallClient = elevenLabsClient(
+      { "xi-api-key": "sk_test_elevenlabs_key" },
+      readStallRequest,
+      "global",
+      new AbortController().signal,
+      Date.now() + 25,
+    );
+    await expect(readStallClient.invoke("elevenlabs_list_voices", {})).rejects.toMatchObject({
+      status: 504,
+      details: { code: "elevenlabs_deadline_exceeded" },
+    });
+    expect(cancelReadStall).toHaveBeenCalledTimes(1);
+    expect(readStallRequest).toHaveBeenCalledTimes(1);
+
+    // 3. Oversized response stream on a read (> 2 MiB JSON cap) cancels the reader and reports output_limit
+    const cancelReadOversized = vi.fn(async () => {});
+    const oversizedJsonChunk = new Uint8Array(2 * 1024 * 1024 + 16);
+    const readOversizedRequest = vi.fn<ElevenLabsRequest>(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      body: {
+        getReader: () => ({
+          read: async () => ({ done: false, value: oversizedJsonChunk }),
+          cancel: cancelReadOversized,
+        }),
+      } as unknown as ReadableStream<Uint8Array>,
+    }) as unknown as Response);
+    const readOversizedClient = elevenLabsClient({ "xi-api-key": "sk_test_elevenlabs_key" }, readOversizedRequest);
+    await expect(readOversizedClient.invoke("elevenlabs_list_voices", {})).rejects.toMatchObject({
+      status: 502,
+      details: { code: "elevenlabs_output_limit" },
+    });
+    expect(cancelReadOversized).toHaveBeenCalledTimes(1);
+    expect(readOversizedRequest).toHaveBeenCalledTimes(1);
+
+    // 4. Stalled response stream on paid TTS cancels reader and reports outcome_unknown (no retry)
+    const cancelWriteStall = vi.fn(async () => {});
+    const writeStallRequest = vi.fn<ElevenLabsRequest>(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "audio/mpeg" }),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
+          cancel: cancelWriteStall,
+        }),
+      } as unknown as ReadableStream<Uint8Array>,
+    }) as unknown as Response);
+    const writeStallClient = elevenLabsClient(
+      { "xi-api-key": "sk_test_elevenlabs_key" },
+      writeStallRequest,
+      "global",
+      new AbortController().signal,
+      Date.now() + 25,
+    );
+    await expect(
+      writeStallClient.invoke("elevenlabs_text_to_speech", {
+        voiceId: "JBFqnCBsd6RMkjVDRZzb",
+        text: "Stalled TTS audio stream",
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const httpErr = err as { status?: number; message?: string; details?: { code?: string } };
+      return (
+        httpErr.status === 502
+        && httpErr.details?.code === "elevenlabs_outcome_unknown"
+        && /credits may have been consumed/i.test(httpErr.message ?? "")
+      );
+    });
+    expect(cancelWriteStall).toHaveBeenCalledTimes(1);
+    expect(writeStallRequest).toHaveBeenCalledTimes(1);
+
+    // 5. Oversized audio stream on paid TTS (> 4 MiB) cancels reader and reports outcome_unknown with credit warning
+    const cancelWriteOversized = vi.fn(async () => {});
+    const oversizedAudioChunk = new Uint8Array(4 * 1024 * 1024 + 16);
+    const writeOversizedRequest = vi.fn<ElevenLabsRequest>(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "audio/mpeg" }),
+      body: {
+        getReader: () => ({
+          read: async () => ({ done: false, value: oversizedAudioChunk }),
+          cancel: cancelWriteOversized,
+        }),
+      } as unknown as ReadableStream<Uint8Array>,
+    }) as unknown as Response);
+    const writeOversizedClient = elevenLabsClient({ "xi-api-key": "sk_test_elevenlabs_key" }, writeOversizedRequest);
+    await expect(
+      writeOversizedClient.invoke("elevenlabs_text_to_speech", {
+        voiceId: "JBFqnCBsd6RMkjVDRZzb",
+        text: "Oversized TTS audio stream",
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const httpErr = err as { status?: number; message?: string; details?: { code?: string } };
+      return (
+        httpErr.status === 502
+        && httpErr.details?.code === "elevenlabs_outcome_unknown"
+        && /credits may have been consumed/i.test(httpErr.message ?? "")
+      );
+    });
+    expect(cancelWriteOversized).toHaveBeenCalledTimes(1);
+    expect(writeOversizedRequest).toHaveBeenCalledTimes(1);
   });
 });

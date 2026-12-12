@@ -1,5 +1,5 @@
 import { HttpError } from "../../../errors.js";
-import { redactorFor, type GovernedRestRequest } from "../rest-transport.js";
+import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-transport.js";
 import { elevenLabsOperations, resolveElevenLabsApiBaseUrl } from "./catalog.js";
 
 export {
@@ -41,14 +41,6 @@ const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 
 const failure = (status: number, code: string, message: string) => new HttpError(status, message, { code });
-
-function extractApiKey(headers: Record<string, string>): string {
-  const apiKey = Object.entries(headers).find(([key]) => key.toLowerCase() === "xi-api-key")?.[1];
-  if (!apiKey || /^[\s]*$/.test(apiKey) || /[\r\n]/.test(apiKey)) {
-    throw failure(422, "elevenlabs_credential_missing", "Reconnect ElevenLabs to restore its API key.");
-  }
-  return apiKey;
-}
 
 function pickSafeSubscription(raw: unknown): Record<string, unknown> {
   const source = record(raw);
@@ -113,174 +105,88 @@ export function elevenLabsClient(
   signal: AbortSignal = AbortSignal.timeout(30_000),
   deadlineAt: number = Date.now() + 30_000,
 ) {
-  const apiKey = extractApiKey(headers);
-  const sanitize = redactorFor(apiKey);
   const baseUrl = resolveElevenLabsApiBaseUrl(residency);
-  const base = new URL(baseUrl);
-  const basePrefix = base.pathname.replace(/\/$/, "");
-
-  const deadlineError = failure(
-    504,
-    "elevenlabs_deadline_exceeded",
-    "The ElevenLabs request timed out. If speech synthesis was submitted, check usage before retrying.",
-  );
-
-  async function withinDeadline<T>(work: () => Promise<T>): Promise<T> {
-    const remaining = deadlineAt - Date.now();
-    if (signal.aborted || remaining <= 0) throw deadlineError;
-    let abort!: () => void;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => {
-          if (signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
-          return work();
-        }),
-        new Promise<never>((_resolve, reject) => {
-          abort = () => reject(deadlineError);
-          signal.addEventListener("abort", abort, { once: true });
-          timer = setTimeout(abort, remaining);
-        }),
-      ]);
-    } finally {
-      signal.removeEventListener("abort", abort);
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  function mapHttpError(responseStatus: number): HttpError {
-    const status = [400, 401, 402, 403, 404, 422, 429].includes(responseStatus) ? responseStatus : 502;
-    return failure(
-      status,
-      "elevenlabs_request_failed",
-      status === 401 || status === 403
-        ? "ElevenLabs denied access. Check that your API key has the required permissions (Text-to-Speech, Voices, Models, User) and has not hit its configured character limit."
-        : status === 402
-          ? "ElevenLabs reported insufficient credits or a plan limit on this workspace or API key."
-          : status === 429
-            ? "ElevenLabs rate limited this request. Wait a moment before retrying."
-            : status === 404
-              ? "ElevenLabs could not find the requested voice or resource."
-              : "ElevenLabs could not complete this request. Check the arguments and try again.",
-    );
-  }
-
-  async function sendRaw(options: {
-    path: string;
-    method: "GET" | "POST";
-    query?: Record<string, string | undefined>;
-    jsonBody?: unknown;
-    accept: string;
-    maxBytes: number;
-  }): Promise<{ buffer: Buffer; headers: Headers; status: number }> {
-    const url = new URL(`${basePrefix}${options.path}`, base.origin);
-    if (url.origin !== base.origin || !url.pathname.startsWith(`${basePrefix}/`)) {
-      throw failure(400, "elevenlabs_invalid_endpoint", "Unexpected ElevenLabs endpoint.");
-    }
-    if (options.query) {
-      for (const [key, value] of Object.entries(options.query)) {
-        if (value !== undefined) url.searchParams.set(key, value);
-      }
-    }
-
-    let body: string | undefined;
-    if (options.jsonBody !== undefined) {
-      body = JSON.stringify(options.jsonBody);
-      if (Buffer.byteLength(body) > MAX_JSON_BYTES) {
-        throw failure(422, "elevenlabs_input_limit", "The ElevenLabs request exceeds the allowed size limit.");
-      }
-    }
-
-    const requestHeaders: Record<string, string> = {
-      Accept: options.accept,
-      "User-Agent": "Paperclip",
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      "xi-api-key": apiKey,
-    };
-
-    const isWrite = options.method !== "GET";
-    let response: Response;
-    try {
-      response = await withinDeadline(() =>
-        request(url.href, {
-          method: options.method,
-          headers: requestHeaders,
-          redirect: "error",
-          signal,
-          ...(body === undefined ? {} : { body }),
-        }),
-      );
-    } catch (error) {
-      if (error === deadlineError || signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
-      throw failure(
-        502,
-        "elevenlabs_outcome_unknown",
-        isWrite
-          ? "ElevenLabs did not return a result. Credits may have been consumed; inspect usage before retrying."
-          : "ElevenLabs did not return a response. Check connectivity and retry.",
-      );
-    }
-
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
-      if (isWrite && (response.status >= 500 || response.status === 408)) {
-        throw failure(
-          502,
-          "elevenlabs_outcome_unknown",
-          "ElevenLabs reported a server error during speech synthesis. Check credit usage before retrying.",
+  const transport = createGovernedRestTransport({
+    headers,
+    request,
+    baseUrl,
+    maxBytes: MAX_JSON_BYTES,
+    signal,
+    deadlineAt,
+    defaultHeaders: { "User-Agent": "Paperclip" },
+    credentialHeader: { name: "xi-api-key", prefix: "" },
+    errors: {
+      credentialMissing: {
+        code: "elevenlabs_credential_missing",
+        message: "Reconnect ElevenLabs to restore its API key.",
+      },
+      invalidEndpoint: {
+        code: "elevenlabs_invalid_endpoint",
+        message: "Unexpected ElevenLabs endpoint.",
+      },
+      deadlineExceeded: {
+        code: "elevenlabs_deadline_exceeded",
+        message:
+          "The ElevenLabs request timed out. If speech synthesis was submitted, credits may have been consumed; check credit usage before retrying.",
+      },
+      inputLimit: {
+        code: "elevenlabs_input_limit",
+        message: "The ElevenLabs request exceeds the allowed size limit.",
+      },
+      outputLimit: {
+        code: "elevenlabs_output_limit",
+        message:
+          "ElevenLabs response exceeded the allowed size limit. If speech synthesis was requested, credits may have been consumed; try shorter text or a lower-bitrate outputFormat.",
+      },
+      outcomeUnknown: {
+        code: "elevenlabs_outcome_unknown",
+        transportMessage: (isWrite) =>
+          isWrite
+            ? "ElevenLabs did not return a result. Credits may have been consumed; check credit usage before retrying."
+            : "ElevenLabs did not return a response. Check connectivity and retry.",
+        serverErrorMessage:
+          "ElevenLabs reported a server error during speech synthesis. Credits may have been consumed; check credit usage before retrying.",
+        interruptedMessage:
+          "ElevenLabs' speech synthesis response was interrupted or exceeded the 4 MiB limit. Credits may have been consumed; check credit usage before retrying with shorter text or a lower-bitrate outputFormat.",
+        unparseableWriteMessage:
+          "ElevenLabs returned an unreadable response during speech synthesis. Credits may have been consumed; check credit usage before retrying.",
+      },
+      invalidResponse: {
+        code: "elevenlabs_invalid_response",
+        message: "ElevenLabs returned an invalid JSON response.",
+      },
+      httpError: (responseStatus) => {
+        const status = [400, 401, 402, 403, 404, 422, 429].includes(responseStatus) ? responseStatus : 502;
+        return failure(
+          status,
+          "elevenlabs_request_failed",
+          status === 401 || status === 403
+            ? "ElevenLabs denied access. Check that your API key has the required permissions (Text-to-Speech, Voices, Models, User) and has not hit its configured character limit."
+            : status === 402
+              ? "ElevenLabs reported insufficient credits or a plan limit on this workspace or API key."
+              : status === 429
+                ? "ElevenLabs rate limited this request. Wait a moment before retrying."
+                : status === 404
+                  ? "ElevenLabs could not find the requested voice or resource."
+                  : "ElevenLabs could not complete this request. Check the arguments and try again.",
         );
-      }
-      throw mapHttpError(response.status);
-    }
-
-    if (!response.body) {
-      return { buffer: Buffer.alloc(0), headers: response.headers, status: response.status };
-    }
-
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    const outputLimitError = failure(
-      502,
-      "elevenlabs_output_limit",
-      `ElevenLabs response exceeded ${Math.round(options.maxBytes / (1024 * 1024))} MiB. Try shorter text or a lower-bitrate outputFormat.`,
-    );
-    try {
-      for (;;) {
-        const part = await withinDeadline(() => reader.read());
-        if (part.done) break;
-        total += part.value.byteLength;
-        if (total > options.maxBytes) throw outputLimitError;
-        chunks.push(part.value);
-      }
-    } catch (error) {
-      if (error === deadlineError || error === outputLimitError) throw error;
-      throw failure(502, "elevenlabs_outcome_unknown", "ElevenLabs' response stream was interrupted.");
-    } finally {
-      void reader.cancel().catch(() => {});
-    }
-
-    return { buffer: Buffer.concat(chunks), headers: response.headers, status: response.status };
-  }
+      },
+    },
+  });
 
   async function getJson(path: string): Promise<unknown> {
-    const { buffer } = await sendRaw({
+    const { body } = await transport.send({
       path,
       method: "GET",
-      accept: "application/json",
+      headers: { Accept: "application/json" },
       maxBytes: MAX_JSON_BYTES,
     });
-    if (buffer.byteLength === 0) return null;
-    try {
-      return JSON.parse(buffer.toString("utf8"));
-    } catch {
-      throw failure(502, "elevenlabs_invalid_response", "ElevenLabs returned an invalid JSON response.");
-    }
+    return body;
   }
 
   async function probe() {
     const sub = pickSafeSubscription(await getJson("/user/subscription"));
-    return sanitize({
+    return transport.sanitize({
       connected: true,
       residency: baseUrl === resolveElevenLabsApiBaseUrl("eu") ? "eu" : "global",
       ...(sub.tier !== undefined ? { tier: sub.tier } : {}),
@@ -342,21 +248,23 @@ export function elevenLabsClient(
         const voiceId = String(args.voiceId);
         const text = String(args.text);
         const modelId = typeof args.modelId === "string" ? args.modelId : "eleven_multilingual_v2";
-        const outputFormat = typeof args.outputFormat === "string" ? args.outputFormat : "mp3_44100_128";
+        const outputFormat = typeof args.outputFormat === "string" ? args.outputFormat : "mp3_44100_64";
         const body: Record<string, unknown> = {
           text,
           model_id: modelId,
           ...(typeof args.languageCode === "string" ? { language_code: args.languageCode } : {}),
           ...(args.voiceSettings !== undefined ? { voice_settings: args.voiceSettings } : {}),
         };
-        const { buffer, headers: responseHeaders } = await sendRaw({
+        const { body: rawAudio, headers: responseHeaders } = await transport.send({
           path: `/text-to-speech/${encodeURIComponent(voiceId)}`,
           method: "POST",
           query: { output_format: outputFormat },
           jsonBody: body,
-          accept: "audio/mpeg, application/octet-stream",
+          headers: { Accept: "audio/mpeg, application/octet-stream" },
           maxBytes: MAX_AUDIO_BYTES,
+          responseType: "buffer",
         });
+        const buffer = Buffer.isBuffer(rawAudio) ? rawAudio : Buffer.alloc(0);
         const contentType = responseHeaders.get("content-type") ?? "audio/mpeg";
         const requestId = responseHeaders.get("request-id") ?? responseHeaders.get("x-request-id");
         result = {
@@ -372,7 +280,7 @@ export function elevenLabsClient(
         break;
       }
     }
-    return sanitize(result);
+    return transport.sanitize(result);
   }
 
   return { probe, invoke };

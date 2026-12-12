@@ -206,4 +206,45 @@ describe("governed REST transport", () => {
     });
     expect(cancelStalled).toHaveBeenCalledTimes(1);
   });
+
+  it("supports custom credentialHeader and binary buffer responses with per-request byte limits", async () => {
+    const audioBytes = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x01]);
+    const request = vi.fn<GovernedRestRequest>(async () => new Response(audioBytes, { status: 200 }));
+    const transport = createGovernedRestTransport({
+      headers: { "xi-api-key": "sk_custom_secret_key" },
+      request,
+      baseUrl: "https://api.example.test/v1",
+      maxBytes: 4,
+      defaultHeaders: { "User-Agent": "Paperclip" },
+      credentialHeader: { name: "xi-api-key", prefix: "" },
+      errors: {
+        credentialMissing: { code: "test_credential_missing", message: "Missing API key." },
+        invalidEndpoint: { code: "test_invalid_endpoint", message: "Unexpected endpoint." },
+        deadlineExceeded: { code: "test_deadline_exceeded", message: "Timed out." },
+        inputLimit: { code: "test_input_limit", message: "Request too large." },
+        outputLimit: { code: "test_output_limit", message: "Response too large." },
+        outcomeUnknown: {
+          code: "test_outcome_unknown",
+          transportMessage: () => "Transport failed.",
+          serverErrorMessage: "Server error.",
+          interruptedMessage: "Interrupted.",
+          unparseableWriteMessage: "Unreadable.",
+        },
+        invalidResponse: { code: "test_invalid_response", message: "Invalid JSON." },
+        httpError: (status) => new HttpError(status, `HTTP ${status}`, { code: "test_http_error" }),
+      },
+    });
+
+    const result = await transport.send({
+      path: "/audio",
+      method: "GET",
+      maxBytes: 16,
+      responseType: "buffer",
+    });
+    expect(Buffer.isBuffer(result.body)).toBe(true);
+    expect(result.body).toEqual(audioBytes);
+    expect((request.mock.calls[0]?.[1]?.headers as Record<string, string>)["xi-api-key"]).toBe("sk_custom_secret_key");
+    expect((request.mock.calls[0]?.[1]?.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect(transport.sanitize({ leak: "sk_custom_secret_key" })).toEqual({ leak: "[REDACTED]" });
+  });
 });

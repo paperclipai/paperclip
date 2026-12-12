@@ -5,7 +5,9 @@ export const ELEVENLABS_API_URL = "https://api.elevenlabs.io/v1";
 export const ELEVENLABS_EU_API_URL = "https://api.eu.residency.elevenlabs.io/v1";
 export const ELEVENLABS_REST_METHOD = "rest-tts-api-key";
 
-export const elevenLabsResidencySchema = z.enum(["global", "eu"]).default("global");
+export const elevenLabsResidencySchema = z
+  .enum(["global", "eu", "api.elevenlabs.io", "api.eu.residency.elevenlabs.io"])
+  .default("api.elevenlabs.io");
 
 export const ELEVENLABS_OUTPUT_FORMATS = [
   "mp3_44100_128",
@@ -86,7 +88,7 @@ export const elevenLabsOperations = [
         voiceId: voiceIdSchema.describe("ElevenLabs voice ID from elevenlabs_list_voices."),
         text: z.string().min(1).max(5_000).describe("Text to synthesize (1–5,000 characters)."),
         modelId: modelIdSchema.optional().describe("TTS model ID (defaults to eleven_multilingual_v2)."),
-        outputFormat: z.enum(ELEVENLABS_OUTPUT_FORMATS).optional().describe("Audio output format (defaults to mp3_44100_128)."),
+        outputFormat: z.enum(ELEVENLABS_OUTPUT_FORMATS).optional().describe("Audio output format (defaults to mp3_44100_64)."),
         languageCode: z.string().regex(/^[a-z]{2}(?:-[A-Z]{2})?$/).optional().describe("Optional ISO-639-1 language code (e.g., pl, en)."),
         voiceSettings: voiceSettingsSchema.optional().describe("Optional ElevenLabs voice synthesis settings."),
       })
@@ -138,7 +140,10 @@ export function isCurrentElevenLabsCatalogEntry(entry: {
 
 export function resolveElevenLabsApiBaseUrl(residency: unknown): string {
   const parsed = elevenLabsResidencySchema.safeParse(residency);
-  return parsed.success && parsed.data === "eu" ? ELEVENLABS_EU_API_URL : ELEVENLABS_API_URL;
+  if (parsed.success && (parsed.data === "eu" || parsed.data === "api.eu.residency.elevenlabs.io")) {
+    return ELEVENLABS_EU_API_URL;
+  }
+  return ELEVENLABS_API_URL;
 }
 
 export function isElevenLabsRestConnection(connection: {
@@ -151,6 +156,16 @@ export function isElevenLabsRestConnection(connection: {
     || url === `${ELEVENLABS_API_URL}/`
     || url === ELEVENLABS_EU_API_URL
     || url === `${ELEVENLABS_EU_API_URL}/`;
+  const methodConfig =
+    connection.config?.methodConfig
+    && typeof connection.config.methodConfig === "object"
+    && !Array.isArray(connection.config.methodConfig)
+      ? (connection.config.methodConfig as Record<string, unknown>)
+      : null;
+  if (methodConfig && methodConfig.residency !== undefined) {
+    const expectedUrl = resolveElevenLabsApiBaseUrl(methodConfig.residency);
+    if (url !== expectedUrl && url !== `${expectedUrl}/`) return false;
+  }
   return (
     connection.transport === "rest_api"
     && connection.config?.sourceTemplateKey === "elevenlabs"

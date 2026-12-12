@@ -110,7 +110,7 @@
       },
       "whenToUse": "Use a scoped ElevenLabs User or Workspace Service Account API key when you need a hard ElevenLabs-enforced character/credit cap or cannot use OAuth CIMD.",
       "defaults": {
-        "serverUrl": "https://api.elevenlabs.io/v1"
+        "serverUrlTemplate": "https://{residency}/v1"
       },
       "credentialFields": [
         {
@@ -133,16 +133,18 @@
           "key": "residency",
           "label": "Data residency",
           "type": "select",
-          "defaultValue": "global",
+          "required": true,
+          "placeholder": "api.elevenlabs.io",
+          "defaultValue": "api.elevenlabs.io",
           "advanced": true,
           "helperMd": "Choose EU residency to route all REST requests to api.eu.residency.elevenlabs.io.",
           "options": [
             {
-              "value": "global",
+              "value": "api.elevenlabs.io",
               "label": "Global (api.elevenlabs.io)"
             },
             {
-              "value": "eu",
+              "value": "api.eu.residency.elevenlabs.io",
               "label": "EU Residency (api.eu.residency.elevenlabs.io)"
             }
           ]
