@@ -552,6 +552,9 @@ Labels use `Journey QA label ${campaignId}`, retaining the complete campaign
 identity within the production 48-character limit for ordinary generated
 campaigns. The production schema rejects an overlong name before any browser
 mutation or ownership intent; names are never truncated or hashed.
+The journey enters the name in the unified picker and selects Apply tag.
+The picker saves the tag on the task and creates its catalog entry with
+the default color.
 The target must journal `label` resources by campaign name before browser label
 creation and by exact ID after its 201 response. Before title editing, the owned
 issue receipt retains its original name and ID and declares
