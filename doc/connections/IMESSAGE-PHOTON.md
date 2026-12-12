@@ -1,7 +1,5 @@
 # iMessage Photon
 
-**Status: experimental. Live-provider qualification is pending.**
-
 This channel connects one agent to Photon Cloud. Pro shared allocation supports
 DMs; dedicated lines also support explicitly enabled groups. A linked
 Paperclip person can send a DM, exchange files, answer questions, and respond to
@@ -10,8 +8,7 @@ The connection is a channel with `chat_sdk` transport, not an MCP tool connectio
 
 ## Prerequisites and setup
 
-1. Enable the existing experimental chat-connectors setting. Open **Apps →
-   iMessage Photon**, or the agent's **Channels** panel.
+1. Open **Plugins → iMessage Photon**, or the agent's **Channels** panel.
 2. In the [Photon dashboard](https://app.photon.codes/), obtain a project ID
    and project secret. Paperclip checks the project's actual allocation. Pro
    shared allocation is eligible for DMs only. Enroll each sender in the Photon

@@ -74,6 +74,10 @@ describe("native connectors that need a customer-created OAuth app", () => {
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);
+    const photon = getConnectableAppDefinition("imessage-photon")!;
+    expect(isConnectorFeatureEnabled(photon, { enableChatConnectors: false })).toBe(true);
+    expect(nativeConnectorRequiresCustomerOAuthApp(photon, { enableChatConnectors: false })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(photon, { enableChatConnectors: false })).toBe(false);
   });
 
   it("does not flag connectors with a managed, dynamic-registration, or credential path", () => {

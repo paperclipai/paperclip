@@ -248,6 +248,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect((await service.search(claims, "speko")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "speko", state: "available" }),
       ]));
+      expect((await service.search(claims, "photon")).results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ service: "imessage-photon", state: "available" }),
+      ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
     } finally {
@@ -263,22 +266,20 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const service = connectionIntentService(db);
     try {
       await settings.updateExperimental({ enableChatConnectors: false });
-      expect((await service.search(claims, "iMessage chat messaging with a contact")).results.find(item => item.service === "imessage-photon")?.state).toBe("unavailable");
-      const off = await service.search(claims, "iMessage");
-      const imessage = off.results.find(item => item.service === "imessage-photon");
-      expect(imessage).toMatchObject({ state: "unavailable", methods: [] });
-      expect(imessage?.reason).toMatch(/\[Experimental settings\]\(\/[A-Z0-9]+\/company\/settings\/instance\/experimental\)/);
+      expect((await service.search(claims, "iMessage")).results.find(item => item.service === "imessage-photon")).toMatchObject({ state: "available" });
+      expect((await service.search(claims, "Slackbot chat messaging with an agent")).results.find(item => item.service === "slackbot")?.state).toBe("unavailable");
+      const off = await service.search(claims, "slackbot");
+      const slackbot = off.results.find(item => item.service === "slackbot");
+      expect(slackbot).toMatchObject({ state: "unavailable", methods: [] });
+      expect(slackbot?.reason).toMatch(/\[Experimental settings\]\(\/[A-Z0-9]+\/company\/settings\/instance\/experimental\)/);
       expect(off.instruction).toContain("Explain the reason");
       expect((await service.search(claims, "slack")).results.find(item => item.service === "slack")?.state).toBe("available");
-      expect((await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot")).toMatchObject({ state: "unavailable", methods: [] });
       expect((await service.search(claims, "discord")).results.some(item => item.service === "discord" && item.state === "unavailable")).toBe(false);
-      const partial = await service.search(claims, "imess");
-      expect(partial.results.map(item => item.service)).toEqual(["imessage-photon"]);
+      const partial = await service.search(claims, "slackbo");
+      expect(partial.results.map(item => item.service)).toContain("slackbot");
+      expect(partial.results.find(item => item.service === "slackbot")?.state).toBe("unavailable");
       expect(partial.instruction).toContain("Explain the reason");
       await settings.updateExperimental({ enableChatConnectors: true });
-      const on = (await service.search(claims, "iMessage")).results.find(item => item.service === "imessage-photon");
-      expect(on?.state).not.toBe("unavailable");
-      expect(on?.methods.some(method => method.purpose === "channel")).toBe(true);
       const slackbotOn = (await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot");
       expect(slackbotOn?.state).toBe("available");
       expect(slackbotOn?.methods.some(method => method.purpose === "channel")).toBe(true);
