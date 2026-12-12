@@ -69,7 +69,7 @@ export function listAttentionExhaustedRuns(
   const resolvedIssueUuid = sql<string | null>`case when ${resolvedIssueText} ~* ${UUID_PATTERN} then (${resolvedIssueText})::uuid else null end`;
 
   const baseQuery = db
-    .select({
+    .selectDistinctOn([resolvedIssueText, heartbeatRuns.agentId], {
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
@@ -98,10 +98,12 @@ export function listAttentionExhaustedRuns(
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
       exhaustionMessage: options.compact ? sql<string | null>`null` : latestExhaustion.message,
+      exhausted: sql<boolean>`${latestExhaustion.runId} is not null`,
+      failedAttemptCount: sql<number>`count(*) over (partition by ${resolvedIssueText}, ${heartbeatRuns.agentId})`.mapWith(Number),
     })
     .from(heartbeatRuns)
     .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-    .innerJoin(latestExhaustion, eq(latestExhaustion.runId, heartbeatRuns.id));
+    .leftJoin(latestExhaustion, eq(latestExhaustion.runId, heartbeatRuns.id));
 
   const joinedQuery = options.excludeClosedIssues
     ? baseQuery.leftJoin(
@@ -133,5 +135,5 @@ export function listAttentionExhaustedRuns(
           )
         : undefined,
     ))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(latestExhaustion.eventId));
+    .orderBy(asc(resolvedIssueText), asc(heartbeatRuns.agentId), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
 }
