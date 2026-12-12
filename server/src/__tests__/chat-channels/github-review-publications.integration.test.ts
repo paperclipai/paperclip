@@ -739,13 +739,22 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         if (url.includes("/check-runs?check_name=")) return Response.json({ check_runs: [] });
         if (url.includes("/check-runs?per_page=100")) {
           return Response.json({
-            check_runs: [{
-              id: 777,
-              name: "Original Review",
-              status: "in_progress",
-              external_id: externalId,
-              app: { id: Number(f.endpoint.botExternalId) },
-            }],
+            check_runs: [
+              {
+                id: 776,
+                name: "Older Completed Review",
+                status: "completed",
+                external_id: externalId,
+                app: { id: Number(f.endpoint.botExternalId) },
+              },
+              {
+                id: 777,
+                name: "Original Review",
+                status: "in_progress",
+                external_id: externalId,
+                app: { id: Number(f.endpoint.botExternalId) },
+              },
+            ],
           });
         }
         if (url.endsWith("/check-runs/777") && init?.method === "PATCH") {

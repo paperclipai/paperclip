@@ -1536,17 +1536,22 @@ export function githubChatReviewService(
             let check = checks.check_runs.find(matchesCheck);
             // If checkName was changed after an in_progress check was already
             // posted (and before review.checkId was saved), locate that exact
-            // check run by external_id so it is completed rather than orphaned.
+            // unfinished check run by external_id so it is completed rather
+            // than orphaned. Ignore already-completed checks from prior
+            // attempts so a repeat review publishes under the new checkName.
             if (!check && !review.checkId) {
               const allChecks = await api.request<{
                 check_runs: Array<{
                   id: number;
                   name?: string;
+                  status?: string;
                   external_id?: string;
                   app?: { id?: number };
                 }>;
               }>(`/commits/${review.headSha}/check-runs?per_page=100`);
-              check = allChecks.check_runs.find(matchesCheck);
+              check = allChecks.check_runs.find(
+                (item) => matchesCheck(item) && item.status !== "completed",
+              );
             }
             const existingCheckId =
               check?.id ??
