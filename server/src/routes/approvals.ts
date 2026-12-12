@@ -377,6 +377,21 @@ export function approvalRoutes(
     return false;
   }
 
+  // An agent that requests board approval is escalating out of an issue it is already working on,
+  // and it cannot repair a missing link afterwards: POST /api/issues/:id/approvals turns away every
+  // agent without the ceo role or canCreateAgents. An unlinked agent approval therefore renders in
+  // no issue thread and stays invisible for good. Board and user actors keep the optional link --
+  // the CLI catalog-team install fallback requests one with no issue in scope.
+  function assertBoardApprovalIsIssueLinked(req: Request, res: any, type: unknown, issueIds: string[]) {
+    if (type !== "request_board_approval") return true;
+    if (req.actor.type !== "agent") return true;
+    if (issueIds.length > 0) return true;
+    res.status(400).json({
+      error: "request_board_approval requires at least one issueIds entry when requested by an agent",
+    });
+    return false;
+  }
+
   router.get("/companies/:companyId/approvals", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -404,6 +419,7 @@ export function approvalRoutes(
       ? rawIssueIds.filter((value: unknown): value is string => typeof value === "string")
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
+    if (!assertBoardApprovalIsIssueLinked(req, res, req.body.type, uniqueIssueIds)) return;
     const { issueIds: _issueIds, ...approvalInput } = req.body;
     const normalizedPayload =
       approvalInput.type === "hire_agent"
