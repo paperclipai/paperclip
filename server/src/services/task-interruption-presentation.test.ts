@@ -807,3 +807,99 @@ describe("missing low-trust boundary setup failure", () => {
     expect(presentation).toMatchObject({ state: "working", canRetry: false });
   });
 });
+
+describe("workspace storage environment incompatibility presentation", () => {
+  it.each([
+    [
+      "project_storage_environment_incompatible",
+      "The agent did not start because the project that stores this task's files uses workspace storage that the agent's environment cannot use.",
+      "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.",
+    ],
+    [
+      "remote_workspace_environment_incompatible",
+      "The agent did not start because this task's saved workspace is kept in remote workspace storage, and the agent's environment cannot use it.",
+      "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.",
+    ],
+  ])("surfaces actionable workspace guidance for %s instead of a generic failure", (reason, bodyFragment, actionFragment) => {
+    const failedRun = {
+      ...run,
+      status: "failed" as const,
+      errorCode: "configuration_incomplete",
+      error: "This project's workspace storage (Core / local) does not support the environment \"Agent Computer\".",
+      resultJson: {
+        configurationIncomplete: {
+          reason,
+          actionUrl: `/agents/${run.agentId}/runtime`,
+        },
+      },
+    };
+    const presentation = projectTaskInterruption(issue, {
+      run: failedRun,
+      agent,
+      paused: false,
+      approval: false,
+    });
+    expect(presentation).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      retryWait: { reason },
+    });
+    expect(presentation?.retryWait?.message).toContain(bodyFragment);
+    expect(presentation?.retryWait?.message).toContain(actionFragment);
+    for (const status of ["done", "cancelled"] as const) {
+      expect(projectTaskInterruption({ ...issue, status }, {
+        run: failedRun,
+        agent,
+        paused: false,
+        approval: false,
+      })).toMatchObject({ state: "resolved", canRetry: false });
+    }
+  });
+
+  it("preserves pending Retry working state after a workspace storage incompatibility failure", () => {
+    const now = Date.parse("2026-12-10T04:30:00Z");
+    const presentation = projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        resultJson: {
+          configurationIncomplete: {
+            reason: "project_storage_environment_incompatible",
+          },
+        },
+      },
+      agent,
+      wait: { id: "retry-1", requestedAt: new Date(now - 2_000), sourceRunId: run.id },
+      paused: false,
+      approval: false,
+    }, now);
+    expect(presentation).toMatchObject({ state: "working", canRetry: false });
+  });
+
+  it("ignores unrelated configuration_incomplete reasons and non-configuration error codes", () => {
+    expect(projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        resultJson: { configurationIncomplete: { reason: "unknown_reason" } },
+      },
+      agent,
+      paused: false,
+      approval: false,
+    })).not.toHaveProperty("retryWait");
+    expect(projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "setup_failed",
+        resultJson: { configurationIncomplete: { reason: "project_storage_environment_incompatible" } },
+      },
+      agent,
+      paused: false,
+      approval: false,
+    })).not.toHaveProperty("retryWait");
+  });
+});
