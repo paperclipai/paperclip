@@ -328,7 +328,7 @@ function TaskSidePanelForScope({
     restoredRef.current?.userInteracted === true
       && restoredRef.current.state.tabs.length === 0,
   );
-  const [launcherOpen, setLauncherOpen] = useState(restoredRef.current?.launcherOpen ?? false);
+  const [launcherOpen, setLauncherOpen] = useState(false);
   const [paneHeaderSlot, setPaneHeaderSlot] = useState<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollPositionsRef = useRef(new Map<string, number>());
@@ -375,12 +375,12 @@ function TaskSidePanelForScope({
   const persist = useCallback((state: { tabs: SidePanelTabRecord<TaskSidePanelTabPayload>[]; activeTabId: string | null }) => {
     writeTaskSidePanelState(accountScope, issue.companyId, issue.id, {
       state,
-      launcherOpen,
+      launcherOpen: false,
       userInteracted: userInteractedRef.current,
       autoPlanHandled: autoPlanHandledRef.current,
       updatedAt: Date.now(),
     });
-  }, [accountScope, issue.companyId, issue.id, launcherOpen]);
+  }, [accountScope, issue.companyId, issue.id]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
   const localOpenedPluginPanels = useRef(new Set<string>());
   const openedPluginPanels = openedPluginPanelKeys ?? localOpenedPluginPanels.current;
