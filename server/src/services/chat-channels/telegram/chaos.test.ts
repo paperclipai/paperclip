@@ -790,7 +790,8 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     const redelivery = await apply("cb-1");
     expect(redelivery.alreadyApplied).toBe(true);
     expect(redelivery.nextState.selectedActionIds).toEqual(["tok_a"]);
-    expect(redelivery.writtenVersion).toBe(first.writtenVersion + 1);
+    expect(redelivery.writtenVersion).toBe(first.writtenVersion);
+    expect(redelivery.rollback?.state?.selectedActionIds).toEqual([]);
 
     expect(
       await cardState.rollbackCardState({
@@ -799,17 +800,6 @@ describe("Telegram chaos & stress regressions (unit)", () => {
         publicationId: "pub-once",
         previousState: first.rollback!.state,
         writtenVersion: first.writtenVersion,
-      }),
-    ).toBe(false);
-
-    expect(redelivery.rollback?.state?.selectedActionIds).toEqual([]);
-    expect(
-      await cardState.rollbackCardState({
-        companyId: "c1",
-        endpointId: "e1",
-        publicationId: "pub-once",
-        previousState: redelivery.rollback!.state,
-        writtenVersion: redelivery.writtenVersion,
       }),
     ).toBe(true);
 

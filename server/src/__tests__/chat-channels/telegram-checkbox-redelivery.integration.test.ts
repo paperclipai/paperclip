@@ -12,7 +12,10 @@ import {
 } from "../../services/chat-interaction-publications.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { callbackDedupeKey } from "../../services/chat-channels/telegram/callback-dedupe.js";
-import { cardStateStorageKey } from "../../services/chat-channels/telegram/card-state.js";
+import {
+  cardRenderedStorageKey,
+  cardStateStorageKey,
+} from "../../services/chat-channels/telegram/card-state.js";
 import { createChatChannelHarness } from "./harness.js";
 import { describeEmbeddedPostgres, type TestDb } from "./providers.js";
 import {
@@ -132,6 +135,18 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
         );
       return row;
     };
+    const renderRecordVersion = async () => {
+      const [row] = await db
+        .select()
+        .from(chatSdkState)
+        .where(
+          and(
+            eq(chatSdkState.endpointId, ctx.endpoint.id),
+            eq(chatSdkState.stateKey, cardRenderedStorageKey(pub!.id)),
+          ),
+        );
+      return row?.version ?? 0;
+    };
     const savedSelection = async () =>
       ((await cardRow())?.value as { selectedActionIds?: string[] } | undefined)
         ?.selectedActionIds ?? [];
@@ -162,6 +177,7 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       tap: (callbackId: string) =>
         callbackEvent(toggleUs!.providerActionId, callbackId),
       cardVersion: async () => (await cardRow())?.version ?? 0,
+      renderRecordVersion,
       savedSelection,
       expireCallbackLease,
       submit,
@@ -201,14 +217,15 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       const tap = card.tap(callbackId);
       const firstDelivery = ctx.callbacks.onAction!(tap);
       await firstEditStartedPromise;
-      const versionAfterFirstSave = await card.cardVersion();
-      expect(versionAfterFirstSave).toBeGreaterThan(0);
+      expect(await card.cardVersion()).toBeGreaterThan(0);
+      const renderVersionBeforeRedelivery = await card.renderRecordVersion();
 
       await card.expireCallbackLease(callbackId);
       const redelivery = ctx.callbacks.onAction!(tap);
       for (
         let i = 0;
-        i < 200 && (await card.cardVersion()) <= versionAfterFirstSave;
+        i < 200 &&
+        (await card.renderRecordVersion()) <= renderVersionBeforeRedelivery;
         i += 1
       ) {
         await new Promise((resolve) => setTimeout(resolve, 25));

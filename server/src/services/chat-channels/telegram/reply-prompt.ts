@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/db";
 import type { IssueThreadInteraction } from "@paperclipai/shared";
 import type { ChatSdkCallbackEvent } from "../../chat-sdk-runtime.js";
+import { TELEGRAM_CUSTOM_ANSWER_PROMPT_FAILED_NOTICE } from "../../chat-telegram-ephemeral.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import type {
   DbTransaction,
@@ -124,7 +125,7 @@ export async function handleTelegramCustomAnswerPrompt(
     await deps.sendCallbackAlert(
       record.endpoint,
       event,
-      "Could not open the custom answer prompt in Telegram. Please try again.",
+      TELEGRAM_CUSTOM_ANSWER_PROMPT_FAILED_NOTICE,
     );
     return { committed: false };
   }

@@ -22,6 +22,11 @@ import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
 import { logActivity } from "../../activity-log.js";
+import {
+  readTelegramCallbackProvenance,
+  TELEGRAM_CARD_BUSY_NOTICE,
+  TELEGRAM_CARD_EDIT_FAILED_NOTICE,
+} from "../../chat-telegram-ephemeral.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import type { createProviderEffects, ProviderEffectTarget } from "../provider-effects.js";
 import type { DbTransaction, EndpointRecord, EndpointRow, LifecycleRuntimeFence, RuntimeContext } from "../runtime-types.js";
@@ -60,6 +65,8 @@ export {
   validateTelegramQuestionTextAnswer,
   type TelegramCardState,
 } from "./interaction-cards.js";
+
+const TELEGRAM_PRIVATE_CHAT_THREAD_ID = /^telegram:[1-9][0-9]*$/;
 
 type TelegramInteractionsOptions = {
   persistence: ChatSdkStatePersistence;
@@ -143,6 +150,25 @@ export function createTelegramInteractions(
     event: ChatSdkCallbackEvent<ActionEvent>,
     text: string,
   ): Promise<void> {
+    const receipt = endpoint.botExternalId
+      ? readTelegramCallbackProvenance(event.telegramCallback, {
+          companyId: endpoint.companyId,
+          endpointId: endpoint.id,
+          botUserId: endpoint.botExternalId,
+          threadId: event.event.threadId,
+          messageId: event.event.messageId,
+          userId: event.event.user.userId,
+        })
+      : null;
+    if (receipt) {
+      const endpointRuntime = await runtimeFor(endpoint);
+      const sent = await endpointRuntime
+        .sendTelegramCallbackNotice(receipt, text)
+        .then(() => true)
+        .catch(() => false);
+      if (sent) return;
+    }
+    if (!TELEGRAM_PRIVATE_CHAT_THREAD_ID.test(event.event.threadId)) return;
     const thread =
       event.event.thread ??
       (await runtimeFor(endpoint)).thread(event.event.threadId);
@@ -270,7 +296,7 @@ export function createTelegramInteractions(
           await sendTelegramCallbackAlert(
             record.endpoint,
             event,
-            "Too many simultaneous updates. Please tap the option again.",
+            TELEGRAM_CARD_BUSY_NOTICE,
           );
           return;
         }
@@ -281,6 +307,15 @@ export function createTelegramInteractions(
           const runtimeThread = endpointRuntime.thread(
             conversation.externalThreadId,
           );
+          let rolledBack: boolean | null = null;
+          const rollback = async () => {
+            rolledBack = await rollbackCardCallback({
+              companyId: record.endpoint.companyId,
+              endpointId: record.endpoint.id,
+              publicationId: publication.id,
+              update: casResult,
+            });
+          };
           try {
             await syncCardMessage({
               companyId: record.endpoint.companyId,
@@ -291,15 +326,11 @@ export function createTelegramInteractions(
               messageId: event.event.messageId,
               initialState: casResult.nextState,
               initialVersion: casResult.writtenVersion,
+              onRenderFailure: rollback,
             });
             await callbackClaim.complete();
           } catch {
-            const rolledBack = await rollbackCardCallback({
-              companyId: record.endpoint.companyId,
-              endpointId: record.endpoint.id,
-              publicationId: publication.id,
-              update: casResult,
-            });
+            if (rolledBack === null) await rollback();
             if (rolledBack) {
               await callbackClaim.release();
             } else {
@@ -308,7 +339,7 @@ export function createTelegramInteractions(
             await sendTelegramCallbackAlert(
               record.endpoint,
               event,
-              "Could not update the card in Telegram. Please try again.",
+              TELEGRAM_CARD_EDIT_FAILED_NOTICE,
             );
           }
         } else {
