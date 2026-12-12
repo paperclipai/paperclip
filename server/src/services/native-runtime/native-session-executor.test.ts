@@ -12,7 +12,7 @@ import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
-import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { DurablePrpControlPlane, dispatchToolCallback } from "../../vendor/paperclip-runner/index.js";
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
 import * as pluginCredentialWriteback from "../plugin-task-credential-writeback.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
@@ -18786,7 +18786,8 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  it.each(["settled", "resumed-other-sandbox", "unsettled-journal"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
+  it.each(["settled", "resumed-other-sandbox", "unsettled-journal", "restart-orphaned-tool-input",
+    "tool-input-running-here"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
     const first = { ...scopedNativeExecution(`warm-created-sandbox-projection-${mode}`),
       schema: "paperclip.native-execution-input.v5" as const,
       provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
@@ -18800,6 +18801,13 @@ describe("runnerd provider runtime wiring", () => {
     await rm(root, { recursive: true, force: true });
     const close = vi.fn<() => Promise<void>>(async () => { throw new Error("Daytona sandbox lease sandbox-a is no longer active."); });
     const nextClose = vi.fn(async () => undefined);
+    const toolInputUnanswered = mode === "restart-orphaned-tool-input" || mode === "tool-input-running-here";
+    const settles = mode === "settled" || mode === "resumed-other-sandbox" || mode === "restart-orphaned-tool-input";
+    let finishRunningCallback = () => {};
+    const runningCallback = mode === "tool-input-running-here"
+      ? dispatchToolCallback(first.binding.runId, "connections-search-call",
+        () => new Promise<void>(resolve => { finishRunningCallback = resolve; }))
+      : Promise.resolve();
     const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "done", completionClaim: { contractRevision: first.completionContract.contract.revision, objectiveSatisfied: true,
         criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
@@ -18817,7 +18825,12 @@ describe("runnerd provider runtime wiring", () => {
         commands: [{ type: "turn.start", status: mode === "unsettled-journal" ? "pending" : "completed" }],
         committedEvents: mode === "unsettled-journal"
           ? []
-          : [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+          : [...(toolInputUnanswered ? [{
+            eventType: "semantic_tool.input", sourceEventId: "connections-search-input",
+            envelope: { ...identity, payload: { payload: { semantic_tool: {
+              callId: "connections-search-call", operationId: "connections_search", input: { query: "aws" } } } } },
+          }] : []),
+          { eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
       return result;
     }).mockImplementationOnce(async options => {
@@ -18887,22 +18900,26 @@ describe("runnerd provider runtime wiring", () => {
           remoteCwd: "/home/daytona/workspace",
           runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
           sandboxLeaseAcquisition: { outcome: nextOutcome, providerLeaseId: "sandbox-b" } } as never });
-      if (mode === "settled" || mode === "resumed-other-sandbox") {
+      if (settles) {
         await expect(continuation).resolves.toMatchObject({ exitCode: 0 });
         expect(state.execute).toHaveBeenCalledTimes(2);
         expect(existsSync(join(root, "continuity-breaks"))).toBe(true);
       } else {
-        await expect(continuation).rejects.toThrow("prior_owner_terminal_state_indeterminate");
+        await expect(continuation).rejects.toThrow(mode === "tool-input-running-here"
+          ? "prior_owner_terminal_state_indeterminate; retirement_refused=journal_tool_input_unanswered(semantic.connections_search.no_result)"
+          : "prior_owner_terminal_state_indeterminate");
         expect(state.execute).toHaveBeenCalledOnce();
         expect(existsSync(join(root, "continuity-breaks"))).toBe(false);
       }
     } finally {
+      finishRunningCallback();
+      await runningCallback;
       feedback.mockRestore();
       close.mockResolvedValue(undefined);
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" }).catch(() => undefined);
     }
     expect(close).toHaveBeenCalledOnce();
-    expect(nextClose).toHaveBeenCalledTimes(mode === "unsettled-journal" ? 0 : 1);
+    expect(nextClose).toHaveBeenCalledTimes(settles ? 1 : 0);
   });
 
   it.each([

@@ -110,7 +110,7 @@ import {
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
 import {
-  describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent,
+  describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
 import { createRunPreparationTiming } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
@@ -308,7 +308,9 @@ import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
+import {
+  dispatchToolCallback, recoverToolCallback, toolCallbackOwnedByThisProcess, type SemanticInputAdmission,
+} from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
@@ -6332,8 +6334,13 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
     // through that interaction, never this Runner. Once that Runner is gone,
     // the committed park settles the input.
     if (!(options.remoteRunnerGone && options.parkedGovernedWait)) {
+      const orphaned = (event: Record<string, unknown>) => {
+        const callId = toolInputCallId(event);
+        return options.remoteRunnerGone === true && callId !== null
+          && !toolCallbackOwnedByThisProcess(identity.runId, callId);
+      };
       const unanswered = (control.committedEvents as unknown[]).map(record)
-        .filter(event => isToolInputEvent(event) && !answered.has(event.sourceEventId));
+        .filter(event => isToolInputEvent(event) && !answered.has(event.sourceEventId) && !orphaned(event));
       // Name which input and what its answer looks like, in closed vocabulary only.
       if (unanswered.length > 0) {
         return refuse(`journal_tool_input_unanswered(${describeUnansweredToolInputs(unanswered, commands)})`);
