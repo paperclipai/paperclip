@@ -17,6 +17,11 @@ import {
   findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
   updateAreaAction, updateResponsibilityAction,
 } from "../protocol-actions/responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "../protocol-actions/records.js";
 import type {
   PaperclipJsonSchema,
   PaperclipSemanticActionDescriptor,
@@ -568,6 +573,9 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
     fileUnderResponsibilityAction, removeFromResponsibilityAction,
     listRoutinesAction, updateRoutineAction, updateSkillDetailsAction,
+    listRecordDatabasesAction, getRecordDatabaseAction, createRecordDatabaseAction, updateRecordDatabaseAction,
+    queryRecordsAction, getRecordAction, upsertRecordAction, updateRecordAction,
+    attachRecordFileAction,
   ].map((action) => descriptor({
     operationId: action.id,
     title: action.documentation.title,
