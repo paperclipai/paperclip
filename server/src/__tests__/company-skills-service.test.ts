@@ -403,6 +403,89 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(await prepare()).toBeUndefined();
   });
 
+  async function linkedVersionedSkill() {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Drift tests", issuePrefix: `T${companyId.slice(0, 6)}` });
+    const directory = await createManagedSkillDir(companyId, "release-review-");
+    await fs.writeFile(path.join(directory, "SKILL.md"),
+      "---\nname: release-review\ndescription: Review releases.\n---\n\n# Review\nInspect the release.\n", "utf8");
+    const imported = (await svc.importFromSource(companyId, directory)).imported[0]!;
+    await svc.createVersion(companyId, imported.id, {}, null);
+    const skill = (await svc.getById(companyId, imported.id))!;
+    return { companyId, skill, directory };
+  }
+
+  it("records a skill file edited outside version history as its own version", async () => {
+    const { companyId, skill, directory } = await linkedVersionedSkill();
+    const outOfBand = "---\nname: release-review\ndescription: Review releases.\n---\n\n# Review\nCheck the signatures first.\n";
+    await fs.writeFile(path.join(directory, "SKILL.md"), outOfBand, "utf8");
+    const afterRecord = vi.fn(async (_version: { id: string }, _database: unknown) => {});
+    const recorded = await svc.recordFileStateOutsideVersionHistory(companyId, skill.id, { afterRecord });
+    expect(recorded).not.toBeNull();
+    expect(afterRecord).toHaveBeenCalledTimes(1);
+    expect(afterRecord.mock.calls[0]?.[0]).toMatchObject({ id: recorded!.id });
+    expect((await svc.getById(companyId, skill.id))?.currentVersionId).toBe(recorded!.id);
+    expect((await svc.getVersion(companyId, skill.id, recorded!.id))?.fileInventory
+      .find((entry) => entry.path === "SKILL.md")?.content).toBe(outOfBand);
+    expect(await svc.recordFileStateOutsideVersionHistory(companyId, skill.id)).toBeNull();
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(2);
+  });
+
+  it("adds no version when the skill files on disk match the current version", async () => {
+    const { companyId, skill } = await linkedVersionedSkill();
+    expect(await svc.recordFileStateOutsideVersionHistory(companyId, skill.id)).toBeNull();
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(1);
+  });
+
+  it("leaves skill drift to a write that moved the version after the comparison", async () => {
+    const { companyId, skill, directory } = await linkedVersionedSkill();
+    await fs.writeFile(path.join(directory, "SKILL.md"),
+      "---\nname: release-review\ndescription: Review releases.\n---\n\n# Review\nConcurrent edit.\n", "utf8");
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, "transaction").mockImplementationOnce((async (...args: Parameters<typeof transaction>) => {
+      await svc.createVersion(companyId, skill.id, { label: "Concurrent write" });
+      return transaction(...args);
+    }) as typeof db.transaction);
+    try {
+      expect(await svc.recordFileStateOutsideVersionHistory(companyId, skill.id)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    const versions = await svc.listVersions(companyId, skill.id);
+    expect(versions).toHaveLength(2);
+    expect(versions[0]?.label).toBe("Concurrent write");
+  });
+
+  it("does not record skill content that a failed write rolled back before the lock", async () => {
+    const { companyId, skill, directory } = await linkedVersionedSkill();
+    const skillFile = path.join(directory, "SKILL.md");
+    const original = await fs.readFile(skillFile, "utf8");
+    await fs.writeFile(skillFile, original.replace("# ", "# In-flight "), "utf8");
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, "transaction").mockImplementationOnce((async (...args: Parameters<typeof transaction>) => {
+      await fs.writeFile(skillFile, original, "utf8");
+      return transaction(...args);
+    }) as typeof db.transaction);
+    try {
+      expect(await svc.recordFileStateOutsideVersionHistory(companyId, skill.id)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(1);
+  });
+
+  it("records skill files added and removed on disk", async () => {
+    const { companyId, skill, directory } = await linkedVersionedSkill();
+    await fs.mkdir(path.join(directory, "reference"), { recursive: true });
+    await fs.writeFile(path.join(directory, "reference", "checklist.md"), "# Checklist\nVerify the signatures.\n", "utf8");
+    const added = await svc.recordFileStateOutsideVersionHistory(companyId, skill.id);
+    expect(added?.fileInventory.map((entry) => entry.path).sort()).toEqual(["SKILL.md", "reference/checklist.md"]);
+    await fs.rm(path.join(directory, "reference"), { recursive: true, force: true });
+    const removed = await svc.recordFileStateOutsideVersionHistory(companyId, skill.id);
+    expect(removed?.fileInventory.map((entry) => entry.path)).toEqual(["SKILL.md"]);
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(3);
+  });
+
   it("lists skills without exposing markdown content", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
