@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, Palette, Plus, Search, Tag, X } from "lucide-react";
 import {
@@ -167,11 +167,11 @@ export function IssueUnifiedLabelsRow({
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const incomingMergedRef = useRef(incomingMergedKv);
+  incomingMergedRef.current = incomingMergedKv;
+
   useEffect(() => {
-    setLabelsState(incomingMergedKv);
-    // Sync only when the issue or its incoming label entries actually change,
-    // not when catalog metadata (e.g. a newly saved swatch) re-renders with a new array reference.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setLabelsState(incomingMergedRef.current);
   }, [issue.id, incomingMergedFingerprint]);
 
   const entries = useMemo(() => {
