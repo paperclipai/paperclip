@@ -39,6 +39,20 @@ export const DIRECT_NON_INVOKABLE_STATUSES = new Set<AgentStatus>([
   "pending_approval",
 ]);
 
+/**
+ * Statuses the atomic execution-start gate refuses for a run that is not a
+ * person-requested recovery. Adds `error` to the always-blocked set: an
+ * automatic run admitted before the agent errored must not still promote it
+ * to `running`, or the errored agent keeps starting provider work — the
+ * repeated-failure loop the lifecycle change is meant to stop.
+ * Person-requested recovery wakes are the documented way an errored agent
+ * runs again, so they keep the narrower `DIRECT_NON_INVOKABLE_STATUSES` gate.
+ */
+export const AUTOMATIC_RUN_NON_INVOKABLE_STATUSES = new Set<AgentStatus>([
+  ...DIRECT_NON_INVOKABLE_STATUSES,
+  "error",
+]);
+
 function blocked(
   reason: AgentInvokabilityBlockReason,
   message: string,

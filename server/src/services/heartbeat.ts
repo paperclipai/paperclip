@@ -570,6 +570,7 @@ import { taskWatchdogService } from "./task-watchdogs.js";
 
 import {
   evaluateAgentInvokabilityFromDb,
+  AUTOMATIC_RUN_NON_INVOKABLE_STATUSES,
   DIRECT_NON_INVOKABLE_STATUSES,
 } from "./agent-invokability.js";
 
@@ -3610,6 +3611,20 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        // An errored agent blocks the start unless this run is the person's own
+        // wake — that wake is how the error clears. Any other run admitted
+        // before the error projection landed stops here, so automatic work
+        // cannot slip the advisory check and start on an errored agent.
+        const personRequestedRecovery = run.wakeupRequestId
+          ? (await db
+              .select({ actor: agentWakeupRequests.requestedByActorType })
+              .from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, run.wakeupRequestId))
+              .then((rows) => (rows[0]?.actor ?? null) === "user"))
+          : false;
+        const executionStartBlockedStatuses = personRequestedRecovery
+          ? [...DIRECT_NON_INVOKABLE_STATUSES]
+          : [...AUTOMATIC_RUN_NON_INVOKABLE_STATUSES];
         // Overlap run-row start persistence with the Pause Durability conditional agent gate
         // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
         // so cleanup never races an in-flight write.
@@ -3633,7 +3648,7 @@ export function heartbeatService(
               .where(
                 and(
                   eq(agents.id, agent.id),
-                  notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
+                  notInArray(agents.status, executionStartBlockedStatuses),
                   eq(agents.lifecycleState, "ready"),
                 ),
               )
