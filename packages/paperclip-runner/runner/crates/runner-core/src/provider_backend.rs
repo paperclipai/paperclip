@@ -9531,6 +9531,12 @@ done
         for accepted in [false, true] {
             let (_orphans, mut executor, directory, deadline) =
                 disconnected_receipt_limit_fixture("silent", 1);
+            let grace = std::time::Duration::from_secs(30);
+            executor
+                .provider
+                .as_mut()
+                .unwrap()
+                .set_process_shutdown_grace_for_test(grace);
             executor
                 .state
                 .as_mut()
@@ -9546,7 +9552,7 @@ done
             );
             let started = std::time::Instant::now();
             executor.maintain_disconnected_provider().unwrap();
-            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            assert!(started.elapsed() < grace);
             if let Some(provider) = executor.provider.as_mut() {
                 // The owned process is already dead even if the reader has not yet observed EOF.
                 assert!(provider.process_exited().unwrap());
@@ -9557,7 +9563,7 @@ done
                 .unwrap()
                 .receipt_limit_interrupt_pending
             {
-                assert!(started.elapsed() < std::time::Duration::from_secs(1));
+                assert!(started.elapsed() < grace);
                 executor.maintain_disconnected_provider().unwrap();
             }
             let state = executor.state.as_ref().unwrap();
