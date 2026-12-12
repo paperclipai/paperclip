@@ -88,4 +88,31 @@ describe("saved harness verification", () => {
     failed.checks.push({ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "error", message: "Authentication required" });
     expect(() => assertHarnessTestPassed(failed)).toThrow("The harness test failed");
   });
+
+  it("attaches deduplicated safe error/warn check codes and omits info or unsafe codes", () => {
+    const failed: AdapterEnvironmentTestResult = {
+      adapterType: "test",
+      status: "fail",
+      testedAt: new Date().toISOString(),
+      checks: [
+        { code: "process_command_available", level: "info", message: "ok" },
+        { code: "private provider output", level: "error", message: "secret" },
+        { code: "custom_check_warn", level: "warn", message: "warn" },
+        { code: "custom_check_err", level: "error", message: "err" },
+        { code: "custom_check_warn", level: "error", message: "dup" },
+        { code: "extra_check_three", level: "error", message: "3rd" },
+        { code: "extra_check_four", level: "error", message: "4th" },
+      ],
+    };
+    try {
+      assertHarnessTestPassed(failed);
+      expect.fail("Expected verification to fail");
+    } catch (error) {
+      expect(error).toMatchObject({
+        code: "harness_test_failed",
+        message: "The harness test failed",
+        failedCheckCodes: ["custom_check_warn", "custom_check_err", "extra_check_three"],
+      });
+    }
+  });
 });
