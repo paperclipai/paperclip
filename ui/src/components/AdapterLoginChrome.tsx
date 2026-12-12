@@ -520,11 +520,10 @@ export function ProviderSubscriptionCard({
     const timer = window.setTimeout(() => setWaitingLong(true), WAITING_HELP_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [waiting, loading, failure, authorizationUrl]);
-  const openAuthorizationLink = () => {
+  const markAuthorizationOpened = () => {
     if (!authorizationUrl) return;
     setOpenedUrl(authorizationUrl);
-    if (onOpenAuthorization) onOpenAuthorization();
-    else window.open(authorizationUrl, "_blank", "noopener,noreferrer");
+    onOpenAuthorization?.();
   };
   if (failure) {
     return (
@@ -563,9 +562,25 @@ export function ProviderSubscriptionCard({
               <Loader2 className="size-4 motion-safe:animate-spin" />
               {mode === "submitted_code" ? "Waiting for code…" : "Waiting…"}
             </Button>
-          ) : <Button type="button" disabled={!authorizationUrl} className="gap-1 rounded-full py-0 pl-3 pr-6" onClick={openAuthorizationLink}>
-            {mark && <span className="size-(--sz-30px) shrink-0">{mark}</span>}Sign in
-          </Button>}
+          ) : authorizationUrl ? (
+            <Button asChild className={cn("gap-1 rounded-full py-0 pl-3 pr-6", ANALYTICS_NO_CAPTURE_CLASS)}>
+              <a
+                href={authorizationUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={markAuthorizationOpened}
+                onAuxClick={event => {
+                  if (event.button === 1) markAuthorizationOpened();
+                }}
+              >
+                {mark && <span className="size-(--sz-30px) shrink-0">{mark}</span>}Sign in
+              </a>
+            </Button>
+          ) : (
+            <Button type="button" disabled className="gap-1 rounded-full py-0 pl-3 pr-6">
+              {mark && <span className="size-(--sz-30px) shrink-0">{mark}</span>}Sign in
+            </Button>
+          )}
           <div className="min-h-(--sz-44px) min-w-0 sm:flex-1">{children}</div>
         </div>
         {waiting && authorizationUrl && (
@@ -844,10 +859,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
       providerName={connectSourceName(adapterType)}
       authorizationUrl={safeAuthorizationUrl}
       authorizationOpened={authorizationOpened}
-      onOpenAuthorization={onAuthorizationOpened && (() => {
-        onAuthorizationOpened();
-        window.open(safeAuthorizationUrl, "_blank", "noopener,noreferrer");
-      })}
+      onOpenAuthorization={onAuthorizationOpened}
       onReopenAuthorization={onAuthorizationOpened}
       onRefresh={login?.retry}
       mode={hostedGoogleRedirect && !optionalHostedGoogleRedirect ? "hosted_redirect" : adapterType === "antigravity_runtime" || (adapterType === "grok_local" && !login?.code) ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}

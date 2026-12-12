@@ -323,4 +323,76 @@ describe("AgentBasicsDialog single-modal New Agent flow", () => {
       }),
     );
   });
+
+  it("preserves saved model, harness settings, and non-auth env vars when resuming a core-provider draft", async () => {
+    mocks.getAgent.mockResolvedValueOnce({
+      id: "draft-resumed",
+      companyId: "company-1",
+      name: "Nova",
+      role: "ceo",
+      status: "paused",
+      pauseReason: "setup",
+      lifecycleState: "ready",
+      adapterType: "claude_local",
+      adapterConfig: {
+        model: "claude-opus-4-1",
+        cwd: "/workspace/custom",
+        extraArgs: ["--verbose"],
+        env: {
+          CUSTOM_FLAG: { type: "plain", value: "keep-me" },
+          ANTHROPIC_API_KEY: { type: "plain", value: "stale-key" },
+        },
+      },
+      runtimeConfig: {
+        heartbeat: { enabled: false },
+        customSetting: true,
+      },
+      defaultEnvironmentId: null,
+      metadata: { setupAdapterPending: false },
+    });
+    const onComplete = vi.fn();
+    const client = makeClient();
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentBasicsDialog
+            open
+            setupAgentId="draft-resumed"
+            initialName="Nova"
+            initialAdapter="claude_local"
+            initialStep="connect"
+            onClose={() => {}}
+            onComplete={onComplete}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => expect(findButton("Use API key instead")).toBeDefined());
+    flushSync(() => findButton("Use API key instead")!.click());
+
+    const keyInput = document.body.querySelector<HTMLInputElement>('input[aria-label="API key"]')!;
+    flushSync(() => setInputValue(keyInput, "sk-ant-api03-resumed-key"));
+    await vi.waitFor(() => expect(findButton("Connect")?.disabled).toBe(false));
+    flushSync(() => findButton("Connect")!.click());
+
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+    const hireBody = mocks.hireAgent.mock.calls.at(-1)![1] as {
+      adapterConfig: Record<string, unknown>;
+      runtimeConfig: Record<string, unknown>;
+    };
+    expect(hireBody.adapterConfig).toMatchObject({
+      model: "claude-opus-4-1",
+      cwd: "/workspace/custom",
+      extraArgs: ["--verbose"],
+      env: {
+        CUSTOM_FLAG: { type: "plain", value: "keep-me" },
+      },
+    });
+    expect((hireBody.adapterConfig.env as Record<string, unknown>).ANTHROPIC_API_KEY).toBeUndefined();
+    expect(hireBody.runtimeConfig).toMatchObject({
+      customSetting: true,
+      aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },
+    });
+  });
 });

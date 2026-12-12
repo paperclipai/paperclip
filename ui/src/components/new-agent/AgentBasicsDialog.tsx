@@ -5,11 +5,13 @@ import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import {
   ANTIGRAVITY_API_KEY_DEFAULT_MODEL,
+  agentHarnessType,
   environmentLoginRequiresAgent,
   environmentSupportsLoginPty,
   preferredLoginEnvironmentId,
   type Agent,
   type AiConnectionBinding,
+  type EnvBinding,
 } from "@paperclipai/shared";
 import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
@@ -36,6 +38,7 @@ import { CONNECT_SOURCE_NAMES } from "../AdapterLoginChrome";
 import { AdapterMark } from "../AdapterMark";
 import { AgentCharacter } from "../AgentCharacter";
 import { defaultCreateValues } from "../agent-config-defaults";
+import { CLAUDE_OAUTH_TOKEN_ENV_KEY } from "../environment-variables-editor/model";
 import { AiConnectionField } from "../ai-connections/AiConnectionField";
 import {
   ProviderAuthStep,
@@ -68,6 +71,15 @@ const CORE_PROVIDER_ADAPTERS = new Set<ProviderAuthAdapterType>([
   "codex_local",
   "grok_local",
   "antigravity_runtime",
+]);
+
+const MANAGED_AUTH_ENV_KEYS = new Set([
+  "ANTHROPIC_API_KEY",
+  CLAUDE_OAUTH_TOKEN_ENV_KEY,
+  "OPENAI_API_KEY",
+  "CODEX_HOME",
+  "XAI_API_KEY",
+  "GEMINI_API_KEY",
 ]);
 
 export function isCoreProviderAdapter(value: string): value is ProviderAuthAdapterType {
@@ -592,10 +604,31 @@ export function AgentBasicsDialog({
         (activeDraftId ? await agentsApi.get(activeDraftId, companyId) : null);
       if (!created) throw new Error("Agent draft could not be found.");
 
-      const runtimeConfig = {
+      const sameHarness =
+        created.metadata?.setupAdapterPending !== true &&
+        agentHarnessType(created.adapterType, created.adapterConfig) === connectionAdapter;
+      const existingAdapterConfig =
+        sameHarness && created.adapterConfig && typeof created.adapterConfig === "object"
+          ? (created.adapterConfig as Record<string, unknown>)
+          : undefined;
+      const existingEnv =
+        existingAdapterConfig?.env &&
+        typeof existingAdapterConfig.env === "object" &&
+        !Array.isArray(existingAdapterConfig.env)
+          ? (existingAdapterConfig.env as Record<string, EnvBinding>)
+          : {};
+
+      const runtimeConfig: Record<string, unknown> = {
         ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
-        ...(connection.aiConnection ? { aiConnection: connection.aiConnection } : {}),
+        ...(sameHarness && created.runtimeConfig && typeof created.runtimeConfig === "object"
+          ? (created.runtimeConfig as Record<string, unknown>)
+          : {}),
       };
+      if (connection.aiConnection) {
+        runtimeConfig.aiConnection = connection.aiConnection;
+      } else {
+        delete runtimeConfig.aiConnection;
+      }
 
       const isAntigravity = connectionAdapter === "antigravity_runtime";
       const unreleasedAntigravity =
@@ -617,11 +650,15 @@ export function AgentBasicsDialog({
         return;
       }
 
-      let adapterConfig: Record<string, unknown>;
+      let builtAdapterConfig: Record<string, unknown>;
       const requestAdapterType = isAntigravity ? "paperclip_runner" : connectionAdapter;
 
       if (isAntigravity) {
-        let resolvedModel = resolvedAntigravityCandidate?.model ?? "";
+        const savedModel =
+          typeof existingAdapterConfig?.model === "string" && existingAdapterConfig.model.trim()
+            ? existingAdapterConfig.model.trim()
+            : "";
+        let resolvedModel = savedModel || (resolvedAntigravityCandidate?.model ?? "");
         if (!resolvedModel) {
           if (connection.aiConnection?.method === "api_key") {
             resolvedModel = ANTIGRAVITY_API_KEY_DEFAULT_MODEL;
@@ -637,7 +674,7 @@ export function AgentBasicsDialog({
             }
           }
         }
-        adapterConfig = {
+        builtAdapterConfig = {
           provider: "acpx",
           acpxAgent: "antigravity",
           acpxPermissionMode: "approve-all",
@@ -646,7 +683,7 @@ export function AgentBasicsDialog({
           ...(Object.keys(connection.env).length > 0 ? { env: connection.env } : {}),
         };
       } else {
-        adapterConfig = getUIAdapter(connectionAdapter).buildAdapterConfig({
+        builtAdapterConfig = getUIAdapter(connectionAdapter).buildAdapterConfig({
           ...defaultCreateValues,
           adapterType: connectionAdapter,
           runner: "auto",
@@ -656,6 +693,31 @@ export function AgentBasicsDialog({
           dangerouslyBypassSandbox: false,
           envBindings: connection.env,
         });
+      }
+
+      let adapterConfig: Record<string, unknown> = builtAdapterConfig;
+      if (existingAdapterConfig) {
+        const preserved = Object.fromEntries(
+          Object.entries(existingAdapterConfig).filter(([key, value]) => {
+            if (key === "env") return false;
+            if (key === "model" && (typeof value !== "string" || !value.trim())) return false;
+            return value !== undefined;
+          }),
+        );
+        const mergedEnv: Record<string, EnvBinding> = {};
+        for (const [key, value] of Object.entries(existingEnv)) {
+          if (!MANAGED_AUTH_ENV_KEYS.has(key)) mergedEnv[key] = value;
+        }
+        Object.assign(mergedEnv, connection.env);
+        adapterConfig = {
+          ...builtAdapterConfig,
+          ...preserved,
+        };
+        if (Object.keys(mergedEnv).length > 0) {
+          adapterConfig.env = mergedEnv;
+        } else {
+          delete adapterConfig.env;
+        }
       }
 
       const hired = await agentsApi.hire(companyId, {

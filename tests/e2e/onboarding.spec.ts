@@ -416,7 +416,7 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    const signInButton = page.getByRole("link", { name: "Sign in", exact: true });
     await expect(signInButton).toBeVisible({ timeout: 15_000 });
     await expect(signInButton).toBeEnabled();
     await expect.poll(() => persistedAgentStatus).toBe(200);

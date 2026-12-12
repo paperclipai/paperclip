@@ -192,19 +192,19 @@ describe("ProviderAuthStep inline subscription card and Connections", () => {
         </QueryClientProvider>,
       );
     });
-    const open = vi.spyOn(window, "open").mockReturnValue(null);
-    try {
-      await vi.waitFor(() => expect(buttonByText("Sign in")?.disabled).toBe(false));
-      flushSync(() => buttonByText("Sign in")!.click());
-      expect(open).toHaveBeenCalledOnce();
-      expect(buttonByText(waiting)?.disabled).toBe(true);
-      expect(buttonByText("Next")).toBeUndefined();
-      expect(buttonByText("Back")).toBeUndefined();
-      const reopen = host.querySelector('a[href="https://example.test/login"]');
-      expect(reopen?.textContent).toBe("Open sign-in link again");
-    } finally {
-      open.mockRestore();
-    }
+    await vi.waitFor(() => {
+      const signIn = host.querySelector<HTMLAnchorElement>('a[href="https://example.test/login"]');
+      expect(signIn?.textContent?.trim()).toBe("Sign in");
+      expect(signIn?.target).toBe("_blank");
+      expect(signIn?.relList.contains("noopener")).toBe(true);
+      expect(signIn?.relList.contains("noreferrer")).toBe(true);
+    });
+    flushSync(() => host.querySelector<HTMLAnchorElement>('a[href="https://example.test/login"]')!.click());
+    expect(buttonByText(waiting)?.disabled).toBe(true);
+    expect(buttonByText("Next")).toBeUndefined();
+    expect(buttonByText("Back")).toBeUndefined();
+    const reopen = host.querySelector('a[href="https://example.test/login"]');
+    expect(reopen?.textContent).toBe("Open sign-in link again");
   });
 
   it("auto-saves a ready local account and completes once", async () => {

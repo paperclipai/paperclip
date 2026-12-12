@@ -903,7 +903,6 @@ export function ProviderAuthStep({
   const handleOpenAuthorization = useCallback(() => {
     if (!authorizationUrl || retryLogin) return;
     onOAuthEvent?.("auth_link_opened", loginPhase);
-    window.open(authorizationUrl, "_blank", "noreferrer,noopener");
     setLoginPhase("waiting");
   }, [authorizationUrl, loginPhase, onOAuthEvent, retryLogin]);
 
