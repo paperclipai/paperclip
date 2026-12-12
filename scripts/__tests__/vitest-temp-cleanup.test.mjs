@@ -224,7 +224,7 @@ test("removeTestRoot removes read-only trees, keeps symlink targets and keeps re
   assert.equal(warn.mock.calls.length, 1);
 });
 
-function fakeProcess() {
+function fakeProcess({ otherListeners = 0 } = {}) {
   const handlers = new Map();
   const kills = [];
   return {
@@ -232,6 +232,7 @@ function fakeProcess() {
     handlers,
     kills,
     once(signal, handler) { handlers.set(signal, handler); },
+    listenerCount() { return otherListeners; },
     kill(pid, signal) { kills.push([pid, signal]); },
   };
 }
@@ -262,4 +263,17 @@ test("trackRunRoots removes active run roots and re-raises when no child is runn
   assert.equal(tracker.stopSignal, "SIGINT");
   assert.equal(existsSync(testRoot), false);
   assert.deepEqual(proc.kills, [[4242, "SIGINT"]]);
+});
+
+test("trackRunRoots leaves the stop to another signal listener when one is registered", (t) => {
+  const scratch = scratchDir(t, "pc-cleanup-signal-owned-");
+  const testRoot = path.join(scratch, "root");
+  mkdirSync(path.join(testRoot, "tmp"), { recursive: true });
+  const proc = fakeProcess({ otherListeners: 1 });
+  const tracker = trackRunRoots(proc);
+  tracker.activeRuns.add({ testRoot, child: null });
+  proc.handlers.get("SIGTERM")();
+  assert.equal(tracker.stopSignal, "SIGTERM");
+  assert.equal(existsSync(testRoot), false);
+  assert.deepEqual(proc.kills, []);
 });

@@ -48,6 +48,7 @@ export function trackRunRoots(proc = process) {
         return;
       }
       for (const run of tracker.activeRuns) removeTestRoot(run.testRoot);
+      if (proc.listenerCount(signal) > 0) return;
       proc.kill(proc.pid, signal);
     });
   }
