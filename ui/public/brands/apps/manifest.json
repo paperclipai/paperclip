@@ -177,6 +177,15 @@
       "localAsset": "/brands/apps/egnyte.svg"
     },
     {
+      "slug": "elevenlabs",
+      "provider": "ElevenLabs",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/elevenlabs.svg",
+      "aliases": [
+        "eleven labs"
+      ]
+    },
+    {
       "slug": "embat",
       "provider": "Embat",
       "catalogVisible": false,

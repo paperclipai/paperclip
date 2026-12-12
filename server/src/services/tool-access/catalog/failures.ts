@@ -52,6 +52,7 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
   if (isAwsConfigurationFailureCode(failure.code)) return 422;
   if (ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
+  if (ELEVENLABS_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
   if (OAUTH_CLIENT_SETUP_FAILURE_CODES.has(failure.code)) return 422;
   return 502;
 }
@@ -71,6 +72,13 @@ const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
   "onepassword_credential_invalid",
   "onepassword_auth_expired",
   "onepassword_access_denied",
+]);
+
+const ELEVENLABS_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "elevenlabs_credential_invalid",
+  "elevenlabs_credential_missing",
+  "elevenlabs_invalid_residency",
+  "elevenlabs_quota_exceeded",
 ]);
 
 function isAwsConfigurationFailureCode(code: string): boolean {
@@ -144,6 +152,9 @@ export function sanitizeHttpFailure(error: unknown): {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(code)) {
+      return { status: "error", message: error.message, code };
+    }
+    if (typeof code === "string" && ELEVENLABS_CREDENTIAL_FAILURE_CODES.has(code)) {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && OAUTH_CLIENT_SETUP_FAILURE_CODES.has(code)) {

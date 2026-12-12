@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(98);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(99);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1986,5 +1986,17 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
         },
       }),
     ).toBeNull();
+  });
+
+  it("derives ElevenLabs REST server URL from selected global or EU residency", () => {
+    const elevenlabs = getConnectableAppDefinition("elevenlabs")!;
+    const restMethod = getAvailableConnectionMethod(elevenlabs, "rest-tts-api-key")!;
+    expect(resolveConnectionMethodServerUrl(restMethod, { residency: "api.elevenlabs.io" })).toBe(
+      "https://api.elevenlabs.io/v1",
+    );
+    expect(resolveConnectionMethodServerUrl(restMethod, { residency: "api.eu.residency.elevenlabs.io" })).toBe(
+      "https://api.eu.residency.elevenlabs.io/v1",
+    );
+    expect(resolveConnectionMethodServerUrl(restMethod, {})).toBeNull();
   });
 });

@@ -44,6 +44,19 @@ describe("healthFailureHttpStatus", () => {
     }
   });
 
+  it("answers ElevenLabs credential and quota refusals with 422, so they are not reported as server outages", () => {
+    for (const [code, status] of [
+      ["elevenlabs_credential_invalid", 401],
+      ["elevenlabs_credential_missing", 422],
+      ["elevenlabs_invalid_residency", 422],
+      ["elevenlabs_quota_exceeded", 402],
+    ] as const) {
+      const failure = sanitizeHttpFailure(new HttpError(status, "ElevenLabs message", { code }));
+      expect(failure).toEqual({ status: "error", message: "ElevenLabs message", code });
+      expect(healthFailureHttpStatus(failure)).toBe(422);
+    }
+  });
+
   it("answers a missing or refused OAuth client setup with 422, so it is not reported as a server crash", () => {
     for (const code of [
       "oauth_client_not_configured",

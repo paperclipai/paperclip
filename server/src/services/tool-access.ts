@@ -3368,7 +3368,12 @@ export function toolAccessService(
         const removed = await writeToolConnectionHealthChange(db, { companyId, id: failedConnectionId }, tx => tx
           .delete(toolConnections)
           .where(eq(toolConnections.id, failedConnectionId)))
-          .then(() => true, () => false);
+          .then(() => true, () =>
+            db
+              .delete(toolConnections)
+              .where(eq(toolConnections.id, failedConnectionId))
+              .then(() => true, () => false),
+          );
         if (removed) removedConnectionId = failedConnectionId;
       }
       if (

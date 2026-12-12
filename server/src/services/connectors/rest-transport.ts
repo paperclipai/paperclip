@@ -20,6 +20,11 @@ export interface GovernedRestErrors {
   httpError: (status: number) => HttpError;
 }
 
+export interface GovernedRestCredentialHeader {
+  name: string;
+  prefix?: string;
+}
+
 export interface GovernedRestTransportOptions {
   headers: Record<string, string>;
   request: GovernedRestRequest;
@@ -28,6 +33,7 @@ export interface GovernedRestTransportOptions {
   signal?: AbortSignal;
   deadlineAt?: number;
   defaultHeaders?: Record<string, string>;
+  credentialHeader?: GovernedRestCredentialHeader;
   errors: GovernedRestErrors;
 }
 
@@ -38,6 +44,8 @@ export interface GovernedSendOptions {
   jsonBody?: unknown;
   rawBody?: BodyInit;
   headers?: Record<string, string>;
+  maxBytes?: number;
+  responseType?: "json" | "buffer";
 }
 
 export interface GovernedRestResponse {
@@ -59,6 +67,34 @@ export function extractBearerAuthorization(
   return { authorization, token: authorization.slice(7) };
 }
 
+export function extractCredentialHeader(
+  headers: Record<string, string>,
+  error: { code: string; message: string; pattern?: RegExp },
+  credentialHeader?: GovernedRestCredentialHeader,
+): { headerName: string; headerValue: string; token: string } {
+  if (!credentialHeader) {
+    const { authorization, token } = extractBearerAuthorization(headers, error);
+    return { headerName: "Authorization", headerValue: authorization, token };
+  }
+  const expectedName = credentialHeader.name;
+  const prefix = credentialHeader.prefix ?? "";
+  const raw = Object.entries(headers).find(([key]) => key.toLowerCase() === expectedName.toLowerCase())?.[1];
+  if (!raw || /[\r\n]/.test(raw)) {
+    throw new HttpError(422, error.message, { code: error.code });
+  }
+  if (error.pattern && !error.pattern.test(raw)) {
+    throw new HttpError(422, error.message, { code: error.code });
+  }
+  if (prefix && !raw.startsWith(prefix)) {
+    throw new HttpError(422, error.message, { code: error.code });
+  }
+  const token = prefix ? raw.slice(prefix.length) : raw;
+  if (!token || /^[\s]*$/.test(token)) {
+    throw new HttpError(422, error.message, { code: error.code });
+  }
+  return { headerName: expectedName, headerValue: raw, token };
+}
+
 export function redactorFor(token: string) {
   return function sanitize(value: unknown): unknown {
     return redactConnectorResponseValue(value, token, {
@@ -77,10 +113,15 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
     signal = AbortSignal.timeout(30_000),
     deadlineAt = Date.now() + 30_000,
     defaultHeaders = {},
+    credentialHeader,
     errors,
   } = options;
 
-  const { authorization, token } = extractBearerAuthorization(headers, errors.credentialMissing);
+  const { headerName, headerValue, token } = extractCredentialHeader(
+    headers,
+    errors.credentialMissing,
+    credentialHeader,
+  );
   const sanitize = redactorFor(token);
   const base = new URL(baseUrl);
   const basePrefix = base.pathname.replace(/\/$/, "");
@@ -173,8 +214,11 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
       ...defaultHeaders,
       ...(hasJsonBody ? { "Content-Type": "application/json" } : {}),
       ...sendOptions.headers,
-      Authorization: authorization,
+      [headerName]: headerValue,
     };
+
+    const responseType = sendOptions.responseType ?? "json";
+    const effectiveMaxBytes = sendOptions.maxBytes ?? maxBytes;
 
     let response: Response;
     try {
@@ -207,7 +251,11 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
     }
 
     if (response.status === 204 || !response.body) {
-      return { body: null, headers: response.headers, status: response.status };
+      return {
+        body: responseType === "buffer" ? Buffer.alloc(0) : null,
+        headers: response.headers,
+        status: response.status,
+      };
     }
 
     const reader = response.body.getReader();
@@ -218,7 +266,7 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
         const part = await withinDeadline(() => reader.read());
         if (part.done) break;
         length += part.value.byteLength;
-        if (length > maxBytes) throw outputLimitError;
+        if (length > effectiveMaxBytes) throw outputLimitError;
         chunks.push(part.value);
       }
     } catch (error) {
@@ -228,6 +276,14 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
       });
     } finally {
       void reader.cancel().catch(() => {});
+    }
+
+    if (responseType === "buffer") {
+      return {
+        body: length ? Buffer.concat(chunks) : Buffer.alloc(0),
+        headers: response.headers,
+        status: response.status,
+      };
     }
 
     if (!length) {
