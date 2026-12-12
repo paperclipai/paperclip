@@ -8,7 +8,19 @@ import type { EndpointRow, DbTransaction, RuntimeContext, LifecycleRuntimeFence 
 
 import { nativeSha256 } from "../../native-runtime/canonical.js";
 
-import { PhotonAnswerValidationError, nativePhotonInteraction, photonResponseCommand, parsePhotonQuestionAnswer, type PhotonPromptReceipt, type PhotonInteractionBinding, type PhotonDraft } from "../../photon/interactions.js";
+import {
+  PhotonAnswerValidationError,
+  nativePhotonInteraction,
+  photonResponseCommand,
+  parsePhotonCheckboxAnswer,
+  parsePhotonConnectionIntentAnswer,
+  parsePhotonQuestionAnswer,
+  parsePhotonSuggestTasksAnswer,
+  type PhotonPromptReceipt,
+  type PhotonInteractionBinding,
+  type PhotonDraft,
+} from "../../photon/interactions.js";
+import { connectionIntentService } from "../../connection-intents.js";
 import { validateNativeQuestionResponseInput } from "../../native-runtime/native-question-bridge.js";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction, IssueThreadInteraction } from "@paperclipai/shared";
 import { PhotonError, photonFailure } from "../../photon/cloud.js";
@@ -52,6 +64,7 @@ import {
 } from "../../activity-log.js";
 
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
+import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../../issue-assignment-wakeup.js";
 import {
   questionResponseDeliveryService,
 } from "../../question-response-delivery.js";
@@ -78,6 +91,7 @@ type PhotonEventsOptions = {
   renewDiscordGatewayOwnershipForMessageAdmission: (tx: DbTransaction, endpointId: string, context: RuntimeContext) => Promise<{ kind: "owned" | "lost" }>;
   handleSdkMessage: (event: ChatSdkMessageCallbackEvent, runtimeContext?: RuntimeContext, messageOptions?: { receiptReactionSupported?: boolean; slackSlashControl?: boolean }) => Promise<void>;
   handleReaction?: (event: ChatSdkCallbackEvent<ReactionEvent>, runtimeContext: RuntimeContext) => Promise<void>;
+  heartbeat?: IssueAssignmentWakeupDeps;
 };
 
 export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
@@ -559,41 +573,92 @@ export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
         });
       } else {
         if (command?.command === "submit") return true;
-        const matched = /^(accept|reject|1|2)(?:\s+([\s\S]+))?$/i.exec(
-          answerValue.trim(),
-        );
-        const decision =
-          pollChoice === "accept" || pollChoice === "reject"
-            ? pollChoice
-            : matched
-              ? /^(accept|1)$/i.test(matched[1])
-                ? "accept"
-                : "reject"
-              : draft.decision;
-        if (!decision)
-          throw new PhotonAnswerValidationError(
-            `Send /answer ${reference} Accept or /answer ${reference} Reject <reason>.`,
+        let decision: "accept" | "reject";
+        let reason = "";
+        let selectedOptionIds: string[] | undefined;
+        let selectedClientKeys: string[] | undefined;
+
+        if (interaction.kind === "request_confirmation") {
+          const matched = /^(accept|reject|1|2)(?:\s+([\s\S]+))?$/i.exec(
+            answerValue.trim(),
           );
-        const reason =
-          matched?.[2]?.trim() ??
-          (draft.decision === "reject" && !pollChoice
-            ? answerValue.trim()
-            : "");
-        if (
-          decision === "reject" &&
-          interaction.payload.rejectRequiresReason &&
-          !reason
-        ) {
-          await adapter.state.update<PhotonDraft>(draftKey, () => ({
-            ...draft,
-            decision,
-            lastSequence: event.sequence,
-          }));
-          await notice(
-            `Give a rejection reason with /answer ${reference} Reject <reason>.`,
-          );
-          return true;
+          const resolvedDecision =
+            pollChoice === "accept" || pollChoice === "reject"
+              ? pollChoice
+              : matched
+                ? /^(accept|1)$/i.test(matched[1])
+                  ? "accept"
+                  : "reject"
+                : draft.decision;
+          if (!resolvedDecision)
+            throw new PhotonAnswerValidationError(
+              `Send /answer ${reference} Accept or /answer ${reference} Reject <reason>.`,
+            );
+          decision = resolvedDecision;
+          reason =
+            matched?.[2]?.trim() ??
+            (draft.decision === "reject" && !pollChoice
+              ? answerValue.trim()
+              : "");
+          if (
+            decision === "reject" &&
+            interaction.payload.rejectRequiresReason &&
+            !reason
+          ) {
+            await adapter.state.update<PhotonDraft>(draftKey, () => ({
+              ...draft,
+              decision,
+              lastSequence: event.sequence,
+            }));
+            await notice(
+              `Give a rejection reason with /answer ${reference} Reject <reason>.`,
+            );
+            return true;
+          }
+        } else if (interaction.kind === "request_checkbox_confirmation") {
+          const parsed =
+            draft.decision === "reject" &&
+            !/^\d+(?:[ ,]+\d+)*$/.test(answerValue.trim()) &&
+            !/^none$/i.test(answerValue.trim())
+              ? {
+                  decision: "reject" as const,
+                  reason: answerValue
+                    .trim()
+                    .replace(/^reject\s*/i, "")
+                    .trim(),
+                }
+              : parsePhotonCheckboxAnswer(interaction, answerValue);
+          decision = parsed.decision;
+          if (parsed.decision === "accept") {
+            selectedOptionIds = parsed.selectedOptionIds;
+          } else {
+            reason = parsed.reason;
+            if (interaction.payload.rejectRequiresReason && !reason) {
+              await adapter.state.update<PhotonDraft>(draftKey, () => ({
+                ...draft,
+                decision: "reject",
+                lastSequence: event.sequence,
+              }));
+              await notice(
+                `Give a rejection reason with /answer ${reference} Reject <reason>.`,
+              );
+              return true;
+            }
+          }
+        } else if (interaction.kind === "suggest_tasks") {
+          const parsed = parsePhotonSuggestTasksAnswer(interaction, answerValue);
+          decision = parsed.decision;
+          if (parsed.decision === "accept") {
+            selectedClientKeys = parsed.selectedClientKeys;
+          } else {
+            reason = parsed.reason;
+          }
+        } else {
+          // connection_intent: NEVER approve or grant access via chat; only decline is allowed.
+          parsePhotonConnectionIntentAnswer(answerValue);
+          decision = "reject";
         }
+
         const issue = await db
           .select()
           .from(issues)
@@ -672,15 +737,38 @@ export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
             });
           },
         };
-        if (decision === "accept")
-          await issueThreadInteractionService(db).acceptInteraction(
+        if (interaction.kind === "connection_intent") {
+          await connectionIntentService(db).decline(
+            interaction.id,
+            principal.userId,
+            undefined,
+            { mutationOptions: mutation },
+          );
+        } else if (decision === "accept") {
+          const accepted = await issueThreadInteractionService(db).acceptInteraction(
             issue,
             interaction.id,
-            {},
+            {
+              ...(selectedOptionIds ? { selectedOptionIds } : {}),
+              ...(selectedClientKeys ? { selectedClientKeys } : {}),
+            },
             { userId: principal.userId },
             mutation,
           );
-        else
+          if (options.heartbeat && accepted.createdIssues.length > 0) {
+            for (const createdIssue of accepted.createdIssues) {
+              await queueIssueAssignmentWakeup({
+                heartbeat: options.heartbeat,
+                issue: createdIssue,
+                reason: "issue_assigned",
+                mutation: "interaction_accept",
+                contextSource: "issue.interaction.accept",
+                requestedByActorType: "user",
+                requestedByActorId: principal.userId,
+              });
+            }
+          }
+        } else {
           await issueThreadInteractionService(db).rejectInteraction(
             issue,
             interaction.id,
@@ -688,6 +776,7 @@ export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
             { userId: principal.userId },
             mutation,
           );
+        }
         scheduleMessageProcessing(async () => {
           await processPendingPublications();
         });
@@ -707,8 +796,10 @@ export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
           ? interaction.payload.questions.findIndex((question) =>
               question.required !== false && !draft.answers.some((answer) => answer.questionId === question.id))
           : -1;
+        const message = redactError(error).trim();
+        const punctuated = /[.!?]$/.test(message) ? message : `${message}.`;
         await notice(
-          `${redactError(error)} Send /answer ${reference}.${(missingIndex >= 0 ? missingIndex : questionIndex) + 1} <answer> to correct it.`,
+          `${punctuated} Send /answer ${reference}.${(missingIndex >= 0 ? missingIndex : questionIndex) + 1} <answer> to correct it.`,
         );
         return true;
       }
