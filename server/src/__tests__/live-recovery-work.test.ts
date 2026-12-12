@@ -13,6 +13,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { runningProcesses } from "../adapters/index.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery, notifyStrandedAgentStatus } from "../services/live-run-recovery-notifications.js";
 import { notifyExecutionRunWork } from "../services/execution-control-notifications.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -772,6 +773,18 @@ describe("residual recovery production matrix", () => {
       await notifyStrandedAgentStatus(tx, { companyId: f.companyId, agentId: f.agent.id });
       await tx.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
     });
+    await start(); await vi.waitFor(async () => expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0].status).toBe("idle"));
+    await quiet();
+  });
+  it("settles stranded agent status while a probe process with a non-UUID id is running", async () => {
+    const f = await fixture(), old = new Date(Date.now() - 6 * 60_000), probeId = `ai-auth-check-${Date.now()}`;
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "succeeded", finishedAt: old });
+    await db.transaction(async tx => {
+      await notifyStrandedAgentStatus(tx, { companyId: f.companyId, agentId: f.agent.id });
+      await tx.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
+    });
+    runningProcesses.set(probeId, { child: {} as never, graceSec: 0, processGroupId: null });
+    extraStops.push(async () => { runningProcesses.delete(probeId); });
     await start(); await vi.waitFor(async () => expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0].status).toBe("idle"));
     await quiet();
   });
