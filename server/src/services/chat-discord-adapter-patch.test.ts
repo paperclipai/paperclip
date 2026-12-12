@@ -1,4 +1,5 @@
 import { createDiscordAdapter } from "@chat-adapter/discord";
+import { Actions, Button, Card, CardText } from "chat";
 import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -1100,6 +1101,65 @@ describe("Paperclip Discord adapter patch", () => {
     expect(classifyChatPublicationError(error, 1)).toMatchObject({
       kind: "resource_unavailable",
     });
+  });
+
+  it("keeps the question and its buttons visible with Discord embeds hidden", async () => {
+    const { adapter } = harness();
+    const threadId = "discord:guild-1:channel-1:thread-1";
+    const providerFetch = vi.fn<typeof globalThis.fetch>().mockImplementation(
+      async () => Response.json({ id: "question-message" }),
+    );
+    vi.stubGlobal("fetch", providerFetch);
+
+    await adapter.postMessage(threadId, {
+      card: Card({
+        title: "Which queue?",
+        children: [
+          CardText("Pick a queue for @everyone."),
+          Actions([Button({ id: "queue-review", label: "Review" })]),
+        ],
+      }),
+    });
+    const post = JSON.parse(String(providerFetch.mock.calls[0]?.[1]?.body));
+    expect(post).toEqual({
+      content: "**Which queue?**\n\nPick a queue for @everyone.",
+      allowed_mentions: { parse: [] },
+      components: [{ type: 1, components: [
+        { type: 2, style: 2, custom_id: "queue-review", label: "Review" },
+      ] }],
+    });
+
+    await adapter.editMessage(threadId, "question-message", {
+      card: Card({
+        title: "Which queue?",
+        children: [CardText("Review selected.")],
+      }),
+    });
+    const edit = JSON.parse(String(providerFetch.mock.calls[1]?.[1]?.body));
+    expect(edit).toEqual({
+      content: "**Which queue?**\n\nReview selected.",
+      allowed_mentions: { parse: [] },
+      embeds: [],
+      components: [],
+    });
+  });
+
+  it("keeps the complete card in an embed when its text exceeds Discord's message limit", async () => {
+    const { adapter } = harness();
+    const providerFetch = vi.fn<typeof globalThis.fetch>().mockImplementation(
+      async () => Response.json({ id: "question-message" }),
+    );
+    vi.stubGlobal("fetch", providerFetch);
+    const description = "Review ".repeat(310).trim();
+
+    await adapter.postMessage("discord:guild-1:channel-1:thread-1", {
+      card: Card({ title: "Which queue?", children: [CardText(description)] }),
+    });
+
+    const body = JSON.parse(String(providerFetch.mock.calls[0]?.[1]?.body));
+    expect(body.content).toHaveLength(2_000);
+    expect(body.content).toMatch(/\.\.\.$/);
+    expect(body.embeds).toMatchObject([{ title: "Which queue?", description }]);
   });
 
   it("keeps an oversized Markdown attachment byte-for-byte intact", async () => {
