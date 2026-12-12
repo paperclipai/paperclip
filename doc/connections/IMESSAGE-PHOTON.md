@@ -76,8 +76,11 @@ as user bubbles labeled “Sent from iMessage.” `/status` shows the current ta
 and `/new` closes the current generation so the next request starts a new task.
 Quoted message GUIDs and multipart references are retained as task context.
 Quotes do not create separate tasks. A quoted control from an older generation
-cannot close a newer task. Outgoing echoes, reactions, read receipts, typing,
-and nonhuman system messages do not start agent work.
+cannot close a newer task. Outgoing echoes, read receipts, typing, and nonhuman
+system messages do not start agent work. Paperclip acknowledges inbound messages
+with tapback reactions (`👀`), and inbound iMessage tapbacks from linked senders
+are recorded as auditable social signals on the linked message without starting
+agent work or acting as approvals.
 
 Messages, tasks, assets, publications, identities, and state remain company-scoped.
 Number and shared-project reservations are deliberately instance-wide. Task assignment, budget

@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import {
   type GrpcAdvancedIMessage,
   type Message as PhotonMessage,
+  type MessageReaction as PhotonMessageReaction,
+  type SettableMessageReaction as PhotonSettableReaction,
   type Chat as PhotonChat,
 } from "@photon-ai/advanced-imessage";
 import {
@@ -14,6 +16,7 @@ import {
   type Adapter,
   type AdapterPostableMessage,
   type ChatInstance,
+  type EmojiValue,
   type FileUpload,
   type FormattedContent,
   type FetchOptions,
@@ -96,6 +99,96 @@ function textOf(message: AdapterPostableMessage): string {
   if ("ast" in message) return stringifyMarkdown(message.ast);
   if ("fallbackText" in message) return message.fallbackText ?? "";
   throw new Error("Photon requires a reviewed text or poll publication");
+}
+
+export function toPhotonReaction(
+  emoji: EmojiValue | string,
+): PhotonSettableReaction {
+  const raw = (typeof emoji === "string" ? emoji : emoji.name).trim();
+  const normalized = raw.replace(/^:+|:+$/g, "").toLowerCase();
+  switch (normalized) {
+    case "eyes":
+    case "👀":
+      return { kind: "emoji", emoji: "👀" };
+    case "thumbs_up":
+    case "thumbsup":
+    case "+1":
+    case "like":
+    case "👍":
+      return { kind: "like" };
+    case "thumbs_down":
+    case "thumbsdown":
+    case "-1":
+    case "dislike":
+    case "👎":
+      return { kind: "dislike" };
+    case "heart":
+    case "love":
+    case "❤️":
+    case "❤":
+      return { kind: "love" };
+    case "laugh":
+    case "laughing":
+    case "joy":
+    case "😂":
+      return { kind: "laugh" };
+    case "exclamation":
+    case "emphasize":
+    case "‼️":
+    case "‼":
+      return { kind: "emphasize" };
+    case "question":
+    case "❓":
+      return { kind: "question" };
+    case "white_check_mark":
+    case "check":
+    case "✅":
+      return { kind: "emoji", emoji: "✅" };
+    case "warning":
+    case "⚠️":
+      return { kind: "emoji", emoji: "⚠️" };
+    case "x":
+    case "❌":
+      return { kind: "emoji", emoji: "❌" };
+    case "hourglass":
+    case "hourglass_flowing_sand":
+    case "⏳":
+      return { kind: "emoji", emoji: "⏳" };
+    default:
+      if (/[^\x00-\x7F]/.test(raw)) return { kind: "emoji", emoji: raw };
+      return { kind: "like" };
+  }
+}
+
+export function fromPhotonReaction(
+  reaction: PhotonMessageReaction,
+): { name: string; rawEmoji: string } | null {
+  switch (reaction.kind) {
+    case "love":
+      return { name: "heart", rawEmoji: "❤️" };
+    case "like":
+      return { name: "thumbs_up", rawEmoji: "👍" };
+    case "dislike":
+      return { name: "thumbs_down", rawEmoji: "👎" };
+    case "laugh":
+      return { name: "laugh", rawEmoji: "😂" };
+    case "emphasize":
+      return { name: "exclamation", rawEmoji: "‼️" };
+    case "question":
+      return { name: "question", rawEmoji: "❓" };
+    case "emoji": {
+      const emoji = reaction.emoji?.trim();
+      if (!emoji) return null;
+      if (emoji === "👀") return { name: "eyes", rawEmoji: emoji };
+      if (emoji === "✅") return { name: "white_check_mark", rawEmoji: emoji };
+      if (emoji === "👍") return { name: "thumbs_up", rawEmoji: emoji };
+      if (emoji === "👎") return { name: "thumbs_down", rawEmoji: emoji };
+      if (emoji === "❤️" || emoji === "❤") return { name: "heart", rawEmoji: emoji };
+      return { name: emoji, rawEmoji: emoji };
+    }
+    default:
+      return null;
+  }
 }
 
 export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
@@ -441,11 +534,27 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   async deleteMessage(): Promise<never> {
     throw new Error("Photon message deletion is not supported");
   }
-  async addReaction(): Promise<void> {
-    /* Receipt reactions are intentionally not published. */
+  async addReaction(
+    threadId: string,
+    messageId: string,
+    emoji: EmojiValue | string,
+  ): Promise<void> {
+    const { chatGuid } = this.decodeThreadId(threadId);
+    const reaction = toPhotonReaction(emoji);
+    await this.withClient((client) =>
+      client.messages.setReaction(chatGuid, messageId, reaction, true),
+    );
   }
-  async removeReaction(): Promise<void> {
-    /* Reactions never represent approvals. */
+  async removeReaction(
+    threadId: string,
+    messageId: string,
+    emoji: EmojiValue | string,
+  ): Promise<void> {
+    const { chatGuid } = this.decodeThreadId(threadId);
+    const reaction = toPhotonReaction(emoji);
+    await this.withClient((client) =>
+      client.messages.setReaction(chatGuid, messageId, reaction, false),
+    );
   }
 
   async publish(

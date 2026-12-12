@@ -11,7 +11,9 @@ import {
 import { PhotonReceiver } from "../../services/photon/receiver.js";
 import {
   PhotonChatAdapter,
+  fromPhotonReaction,
   splitPhotonText,
+  toPhotonReaction,
 } from "../../services/photon/adapter.js";
 import { PhotonState } from "../../services/photon/state.js";
 import {
@@ -980,5 +982,49 @@ describe("Photon native prompts and media", () => {
       content: { text: "Normal message", attachments: [] },
     } as never);
     expect(plain.text).toBe("Normal message");
+  });
+  it("maps and sends two-way Photon tapback reactions via setReaction", async () => {
+    expect(toPhotonReaction("eyes")).toEqual({ kind: "emoji", emoji: "👀" });
+    expect(toPhotonReaction("thumbs_up")).toEqual({ kind: "like" });
+    expect(toPhotonReaction("heart")).toEqual({ kind: "love" });
+    expect(toPhotonReaction("🔥")).toEqual({ kind: "emoji", emoji: "🔥" });
+    expect(fromPhotonReaction({ kind: "like" })).toEqual({
+      name: "thumbs_up",
+      rawEmoji: "👍",
+    });
+    expect(fromPhotonReaction({ kind: "love" })).toEqual({
+      name: "heart",
+      rawEmoji: "❤️",
+    });
+    expect(fromPhotonReaction({ kind: "emoji", emoji: "👀" })).toEqual({
+      name: "eyes",
+      rawEmoji: "👀",
+    });
+    expect(fromPhotonReaction({ kind: "unknown" })).toBeNull();
+
+    const f = photonFixture();
+    const setReaction = vi.fn().mockResolvedValue(undefined);
+    (f.adapter.client.messages as unknown as { setReaction: typeof setReaction }).setReaction = setReaction;
+    const threadId = f.adapter.encodeThreadId({
+      lineId: "line",
+      chatGuid: "any;-;+15550001111",
+      isGroup: false,
+    });
+    await f.adapter.addReaction(threadId, "msg-react-1", "eyes");
+    await f.adapter.removeReaction(threadId, "msg-react-1", "eyes");
+    expect(setReaction).toHaveBeenNthCalledWith(
+      1,
+      "any;-;+15550001111",
+      "msg-react-1",
+      { kind: "emoji", emoji: "👀" },
+      true,
+    );
+    expect(setReaction).toHaveBeenNthCalledWith(
+      2,
+      "any;-;+15550001111",
+      "msg-react-1",
+      { kind: "emoji", emoji: "👀" },
+      false,
+    );
   });
 });
