@@ -8,6 +8,19 @@ import { parseTailscaleLoginStatus, type TailscaleLoginStatus } from "./device-l
 const exec = promisify(execFile);
 const STATE_PREFIX = "paperclip-tailscale-state-v1:";
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const MIN_TAILSCALE_MTU = 576;
+const MAX_TAILSCALE_MTU = 1500;
+
+export function parseTailscaleMtu(raw: string | undefined): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) throw new Error("Invalid PAPERCLIP_TAILSCALE_MTU");
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < MIN_TAILSCALE_MTU || value > MAX_TAILSCALE_MTU) {
+    throw new Error("Invalid PAPERCLIP_TAILSCALE_MTU");
+  }
+  return value;
+}
 
 export function isTailscaleNodeState(value: string): boolean {
   return value.startsWith(STATE_PREFIX);
@@ -75,6 +88,7 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (state && (state.length > MAX_STATE_BYTES || !state.length)) throw new Error("Invalid state");
     if (state) JSON.parse(state.toString("utf8"));
     if (!restored && (!input.credential || input.credential.length > 4096 || /\s/.test(input.credential))) throw new Error("Invalid authorization token");
+    const mtu = parseTailscaleMtu(process.env.PAPERCLIP_TAILSCALE_MTU);
 
     let dir: string | undefined;
     let statePath: string | undefined;
@@ -140,8 +154,10 @@ export function createTailscaleNetworkManager(commands: { cli?: string; daemon?:
     if (connection.closed) throw new Error("Tailscale stopped");
     const daemonCommand = commands.daemon ?? (process.env.PAPERCLIP_TAILSCALED?.trim() || "tailscaled");
     const cliCommand = commands.cli ?? (process.env.PAPERCLIP_TAILSCALE_CLI?.trim() || "tailscale");
+    const daemonEnv = mtu === undefined ? undefined : { ...process.env, TS_DEBUG_MTU: String(mtu) };
     const child = spawn(daemonCommand, ["--tun=userspace-networking", "--port=0", `--socket=${socket}`, `--state=${statePath}`, `--statedir=${dir}`], {
       stdio: "ignore",
+      ...(daemonEnv ? { env: daemonEnv } : {}),
     });
     connection.child = child;
     let failed = false;
