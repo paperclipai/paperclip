@@ -110,6 +110,19 @@ describe("MermaidDiagramBlock gallery integration", () => {
     });
     expect(resetBtn?.textContent).toBe("125%");
 
+    // Reset back to 100%, then verify double-clicking an SVG descendant shape zooms to 200%
+    await act(() => {
+      resetBtn!.click();
+    });
+    expect(resetBtn?.textContent).toBe("100%");
+
+    const svgRect = galleryDiagram!.querySelector("rect");
+    expect(svgRect).not.toBeNull();
+    await act(() => {
+      svgRect!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(resetBtn?.textContent).toBe("200%");
+
     // Close modal via Close button
     const closeBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Close gallery"]');
     await act(() => {

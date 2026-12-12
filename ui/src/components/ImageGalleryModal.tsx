@@ -147,7 +147,7 @@ export function ImageGalleryModal({
     if (!open) return;
     const handler = (e: KeyboardEvent) => {
       const target = e.target;
-      if (target instanceof HTMLElement && target.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
 
       if (items.length >= 2 && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
         e.preventDefault();
@@ -195,7 +195,7 @@ export function ImageGalleryModal({
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!isZoomable || e.button !== 0) return;
       const target = e.target;
-      if (target instanceof HTMLElement && target.closest("button, a")) return;
+      if (target instanceof Element && target.closest("button, a")) return;
       dragStateRef.current = {
         pointerId: e.pointerId,
         startX: e.clientX,
@@ -254,7 +254,7 @@ export function ImageGalleryModal({
       const target = e.target;
       const onContent =
         target === mediaRef.current ||
-        (target instanceof HTMLElement && Boolean(target.closest("[data-gallery-content]")));
+        (target instanceof Element && Boolean(target.closest("[data-gallery-content]")));
       if (!onContent) return;
       e.stopPropagation();
       setTransform((prev) => {
@@ -281,12 +281,13 @@ export function ImageGalleryModal({
         suppressBackdropClickRef.current = false;
         return;
       }
-      const target = e.target as HTMLElement;
+      const target = e.target;
       if (
-        target.closest("button") ||
-        target.closest("a") ||
-        target.closest("[data-gallery-content]") ||
-        target === mediaRef.current
+        target === mediaRef.current ||
+        (target instanceof Element &&
+          (target.closest("button") ||
+            target.closest("a") ||
+            target.closest("[data-gallery-content]")))
       )
         return;
       onOpenChange(false);
