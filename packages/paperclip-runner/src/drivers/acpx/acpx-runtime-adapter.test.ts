@@ -475,13 +475,14 @@ describe("Codex ACPX runtime adapter", () => {
       .toThrow(expect.objectContaining({ code: "COPILOT_DETACHED_WORK_UNSUPPORTED" }));
     await port.close({ reason: "test complete" });
   });
-  it.each(["claude"] as const)("rejects approvals without a workflow in preconfigured %s sessions", async (agent) => {
+  it.each(["claude"] as const)("honors approve-all permission policy and session boundaries in preconfigured %s sessions", async (agent) => {
     const runtime = fakeRuntime();
     runtime.setMode = vi.fn().mockResolvedValue(undefined);
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent };
     options.permissionMode = "approve-all";
+    options.permissionPolicy = { defaultAction: "approve", autoApprove: ["read"] };
     options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
     options.mcpServers = [
       { name: "paperclip_runner_fixture", url: "http://127.0.0.1:3211/mcp", bearerToken: "runner-fixture", runnerOwned: true },
@@ -493,14 +494,16 @@ describe("Codex ACPX runtime adapter", () => {
     const sessionOptions = vi.mocked(runtime.ensureSession).mock.calls[0]?.[0].sessionOptions;
     if (agent === "claude") expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
     else expect(sessionOptions?.allowedTools).toBeUndefined();
-    expect(created.nonInteractivePermissions).toBe("deny");
-    expect(created.permissionPolicy).toMatchObject({ defaultAction: "deny", autoApprove: undefined, escalate: undefined });
+    expect(created.nonInteractivePermissions).toBe("fail");
+    expect(created.permissionPolicy).toMatchObject({ defaultAction: "approve", autoApprove: ["read"] });
     expect(spawnedAgentEnvironment(created, options.command)!.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
     if (agent === "claude") expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
       ANTHROPIC_MODEL: options.profile.reportedModelId, ANTHROPIC_CUSTOM_MODEL_OPTION: options.profile.reportedModelId,
     });
     else expect(spawnedAgentEnvironment(created, options.command)!.ANTHROPIC_CUSTOM_MODEL_OPTION).toBeUndefined();
-    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: {}, inferredKind: "execute" } as never,
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal: new AbortController().signal })).resolves.toEqual({ outcome: "allow_once" });
+    await expect(created.onPermissionRequest!({ sessionId: "forged", raw: {}, inferredKind: "execute" } as never,
       { signal: new AbortController().signal })).resolves.toEqual({ outcome: "reject_once" });
     expect(runtime.setMode).not.toHaveBeenCalled();
     await port.close({ reason: "verified" });
