@@ -1,4 +1,4 @@
-import { readProcessStartedAt } from "./hot-restart.js";
+import { ProcessNotFoundError, readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
@@ -6,6 +6,8 @@ import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } fro
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+
+const NOT_FOUND = Symbol("process not found");
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -29,10 +31,14 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
       runs.find(run => run.id === row.runId)?.status !== "cancelled")) return "native_finalization_owned";
-  const absent = (pid: number) => {
-    try { process.kill(pid, 0); return false; }
-    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  const probe = (pid: number): "present" | "denied" | "absent" => {
+    try { process.kill(pid, 0); return "present"; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "ESRCH" ? "absent" : code === "EPERM" ? "denied" : "present";
+    }
   };
+  const absent = (pid: number) => probe(pid) === "absent";
   for (const coordinator of abandoned) {
     if (!coordinator.controllerPid || absent(coordinator.controllerPid)) continue;
     const observed = await readProcessStartedAt(coordinator.controllerPid).catch(() => null);
@@ -47,14 +53,20 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
       if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return "remote_stop_unconfirmed";
       continue;
     }
-    let processAlive = Boolean(run.processPid && !absent(run.processPid));
+    const pidProbe = run.processPid ? probe(run.processPid) : "absent";
+    let processAlive = pidProbe !== "absent";
     let groupAlive = Boolean(run.processGroupId && !absent(-run.processGroupId));
-    if (processAlive && run.processStartedAt) {
-      const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) {
-        processAlive = false;
-        if (run.processGroupId === run.processPid) groupAlive = false;
-      }
+    if (processAlive) {
+      const observed = await readProcessStartedAt(run.processPid!)
+        .catch((error: unknown) => error instanceof ProcessNotFoundError ? NOT_FOUND : null);
+      // This server started the run's process under its own account, so it can
+      // signal that process. A PID it can neither signal nor identify belongs to
+      // another account's process that reused the number after the run ended.
+      const foreign = !observed && pidProbe === "denied";
+      const reused = typeof observed === "string" && run.processStartedAt !== null &&
+        new Date(observed).getTime() !== run.processStartedAt.getTime();
+      if (observed === NOT_FOUND || foreign || reused) processAlive = false;
+      if (reused && run.processGroupId === run.processPid) groupAlive = false;
     }
     if (processAlive || groupAlive) return "run_process_alive";
     if (run.status !== "cancelled" || !run.startedAt) continue;
