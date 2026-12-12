@@ -1209,9 +1209,11 @@ configuration. Task-level overrides are rejected, and agent credentials cannot
 set or inherit this option. Other providers reject this option. The internal ACPX task bridge uses a stable
 session name so an existing user MCP server named `paperclip` remains available.
 
-Prepare authentication, skills, and external MCP servers on the execution machine
+Prepare authentication, skills, and any host-managed MCP servers on the execution machine
 before launching. Runner does not install skills, copy or remove credentials, or
-rewrite user configuration in this mode. Providers can still refresh credentials
+rewrite user configuration in this mode. Paperclip-assigned app connections granted
+to the agent are still delivered over Runner's internal server-side bridge without
+modifying user configuration. Providers can still refresh credentials
 and update their own metadata. Runner still supplies the requested
 model, task instructions, and its internal task/completion tools. Claude session
 loads and resumes receive the same native session options as session creation,

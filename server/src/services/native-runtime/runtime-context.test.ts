@@ -342,16 +342,34 @@ describe("buildNativeRuntimeContext", () => {
     expect(await readFile(corrupted, "utf8")).toContain("Use the checklist");
   });
 
-  it("does not materialize assigned skills or external MCP in preconfigured mode", async () => {
+  it("skips assigned skill materialization but still resolves assigned MCP in preconfigured mode", async () => {
     serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
+    serviceMocks.getEffectiveToolAssignmentsForAgent.mockResolvedValue({
+      agentId: "agent-1",
+      profiles: [],
+      entries: [{ effect: "include", connectionId: "connection-notion" }],
+      bindings: [],
+      allowedTools: [{ id: "tool-notion-fetch", connectionId: "connection-notion" }],
+      allowedToolNames: ["notion.fetch"],
+      installedConnections: [
+        {
+          id: "connection-notion",
+          transport: "mcp_remote",
+          enabled: true,
+          status: "active",
+          healthStatus: "ok",
+        },
+      ],
+    });
     const context = await buildNativeRuntimeContext({ db: {} as Db,
       agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterType: "paperclip_runner", adapterConfig: {} },
       runId: "run-1", runtimeConfig: { homeMode: "preconfigured", paperclipSkillSync: { desiredSkills: ["missing"] } },
       runtimeSkillEntries: [{ key: "missing", runtimeName: "missing", source: "/does/not/exist", sourceStatus: "missing" }],
     });
     expect(context.skills).toEqual([]);
-    expect(context.mcp.bindingId).toBeNull();
-    expect(serviceMocks.getEffectiveToolAssignmentsForAgent).not.toHaveBeenCalled();
+    expect(context.mcp.bindingId).toBe("native-mcp:run-1");
+    expect(context.mcp.assignmentSetId).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(serviceMocks.getEffectiveToolAssignmentsForAgent).toHaveBeenCalledWith("company-1", "agent-1");
   });
 
   it("fails closed for a missing assigned skill and omits a stale legacy operational skill", async () => {
