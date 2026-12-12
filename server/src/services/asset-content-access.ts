@@ -17,6 +17,7 @@ import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
 import {
   evaluateEffectivePermissions,
   resolveRecordServiceActorFromAuthorizationActor,
+  toAuthorizationActorForRecords,
 } from "./records/common.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
@@ -89,6 +90,30 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     .filter((d): d is NonNullable<typeof d> => d != null);
 
   if (boundDatabases.length > 0 || namespace(asset) === "records") {
+    if (
+      actor.type === "agent" &&
+      actor.keyScope &&
+      actor.keyScope.kind !== "standard"
+    ) {
+      return false;
+    }
+    const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
+      db,
+      actor,
+      asset.companyId,
+    );
+    if (
+      actor.type === "agent" &&
+      !(
+        await access.decide({
+          actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+          action: "company_scope:read",
+          resource: { type: "company", companyId: asset.companyId },
+        })
+      ).allowed
+    ) {
+      return false;
+    }
     if (boundDatabases.length === 0) {
       return actor.type === "board"
         ? actor.source === "local_implicit" ||
@@ -97,12 +122,6 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
         : actor.type === "agent" &&
             Boolean(actor.agentId && actor.agentId === asset.createdByAgentId);
     }
-
-    const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
-      db,
-      actor,
-      asset.companyId,
-    );
     const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
     const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
     if (boundDbIds.length > 0) {

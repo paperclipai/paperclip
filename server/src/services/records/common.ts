@@ -38,7 +38,7 @@ import {
   type RecordView,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
-import type { AuthorizationActor } from "../authorization.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
 
 export type DbOrTx = Db;
 
@@ -651,7 +651,31 @@ export async function resolveRecordServiceActor(
   req: Request,
   companyId: string,
 ): Promise<RecordServiceActor> {
-  return resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId);
+  if (
+    req.actor.type === "agent" &&
+    req.actor.keyScope &&
+    req.actor.keyScope.kind !== "standard"
+  ) {
+    throw forbidden("Record databases are outside this actor's authorization boundary", {
+      code: "record_scope_denied",
+    });
+  }
+  const resolved = await resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId);
+  const scopeDecision = await authorizationService(db as Db).decide({
+    actor: toAuthorizationActorForRecords(resolved, companyId),
+    action: "company_scope:read",
+    resource: { type: "company", companyId },
+  });
+  if (!scopeDecision.allowed) {
+    throw forbidden(
+      scopeDecision.explanation || "Record databases are outside this actor's authorization boundary",
+      {
+        code: "record_scope_denied",
+        reason: scopeDecision.reason,
+      },
+    );
+  }
+  return resolved;
 }
 
 function rowToFlags(row: RecordDatabasePermissionRow): Record<RecordPermissionAction, boolean> {
@@ -685,19 +709,29 @@ function applyViewerReadOnlyCap(
   return flags;
 }
 
+const ALL_PERMS: Record<RecordPermissionAction, boolean> = {
+  read: true,
+  create: true,
+  update: true,
+  delete: true,
+  manage_schema: true,
+};
+const NO_PERMS: Record<RecordPermissionAction, boolean> = {
+  read: false,
+  create: false,
+  update: false,
+  delete: false,
+  manage_schema: false,
+};
+
 export function evaluateEffectivePermissions(
   actor: RecordServiceActor | undefined,
   database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId">,
   permissionRows: readonly RecordDatabasePermissionRow[],
 ): Record<RecordPermissionAction, boolean> {
-  if (!actor) {
-    return {
-      read: true,
-      create: true,
-      update: true,
-      delete: true,
-      manage_schema: true,
-    };
+  if (!actor) return { ...ALL_PERMS };
+  if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
+    return { ...NO_PERMS };
   }
 
   const isPrivilegedBoardOwner =
@@ -708,13 +742,7 @@ export function evaluateEffectivePermissions(
       Boolean(actor.userId && database.createdByUserId === actor.userId));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
-    return applyViewerReadOnlyCap(actor, {
-      read: true,
-      create: true,
-      update: true,
-      delete: true,
-      manage_schema: true,
-    });
+    return applyViewerReadOnlyCap(actor, { ...ALL_PERMS });
   }
 
   const directRow = permissionRows.find((row) => {

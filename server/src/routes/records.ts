@@ -572,6 +572,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
     if (!storage) {
       throw unprocessable("File storage is not configured on this server");
     }
@@ -636,7 +637,6 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       expectedGeneration = parsed;
     }
 
-    const actor = await resolveRecordServiceActor(db, req, companyId);
     try {
       await service.assertCanUploadToRecord({
         companyId,

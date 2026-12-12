@@ -2630,5 +2630,105 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .set("x-test-user-id", uninvitedUserId)
       .send({ id: otherCoRec!.id, title: "Cross Tenant ID Probe" })
       .expect(404);
+
+    // Scoped agent credentials (`task_bridge` and `skill_test`) are denied 403 across company_open record list, query, create, update, permission, relation, attachment, and issue-records routes
+    const [scopedAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "scoped-sandbox-agent",
+        role: "engineer",
+        adapterType: "process",
+        status: "idle",
+      })
+      .returning();
+    const [scopedIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Scoped task boundary issue",
+        status: "in_progress",
+        issueNumber: 901,
+        identifier: `SCP-${randomUUID().slice(0, 6).toUpperCase()}`,
+        assigneeAgentId: scopedAgent!.id,
+      })
+      .returning();
+
+    const taskBridgeToken = `pck_tb_${randomUUID()}`;
+    const skillTestToken = `pck_st_${randomUUID()}`;
+    await db.insert(agentApiKeys).values([
+      {
+        companyId,
+        agentId: scopedAgent!.id,
+        name: "task-bridge-key",
+        keyHash: createHash("sha256").update(taskBridgeToken).digest("hex"),
+        responsibleUserId: ownerUserId,
+        scopeConfig: { kind: "task_bridge", parentIssueId: scopedIssue!.id },
+      },
+      {
+        companyId,
+        agentId: scopedAgent!.id,
+        name: "skill-test-key",
+        keyHash: createHash("sha256").update(skillTestToken).digest("hex"),
+        responsibleUserId: ownerUserId,
+        scopeConfig: { kind: "skill_test", issueId: scopedIssue!.id },
+      },
+    ]);
+
+    for (const scopedToken of [taskBridgeToken, skillTestToken]) {
+      await request(app)
+        .get(`/api/companies/${companyId}/record-databases`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .expect(403);
+      await request(app)
+        .get(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/records`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .expect(403);
+      await request(app)
+        .post(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/records/query`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .send({})
+        .expect(403);
+      await request(app)
+        .post(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/records`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .send({ title: "Scoped Escape" })
+        .expect(403);
+      await request(app)
+        .patch(`/api/companies/${companyId}/records/${targetNote.body.id}`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .send({ title: "Scoped Patch" })
+        .expect(403);
+      await request(app)
+        .get(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/permissions`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .expect(403);
+      await request(app)
+        .put(`/api/companies/${companyId}/record-databases/${openDbRes.body.id}/permissions`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .send({ accessMode: "company_open", permissions: [] })
+        .expect(403);
+      await request(app)
+        .post(`/api/companies/${companyId}/records/${reqRecRes.body.id}/relations`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .send({ column: "required_note", targetRecords: [targetNote.body.id] })
+        .expect(403);
+      await request(app)
+        .post(`/api/companies/${companyId}/records/${targetNote.body.id}/attachments`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .attach("file", Buffer.from("%PDF-1.4\nSCOPED\n%%EOF"), {
+          filename: "scoped.pdf",
+          contentType: "application/pdf",
+        })
+        .expect(403);
+      await request(app)
+        .get(`/api/issues/${scopedIssue!.id}/records`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .expect(403);
+      await request(app)
+        .get(`/api/assets/${uploadFirstForReq.body.attachment.assetId}/content`)
+        .set("Authorization", `Bearer ${scopedToken}`)
+        .expect(404);
+    }
   });
 });
