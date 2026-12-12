@@ -455,36 +455,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       })}\n`,
     );
   } : input.agent === "antigravity" ? async () => {
-    const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
-    const method = input.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
-    await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
-    if (method === "oauth-personal") {
-      const usePaidCredits = antigravityUsePaidCredits(input.environment);
-      const cliProfile = await ensurePrivateDirectory(join(agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR), agentHomeDirectory);
-      await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: usePaidCredits })}\n`);
-      const configDirectory = await ensurePrivateDirectory(join(agentHomeDirectory, "config"), agentHomeDirectory);
-      const configPath = join(configDirectory, "config.json");
-      let existingConfig: Record<string, unknown> = {};
-      try {
-        const parsed = JSON.parse(await readFile(configPath, "utf8")) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          existingConfig = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Fresh or unreadable config starts clean.
-      }
-      const existingUserSettings =
-        existingConfig.userSettings && typeof existingConfig.userSettings === "object" && !Array.isArray(existingConfig.userSettings)
-          ? (existingConfig.userSettings as Record<string, unknown>)
-          : {};
-      await writePrivateFile(
-        configPath,
-        `${JSON.stringify({
-          ...existingConfig,
-          userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
-        })}\n`,
-      );
-    }
+    await writeAntigravityOwnedConfiguration(agentHomeDirectory, input.environment);
   } : undefined;
   if (input.agent === "grok") {
     // Native project rules merge with global rules. Ask rules win over project
@@ -748,6 +719,61 @@ async function writePrivateFile(
     await handle.close().catch(() => undefined);
     await unlink(temporaryPath).catch(() => undefined);
   }
+}
+
+function asPlainJsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+async function readPrivateJsonRecord(filePath: string): Promise<Record<string, unknown>> {
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") return {};
+    throw error;
+  }
+  try {
+    const metadata = await handle.stat();
+    if (!metadata.isFile()) return {};
+    const raw = await handle.readFile("utf8");
+    try {
+      return asPlainJsonRecord(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function writeAntigravityOwnedConfiguration(
+  agentHomeDirectory: string,
+  environment: NodeJS.ProcessEnv | undefined,
+): Promise<void> {
+  const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
+  const method = environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
+  await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
+  if (method !== "oauth-personal") return;
+
+  const usePaidCredits = antigravityUsePaidCredits(environment);
+  const cliProfile = await ensurePrivateDirectory(join(agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR), agentHomeDirectory);
+  await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: usePaidCredits })}\n`);
+
+  const configDirectory = await ensurePrivateDirectory(join(agentHomeDirectory, "config"), agentHomeDirectory);
+  const configPath = join(configDirectory, "config.json");
+  const existingConfig = await readPrivateJsonRecord(configPath);
+  const existingUserSettings = asPlainJsonRecord(existingConfig.userSettings);
+  await writePrivateFile(
+    configPath,
+    `${JSON.stringify({
+      ...existingConfig,
+      userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
+    })}\n`,
+  );
 }
 
 function validateEnvironmentSize(environment: NodeJS.ProcessEnv): void {
