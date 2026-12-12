@@ -105,7 +105,9 @@ afterEach(() => {
   host.remove();
 });
 
-function renderAntigravitySetup(draftOverrides: Record<string, unknown> = {}) {
+const ANTIGRAVITY_SETUP_PATH = "/agents/new?name=Antigravity+Agent&adapterType=paperclip_runner&runnerProvider=antigravity";
+
+function renderAntigravitySetup(draftOverrides: Record<string, unknown> = {}, path = `${ANTIGRAVITY_SETUP_PATH}&setupAgentId=draft-ag`) {
   const company = "company-1";
   const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   const adapters = [{ type: "paperclip_runner", loaded: true, disabled: false }];
@@ -139,7 +141,7 @@ function renderAntigravitySetup(draftOverrides: Record<string, unknown> = {}) {
     root.render(
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
-          <MemoryRouter initialEntries={["/agents/new?name=Antigravity+Agent&adapterType=paperclip_runner&runnerProvider=antigravity&setupAgentId=draft-ag"]}>
+          <MemoryRouter initialEntries={[path]}>
             <NewAgentSetup />
           </MemoryRouter>
         </TooltipProvider>
@@ -314,5 +316,28 @@ describe("NewAgentSetup Google Antigravity API key flow", () => {
       expect(trigger!.textContent).toContain("Gemini 3.1 Pro (Low)");
       expect(trigger!.textContent).not.toContain("claude-opus");
     });
+  });
+});
+
+describe("NewAgentSetup on a plain HTTP origin", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(agentsApi.create).mockReset();
+  });
+
+  it("opens and creates its setup identity without crypto.randomUUID", async () => {
+    const getRandomValues = vi.fn(crypto.getRandomValues.bind(crypto));
+    vi.stubGlobal("crypto", { getRandomValues });
+    vi.mocked(agentsApi.create).mockImplementation(async (companyId, input) =>
+      ({ ...input, id: input.setupId, companyId, status: "paused", pauseReason: "setup", metadata: {} }) as never);
+
+    renderAntigravitySetup({}, ANTIGRAVITY_SETUP_PATH);
+
+    await vi.waitFor(() => expect(agentsApi.create).toHaveBeenCalledTimes(1));
+    expect(agentsApi.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      name: "Antigravity Agent",
+      setupId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+    }));
+    expect(getRandomValues).toHaveBeenCalled();
   });
 });
