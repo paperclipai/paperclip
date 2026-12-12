@@ -1,3 +1,4 @@
+import { assertLocalWorkspaceCapacity } from "./local-workspace-capacity.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -108,6 +109,7 @@ export async function materializeFreshWorkspaceSeed(input: {
       throw new Error("Fresh workspace seed receipt changed");
     return destination;
   }
+  await assertLocalWorkspaceCapacity(root);
   const staging = await mkdtemp(path.join(root, ".seed-"));
   try {
     await input.beforeCopy?.(input.sourceCwd, destination);
