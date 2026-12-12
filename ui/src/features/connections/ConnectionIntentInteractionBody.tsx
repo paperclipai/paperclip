@@ -8,7 +8,8 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
-import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction } from "@paperclipai/shared";
+import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction, type Issue } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -112,6 +113,46 @@ export function ConnectionIntentInteractionBody({
               : candidate,
           ),
       );
+      const aiAuthSatisfied =
+        updatedInteraction.payload.purpose === "ai"
+        && Boolean(updatedInteraction.sourceRunId)
+        && (
+          updatedInteraction.status === "accepted"
+          || (
+            updatedInteraction.status === "expired"
+            && updatedInteraction.result?.outcome === "expired"
+            && Boolean(updatedInteraction.result.connectionId)
+          )
+        );
+      if (aiAuthSatisfied) {
+        queryClient.setQueriesData<Issue>(
+          { queryKey: ["issues", "detail"] },
+          (current) => {
+            if (
+              !current
+              || !current.interruption
+              || current.id !== updatedInteraction.issueId
+              || current.interruption.observedRunId !== updatedInteraction.sourceRunId
+            ) {
+              return current;
+            }
+            const { providerFailure: _pf, runtimeSecretFailure: _rsf, ...restInterruption } = current.interruption;
+            if (restInterruption.userAction && restInterruption.userAction !== "reconnect") {
+              return { ...current, interruption: restInterruption };
+            }
+            return {
+              ...current,
+              interruption: {
+                ...restInterruption,
+                responsibility: "system",
+                state: "resolved",
+                userAction: null,
+                canRetry: false,
+              },
+            };
+          },
+        );
+      }
     }
     await Promise.all([
       // Task routes may key these caches by either UUID or human identifier.
@@ -119,6 +160,11 @@ export function ConnectionIntentInteractionBody({
       // routing identity to leak into the reusable interaction card.
       queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "detail"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "active-run"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "runs"] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.allRecoveryActions(interaction.issueId) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(interaction.companyId) }),
     ]);
   };
   const returnFocusToCard = () => {
@@ -173,7 +219,11 @@ export function ConnectionIntentInteractionBody({
       interaction.payload.requestingAgentId, interaction.id, connectionId, interaction.companyId,
     ),
     onSuccess: async (updatedInteraction) => {
-      await invalidateTask(updatedInteraction);
+      await Promise.all([
+        invalidateTask(updatedInteraction),
+        queryClient.invalidateQueries({ queryKey: ["agents"] }),
+        queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] }),
+      ]);
       setAdoptionConnectionId(null);
       setOpen(false);
       returnFocusToCard();

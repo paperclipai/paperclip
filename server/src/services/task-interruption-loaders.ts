@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   agents,
@@ -6,6 +6,7 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  issueThreadInteractions,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
@@ -800,4 +801,51 @@ export async function loadWaitingOnOpenSubtasks(
       sql`${issues.status} not in ('done', 'cancelled')`,
     ));
   return new Set(rows.flatMap((row) => (row.parentId ? [row.parentId] : [])));
+}
+
+export async function loadRepairedAiAuthRunKeys(
+  db: Db,
+  companyId: string,
+  candidates: ReadonlyArray<{ issueId: string; runId: string }>,
+): Promise<Set<string>> {
+  if (!candidates.length) return new Set();
+  const issueIds = [...new Set(candidates.map((entry) => entry.issueId))];
+  const runIds = [...new Set(candidates.map((entry) => entry.runId))];
+  const pendingInteraction = alias(issueThreadInteractions, "pending_ai_connection_intent");
+  const rows = await db
+    .selectDistinct({
+      issueId: issueThreadInteractions.issueId,
+      sourceRunId: issueThreadInteractions.sourceRunId,
+    })
+    .from(issueThreadInteractions)
+    .where(and(
+      eq(issueThreadInteractions.companyId, companyId),
+      inArray(issueThreadInteractions.issueId, issueIds),
+      inArray(issueThreadInteractions.sourceRunId, runIds),
+      eq(issueThreadInteractions.kind, "connection_intent"),
+      sql`${issueThreadInteractions.payload}->>'purpose' = 'ai'`,
+      sql`coalesce(${issueThreadInteractions.payload}->>'agentSetup', '') <> 'true'`,
+      or(
+        eq(issueThreadInteractions.status, "accepted"),
+        and(
+          eq(issueThreadInteractions.status, "expired"),
+          sql`${issueThreadInteractions.result}->>'outcome' = 'expired'`,
+          sql`jsonb_typeof(${issueThreadInteractions.result}->'connectionId') = 'string'`,
+        ),
+      ),
+      notExists(
+        db
+          .select({ one: sql`1` })
+          .from(pendingInteraction)
+          .where(and(
+            eq(pendingInteraction.companyId, issueThreadInteractions.companyId),
+            eq(pendingInteraction.issueId, issueThreadInteractions.issueId),
+            eq(pendingInteraction.sourceRunId, issueThreadInteractions.sourceRunId),
+            eq(pendingInteraction.kind, "connection_intent"),
+            eq(pendingInteraction.status, "pending"),
+            sql`${pendingInteraction.payload}->>'purpose' = 'ai'`,
+          )),
+      ),
+    ));
+  return new Set(rows.flatMap((row) => (row.sourceRunId ? [`${row.issueId}:${row.sourceRunId}`] : [])));
 }

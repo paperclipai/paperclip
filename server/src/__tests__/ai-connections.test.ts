@@ -21,7 +21,9 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, nativeRunFinalizations, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
@@ -3514,6 +3516,213 @@ describe("AI connection recovery delivery", () => {
         expect(issue.status).toBe(scenario === "closed task" ? "done" : "blocked");
       }
     }, 30000,
+  );
+
+  it.each(["adopt", "automatic", "liveness_only", "manual_block", "different_blocker", "newer_failure"] as const)(
+    "recovers runtime native provider authentication blocks and dismisses the auth interruption banner (%s)",
+    async (mode) => {
+      const userId = `runtime-auth-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const failedRunId = randomUUID();
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: mode === "adopt" ? {} : { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Recover blocked runtime authentication failure",
+        status: "blocked",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        finishedAt: new Date(),
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+        },
+      });
+      await db.insert(nativeRunFinalizations).values({
+        runId: failedRunId,
+        companyId,
+        issueId,
+        phase: "terminal_failure",
+        recoveryState: "blocked",
+        failureCode: "native_provider_terminal_failed",
+        failureDetail: { message: "Not logged in" },
+        attempt: 1,
+        controllerGeneration: 1,
+      });
+      if (mode !== "liveness_only") {
+        await issueRecoveryActionService(db).upsertSourceScoped({
+          companyId,
+          sourceIssueId: issueId,
+          kind: "active_run_watchdog",
+          ownerType: "board",
+          returnOwnerAgentId: runtimeAgentId,
+          cause: mode === "different_blocker" ? "workspace_validation_failed" : "native_provider_terminal_failed",
+          fingerprint: `native-auth:${failedRunId}`,
+          nextAction: "Sign in to Claude",
+          evidence: { runId: failedRunId },
+        });
+      }
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+
+      const [blockedBefore] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(await taskInterruptionPresentation(db, blockedBefore!)).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "reconnect",
+        providerFailure: expect.objectContaining({
+          provider: "anthropic",
+          category: "authentication",
+          message: "Not logged in",
+        }),
+      });
+
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: `Claude subscription ${mode}`,
+          apiKey: "fixture-oauth-token",
+          agentIds: mode === "adopt" ? [] : [runtimeAgentId],
+          allAgents: false,
+        },
+        `fixture-token-${mode}`,
+      );
+      await service.setDefault(companyId, userId, account.grantId);
+
+      if (mode === "manual_block") {
+        await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
+        await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+        await db.insert(activityLog).values({
+          companyId,
+          actorType: "user",
+          actorId: userId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { status: "blocked", _previous: { status: "in_progress" } },
+        });
+      }
+      if (mode === "newer_failure") {
+        await db.insert(heartbeatRuns).values({
+          companyId,
+          agentId: runtimeAgentId,
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          status: "failed",
+          finishedAt: new Date(Date.now() + 1_000),
+          createdAt: new Date(Date.now() + 1_000),
+          errorCode: "workspace_unavailable",
+          contextSnapshot: {},
+        });
+      }
+
+      if (mode === "automatic") {
+        await satisfiedConnectionIntentService(db).sweepPending();
+      } else {
+        const [agentRow] = await db.select().from(agents).where(eq(agents.id, runtimeAgentId));
+        await intents.complete(card!.interactionId!, account.connectionId, userId, {
+          ...(mode === "adopt"
+            ? {
+                validatedAdoption: {
+                  agentUpdatedAt: agentRow!.updatedAt,
+                  binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+                },
+              }
+            : {}),
+        });
+      }
+
+      if (mode !== "newer_failure") {
+        const [beforeDeliverIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const beforeDeliverInterruption = await taskInterruptionPresentation(db, beforeDeliverIssue!);
+        expect(beforeDeliverInterruption).toMatchObject({
+          responsibility: "system",
+          state: "resolved",
+          canRetry: false,
+          userAction: null,
+        });
+        expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+      }
+
+      const wakeup = vi.fn(async (_agentId, opts) => {
+        await db.insert(agentWakeupRequests).values({
+          companyId,
+          agentId: runtimeAgentId,
+          source: "automation",
+          status: "queued",
+          idempotencyKey: opts.idempotencyKey,
+        });
+        return null;
+      });
+      const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+      await delivery.deliver(card!.interactionId!);
+
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      if (mode === "adopt" || mode === "automatic" || mode === "liveness_only") {
+        expect(afterIssue!.status).toBe("in_progress");
+        expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId)).toBeNull();
+        const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failedRunId));
+        expect(finalization?.failureDetail).toMatchObject({ replacementDenied: "ai_connection_restored" });
+        expect(wakeup).toHaveBeenCalledTimes(1);
+        expect(wakeup).toHaveBeenCalledWith(
+          runtimeAgentId,
+          expect.objectContaining({
+            contextSnapshot: expect.objectContaining({
+              issueId,
+              interactionId: card!.interactionId,
+              forceFreshSession: true,
+            }),
+          }),
+        );
+      } else {
+        expect(afterIssue!.status).toBe("blocked");
+        expect(wakeup).not.toHaveBeenCalled();
+      }
+    },
+    30000,
   );
 });
 

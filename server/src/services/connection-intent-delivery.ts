@@ -5,7 +5,7 @@ import { connectionIntentService } from "./connection-intents.js";
 import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
 import { and, eq, isNull, lte, asc, inArray, notInArray, or, sql } from "drizzle-orm";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
-import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, type Db } from "@paperclipai/db";
+import { connectionIntentDeliveries, issueRecoveryActions, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -99,9 +99,33 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       const updated = await issueService(db).update(issue.id, {
         status: "in_progress", actorUserId: automatic ? null : actorId, companyGuard: issue.companyId,
       }, tx, publications);
-      await recoveries.resolveActiveForIssue({ companyId: issue.companyId, sourceIssueId: issue.id,
-        actionId: recovery.id, status: "resolved", outcome: "restored", resolutionNote: automatic
-          ? "An already authorized AI connection is available." : "AI connection restored by the responsible user." }, tx);
+      if (recovery.action) {
+        await recoveries.resolveActiveForIssue({ companyId: issue.companyId, sourceIssueId: issue.id,
+          actionId: recovery.action.id, status: "resolved", outcome: "restored", resolutionNote: automatic
+            ? "An already authorized AI connection is available." : "AI connection restored by the responsible user." }, tx);
+      }
+      if (recovery.holdActionIds.length > 0) {
+        await tx.update(issueRecoveryActions).set({
+          evidence: sql`case
+            when ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+            then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"ai_connection_restored"'::jsonb)
+            else ${issueRecoveryActions.evidence}
+          end`,
+          updatedAt: new Date(),
+        }).where(and(
+          eq(issueRecoveryActions.companyId, issue.companyId),
+          eq(issueRecoveryActions.sourceIssueId, issue.id),
+          inArray(issueRecoveryActions.id, recovery.holdActionIds),
+        ));
+      }
+      await tx.update(nativeRunFinalizations).set({
+        failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "ai_connection_restored" })}::jsonb`,
+        updatedAt: new Date(),
+      }).where(and(
+        eq(nativeRunFinalizations.companyId, issue.companyId),
+        eq(nativeRunFinalizations.runId, recovery.runId),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`,
+      ));
       return updated;
     });
     for (const publication of publications) publishActivity(publication);

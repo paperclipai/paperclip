@@ -807,3 +807,74 @@ describe("missing low-trust boundary setup failure", () => {
     expect(presentation).toMatchObject({ state: "working", canRetry: false });
   });
 });
+
+describe("repaired AI authentication failure presentation", () => {
+  const providerFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "authentication",
+    retryability: "requires_action",
+    message: "Not logged in · Please run /login",
+  };
+  const authFailedRun = {
+    ...run,
+    status: "failed",
+    errorCode: "native_provider_terminal_failed",
+    livenessState: "blocked",
+    resultJson: { providerFailure },
+  };
+
+  it("dismisses stale provider authentication warnings once the AI connection intent for the run is accepted", () => {
+    expect(projectTaskInterruption(issue, {
+      run: authFailedRun,
+      agent,
+      paused: false,
+      approval: false,
+    })).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      providerFailure,
+    });
+
+    const repaired = projectTaskInterruption(issue, {
+      run: authFailedRun,
+      agent,
+      paused: false,
+      approval: false,
+      aiAuthenticationRepaired: true,
+    } as never);
+    expect(repaired).toMatchObject({
+      responsibility: "system",
+      state: "resolved",
+      canRetry: false,
+      userAction: null,
+    });
+    expect(repaired?.providerFailure).toBeUndefined();
+  });
+
+  it("keeps current pause, budget, approval, and question gates authoritative without the stale auth banner", () => {
+    for (const [extra, expectedAction] of [
+      [{ paused: true }, "resume"],
+      [{ agent: { status: "paused", pauseReason: "budget" } }, "budget"],
+      [{ approval: true }, "approval"],
+      [{ question: true }, "question"],
+    ] as const) {
+      const presentation = projectTaskInterruption(issue, {
+        run: authFailedRun,
+        agent,
+        paused: false,
+        approval: false,
+        aiAuthenticationRepaired: true,
+        ...extra,
+      } as never);
+      expect(presentation).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: expectedAction,
+      });
+      expect(presentation?.providerFailure).toBeUndefined();
+    }
+  });
+});

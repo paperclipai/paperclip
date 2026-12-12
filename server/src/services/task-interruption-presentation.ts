@@ -11,7 +11,7 @@ import { agents, agentWakeupRequests, approvals, chatActions, companies, environ
 import { unionAll } from "drizzle-orm/pg-core";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
-import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
+import { isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
@@ -51,6 +51,7 @@ import {
   loadInterruptWaits,
   loadLatestInterruptionRuns,
   loadPersonRequestedRunIds,
+  loadRepairedAiAuthRunKeys,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
   loadWaitingOnOpenSubtasks,
@@ -146,6 +147,7 @@ type ProjectionState = {
   waitingContinuation?: { queuedAt: number; personRequested: boolean };
   recoveryHandedToPerson?: boolean;
   agentBlockerNeedsPerson?: boolean;
+  aiAuthenticationRepaired?: boolean;
 };
 
 // A task read reports the change that made a task fail, not every later read of
@@ -289,12 +291,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry) return issue.status === "blocked" && input.agentBlockerNeedsPerson
     ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
-  const providerFailure = run.status === "failed" || run.status === "scheduled_retry"
+  const aiAuthRepaired = Boolean(input.aiAuthenticationRepaired && run.status === "failed" && isAiAuthenticationRepairable(run));
+  const providerFailure = !aiAuthRepaired && (run.status === "failed" || run.status === "scheduled_retry")
     ? readProviderFailure(run.resultJson?.providerFailure) : null;
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
-  if (run.status === "failed" && run.errorCode === "configuration_incomplete") {
+  if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
   }
@@ -303,7 +306,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     : run.status === "scheduled_retry" ? readSetupCommandFailure(run.resultJson, null) : null;
   if (setupFailure) base.setupFailure = setupFailure;
   const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval || run.errorCode === "native_provider_approval_required" ? "approval"
-    : isAiAuthenticationBlocked(run) ? "reconnect"
+    : !aiAuthRepaired && isAiAuthenticationBlocked(run) ? "reconnect"
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
       : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
@@ -312,6 +315,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
   if (input.ownerStopRequired) return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "confirm_owner_stop" };
+  if (aiAuthRepaired && !(retryWait?.sourceRunId === run.id && (retryWait.preparationStatus || retryWait.executionWaitReason || input.retryDependencies?.count))) {
+    return wait && wait.requestedAt.getTime() > now - 10_000 && system?.state !== "exhausted"
+      ? { ...base, state: "working" }
+      : base;
+  }
   if (run.status === "failed" && run.errorCode === CLAUDE_CODE_VERSION_FAILURE && run.agentId === issue.assigneeAgentId) {
     const blocked = input.claudeCodeRetryBlock;
     return { ...base, state: "failed", canRetry: !blocked,
@@ -528,6 +536,7 @@ async function loadInterruptionWave2(params: {
     run: Pick<typeof heartbeatRuns.$inferSelect,
       "id" | "companyId" | "runtimeMode" | "status" | "finishedAt" | "processPid" | "processGroupId">;
   }>;
+  aiAuthFailedCandidates: ReadonlyArray<{ issueId: string; runId: string }>;
 }) {
   const { db, companyId } = params;
   const recoveryRowsPromise = params.recoveryIssueIds.length
@@ -572,6 +581,7 @@ async function loadInterruptionWave2(params: {
   const launchRefusalsPromise = params.launchWaits.length
     ? unidentifiedLocalLaunchRefusals(db, params.launchWaits.map(entry => entry.run))
     : Promise.resolve(new Map<string, { code: string; message: string } | "already_stopped" | null>());
+  const repairedAiAuthRunKeysPromise = loadRepairedAiAuthRunKeys(db, companyId, params.aiAuthFailedCandidates);
 
   await Promise.all([
     recoveryRowsPromise,
@@ -587,6 +597,7 @@ async function loadInterruptionWave2(params: {
     deniedAccessPromise,
     cleanupSettlingPromise,
     launchRefusalsPromise,
+    repairedAiAuthRunKeysPromise,
   ]);
 
   const { requirements, currentAccess } = await deniedAccessPromise;
@@ -603,6 +614,7 @@ async function loadInterruptionWave2(params: {
     currentAccess,
     cleanupSettling: await cleanupSettlingPromise,
     launchRefusals: await launchRefusalsPromise,
+    repairedAiAuthRunKeys: await repairedAiAuthRunKeysPromise,
   };
 }
 
@@ -742,6 +754,9 @@ export async function taskInterruptionPresentations(
     const run = runMap.get(issueId);
     return run && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing" ? [{ issueId, run }] : [];
   });
+  const aiAuthFailedCandidates = runs.flatMap(run =>
+    run.status === "failed" && isAiAuthenticationRepairable(run) ? [{ issueId: run.issueId, runId: run.id }] : [],
+  );
 
   const {
     recoveryRows,
@@ -756,6 +771,7 @@ export async function taskInterruptionPresentations(
     currentAccess,
     cleanupSettling,
     launchRefusals,
+    repairedAiAuthRunKeys,
   } = await observe(
     "wave2",
     () => loadInterruptionWave2({
@@ -779,6 +795,7 @@ export async function taskInterruptionPresentations(
       deniedIssues,
       cleanupEntries,
       launchWaits,
+      aiAuthFailedCandidates,
     }),
     { "paperclip.issue_list.issue_count": recoveryIssueIds.length },
   );
@@ -893,6 +910,7 @@ export async function taskInterruptionPresentations(
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
+      aiAuthenticationRepaired: facts.run ? repairedAiAuthRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
     }, now);
     result.set(issue.id, presentation);
     const run = facts.run;
