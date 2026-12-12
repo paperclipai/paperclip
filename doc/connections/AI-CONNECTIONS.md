@@ -939,7 +939,10 @@ Only fixed official provider endpoints receive control-plane key checks. Custom
 endpoints and Bedrock are exercised by the selected harness in the selected
 execution environment, through **Run test**. Saving a custom connection records
 configuration; it is not proof that the model can respond. HTTPS is required for
-remote URLs; loopback endpoints may use HTTP. Localhost refers to the agent’s
+remote gateway URLs; local endpoints may use HTTP for loopback and private
+network addresses (RFC 1918 LAN, RFC 6598 CGNAT/Tailscale, IPv6 ULA, and
+`.local` mDNS hosts, excluding link-local metadata ranges such as
+`169.254.0.0/16` and `fe80::/10`). Local addresses refer to the agent’s
 execution environment, including when it is a sandbox. URLs cannot contain user
 credentials, query parameters, or fragments.
 
