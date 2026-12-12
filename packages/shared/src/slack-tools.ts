@@ -44,8 +44,9 @@ function tool<N extends string, S extends z.ZodRawShape>(
   risk: SlackToolRisk,
   description: string,
   shape: S,
+  rule?: { check: (input: Record<string, unknown>) => boolean; message: string },
 ) {
-  const schema = z
+  const fields = z
     .object({
       ...shape,
       endpointId: z
@@ -57,6 +58,7 @@ function tool<N extends string, S extends z.ZodRawShape>(
         ),
     })
     .strict();
+  const schema = rule ? fields.refine(rule.check, rule.message) : fields;
   return {
     name: `slack_${name}` as const,
     method,
@@ -379,13 +381,19 @@ export const SLACK_TOOLS = [
     "slackLists.items.update",
     ["lists:write"],
     "write",
-    "Update a text cell of a Slack list record.",
+    "Update one cell of a Slack list record. Supply text for a text cell, or checkbox for a checkbox cell such as the completed state. Supply exactly one of them.",
     {
       ...document,
       row_id: z.string().min(1).max(100),
       column_id: z.string().min(1).max(100),
-      text,
+      text: text.optional(),
+      checkbox: z.boolean().optional(),
       ...write,
+    },
+    {
+      check: (input) =>
+        (input.text === undefined) !== (input.checkbox === undefined),
+      message: "Supply exactly one of text or checkbox",
     },
   ),
   tool(
