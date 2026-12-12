@@ -3542,7 +3542,7 @@
           "type": "string"
         },
         "permissions": {
-          "description": "Optional grants: each { principalType: user|agent|role, principalId, canRead?, canCreate?, canUpdate?, canDelete?, canManageSchema? }.",
+          "description": "Optional grants (defaults accessMode to restricted and preserves calling agent access): each { principalType: user|agent|role, principalId, canRead?, canCreate?, canUpdate?, canDelete?, canManageSchema? }.",
           "items": {
             "additionalProperties": true,
             "type": "object"
@@ -3594,7 +3594,7 @@
           "type": "boolean"
         },
         "columns": {
-          "description": "Add (omit column) or update (set column to existing key/UUID) columns: each { column?, name?, kind?, key?, description?, required?, position?, config?, relationTargetDatabase?, reverseColumnName?, reverseColumnKey?, reverseCardinality?, archived? }.",
+          "description": "Add (omit column: { name, kind, key?, description?, required?, position?, config?, relationTargetDatabase?, reverseColumnName?, reverseColumnKey?, reverseCardinality? }) or update existing (set column to key/UUID: only { column, key?, name?, description?, config?, required?, position?, archived? }).",
           "items": {
             "additionalProperties": true,
             "type": "object"
@@ -3967,7 +3967,7 @@
       "additionalProperties": false,
       "properties": {
         "artifactId": {
-          "description": "Existing company asset/artifact UUID to bind (specify path or artifactId, not both).",
+          "description": "Existing company/run artifact UUID to copy into a record-scoped attachment (specify path or artifactId, not both).",
           "type": "string"
         },
         "column": {

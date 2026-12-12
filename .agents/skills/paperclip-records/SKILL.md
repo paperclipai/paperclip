@@ -27,7 +27,7 @@ Always use Paperclip's **dedicated Native Runner tools** rather than shelling ou
 | **`get_record`** | Read (`ask`/`planning`/`standard`) | Read one record in full (`database` + `record` key, or `record` UUID): properties, `generation`, Markdown page `body`, hydrated relations, attachments, and linked tasks. |
 | **`upsert_record`** | Write (`standard`) | Idempotently create or update a record matched by `id` → `recordKey` → `externalRef` → database natural key, with `properties`, Markdown `body`, and `tasks` links. |
 | **`update_record`** | Write (`standard`) | Partially update `properties`, `title`, Markdown `body`, `archived`, cross-database `relations` (`add`/`remove`), `tasks` links, or `removeAttachments` with `expectedGeneration`. |
-| **`attach_record_file`** | Write (`standard`) | Upload a workspace file (`path`) or existing company/run asset (`artifactId`) into a typed `files` `column` or onto the record's Markdown page. |
+| **`attach_record_file`** | Write (`standard`) | Upload a workspace file (`path`) or copy an existing company/run artifact (`artifactId`) into a typed `files` `column` or onto the record's Markdown page. |
 
 *(Only fall back to `@paperclipai/shared/sdk` or `npx paperclipai records` when writing standalone TypeScript scripts or working from an external local terminal outside Paperclip Runner — see [references/tools-and-api.md](references/tools-and-api.md).)*
 

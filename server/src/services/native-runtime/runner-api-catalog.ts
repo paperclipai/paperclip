@@ -51,7 +51,7 @@ function dedicatedTools(method: string, path: string): string[] {
   if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/(columns|views|permissions)(\/\{[^}]+\})?$/.test(path)) {
     return method === "GET" ? ["get_record_database"] : ["update_record_database"];
   }
-  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records$/.test(path)) return method === "GET" ? ["query_records"] : ["upsert_record"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records$/.test(path)) return method === "GET" ? ["query_records"] : [];
   if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/query$/.test(path)) return ["query_records"];
   if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/upsert$/.test(path)) return ["upsert_record"];
   if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path) && method === "GET") return ["get_record"];

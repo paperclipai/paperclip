@@ -57,7 +57,7 @@ Used in `create_record_database.columns` and `update_record_database.columns`:
       ]
     }
     ```
-  - **Rename, add options, or soft-archive an existing column:** Set `column` to the existing column's `key` or UUID — e.g. `{ "column": "old_field", "archived": true }`. When adding an option to an existing `select`/`status` column, pass the existing `options` array (preserving existing `id`/`key` entries from `get_record_database`) plus the new option(s) so existing row values and saved view filters stay intact.
+  - **Rename, add options, or soft-archive an existing column:** Set `column` to the existing column's `key` or UUID and pass only mutable column fields (`key`, `name`, `description`, `config`, `required`, `position`, `archived` — omit create-only `kind` and `relationTargetDatabase` fields) — e.g. `{ "column": "old_field", "archived": true }`. When adding an option to an existing `select`/`status` column, pass the existing `options` array (preserving existing `id`/`key` entries from `get_record_database`) plus the new option(s) so existing row values and saved view filters stay intact.
 
 ---
 
@@ -159,7 +159,7 @@ Creating a database auto-provisions a default **Table** view (and a **Board** vi
     "column": "file"
   }
   ```
-- **From an existing company/run asset UUID (`artifactId` instead of `path`):**
+- **From an existing company/run artifact UUID (`artifactId` instead of `path` — uploads a record-scoped attachment copy):**
   ```json
   {
     "database": "marketing/assets",

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { HttpError } from "../errors.js";
 import { runnerApiCatalog } from "../services/native-runtime/runner-api-catalog.js";
 import { callRecordTool, isRecordTool, RECORD_TOOL_NAMES } from "../services/record-tools.js";
 
@@ -6,10 +7,14 @@ const COMPANY = "11111111-1111-4111-8111-111111111111";
 const DB_ID = "22222222-2222-4222-8222-222222222222";
 const COL_STATUS_ID = "33333333-3333-4333-8333-333333333333";
 const COL_KIND_ID = "44444444-4444-4444-8444-444444444444";
+const COL_SLUG_ID = "45454545-4545-4545-8545-454545454545";
 const RECORD_ID = "55555555-5555-4555-8555-555555555555";
+const AGENT_ID = "66666666-6666-4666-8666-666666666666";
 const ISSUE_ID = "77777777-7777-4777-8777-777777777777";
 const RUN_ID = "88888888-8888-4888-8888-888888888888";
 const ASSET_ID = "99999999-9999-4999-8999-999999999999";
+const VIEW_TABLE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const VIEW_BOARD_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 function dbDetail(overrides: Record<string, unknown> = {}) {
   return {
@@ -26,12 +31,17 @@ function dbDetail(overrides: Record<string, unknown> = {}) {
     recordCount: 1,
     naturalKeyColumnIds: [],
     useTitleInNaturalKey: true,
+    createdByAgentId: AGENT_ID,
     columns: [
       { id: COL_STATUS_ID, companyId: COMPANY, databaseId: DB_ID, key: "status", name: "Status", kind: "status", config: {}, required: false, position: 0 },
       { id: COL_KIND_ID, companyId: COMPANY, databaseId: DB_ID, key: "tier", name: "Tier", kind: "select", config: {}, required: false, position: 1 },
     ],
-    views: [],
-    effectivePermissions: { canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+    views: [
+      { id: VIEW_TABLE_ID, name: "All Records", layout: "table", isDefault: true },
+      { id: VIEW_BOARD_ID, name: "By Status", layout: "board", isDefault: false },
+    ],
+    permissions: [],
+    effectivePermissions: { read: true, create: true, update: true, delete: true, manage_schema: true },
     derivedJsonSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object" },
     archivedAt: null,
     createdAt: "2026-12-01T00:00:00.000Z",
@@ -91,6 +101,7 @@ const base = {
   token: "agent-token",
   companyId: COMPANY,
   issueId: ISSUE_ID,
+  agentId: AGENT_ID,
   runId: RUN_ID,
   companyPrefix: "ACME",
 };
@@ -106,13 +117,17 @@ describe("record tools", () => {
     );
     expect(recordOps.length).toBeGreaterThanOrEqual(20);
     for (const op of recordOps) {
-      expect(op.dedicatedTools.length, `${op.method} ${op.path}`).toBeGreaterThan(0);
+      if (op.method === "POST" && /\/record-databases\/\{[^}]+\}\/records$/.test(op.path)) {
+        expect(op.dedicatedTools, `${op.method} ${op.path}`).toEqual([]);
+      } else {
+        expect(op.dedicatedTools.length, `${op.method} ${op.path}`).toBeGreaterThan(0);
+      }
     }
   });
 
-  it("lists databases with folder tree and omits derivedJsonSchema by default on get_record_database", async () => {
+  it("lists databases with prefix and search filters and omits derivedJsonSchema by default on get_record_database", async () => {
     const api = fakeApi({
-      [`GET /companies/${COMPANY}/record-databases?prefix=marketing`]: {
+      [`GET /companies/${COMPANY}/record-databases?prefix=marketing&search=camp`]: {
         body: {
           folders: [{ path: "marketing", name: "marketing", parentPath: null, depth: 1, directDatabaseCount: 1, databaseCount: 1, recordCount: 1, children: [] }],
           databases: [{ id: DB_ID, path: "marketing/campaigns", name: "Campaigns" }],
@@ -122,7 +137,7 @@ describe("record tools", () => {
     });
 
     const listed = (await callRecordTool(
-      { ...base, name: "list_record_databases", arguments: { prefix: "marketing" } },
+      { ...base, name: "list_record_databases", arguments: { prefix: "marketing", search: "camp" } },
       api.fetcher,
     )) as Record<string, any>;
     expect(listed.href).toBe("/ACME/records");
@@ -143,7 +158,7 @@ describe("record tools", () => {
     expect(withSchema).toHaveProperty("derivedJsonSchema");
   });
 
-  it("creates a restricted database with humanized default name and applies explicit permission grants", async () => {
+  it("defaults accessMode to restricted when permissions are passed on create and preserves calling agent setup access", async () => {
     const api = fakeApi({
       [`POST /companies/${COMPANY}/record-databases`]: {
         status: 201,
@@ -151,12 +166,14 @@ describe("record tools", () => {
       },
       [`PUT /companies/${COMPANY}/record-databases/${DB_ID}/permissions`]: {
         body: {
+          databaseId: DB_ID,
           accessMode: "restricted",
-          permissions: [{ principalType: "user", principalId: "user-1", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true }],
+          permissions: [
+            { principalType: "user", principalId: "user-1", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+            { principalType: "agent", principalId: AGENT_ID, canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+          ],
+          effectivePermissions: { read: true, create: true, update: true, delete: true, manage_schema: true },
         },
-      },
-      [`GET /companies/${COMPANY}/record-databases/${DB_ID}`]: {
-        body: dbDetail({ path: "hiring/candidates", name: "Candidates", accessMode: "restricted" }),
       },
     });
 
@@ -166,64 +183,154 @@ describe("record tools", () => {
         name: "create_record_database",
         arguments: {
           path: "hiring/candidates",
-          accessMode: "restricted",
           permissions: [{ principalType: "user", principalId: "user-1", canManageSchema: true }],
         },
       },
       api.fetcher,
     )) as Record<string, any>;
 
+    expect(api.calls).toHaveLength(2);
     expect(api.calls[0]?.body).toMatchObject({ path: "hiring/candidates", name: "Candidates", accessMode: "restricted" });
     expect(api.calls[1]?.body).toMatchObject({
       accessMode: "restricted",
-      permissions: [{ principalType: "user", principalId: "user-1", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true }],
+      permissions: [
+        { principalType: "user", principalId: "user-1", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+        { principalType: "agent", principalId: AGENT_ID, canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+      ],
     });
+    expect(created.accessMode).toBe("restricted");
     expect(created.href).toBe("/ACME/records/hiring/candidates");
+
+    await expect(
+      callRecordTool(
+        {
+          ...base,
+          name: "create_record_database",
+          arguments: {
+            path: "hiring/open-candidates",
+            accessMode: "company_open",
+            permissions: [{ principalType: "user", principalId: "user-1" }],
+          },
+        },
+        api.fetcher,
+      ),
+    ).rejects.toThrow(/Set accessMode to "restricted"/);
   });
 
-  it("updates database columns, resolves column keys to UUIDs on views, and supports folder rename", async () => {
+  it("orders combined update_record_database edits (columns -> naturalKeyColumns -> views -> permissions -> archive) and refreshes deleted views", async () => {
+    const dbWithSlug = dbDetail({
+      columns: [
+        ...dbDetail().columns,
+        { id: COL_SLUG_ID, companyId: COMPANY, databaseId: DB_ID, key: "slug", name: "Slug", kind: "text", config: {}, required: false, position: 2 },
+      ],
+    });
+    const dbAfterViewDelete = {
+      ...dbWithSlug,
+      naturalKeyColumnIds: [COL_SLUG_ID],
+      views: [{ id: VIEW_TABLE_ID, name: "All Records", layout: "table", isDefault: true }],
+    };
+
     const api = fakeApi({
-      [`POST /companies/${COMPANY}/record-databases/marketing%2Fcampaigns/columns`]: {
+      [`GET /companies/${COMPANY}/record-databases/marketing%2Fcampaigns?includeArchivedColumns=true`]: {
+        body: dbDetail(),
+      },
+      [`POST /companies/${COMPANY}/record-databases/${DB_ID}/columns`]: {
         status: 201,
-        body: { column: { id: "col-new", key: "slug", kind: "text" }, database: dbDetail() },
+        body: { column: { id: COL_SLUG_ID, key: "slug", kind: "text" }, database: dbWithSlug },
+      },
+      [`PATCH /companies/${COMPANY}/record-databases/${DB_ID}`]: {
+        body: { ...dbAfterViewDelete, archivedAt: "2026-12-02T00:00:00.000Z" },
+      },
+      [`DELETE /companies/${COMPANY}/record-databases/${DB_ID}/views/${VIEW_BOARD_ID}`]: {
+        body: { ok: true },
+      },
+      [`GET /companies/${COMPANY}/record-databases/${DB_ID}`]: {
+        body: dbAfterViewDelete,
       },
       [`POST /companies/${COMPANY}/record-databases/${DB_ID}/views`]: {
         status: 201,
-        body: { id: "view-1", name: "Campaign Board", layout: "board" },
+        body: { id: "view-custom", name: "Campaign Board", layout: "board" },
       },
-      [`GET /companies/${COMPANY}/record-databases/${DB_ID}`]: { body: dbDetail() },
+      [`PUT /companies/${COMPANY}/record-databases/${DB_ID}/permissions`]: {
+        body: {
+          databaseId: DB_ID,
+          accessMode: "restricted",
+          permissions: [
+            { principalType: "user", principalId: "user-1", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+            { principalType: "agent", principalId: AGENT_ID, canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+          ],
+          effectivePermissions: { read: true, create: true, update: true, delete: true, manage_schema: true },
+        },
+      },
       [`POST /companies/${COMPANY}/record-databases/folders/rename`]: {
         body: { fromPrefix: "aeo", toPrefix: "growth", movedCount: 3 },
       },
     });
 
-    await callRecordTool(
+    const updated = (await callRecordTool(
       {
         ...base,
         name: "update_record_database",
         arguments: {
           database: "marketing/campaigns",
           columns: [{ key: "slug", name: "Slug", kind: "text" }],
+          naturalKeyColumns: ["slug"],
+          deleteViewIds: [VIEW_BOARD_ID],
           views: [
             {
               name: "Campaign Board",
               layout: "board",
               groupByColumnId: "status",
-              visibleColumnIds: ["tier"],
+              visibleColumnIds: ["tier", "slug"],
               settings: { colorColumns: true },
             },
           ],
+          accessMode: "restricted",
+          permissions: [{ principalType: "user", principalId: "user-1", canManageSchema: true }],
+          archived: true,
         },
       },
       api.fetcher,
-    );
+    )) as Record<string, any>;
 
-    expect(api.calls[1]?.body).toMatchObject({
+    const methodsAndPaths = api.calls.map((c) => `${c.method} ${c.path}`);
+    expect(methodsAndPaths).toEqual([
+      `GET /companies/${COMPANY}/record-databases/marketing%2Fcampaigns?includeArchivedColumns=true`,
+      `POST /companies/${COMPANY}/record-databases/${DB_ID}/columns`,
+      `PATCH /companies/${COMPANY}/record-databases/${DB_ID}`,
+      `DELETE /companies/${COMPANY}/record-databases/${DB_ID}/views/${VIEW_BOARD_ID}`,
+      `GET /companies/${COMPANY}/record-databases/${DB_ID}`,
+      `POST /companies/${COMPANY}/record-databases/${DB_ID}/views`,
+      `GET /companies/${COMPANY}/record-databases/${DB_ID}`,
+      `PUT /companies/${COMPANY}/record-databases/${DB_ID}/permissions`,
+      `PATCH /companies/${COMPANY}/record-databases/${DB_ID}`,
+    ]);
+    expect(api.calls[2]?.body).toEqual({ naturalKeyColumns: ["slug"] });
+    expect(api.calls[5]?.body).toMatchObject({
       name: "Campaign Board",
       layout: "board",
       groupByColumnId: COL_STATUS_ID,
-      visibleColumnIds: [COL_KIND_ID],
+      visibleColumnIds: [COL_KIND_ID, COL_SLUG_ID],
     });
+    expect(api.calls[8]?.body).toEqual({ archived: true });
+    expect(updated.views).toEqual([{ id: VIEW_TABLE_ID, name: "All Records", layout: "table", isDefault: true }]);
+
+    // Rejects create-only column fields when updating an existing column before sending any HTTP mutation
+    const strictCheckApi = fakeApi({});
+    await expect(
+      callRecordTool(
+        {
+          ...base,
+          name: "update_record_database",
+          arguments: {
+            database: "marketing/campaigns",
+            columns: [{ column: "status", name: "Stage", kind: "status" }],
+          },
+        },
+        strictCheckApi.fetcher,
+      ),
+    ).rejects.toThrow(/create-only field\(s\): kind/);
+    expect(strictCheckApi.calls).toHaveLength(0);
 
     const renamed = (await callRecordTool(
       { ...base, name: "update_record_database", arguments: { renameFolder: { fromPrefix: "aeo", toPrefix: "growth" } } },
@@ -232,11 +339,50 @@ describe("record tools", () => {
     expect(renamed.movedCount).toBe(3);
   });
 
+  it("supports handing off access on an already-restricted database without performing a failing trailing GET", async () => {
+    const restrictedDb = dbDetail({
+      accessMode: "restricted",
+      permissions: [
+        { principalType: "agent", principalId: AGENT_ID, canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+      ],
+    });
+    const api = fakeApi({
+      [`GET /companies/${COMPANY}/record-databases/${DB_ID}?includeArchivedColumns=true`]: {
+        body: restrictedDb,
+      },
+      [`PUT /companies/${COMPANY}/record-databases/${DB_ID}/permissions`]: {
+        body: {
+          databaseId: DB_ID,
+          accessMode: "restricted",
+          permissions: [
+            { principalType: "user", principalId: "user-owner", canRead: true, canCreate: true, canUpdate: true, canDelete: true, canManageSchema: true },
+          ],
+          effectivePermissions: { read: false, create: false, update: false, delete: false, manage_schema: false },
+        },
+      },
+    });
+
+    const handedOff = (await callRecordTool(
+      {
+        ...base,
+        name: "update_record_database",
+        arguments: {
+          database: DB_ID,
+          permissions: [{ principalType: "user", principalId: "user-owner", canManageSchema: true }],
+        },
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+
+    expect(api.calls).toHaveLength(2);
+    expect(handedOff.effectivePermissions.read).toBe(false);
+    expect(handedOff.permissions).toHaveLength(1);
+  });
+
   it("queries database records and lists active-task linked records when database is omitted", async () => {
     const api = fakeApi({
       [`POST /companies/${COMPANY}/record-databases/marketing%2Fcampaigns/records/query`]: {
         body: {
-          database: { id: DB_ID, path: "marketing/campaigns", name: "Campaigns" },
           records: [recDetail()],
           nextCursor: null,
         },
@@ -273,11 +419,11 @@ describe("record tools", () => {
     expect(forTask.records[0].href).toBe(`/ACME/records/item/${RECORD_ID}`);
   });
 
-  it("upserts records with task links and threads expectedGeneration across update_record mutations", async () => {
+  it("upserts records and threads expectedGeneration across update_record relations, task unlink, and removeAttachments", async () => {
     const api = fakeApi({
       [`POST /companies/${COMPANY}/record-databases/marketing%2Fcampaigns/records/upsert`]: {
         status: 201,
-        body: { created: true, matchedBy: null, record: recDetail({ generation: 1 }) },
+        body: { created: true, record: recDetail({ generation: 1 }) },
       },
       [`POST /companies/${COMPANY}/records/${RECORD_ID}/issues`]: {
         body: recDetail({ generation: 1, linkedIssues: [{ issueId: "ACME-142", relationship: "work" }] }),
@@ -290,6 +436,12 @@ describe("record tools", () => {
       },
       [`POST /companies/${COMPANY}/records/${RECORD_ID}/relations`]: {
         body: recDetail({ generation: 4 }),
+      },
+      [`DELETE /companies/${COMPANY}/records/${RECORD_ID}/issues/ACME-142`]: {
+        body: recDetail({ generation: 4, linkedIssues: [] }),
+      },
+      [`DELETE /companies/${COMPANY}/records/${RECORD_ID}/attachments/${ASSET_ID}?column=file&expectedGeneration=4`]: {
+        body: recDetail({ generation: 5, attachments: [] }),
       },
     });
 
@@ -319,6 +471,8 @@ describe("record tools", () => {
           record: "slack-in-paperclip",
           properties: { status: "active" },
           relations: [{ column: "assets", add: ["slack-hero-clip"] }],
+          tasks: [{ issueId: "ACME-142", unlink: true }],
+          removeAttachments: [{ assetId: ASSET_ID, column: "file" }],
           expectedGeneration: 2,
         },
       },
@@ -326,10 +480,12 @@ describe("record tools", () => {
     )) as Record<string, any>;
     expect(api.calls[3]?.body).toMatchObject({ properties: { status: "active" }, expectedGeneration: 2 });
     expect(api.calls[4]?.body).toMatchObject({ column: "assets", targetRecords: ["slack-hero-clip"], expectedGeneration: 3 });
-    expect(updated.generation).toBe(4);
+    expect(api.calls[5]?.method).toBe("DELETE");
+    expect(api.calls[6]?.path).toBe(`/companies/${COMPANY}/records/${RECORD_ID}/attachments/${ASSET_ID}?column=file&expectedGeneration=4`);
+    expect(updated.generation).toBe(5);
   });
 
-  it("uploads workspace media via attach_record_file and infers video/mp4 MIME type", async () => {
+  it("uploads workspace paths and artifactId copies via attach_record_file and propagates 403/409 HttpErrors", async () => {
     const api = fakeApi({
       [`GET /companies/${COMPANY}/record-databases/marketing%2Fassets/records/hero-clip`]: {
         body: recDetail({ databasePath: "marketing/assets", recordKey: "hero-clip" }),
@@ -340,6 +496,14 @@ describe("record tools", () => {
           attachment: { assetId: ASSET_ID, filename: "demo.mp4", contentType: "video/mp4", contentPath: `/api/assets/${ASSET_ID}/content` },
           record: recDetail({ databasePath: "marketing/assets", recordKey: "hero-clip", generation: 3 }),
         },
+      },
+      [`GET /companies/${COMPANY}/record-databases/hiring%2Fcandidates`]: {
+        status: 403,
+        body: { error: "Permission denied", code: "record_database_permission_denied" },
+      },
+      [`PATCH /companies/${COMPANY}/records/${RECORD_ID}`]: {
+        status: 409,
+        body: { error: "record_generation_conflict", code: "record_generation_conflict" },
       },
     });
 
@@ -365,16 +529,30 @@ describe("record tools", () => {
     expect(uploadedFile.name).toBe("demo.mp4");
     expect(uploadedFile.type).toBe("video/mp4");
 
+    let requestedArtifactId: string | undefined;
+    await callRecordTool(
+      {
+        ...base,
+        name: "attach_record_file",
+        arguments: { record: RECORD_ID, artifactId: ASSET_ID },
+        readFile: async (file) => {
+          requestedArtifactId = file.artifactId;
+          return { bytes: Buffer.from("pdf-bytes"), filename: "brief.pdf", contentType: "application/pdf" };
+        },
+      },
+      api.fetcher,
+    );
+    expect(requestedArtifactId).toBe(ASSET_ID);
+
+    await expect(
+      callRecordTool({ ...base, name: "get_record_database", arguments: { database: "hiring/candidates" } }, api.fetcher),
+    ).rejects.toMatchObject({ status: 403, details: { code: "record_database_permission_denied" } } satisfies Partial<HttpError>);
+
     await expect(
       callRecordTool(
-        {
-          ...base,
-          name: "attach_record_file",
-          arguments: { record: RECORD_ID, path: "a.png", artifactId: ASSET_ID },
-          readFile: async () => ({ bytes: Buffer.from("x"), filename: "a.png", contentType: "image/png" }),
-        },
+        { ...base, name: "update_record", arguments: { record: RECORD_ID, title: "Stale", expectedGeneration: 1 } },
         api.fetcher,
       ),
-    ).rejects.toThrow(/Specify exactly one of path/);
+    ).rejects.toMatchObject({ status: 409, details: { code: "record_generation_conflict" } } satisfies Partial<HttpError>);
   });
 });
