@@ -69,7 +69,10 @@ describe("Kickbox REST connector", () => {
 
       if (url.startsWith(`${KICKBOX_API_URL}/v2/verify?`)) {
         const parsed = new URL(url);
-        const email = parsed.searchParams.get("email") ?? "probe@example.com";
+        const email = parsed.searchParams.get("email");
+        if (!email) {
+          return jsonResponse({ message: "No email address defined", success: false }, 400);
+        }
         return jsonResponse({
           success: true,
           result: "deliverable",
@@ -101,7 +104,7 @@ describe("Kickbox REST connector", () => {
       throw new Error(`Unexpected URL: ${url}`);
     });
 
-    expect(await client.probe()).toEqual({ ok: true, result: "deliverable", balance: 1337 });
+    expect(await client.probe()).toEqual({ ok: true });
 
     expect(await client.invoke("kickbox_verify_email", { email: "alice@example.com", timeoutMs: 8000 })).toEqual({
       email: "alice@example.com",
@@ -134,7 +137,7 @@ describe("Kickbox REST connector", () => {
     const encodedKey = encodeURIComponent(TEST_KEY);
     expect(calls.every((call) => call.auth === null)).toBe(true);
     expect(calls.map((call) => call.url)).toEqual([
-      `${KICKBOX_API_URL}/v2/verify?email=probe%40example.com&apikey=${encodedKey}`,
+      `${KICKBOX_API_URL}/v2/verify?apikey=${encodedKey}`,
       `${KICKBOX_API_URL}/v2/verify?email=alice%40example.com&timeout=8000&apikey=${encodedKey}`,
       `${KICKBOX_API_URL}/v2/verify-batch/42?apikey=${encodedKey}`,
       `${KICKBOX_OPEN_API_URL}/v1/disposable/mailinator.com`,
@@ -183,6 +186,59 @@ describe("Kickbox REST connector", () => {
     await expect(emptyObj.invoke("kickbox_verify_email", { email: "alice@example.com" })).rejects.toMatchObject({
       status: 502,
       details: { code: "kickbox_invalid_response" },
+    });
+
+    const invalidProbeKey = kickboxClient({ Authorization: `Bearer ${TEST_KEY}` }, async () =>
+      jsonResponse({ success: false, code: "FORBIDDEN", message: "Invalid API key" }, 403),
+    );
+    await expect(invalidProbeKey.probe()).rejects.toMatchObject({
+      status: 403,
+      details: { code: "kickbox_forbidden" },
+    });
+
+    const missingFields = kickboxClient({ Authorization: `Bearer ${TEST_KEY}` }, async (url) => {
+      if (url.startsWith(`${KICKBOX_API_URL}/v2/verify?`)) {
+        return jsonResponse({
+          success: true,
+          result: "unknown",
+          email: "alice@example.com",
+          role: "false",
+          free: 1,
+        });
+      }
+      return jsonResponse({
+        success: true,
+        id: 42,
+        status: "processing",
+        stats: { deliverable: "10", total: 10 },
+      });
+    });
+    expect(await missingFields.invoke("kickbox_verify_email", { email: "alice@example.com" })).toEqual({
+      email: "alice@example.com",
+      result: "unknown",
+      reason: null,
+      role: null,
+      free: null,
+      disposable: null,
+      acceptAll: null,
+      didYouMean: null,
+      sendex: null,
+      user: null,
+      domain: null,
+      balance: null,
+    });
+    expect(await missingFields.invoke("kickbox_check_batch_status", { batchId: 42 })).toEqual({
+      id: 42,
+      name: null,
+      status: "processing",
+      createdAt: null,
+      stats: {
+        deliverable: null,
+        undeliverable: null,
+        risky: null,
+        unknown: null,
+        total: 10,
+      },
     });
 
     const leakySuccess = kickboxClient({ Authorization: `Bearer ${TEST_KEY}` }, async () =>

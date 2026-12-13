@@ -165,12 +165,51 @@ export function kickboxClient(
     }
   }
 
+  const probeTransport = createGovernedRestTransport({
+    baseUrl: KICKBOX_API_URL,
+    headers: { Authorization: `Bearer ${apiKey}` },
+    maxBytes: MAX_RESPONSE_BYTES,
+    request: async (url, init) => {
+      const response = await stripAuthRequest(url, init);
+      if (response.status === 400) {
+        const clonedHeaders = new Headers(response.headers);
+        clonedHeaders.set("x-kickbox-probe-status", "400");
+        return new Response(response.body, { status: 200, headers: clonedHeaders });
+      }
+      return response;
+    },
+    signal,
+    deadlineAt,
+    errors: sharedErrors,
+  });
+
   async function probe() {
-    const { data, balance } = await getApiJson("/v2/verify", { email: "probe@example.com" });
-    if (data.success !== true || typeof data.result !== "string") {
-      throw failure(502, "kickbox_invalid_response", "Kickbox verify probe returned an unexpected payload.");
+    try {
+      const response = await probeTransport.send({
+        path: "/v2/verify",
+        method: "GET",
+        query: { apikey: apiKey },
+      });
+      const data = record(response.body);
+      const isExpectedMissingEmail =
+        response.headers.get("x-kickbox-probe-status") === "400" &&
+        data?.success === false &&
+        typeof data.message === "string" &&
+        /email/i.test(data.message);
+      if (!isExpectedMissingEmail) {
+        throw failure(502, "kickbox_invalid_response", "Kickbox auth probe returned an unexpected payload.");
+      }
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof HttpError) {
+        const details = record(error.details) ?? {};
+        const code = typeof details.code === "string" ? details.code : "kickbox_request_failed";
+        const safeMessage = String(transport.sanitize(redactKey(error.message, apiKey)));
+        throw failure(error.status, code, safeMessage);
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      throw failure(502, "kickbox_request_failed", String(transport.sanitize(redactKey(rawMessage, apiKey))));
     }
-    return { ok: true, result: data.result, balance };
   }
 
   async function invoke(name: string, parameters: unknown): Promise<unknown> {
@@ -192,10 +231,10 @@ export function kickboxClient(
           email: data.email,
           result: data.result,
           reason: typeof data.reason === "string" ? data.reason : null,
-          role: Boolean(data.role),
-          free: Boolean(data.free),
-          disposable: Boolean(data.disposable),
-          acceptAll: Boolean(data.accept_all),
+          role: typeof data.role === "boolean" ? data.role : null,
+          free: typeof data.free === "boolean" ? data.free : null,
+          disposable: typeof data.disposable === "boolean" ? data.disposable : null,
+          acceptAll: typeof data.accept_all === "boolean" ? data.accept_all : null,
           didYouMean: typeof data.did_you_mean === "string" ? data.did_you_mean : null,
           sendex: typeof data.sendex === "number" ? data.sendex : null,
           user: typeof data.user === "string" ? data.user : null,
@@ -218,11 +257,11 @@ export function kickboxClient(
           createdAt: typeof data.created_at === "string" ? data.created_at : null,
           stats: stats
             ? {
-              deliverable: typeof stats.deliverable === "number" ? stats.deliverable : 0,
-              undeliverable: typeof stats.undeliverable === "number" ? stats.undeliverable : 0,
-              risky: typeof stats.risky === "number" ? stats.risky : 0,
-              unknown: typeof stats.unknown === "number" ? stats.unknown : 0,
-              total: typeof stats.total === "number" ? stats.total : 0,
+              deliverable: typeof stats.deliverable === "number" ? stats.deliverable : null,
+              undeliverable: typeof stats.undeliverable === "number" ? stats.undeliverable : null,
+              risky: typeof stats.risky === "number" ? stats.risky : null,
+              unknown: typeof stats.unknown === "number" ? stats.unknown : null,
+              total: typeof stats.total === "number" ? stats.total : null,
             }
             : null,
         };
