@@ -855,6 +855,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "visualping",
+      "provider": "Visualping",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/visualping.png"
     }
   ]
 }
