@@ -532,4 +532,67 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       await Promise.resolve(abandonedDelivery).catch(() => undefined);
     }
   });
+
+  it("blocks Submit and reconciles instead of dropping a visible checked option when an uncheck edit hangs", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    const peer = await attachPeerInstance(ctx);
+
+    await ctx.callbacks.onAction!(card.tap("cb-uncheck-hang-us-1"));
+    await ctx.callbacks.onAction!(card.tapEu("cb-uncheck-hang-eu-1"));
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ EU West");
+
+    const hung = await pauseFirstEdit(ctx);
+    const uncheckDelivery = ctx.callbacks.onAction!(
+      card.tap("cb-uncheck-hang-drop-us-1"),
+    );
+    try {
+      await hung.started;
+      expect(await card.savedSelection()).toEqual([card.euToken]);
+
+      peer.providerRuntime.editError = new Error(
+        "Telegram editMessageText timed out",
+      );
+      ctx.providerRuntime.posts.length = 0;
+      try {
+        const blockedWhileDown = await card.submitOn(
+          peer.callbacks,
+          "cb-uncheck-hang-submit-down-1",
+        );
+        expect(blockedWhileDown.status).toBe("pending");
+      } finally {
+        peer.providerRuntime.editError = null;
+      }
+      expect(
+        ctx.providerRuntime.posts.some((m) =>
+          m.text.includes("Could not update the card in Telegram"),
+        ),
+      ).toBe(true);
+
+      peer.providerRuntime.edits.length = 0;
+      const blockedReconcile = await card.submitOn(
+        peer.callbacks,
+        "cb-uncheck-hang-submit-reconcile-1",
+      );
+      expect(blockedReconcile.status).toBe("pending");
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☐ US East",
+      );
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ EU West",
+      );
+
+      const answered = await card.submitOn(
+        peer.callbacks,
+        "cb-uncheck-hang-submit-final-1",
+      );
+      expect(answered.status).toBe("answered");
+      expect(JSON.stringify(answered.result)).toContain('"eu"');
+      expect(JSON.stringify(answered.result)).not.toContain('"us"');
+    } finally {
+      hung.release();
+      await Promise.resolve(uncheckDelivery).catch(() => undefined);
+    }
+  });
 });

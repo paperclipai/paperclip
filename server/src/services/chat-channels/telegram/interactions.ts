@@ -131,20 +131,50 @@ export function createTelegramInteractions(
   } = createTelegramCardState(persistence);
 
   async function resolveTelegramSelectionValues(input: {
-    companyId: string;
-    endpointId: string;
+    endpoint: EndpointRow;
+    event: ChatSdkCallbackEvent<ActionEvent>;
+    conversation: typeof chatConversations.$inferSelect;
     publication: typeof chatPublications.$inferSelect;
     principalId: string;
-  }): Promise<string[]> {
+  }): Promise<string[] | null> {
     const payload = input.publication.payload as SafeChatPublicationPayload;
     const selection = payload.card?.selection;
     if (!selection) return [];
-    return loadConfirmedSelection(
-      input.companyId,
-      input.endpointId,
+    const resolved = await loadConfirmedSelection(
+      input.endpoint.companyId,
+      input.endpoint.id,
       input.publication.id,
       defaultSelectionTokens(selection),
     );
+    if (resolved.status === "ready") {
+      return resolved.selectedActionIds;
+    }
+    const messageId =
+      input.event.event.messageId || input.publication.providerMessageId;
+    if (messageId && telegramPublicationCard(payload, resolved.targetState)) {
+      await runtimeFor(input.endpoint)
+        .then((endpointRuntime) =>
+          syncCardMessage({
+            companyId: input.endpoint.companyId,
+            endpointId: input.endpoint.id,
+            publicationId: input.publication.id,
+            payload,
+            runtimeThread: endpointRuntime.thread(
+              input.conversation.externalThreadId,
+            ),
+            messageId,
+            initialState: resolved.targetState,
+            initialVersion: resolved.targetVersion,
+          }),
+        )
+        .catch(() => undefined);
+    }
+    await sendTelegramCallbackAlert(
+      input.endpoint,
+      input.event,
+      TELEGRAM_CARD_EDIT_FAILED_NOTICE,
+    );
+    return null;
   }
 
   async function sendTelegramCallbackAlert(

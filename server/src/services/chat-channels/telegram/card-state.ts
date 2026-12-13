@@ -86,6 +86,14 @@ export type TelegramCardCallbackUpdate = {
   rollback: { state: TelegramCardState | null } | null;
 };
 
+export type TelegramConfirmedSelectionResult =
+  | { status: "ready"; selectedActionIds: string[] }
+  | {
+      status: "pending_reconcile";
+      targetState: TelegramCardState;
+      targetVersion: number;
+    };
+
 export function cardRenderedStorageKey(publicationId: string): string {
   const digest = createHash("sha256")
     .update(`rendered:${telegramCardStateKey(publicationId)}`)
@@ -478,11 +486,13 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     endpointId: string,
     publicationId: string,
     defaultSelection: string[],
-  ): Promise<string[]> {
-    const [record, { state: saved }] = await Promise.all([
-      loadRenderRecord(companyId, endpointId, publicationId),
-      loadCardState(companyId, endpointId, publicationId),
-    ]);
+  ): Promise<TelegramConfirmedSelectionResult> {
+    const [record, { state: saved, version: savedVersion }] = await Promise.all(
+      [
+        loadRenderRecord(companyId, endpointId, publicationId),
+        loadCardState(companyId, endpointId, publicationId),
+      ],
+    );
     const legacyFullyRendered =
       record.renderedSelectedActionIds === undefined &&
       saved?.selectedActionIds !== undefined &&
@@ -491,9 +501,17 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     const confirmed = legacyFullyRendered
       ? saved!.selectedActionIds!
       : (record.renderedSelectedActionIds ?? defaultSelection);
-    if (!saved?.selectedActionIds) return confirmed;
-    const active = new Set(saved.selectedActionIds);
-    return confirmed.filter((token) => active.has(token));
+    if (saved?.selectedActionIds !== undefined && savedVersion !== null) {
+      const active = new Set(saved.selectedActionIds);
+      if (confirmed.some((token) => !active.has(token))) {
+        return {
+          status: "pending_reconcile",
+          targetState: saved,
+          targetVersion: savedVersion,
+        };
+      }
+    }
+    return { status: "ready", selectedActionIds: confirmed };
   }
 
   async function isCardCallbackRendered(
