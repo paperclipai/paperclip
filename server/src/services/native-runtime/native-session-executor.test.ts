@@ -1564,10 +1564,12 @@ describe("remote runner launch fingerprint compatibility", () => {
     }
   });
 
-  it("uses a longer process identity read timeout for ssh targets while keeping sandbox timeouts unchanged", async () => {
+  it("uses longer identity read and supervision probe timeouts for slow ssh targets while keeping sandbox timeouts unchanged", async () => {
     const readTimeouts = new Map<string, number | undefined>();
+    const monitorTimeouts = new Map<string, number | undefined>();
     for (const transport of ["ssh", "sandbox"] as const) {
       let nonce = "";
+      let monitorCalls = 0;
       const execute = vi.fn(async (request: { command: string; args?: string[]; timeoutMs?: number }) => {
         const label = request.args?.[2];
         if (label === "paperclip-runner-launch") {
@@ -1576,6 +1578,9 @@ describe("remote runner launch fingerprint compatibility", () => {
         }
         if (label === "paperclip-runner-process-identity") {
           readTimeouts.set(transport, request.timeoutMs);
+          if (transport === "ssh" && (request.timeoutMs ?? 0) < 12_000) {
+            return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
+          }
           return {
             exitCode: 0,
             timedOut: false,
@@ -1584,7 +1589,12 @@ describe("remote runner launch fingerprint compatibility", () => {
           };
         }
         if (label === "paperclip-runner-monitor") {
-          return { exitCode: 45, timedOut: false, stdout: "", stderr: "" };
+          monitorTimeouts.set(transport, request.timeoutMs);
+          if (transport === "ssh" && (request.timeoutMs ?? 0) < 12_000) {
+            return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
+          }
+          monitorCalls += 1;
+          return { exitCode: monitorCalls === 1 ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
         }
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       });
@@ -1624,9 +1634,12 @@ describe("remote runner launch fingerprint compatibility", () => {
         requireProcessStartFingerprint: true,
       })({ command: "/runtime/runnerd", args: [], cwd: "/tmp/work", environment: {} });
       await handle.completion;
+      expect(monitorCalls).toBe(2);
     }
     expect(readTimeouts.get("ssh")).toBe(15_000);
     expect(readTimeouts.get("sandbox")).toBe(2_000);
+    expect(monitorTimeouts.get("ssh")).toBe(15_000);
+    expect(monitorTimeouts.get("sandbox")).toBe(10_000);
   });
 
   it.each(["missing", "broken", "working"] as const)("checks the Node probe before creating launch state (%s)", async runtime => {
