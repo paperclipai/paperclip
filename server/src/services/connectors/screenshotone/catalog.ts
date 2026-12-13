@@ -84,8 +84,8 @@ export const SCREENSHOTONE_TOOLS: ScreenshotOneToolDescriptor[] = [
         delay: {
           type: "integer",
           minimum: 0,
-          maximum: 30,
-          description: "Delay in seconds after page load before capture (0-30).",
+          maximum: 15,
+          description: "Delay in seconds after page load before capture (0-15).",
         },
         metadata_image_size: {
           type: "boolean",
@@ -139,8 +139,8 @@ export const SCREENSHOTONE_TOOLS: ScreenshotOneToolDescriptor[] = [
         delay: {
           type: "integer",
           minimum: 0,
-          maximum: 30,
-          description: "Delay in seconds after page load before extraction (0-30).",
+          maximum: 15,
+          description: "Delay in seconds after page load before extraction (0-15).",
         },
         metadata_page_title: {
           type: "boolean",

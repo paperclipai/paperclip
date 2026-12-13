@@ -392,7 +392,7 @@ export function screenshotOneClient(
         const darkMode = optionalBool(args, "dark_mode");
         const blockAds = optionalBool(args, "block_ads");
         const blockCookieBanners = optionalBool(args, "block_cookie_banners");
-        const delay = optionalInt(args, "delay", 0, 30);
+        const delay = optionalInt(args, "delay", 0, 15);
         const metadataImageSize = optionalBool(args, "metadata_image_size") ?? true;
         const metadataPageTitle = optionalBool(args, "metadata_page_title") ?? true;
         const metadataOpenGraph = optionalBool(args, "metadata_open_graph");
@@ -437,7 +437,7 @@ export function screenshotOneClient(
         const url = requiredPublicHttpUrl(args, "url");
         const blockAds = optionalBool(args, "block_ads");
         const blockCookieBanners = optionalBool(args, "block_cookie_banners");
-        const delay = optionalInt(args, "delay", 0, 30);
+        const delay = optionalInt(args, "delay", 0, 15);
         const metadataPageTitle = optionalBool(args, "metadata_page_title") ?? true;
         const metadataOpenGraph = optionalBool(args, "metadata_open_graph");
         const metadataIcon = optionalBool(args, "metadata_icon");

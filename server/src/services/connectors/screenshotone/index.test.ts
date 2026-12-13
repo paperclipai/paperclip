@@ -173,7 +173,11 @@ describe("screenshotone connector", () => {
       status: 422,
       details: { code: "screenshotone_invalid_arguments" },
     });
-    await expect(client.invoke("screenshotone_extract_md", { url: "https://example.com", delay: 31 })).rejects.toMatchObject({
+    await expect(client.invoke("screenshotone_take", { url: "https://example.com", delay: 16 })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "screenshotone_invalid_arguments" },
+    });
+    await expect(client.invoke("screenshotone_extract_md", { url: "https://example.com", delay: 16 })).rejects.toMatchObject({
       status: 422,
       details: { code: "screenshotone_invalid_arguments" },
     });
