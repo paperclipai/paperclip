@@ -1656,6 +1656,143 @@ it("settles a restored turn from the runner's reconciled result terminal", () =>
   expect(recovered([runTerminal], "turn-1")).toBeNull();
 });
 
+it("recovers a persisted active turn that turn.stop explicitly ended before suspension", () => {
+  const { runnerdStoppedTurnTerminal: stoppedTerminal } = runnerdRecoveryInternals;
+  const stopCommand = (
+    overrides: Partial<{
+      type: string;
+      status: string;
+      result: Record<string, unknown> | null;
+    }> = {},
+  ) => ({
+    type: overrides.type ?? "turn.stop",
+    status: overrides.status ?? "completed",
+    result:
+      "result" in overrides
+        ? overrides.result
+        : {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-1",
+              reason: "turn.stop",
+              providerExitConfirmed: true,
+            },
+          },
+  });
+  const event = (eventType: string, payload: Record<string, unknown>, runId = "run-1") => ({
+    eventType,
+    envelope: { runId, payload: { payload } },
+  });
+
+  expect(stoppedTerminal([stopCommand()], "turn-1")).toEqual({
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  });
+
+  // When a non-fallback run.result.proposed was already committed for that turn
+  // before suspension, recovery settles it as completed rather than restarting.
+  expect(
+    stoppedTerminal(
+      [stopCommand()],
+      "turn-1",
+      [
+        event("turn.started", { providerTurnId: "turn-1" }),
+        event("run.result.proposed", { summary: "Done." }),
+      ],
+      "run-1",
+    ),
+  ).toEqual({ status: "completed", error: null });
+
+  // A runner fallback proposal must not disguise an incomplete stopped turn as completed.
+  expect(
+    stoppedTerminal(
+      [stopCommand()],
+      "turn-1",
+      [
+        event("turn.started", { providerTurnId: "turn-1" }),
+        event("run.result.proposed", { runnerFallback: true, summary: "Fallback." }),
+      ],
+      "run-1",
+    ),
+  ).toEqual({
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  });
+
+  // Fail closed when proof of stopping this exact turn is absent or superseded.
+  expect(stoppedTerminal([stopCommand()], "")).toBeNull();
+  expect(stoppedTerminal([stopCommand({ status: "failed" })], "turn-1")).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "already_settled",
+              providerTurnId: null,
+              providerExitConfirmed: true,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-1",
+              providerExitConfirmed: false,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-other",
+              providerExitConfirmed: true,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand(),
+        stopCommand({
+          type: "turn.start",
+          status: "completed",
+          result: { result: { providerTurnId: "turn-1" } },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+});
+
 it("carries the provider-turn wait marker on a recovered turn terminal only when the PRP turn.completed has it", () => {
   const { runnerdRecoveredTurnTerminal: recovered, runnerdPriorTurnTerminals: prior } = runnerdRecoveryInternals;
   const event = (eventType: string, payload: Record<string, unknown>) => ({ eventType, envelope: { runId: "run-1", payload: { payload } } });
