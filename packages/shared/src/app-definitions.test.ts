@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,35 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes CoinGecko in the app store with 1-click public REST primary, optional Demo API key, 7 reviewed read tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "coingecko");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/coingecko.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-public", "rest-api-key"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-public",
+    auth: "none",
+    transport: "rest_api",
+    defaults: { serverUrl: "https://api.coingecko.com/api/v3" },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "rest-api-key",
+    auth: "api_key",
+    transport: "rest_api",
+    defaults: { serverUrl: "https://api.coingecko.com/api/v3" },
+    keyPlacement: { location: "header", name: "x-cg-demo-api-key", prefix: null },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["coingecko_ping", "coingecko_get_simple_price", "coingecko_get_coin_markets", "coingecko_get_global"]),
+  );
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("coingecko-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
 });

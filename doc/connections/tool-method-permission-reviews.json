@@ -3311,6 +3311,37 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "coingecko",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "none",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Read-only cryptocurrency prices, market rankings, coin metadata, search, trending coins, and global market statistics via CoinGecko public v3 REST API.",
+      "evidence": [
+        "https://docs.coingecko.com/reference/introduction",
+        "https://api.coingecko.com/api/v3/ping"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (2026-12-13, https://api.coingecko.com/api/v3 via 1-click public rest-public, 7 read-only tools)"
+    },
+    {
+      "app": "coingecko",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Read-only cryptocurrency prices, market rankings, coin metadata, search, trending coins, and global market statistics via CoinGecko v3 REST API with a Demo API key (x-cg-demo-api-key).",
+      "evidence": [
+        "https://docs.coingecko.com/reference/introduction",
+        "https://www.coingecko.com/en/developers/dashboard"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run",
+      "keyPermissions": "CoinGecko Demo API key for higher read-only rate limits on https://api.coingecko.com/api/v3."
     }
   ]
 }
