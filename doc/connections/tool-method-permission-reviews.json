@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "urlscan",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search historical urlscan.io web scans, inspect scan results and security verdicts, and submit public URLs for scanning via the reviewed REST adapter.",
+      "evidence": [
+        "https://urlscan.io/docs/api/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted `API-Key` header against `https://urlscan.io/api/v1`, probed `GET /api/v1/search/?q=domain:example.com&size=1`, verified all 3 tools (2 read, 1 write) defaulted to Allowed, and executed a strictly read-only Paperclip agent task invoking `urlscan_search` (`domain:paperclip.ing`) and `urlscan_get_result` (`01a2700a-b7c0-77b9-871a-95fd903ec8b0`). (scan submission writes, reconnect, and token revocation not exercised live in automated run; write paths covered by unit tests)",
+      "keyPermissions": "Create or copy an API key from urlscan.io -> Settings & API."
     }
   ]
 }
