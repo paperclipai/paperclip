@@ -2404,6 +2404,22 @@
       "liveProof": "not-run"
     },
     {
+      "app": "todoist",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Search, inspect, create, update, complete, and organize Todoist tasks, projects, sections, comments, labels, and reminders via Todoist's hosted MCP server (55 tools: 25 read, 15 write, 15 destructive).",
+      "evidence": [
+        "https://developer.todoist.com/",
+        "https://ai.todoist.net/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Todoist API token against https://ai.todoist.net/mcp in Paperclip Chrome UI (55 actions discovered, Read 25 / Write 30 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking user-info, find-projects, and find-tasks against the live Todoist account.",
+      "keyPermissions": "Copy your Todoist API token from Settings -> Integrations -> Developer."
+    },
+    {
       "app": "webflow",
       "method": "mcp-oauth",
       "auth": "oauth",

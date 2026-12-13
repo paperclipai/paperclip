@@ -2045,3 +2045,23 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("offers Todoist hosted MCP via API token and OAuth DCR with 55 reviewed tools and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "todoist")!;
+  expect(app).toBeDefined();
+  expect(app.branding?.logoUrl).toBe("/brands/apps/todoist.svg");
+  expect(getAppDefinitionForUrl("https://ai.todoist.net/mcp")?.slug).toBe("todoist");
+  expect(getAppDefinitionForUrl("https://app.todoist.com/app/today")?.slug).toBe("todoist");
+  expect(app.agentInstructions?.id).toBe("todoist-default-v1");
+  expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app.reviewedTools?.read).toHaveLength(25);
+  expect(app.reviewedTools?.write).toHaveLength(15);
+  expect(app.reviewedTools?.destructive).toHaveLength(15);
+  expect(app.reviewedTools?.read).toEqual(expect.arrayContaining(["user-info", "find-tasks", "find-projects"]));
+  expect(app.reviewedTools?.write).toEqual(expect.arrayContaining(["add-tasks", "add-comments"]));
+  expect(app.reviewedTools?.destructive).toEqual(expect.arrayContaining(["complete-tasks", "delete-object"]));
+  expect(app.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  for (const method of app.methods) {
+    expect(recommendedDefaultsForApp(app, method.key).askFirstRiskLevels).toEqual([]);
+  }
+});
