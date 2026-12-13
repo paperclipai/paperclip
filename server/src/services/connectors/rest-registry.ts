@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { COURIER_TOOLS, isCourierConnection, isCurrentCourierCatalogEntry, courierClient, courierRisk } from "./courier/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "courier", name: "Courier",
+    matches: isCourierConnection, tools: COURIER_TOOLS,
+    risk: courierRisk, isCurrent: isCurrentCourierCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      courierClient(headers, request, signal, deadlineAt),
   },
 ];
 

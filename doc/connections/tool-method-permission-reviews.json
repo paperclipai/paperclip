@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "courier",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Courier notification templates, message logs, recipient profiles, and lists, and update profiles or send notifications via Courier's REST API.",
+      "evidence": [
+        "https://api.courier.com/notifications",
+        "https://www.courier.com/docs/reference"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Courier API key against `https://api.courier.com`, verified all 7 tools (5 read, 2 write) defaulted to Allowed with Track D `courier-default-v1` ON, and executed a strictly read-only Paperclip agent task invoking `courier_list_notifications`, `courier_get_profile`, `courier_list_lists`, and `courier_list_messages` returning live workspace data. Not run: `courier_get_message`, `courier_upsert_profile`, `courier_send_message`, reconnect, and revocation.",
+      "keyPermissions": "Copy a Production or Test API key from Courier Settings -> API Keys."
     }
   ]
 }
