@@ -8,7 +8,7 @@ describe("pluginProcessTitleExecArgv", () => {
     const child = spawn(process.execPath, [
       ...pluginProcessTitleExecArgv("paperclip.github-issues"),
       "-e",
-      "setTimeout(() => {}, 10_000)",
+      "setInterval(() => {}, 1000)",
     ]);
     try {
       await vi.waitFor(
