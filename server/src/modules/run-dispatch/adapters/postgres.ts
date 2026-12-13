@@ -3,7 +3,11 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
-import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
+import {
+  isAgentDirectoryPreparationWait,
+  legacyAdapterNotEnteredPredicate,
+  undispatchedExecutionRecovery,
+} from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
@@ -1204,6 +1208,17 @@ export function createPostgresRunDispatchAdapter(
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
       await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+      const [undispatched] = expectedStatus === "running" && run.runtimeMode === "legacy"
+        ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.id, run.id),
+            eq(heartbeatRuns.companyId, run.companyId),
+            legacyAdapterNotEnteredPredicate(),
+          ))
+        : [];
+      if (expectedStatus === "running" && run.runtimeMode === "legacy" && !undispatched) {
+        return { outcome: "lost_race" };
+      }
       const [row] = await tx
         .update(heartbeatRuns)
         .set({
@@ -1214,6 +1229,7 @@ export function createPostgresRunDispatchAdapter(
           resultJson: {
             ...parseObject(run.resultJson),
             stopReason: decision.errorCode,
+            ...(undispatched ? { executionRecovery: undispatchedExecutionRecovery } : {}),
             ...(providerDispatchNotStarted && decision.errorCode === "issue_waiting_for_response"
               ? { preDispatchResponseWait: { version: 1, providerWorkStarted: false } }
               : {}),
@@ -1273,21 +1289,23 @@ export function createPostgresRunDispatchAdapter(
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       }
 
-      await tx
-        .update(issues)
-        .set({
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(issues.companyId, row.companyId),
-            eq(issues.id, issueId),
-            eq(issues.executionRunId, row.id),
-          ),
-        );
+      if (!(undispatched && expectedStatus === "running")) {
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: null,
+            executionAgentNameKey: null,
+            executionLockedAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(issues.companyId, row.companyId),
+              eq(issues.id, issueId),
+              eq(issues.executionRunId, row.id),
+            ),
+          );
+      }
       if (decision.errorCode === "issue_assignee_changed") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }

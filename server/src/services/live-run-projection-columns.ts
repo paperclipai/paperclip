@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import { heartbeatRuns } from "@paperclipai/db";
 import { runStopPresentationJson } from "./run-cancellation.js";
+import { undispatchedExecutionRecovery } from "./pre-dispatch-execution-evidence.js";
 
 /**
  * Scalar columns on `heartbeat_runs` that are both required by
@@ -57,7 +58,8 @@ export const executionRunColumns = {
     'executionRetryAccounting', ${heartbeatRuns.contextSnapshot}->'executionRetryAccounting')`,
   resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} is null then null else ${runStopPresentationJson(heartbeatRuns.resultJson)} || jsonb_build_object(
     'finalizationPhase', ${heartbeatRuns.resultJson}->'finalizationPhase',
-    'finalizationReasonCode', ${heartbeatRuns.resultJson}->'finalizationReasonCode') end`,
+    'finalizationReasonCode', ${heartbeatRuns.resultJson}->'finalizationReasonCode') || case when ${heartbeatRuns.resultJson}->'executionRecovery' @> ${JSON.stringify(undispatchedExecutionRecovery)}::jsonb
+    then jsonb_build_object('executionRecovery', ${heartbeatRuns.resultJson}->'executionRecovery') else '{}'::jsonb end end`,
 };
 
 export type ExecutionProjectionRunInput = Pick<
@@ -126,7 +128,9 @@ export function singlePassLiveRunResultJsonSql() {
         'proof', left(r."executionCancellation"->>'proof', 64)
       ),
       'finalizationPhase', r."finalizationPhase",
-      'finalizationReasonCode', r."finalizationReasonCode"
+      'finalizationReasonCode', r."finalizationReasonCode",
+      'executionRecovery', case when r."executionRecovery" @> ${JSON.stringify(undispatchedExecutionRecovery)}::jsonb
+        then r."executionRecovery" else null end
     )
     from jsonb_to_record(
       case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
@@ -138,7 +142,8 @@ export function singlePassLiveRunResultJsonSql() {
       cancellation jsonb,
       "executionCancellation" jsonb,
       "finalizationPhase" jsonb,
-      "finalizationReasonCode" jsonb
+      "finalizationReasonCode" jsonb,
+      "executionRecovery" jsonb
     )
   ) end`;
 }
@@ -244,6 +249,7 @@ export function buildPreloadedExecutionProjectionRun(
           executionCancellation: result.executionCancellation,
           finalizationPhase: result.finalizationPhase ?? null,
           finalizationReasonCode: result.finalizationReasonCode ?? null,
+          ...(result.executionRecovery ? { executionRecovery: result.executionRecovery } : {}),
         }
       : null,
   };

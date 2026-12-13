@@ -95,6 +95,49 @@ export function executionStartedEventPredicate() {
       "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"]));
 }
 
+export const undispatchedExecutionRecovery = Object.freeze({
+  kind: "bootstrap",
+  providerWorkStarted: false,
+  dispatchOutcome: "undispatched",
+} as const);
+
+export function isUndispatchedCancellation(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "resultJson"> | null | undefined,
+): boolean {
+  const result = run?.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  return run?.status === "cancelled" && result?.kind === "bootstrap" &&
+    result.providerWorkStarted === false && result.dispatchOutcome === "undispatched";
+}
+
+export function undispatchedCancellationPredicate() {
+  return and(
+    eq(heartbeatRuns.status, "cancelled"),
+    sql`coalesce(${heartbeatRuns.resultJson}->'executionRecovery' @> ${JSON.stringify(undispatchedExecutionRecovery)}::jsonb, false)`,
+  )!;
+}
+
+/** A claimed legacy run may already have prepared a workspace. Check dispatch
+ * evidence under the status write's row lock without treating setup as dispatch. */
+export function legacyAdapterNotEnteredPredicate() {
+  return and(
+    eq(heartbeatRuns.runtimeMode, "legacy"),
+    isNull(heartbeatRuns.processPid),
+    isNull(heartbeatRuns.processGroupId),
+    isNull(heartbeatRuns.processStartedAt),
+    isNull(heartbeatRuns.nativeIssueId),
+    isNull(heartbeatRuns.nativeSessionId),
+    isNull(heartbeatRuns.sessionIdAfter),
+    isNull(heartbeatRuns.externalRunId),
+    sql`${heartbeatRuns.usageJson} #>> '{budgetDispatch,handedOffAt}' is null`,
+    sql`not (coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ? 'nativeExecutionInput')`,
+    sql`not exists (select 1 from ${nativeRunFinalizations}
+      where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})`,
+    sql`not exists (select 1 from ${heartbeatRunEvents}
+      where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+        eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
+  )!;
+}
+
 /** Both dispatch cancellation policies require this same retained-evidence
  * proof. Each caller still owns its terminal status and admission receipt. */
 export function noRetainedExecutionPredicate() {

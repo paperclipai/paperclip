@@ -22,7 +22,12 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
+import {
+  executionStartedEventPredicate,
+  isPreDispatchResourceWait,
+  isUndispatchedCancellation,
+  legacyAdapterNotEnteredPredicate,
+} from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -78,6 +83,7 @@ export function legacyExecutionNeedsReconciliation(
   if (hasConversationContinuationPolicy(run.resultJson)) return false;
   // Productive turn-budget continuation is not a failed provider session.
   if (normalizeMaxTurnStopReason(run.resultJson?.stopReason) ?? normalizeMaxTurnStopReason(run.errorCode)) return false;
+  if (isUndispatchedCancellation(run)) return false;
   const evidence = run.resultJson?.executionRecovery as
     Record<string, unknown> | undefined;
   if (run.status === "cancelled" && evidence?.kind === "interrupted"
@@ -112,9 +118,22 @@ export function legacyExecutionNeedsReconciliation(
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   if (await isInterruptedNativePreparation(db, run)) return false;
-  return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
-      && !(await isPreDispatchExecutionWaitVerified(db, run)));
+  if (await hasUnrestoredRemoteWorkspace(db, run)) return true;
+  if (isUndispatchedCancellation(run)) {
+    if (run.runtimeMode !== "legacy" || !run.finishedAt ||
+      run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" ||
+      hasRequiredWorkspaceRecovery(run.resultJson)) {
+      return true;
+    }
+    const [verified] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, run.id),
+      legacyAdapterNotEnteredPredicate(),
+    )).limit(1);
+    return !verified;
+  }
+  return legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+    && !(await isPreDispatchExecutionWaitVerified(db, run));
 }
 
 async function findRecordedLegacyDecision(db: Db, run: Run, taskId: string, resultJson: Run["resultJson"]) {
