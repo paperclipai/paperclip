@@ -3267,6 +3267,43 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "shortcut",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search, read, create, and update Shortcut stories, epics, iterations, objectives, docs, labels, comments, and workflows through Shortcut's official hosted MCP server using a personal API token.",
+      "evidence": [
+        "https://www.shortcut.com/help/integrations/mcp-server/",
+        "https://mcp.shortcut.com/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via Bearer API token against `https://mcp.shortcut.com/mcp`, discovered 61 MCP tools (40 read, 18 write, 3 destructive) all defaulted to Allowed, and executed a real Paperclip agent task (CON-2) invoking `get_whoami` (`Paperclip Sandbox`), `get_story(26)` (`Paperclip Test Story`), and `list_workflows` (`Standard`, `500000005`).",
+      "keyPermissions": "Generate a Shortcut API token in Settings -> Your Account -> API Tokens. The token carries the permissions of the creating Shortcut member across their workspace."
+    },
+    {
+      "app": "shortcut",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "write",
+        "story-write",
+        "comment-write"
+      ],
+      "capability": "write",
+      "supportedActions": "Search, read, create, and update Shortcut stories, epics, iterations, objectives, docs, labels, comments, and workflows through Shortcut's official hosted MCP server via OAuth 2.0 DCR/CIMD.",
+      "evidence": [
+        "https://www.shortcut.com/help/integrations/mcp-server/",
+        "https://mcp.shortcut.com/.well-known/oauth-protected-resource",
+        "https://api.app.shortcut.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run"
     }
   ]
 }
