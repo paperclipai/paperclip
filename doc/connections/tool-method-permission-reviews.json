@@ -3,6 +3,39 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "dev-to",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only discovery of DEV.to published articles, tags, public user profiles, article comments, and podcast episodes via the reviewed REST adapter against https://dev.to/api.",
+      "evidence": [
+        "https://developers.forem.com/api/v1",
+        "https://dev.to/api/articles"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "evidenceLimit": "Public read-only Forem/DEV.to REST endpoints live-verified end-to-end; write endpoints are excluded in v1."
+    },
+    {
+      "app": "dev-to",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Authenticated read-only discovery of DEV.to published articles, tags, public user profiles, article comments, and podcast episodes using a vaulted api-key header.",
+      "evidence": [
+        "https://developers.forem.com/api/v1",
+        "https://dev.to/settings/extensions"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a DEV Community API key under https://dev.to/settings/extensions. Paperclip invokes only reviewed read-only endpoints in v1.",
+      "evidenceLimit": "Optional authenticated api-key header path is unit-tested; live end-to-end proof exercised rest-public."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",
