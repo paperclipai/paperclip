@@ -2045,3 +2045,28 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("offers Miro hosted MCP via OAuth DCR with 42 reviewed tools, agent instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "miro")!;
+  expect(app).toBeDefined();
+  expect(app.branding?.logoUrl).toBe("/brands/apps/miro.svg");
+  expect(getAppDefinitionForUrl("https://mcp.miro.com/")?.slug).toBe("miro");
+  expect(getAppDefinitionForUrl("https://miro.com/app/board/uXjVEDC-XBM=/")?.slug).toBe("miro");
+  expect(app.agentInstructions?.id).toBe("miro-default-v1");
+  expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app.reviewedTools?.read).toHaveLength(20);
+  expect(app.reviewedTools?.write).toHaveLength(20);
+  expect(app.reviewedTools?.destructive).toHaveLength(2);
+  expect(app.reviewedTools?.read).toEqual(expect.arrayContaining(["user_who_am_i", "content_search", "table_get_latest_update_history"]));
+  expect(app.reviewedTools?.write).toEqual(expect.arrayContaining(["board_create", "comment_create"]));
+  expect(app.reviewedTools?.destructive).toEqual(expect.arrayContaining(["canvas_update_from_svg", "section_delete"]));
+  expect(app.methods).toHaveLength(1);
+  expect(app.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: { serverUrl: "https://mcp.miro.com/" },
+  });
+  expect(recommendedDefaultsForApp(app, "mcp-oauth").askFirstRiskLevels).toEqual([]);
+});

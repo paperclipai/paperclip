@@ -1616,8 +1616,8 @@
         "https://help.miro.com/hc/en-us/articles/31625301583890-How-to-enable-Miro-s-MCP-Server-user-guide",
         "https://mcp.miro.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via browser OAuth DCR against https://mcp.miro.com/ in Paperclip Chrome UI (42 actions discovered, Read 20 / Write 22 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking user_who_am_i, content_search, and space_list against the live Miro workspace."
     },
     {
       "app": "mixpanel",
