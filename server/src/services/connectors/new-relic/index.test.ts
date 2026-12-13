@@ -156,10 +156,10 @@ describe("new-relic NerdGraph REST connector", () => {
       }, { once: true });
     });
 
-    const stalledRead = newRelicClient(AUTH_HEADERS, stalledRequest, { deadlineAt: Date.now() + 25 });
+    const stalledRead = newRelicClient(AUTH_HEADERS, stalledRequest, new AbortController().signal, Date.now() + 25);
     await expect(stalledRead.invoke("new_relic_list_accounts", {})).rejects.toThrow(/timed out/i);
 
-    const stalledWrite = newRelicClient(AUTH_HEADERS, stalledRequest, { deadlineAt: Date.now() + 25 });
+    const stalledWrite = newRelicClient(AUTH_HEADERS, stalledRequest, new AbortController().signal, Date.now() + 25);
     await expect(stalledWrite.invoke("new_relic_create_alert_policy", {
       accountId: ACCOUNT_ID,
       name: "Timeout Policy",
