@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "refiner",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Refiner project metadata, team usage stats, survey forms, submitted responses, contacts, and segments, and identify users or track events via the Refiner REST API v1.",
+      "keyPermissions": "Create or copy a Refiner API key in Refiner under Settings → Integrations → API Keys (https://app.refiner.io/settings/api-keys).",
+      "evidence": [
+        "https://refiner.io/docs/api/",
+        "https://api.refiner.io/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: connected on local Paperclip with Refiner API key; strictly read-only agent run CON-38 called all 6 read tools — refiner_get_project (1ae65cf0-f6c9-11f1-a616-cd2eedd8b2ea Environment #1), refiner_get_team_stats (Free Trial, mtuLimit 5000), refiner_list_forms (3: CSAT, NPS, Support CSAT), refiner_list_responses (40), refiner_list_contacts (73), and refiner_list_segments (1: All Users) with zero mutations. Unit-tested (not run live): write actions (refiner_identify_user, refiner_track_event) and secret-leak redaction. Not run: reconnect and revocation."
     }
   ]
 }
