@@ -16,7 +16,7 @@ async function checkFrozenWorkspace(
     patchedDependencies?: Record<string, { path?: string }>;
     overrides?: Record<string, string>;
     snapshots?: Record<string, Record<string, Record<string, string>> | null>;
-    importers?: Record<string, Record<string, Record<string, { specifier?: string }>>>;
+    importers?: Record<string, Record<string, Record<string, { specifier?: string; version?: string }>>>;
   },
 ) {
   const files = execFileSync('git', [
