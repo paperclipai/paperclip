@@ -3311,6 +3311,21 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "figshare",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "none",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search and inspect public Figshare research articles, datasets, collections, and subject categories via the public Figshare v2 REST API.",
+      "evidence": [
+        "https://docs.figshare.com/",
+        "https://api.figshare.com/v2/categories"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live in 1 click against `https://api.figshare.com/v2` with no API key required, synced all 6 read-only REST tools defaulted to Allowed, and executed a real Paperclip agent task returning live Figshare articles, full article metadata, collections, and categories."
     }
   ]
 }
