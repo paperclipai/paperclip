@@ -13143,6 +13143,13 @@ export function issueService(db: Db) {
                 },
               });
             }
+            if (updated.status === "cancelled" && existing.status !== "cancelled") {
+              const { cancelApprovalsForCancelledIssue } = await import("./issue-cancel-approvals.js");
+              await cancelApprovalsForCancelledIssue(tx as unknown as Db, updated, {
+                agentId: actorAgentId ?? null,
+                userId: actorUserId ?? null,
+              });
+            }
           }
           // A status-card generation task that goes done/cancelled/blocked stops
           // making progress; release the card's generation claim so the board tile
