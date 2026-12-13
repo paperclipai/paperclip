@@ -22,7 +22,6 @@ describe("codex model CLI floors", () => {
     // 0.169.1 is the first stable release whose bundled catalog lists GPT-6.2.
     expect(minimumCodexCliVersionForModel("gpt-6.2-sol")).toBe("0.169.1");
     expect(minimumCodexCliVersionForModel("gpt-6.2-astra")).toBe("0.169.1");
-    // 0.177.3 is the first stable release whose bundled catalog lists GPT-6.3 Astra.
     expect(minimumCodexCliVersionForModel("gpt-6.3-astra")).toBe("0.177.3");
   });
 
