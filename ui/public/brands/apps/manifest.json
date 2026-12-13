@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "crossref",
+      "provider": "Crossref",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/crossref.svg"
     }
   ]
 }

@@ -3376,6 +3376,20 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "crossref",
+      "method": "public-rest",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search scholarly works, look up DOI bibliographic metadata and citation counts, search indexed journals, and search the Open Funder Registry via Crossref's open REST API. All four reviewed tools are read-only; no write actions are exposed.",
+      "evidence": [
+        "https://api.crossref.org/swagger-ui/index.html"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live against https://api.crossref.org with zero auth, synced all 4 reviewed read-only REST tools (crossref_search_works, crossref_get_work, crossref_search_journals, crossref_search_funders) defaulted to Allowed with Track D crossref-default-v1 enabled, and executed a real Paperclip agent task invoking all 4 read tools live via transport rest_api. Not run: reconnect and revocation were not separately exercised live."
     }
   ]
 }
