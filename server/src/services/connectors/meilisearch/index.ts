@@ -104,7 +104,10 @@ export function meilisearchClient(
       outputLimit: { code: "meilisearch_output_limit", message: "Meilisearch's response exceeded 4 MiB." },
       outcomeUnknown: {
         code: "meilisearch_outcome_unknown",
-        transportMessage: () => "Meilisearch did not return a result. Inspect /tasks before retrying to avoid duplicate writes.",
+        transportMessage: (isWrite) =>
+          isWrite
+            ? "Meilisearch did not return a result. Inspect /tasks before retrying to avoid duplicate writes."
+            : "Meilisearch could not be reached. Retry the read request once connectivity recovers.",
         serverErrorMessage: "Meilisearch reported an upstream error after this write. Inspect /tasks before retrying.",
         interruptedMessage: "Meilisearch's response was interrupted. Inspect /tasks before retrying.",
         unparseableWriteMessage: "Meilisearch returned an unreadable response after the write was submitted. Inspect /tasks before retrying.",

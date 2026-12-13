@@ -180,5 +180,22 @@ describe("Meilisearch Track B REST connector", () => {
       status: 504,
       details: { code: "meilisearch_outcome_unknown" },
     });
+
+    const netFailClient = meilisearchClient(AUTH_HEADERS, async () => {
+      throw new TypeError("fetch failed");
+    }, HOST);
+    await netFailClient.invoke("meilisearch_search", { indexUid: "paperclip_test", q: "Paperclip" }).then(
+      () => { throw new Error("expected rejection"); },
+      (err: { message: string }) => {
+        expect(err.message).not.toContain("/tasks");
+        expect(err.message).not.toContain("duplicate writes");
+      },
+    );
+    await netFailClient.invoke("meilisearch_create_index", { uid: "x" }).then(
+      () => { throw new Error("expected rejection"); },
+      (err: { message: string }) => {
+        expect(err.message).toContain("/tasks");
+      },
+    );
   });
 });
