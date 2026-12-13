@@ -80,9 +80,15 @@ describe("Salesflare Track B REST connector", () => {
   });
 
   it("executes probe and all 8 tools with exact URLs, pagination, secret redaction, and PII-free probe", async () => {
-    const calls: Array<{ method: string; url: string; body: string | null }> = [];
+    const calls: Array<{ method: string; url: string; body: string | null; writeTokenHeader: string | null }> = [];
     const client = salesflareClient(HEADERS, async (url, init) => {
-      calls.push({ method: init.method ?? "GET", url, body: typeof init.body === "string" ? init.body : null });
+      const h = new Headers(init.headers);
+      calls.push({
+        method: init.method ?? "GET",
+        url,
+        body: typeof init.body === "string" ? init.body : null,
+        writeTokenHeader: h.get("x-paperclip-salesflare-write-token"),
+      });
       const u = new URL(url);
       if (u.pathname === "/me") {
         return jsonResponse({
@@ -140,8 +146,18 @@ describe("Salesflare Track B REST connector", () => {
     expect(await client.invoke("salesflare_list_opportunities", { pipelineId: 93959 })).toMatchObject({ count: 1 });
     expect(await client.invoke("salesflare_list_tasks", { completed: false })).toMatchObject({ count: 1 });
     expect(await client.invoke("salesflare_list_pipelines", {})).toMatchObject({ count: 1 });
-    expect(await client.invoke("salesflare_create_account", { name: "New Corp", domain: "newcorp.io" })).toMatchObject({ id: 999, name: "New Corp" });
-    expect(await client.invoke("salesflare_create_task", { description: "Send proposal", accountId: 999 })).toMatchObject({ id: 888, accountId: 999 });
+    expect(await client.invoke("salesflare_create_account", {
+      name: "New Corp",
+      domain: "newcorp.io",
+      website: "https://newcorp.io",
+      description: "B2B SaaS",
+      size: 42,
+    })).toMatchObject({ id: 999, name: "New Corp" });
+    expect(await client.invoke("salesflare_create_task", {
+      description: "Send proposal",
+      accountId: 999,
+      reminderDate: "2099-01-15T10:00:00Z",
+    })).toMatchObject({ id: 888, accountId: 999 });
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       `GET ${SALESFLARE_DEFAULT_URL}/me`,
@@ -154,6 +170,21 @@ describe("Salesflare Track B REST connector", () => {
       `POST ${SALESFLARE_DEFAULT_URL}/accounts`,
       `POST ${SALESFLARE_DEFAULT_URL}/tasks`,
     ]);
+    expect(JSON.parse(calls[7]!.body!)).toEqual({
+      name: "New Corp",
+      domain: "newcorp.io",
+      website: "https://newcorp.io",
+      description: "B2B SaaS",
+      size: 42,
+    });
+    expect(JSON.parse(calls[8]!.body!)).toEqual({
+      description: "Send proposal",
+      account: 999,
+      reminder_date: "2099-01-15T10:00:00Z",
+    });
+    for (const c of calls) {
+      expect(c.writeTokenHeader).toBeNull();
+    }
   });
 
   it("rejects invalid inputs with 0 calls and enforces payload, write outcome_unknown, pre-abort, HTTP error, and 4 MiB guards", async () => {
@@ -215,6 +246,27 @@ describe("Salesflare Track B REST connector", () => {
       details: { code: "salesflare_deadline_exceeded" },
     });
     expect(abortedCalls).toBe(0);
+
+    // In-flight write abort AFTER dispatch -> 504 salesflare_outcome_unknown, 1 call, internal header stripped
+    let inFlightCalls = 0;
+    let seenWriteTokenHeader: string | null = "not-checked";
+    const inFlightController = new AbortController();
+    const inFlightClient = salesflareClient(
+      HEADERS,
+      async (_url, init) => {
+        inFlightCalls += 1;
+        seenWriteTokenHeader = new Headers(init.headers).get("x-paperclip-salesflare-write-token");
+        inFlightController.abort();
+        return new Promise<Response>(() => {});
+      },
+      inFlightController.signal,
+    );
+    await expect(inFlightClient.invoke("salesflare_create_task", { description: "In-flight" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "salesflare_outcome_unknown" },
+    });
+    expect(inFlightCalls).toBe(1);
+    expect(seenWriteTokenHeader).toBeNull();
 
     // 4 MiB response cap
     const hugeClient = salesflareClient(HEADERS, async () =>
