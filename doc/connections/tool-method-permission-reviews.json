@@ -3311,6 +3311,27 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "rootly",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "all"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Rootly incidents, alerts, on-call schedules, services, workflows, and retrospectives via Rootly's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.rootly.com/mcp",
+        "https://mcp.rootly.com/.well-known/oauth-protected-resource",
+        "https://docs.rootly.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.rootly.com/mcp`, discovered 277 MCP tools (155 read, 60 write, 62 destructive) all defaulted to Allowed, and executed a real Paperclip agent task (CON-24) calling `get_current_user` and `list_incidents`, returning Dotta B (`dotta@paperclip.ing`, Paperclip Sandbox) and 5/12 live demo incidents (`INC-12`, `INC-9`, `INC-8`) read-only. (write/destructive mutations and token refresh not separately exercised in automated run)"
     }
   ]
 }

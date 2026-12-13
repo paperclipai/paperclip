@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2051,5 +2051,53 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Rootly in the app store with OAuth DCR, reviewed tools, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "rootly");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/rootly.svg");
+  expect(app!.agentInstructions?.id).toBe("rootly-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    quarantineNewEntries: true,
+    defaults: {
+      serverUrl: "https://mcp.rootly.com/mcp",
+    },
+  });
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(155);
+  expect(app!.reviewedTools?.write).toHaveLength(60);
+  expect(app!.reviewedTools?.destructive).toHaveLength(62);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "get_current_user",
+      "list_incidents",
+      "collect_incidents",
+      "get_incident",
+      "get_alert",
+    ]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining([
+      "attach_alert",
+      "create_alert",
+      "create_ai_automation",
+      "create_catalog",
+    ]),
+  );
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining([
+      "acknowledge_alert",
+      "resolve_alert",
+      "cancel_investigation",
+      "update_alert",
+    ]),
+  );
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
