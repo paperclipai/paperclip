@@ -75,7 +75,7 @@ describe("cron-job-org REST connector", () => {
             {
               jobId: 9071689,
               title: `Paperclip Test Job ${TEST_SECRET}`,
-              url: "https://example.com/",
+              url: "https://alice:shortpass@example.com/hook",
               enabled: false,
               lastStatus: 0,
             },
@@ -87,7 +87,7 @@ describe("cron-job-org REST connector", () => {
           jobDetails: {
             jobId: 9071689,
             title: "Paperclip Test Job",
-            url: "https://example.com/",
+            url: "https://alice:shortpass@example.com/hook",
             enabled: false,
             auth: { enable: true, user: "secret_user", password: "SUPER_SECRET_PASSWORD" },
             extendedData: { headers: ["Authorization: Bearer TOP_SECRET_JOB_HDR"], body: "secret_body" },
@@ -123,10 +123,18 @@ describe("cron-job-org REST connector", () => {
     const probe = (await client.probe()) as { ok: boolean; jobCount: number };
     expect(probe).toEqual({ ok: true, jobCount: 1, someFailed: false });
 
-    const list = (await client.invoke("cron_job_org_list_jobs", {})) as { jobs: Array<{ title: string }> };
+    const list = (await client.invoke("cron_job_org_list_jobs", {})) as { jobs: Array<{ title: string; url: string }> };
     expect(list.jobs[0]?.title).not.toContain(TEST_SECRET);
+    expect(list.jobs[0]?.url).toBe("https://example.com/hook");
+    expect(JSON.stringify(list)).not.toContain("shortpass");
+    expect(JSON.stringify(list)).not.toContain("alice");
 
-    const detail = (await client.invoke("cron_job_org_get_job", { jobId: 9071689 })) as Record<string, unknown>;
+    const detail = (await client.invoke("cron_job_org_get_job", { jobId: 9071689 })) as {
+      jobDetails: { url: string };
+    };
+    expect(detail.jobDetails.url).toBe("https://example.com/hook");
+    expect(JSON.stringify(detail)).not.toContain("shortpass");
+    expect(JSON.stringify(detail)).not.toContain("alice");
     expect(JSON.stringify(detail)).not.toContain("SUPER_SECRET_PASSWORD");
     expect(JSON.stringify(detail)).not.toContain("TOP_SECRET_JOB_HDR");
     expect(JSON.stringify(detail)).not.toContain("secret_user");

@@ -37,6 +37,20 @@ function expectArray(value: unknown, label: string): unknown[] {
   return value;
 }
 
+function sanitizeJobUrl(value: unknown): string | null {
+  const raw = optionalString(value);
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function summarizeJob(raw: unknown): Record<string, unknown> {
   const item = expectObject(raw);
   const jobId = optionalNumber(item.jobId);
@@ -47,7 +61,7 @@ function summarizeJob(raw: unknown): Record<string, unknown> {
   return {
     jobId,
     title: optionalString(item.title),
-    url: optionalString(item.url),
+    url: sanitizeJobUrl(item.url),
     enabled: optionalBoolean(item.enabled),
     saveResponses: optionalBoolean(item.saveResponses),
     lastStatus: optionalNumber(item.lastStatus),
