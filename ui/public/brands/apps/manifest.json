@@ -430,6 +430,12 @@
       "localAsset": "/brands/apps/pagerduty.svg"
     },
     {
+      "slug": "peopledatalabs",
+      "provider": "People Data Labs",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/peopledatalabs.png"
+    },
+    {
       "slug": "planetscale",
       "provider": "PlanetScale",
       "catalogVisible": false,

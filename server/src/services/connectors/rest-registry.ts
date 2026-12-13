@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { PEOPLEDATALABS_TOOLS, isPeopledatalabsConnection, isCurrentPeopledatalabsCatalogEntry, peopledatalabsClient, peopledatalabsRisk } from "./peopledatalabs/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "peopledatalabs", name: "People Data Labs",
+    matches: isPeopledatalabsConnection, tools: PEOPLEDATALABS_TOOLS,
+    risk: peopledatalabsRisk, isCurrent: isCurrentPeopledatalabsCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      peopledatalabsClient(headers, request, signal, deadlineAt),
   },
 ];
 
