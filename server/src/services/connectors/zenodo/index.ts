@@ -170,7 +170,12 @@ export function zenodoClient(
       );
     }
 
-    const text = await withinDeadline((controller) => readBoundedText(response, controller.signal));
+    let text: string;
+    try {
+      text = await withinDeadline((controller) => readBoundedText(response, controller.signal));
+    } finally {
+      await response.body?.cancel().catch(() => {});
+    }
     try {
       return JSON.parse(text);
     } catch {
