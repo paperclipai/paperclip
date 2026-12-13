@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "chartmogul",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-write",
+      "supportedActions": "Read ChartMogul data sources, customers, plans, and key SaaS metrics (MRR, ARR, churn, LTV), and create customers or attach customer tags via ChartMogul REST API v1.",
+      "evidence": [
+        "https://api.chartmogul.com/v1",
+        "https://dev.chartmogul.com/reference/introduction"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (HTTP Basic auth) against https://api.chartmogul.com/v1, verified all 8 REST tools (6 read, 2 write) defaulted to Allowed, and executed a strictly read-only Paperclip agent task calling chartmogul_list_data_sources, chartmogul_list_customers, chartmogul_get_customer, chartmogul_list_plans, and chartmogul_get_all_metrics. Not run: write mutations (chartmogul_create_customer, chartmogul_add_customer_tags), reconnect, and revocation flows.",
+      "keyPermissions": "Create a Read-Only or Read & Write API key in ChartMogul Settings -> API Keys."
     }
   ]
 }
