@@ -170,6 +170,21 @@ export function folkClient(
 
   const { sanitize } = transport;
 
+  async function sendWrite(path: string, jsonBody: Record<string, unknown>) {
+    try {
+      return await transport.send({ path, method: "POST", jsonBody });
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 504) {
+        throw failure(
+          504,
+          "folk_outcome_unknown",
+          "Folk timed out after submitting this write; the record may already exist. Inspect Folk CRM before retrying to avoid duplicates.",
+        );
+      }
+      throw error;
+    }
+  }
+
   async function probe() {
     const response = await transport.send({ path: "/users/me", method: "GET" });
     const data = record(record(response.body)?.data);
@@ -266,7 +281,7 @@ export function folkClient(
         if (Array.isArray(args.emails)) body.emails = args.emails;
         if (Array.isArray(args.phones)) body.phones = args.phones;
         if (Array.isArray(args.groupIds)) body.groups = args.groupIds.map((id) => ({ id }));
-        const response = await transport.send({ path: "/people", method: "POST", jsonBody: body });
+        const response = await sendWrite("/people", body);
         const data = record(record(response.body)?.data);
         if (!data || typeof data.id !== "string" || data.id.length === 0) {
           throw failure(
@@ -284,7 +299,7 @@ export function folkClient(
           content: String(args.content),
         };
         if (typeof args.visibility === "string") body.visibility = args.visibility;
-        const response = await transport.send({ path: "/notes", method: "POST", jsonBody: body });
+        const response = await sendWrite("/notes", body);
         const data = record(record(response.body)?.data);
         if (!data || typeof data.id !== "string" || data.id.length === 0) {
           throw failure(

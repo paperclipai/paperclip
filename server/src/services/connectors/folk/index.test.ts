@@ -246,5 +246,26 @@ describe("Folk REST connector", () => {
       Date.now() + 5_000,
     );
     await expect(slow.invoke("folk_get_person", { personId: "per_1" })).rejects.toMatchObject({ status: 504 });
+
+    const writeController = new AbortController();
+    const slowWrite = folkClient(
+      { Authorization: "Bearer folk_secret" },
+      async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          });
+          setTimeout(() => writeController.abort(), 15);
+        }),
+      writeController.signal,
+      Date.now() + 5_000,
+    );
+    await expect(
+      slowWrite.invoke("folk_create_person", { firstName: "Ada" }),
+    ).rejects.toMatchObject({
+      status: 504,
+      details: { code: "folk_outcome_unknown" },
+      message: expect.stringContaining("Inspect Folk CRM before retrying"),
+    });
   });
 });
