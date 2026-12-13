@@ -6,7 +6,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { PROJECT_REPOSITORIES_DIR, readGitWorkspaceSnapshot, disposeGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
+import { buildRepositoryGitEnv } from "./repository-git-env.js";
 import { describeGitAuthFailure, scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyGitCloneFailure, GitConnectionFailureError, readGitConnectionFailure } from "./git-connection-failure.js";
 import { isWorkspaceGitScanError, WorkspaceGitScanError } from "./workspace-git-operation-scheduler.js";
@@ -41,7 +41,7 @@ function managedRepositoryPreparationError(message: string, error: unknown): Err
 
 async function copyManagedGitObjects(cwd: string, repoUrl: string, source: { cwd: string; commits: readonly string[] }) {
   const git = (directory: string, args: string[]) => execFile("git", ["-C", directory, ...args], {
-    env: { ...sanitizeRuntimeServiceBaseEnv(process.env), GIT_TERMINAL_PROMPT: "0" },
+    env: buildRepositoryGitEnv(process.env),
     timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS,
   });
   const present = (directory: string, commit: string) => git(directory, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
@@ -71,7 +71,7 @@ async function isMissingRef(cloneCwd: string, ref: string, checkoutError: unknow
   const stderr = String((checkoutError as { stderr?: unknown } | null)?.stderr ?? "");
   if (!/did not match any file\(s\) known to git|invalid reference/.test(stderr)) return false;
   for (const candidate of [`${ref}^{commit}`, `refs/remotes/origin/${ref}^{commit}`]) {
-    const exitCode = await execFile("git", ["-C", cloneCwd, "rev-parse", "--verify", "--quiet", "--end-of-options", candidate], { timeout: 30_000 })
+    const exitCode = await execFile("git", ["-C", cloneCwd, "rev-parse", "--verify", "--quiet", "--end-of-options", candidate], { timeout: 30_000, env: buildRepositoryGitEnv(process.env) })
       .then(() => 0, (error: { code?: unknown }) => error.code);
     if (exitCode !== 1) return false;
   }
@@ -154,11 +154,7 @@ export async function materializeManagedProjectWorkspace(
           "git",
           [...(auth?.configArgs ?? []), ...(referencePath ? ["-c", "repack.updateServerInfo=false"] : []), "clone", "--no-hardlinks", ...(referencePath ? ["--reference-if-able", referencePath, "--dissociate"] : []), "--", cloneSource, cloneTmpDir],
           {
-            env: {
-              ...sanitizeRuntimeServiceBaseEnv(process.env),
-              GIT_TERMINAL_PROMPT: "0",
-              ...(auth?.env ?? {}),
-            },
+            env: buildRepositoryGitEnv(process.env, auth?.env),
             timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS,
           },
         );
@@ -190,13 +186,13 @@ export async function materializeManagedProjectWorkspace(
         if (baseline) await disposeDirectorySnapshot(baseline);
         await disposeGitWorkspaceSnapshot(snapshot);
       }
-      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000 });
+      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000, env: buildRepositoryGitEnv(process.env) });
     } else if (input.repoRef) {
       const repoRef = input.repoRef;
       try {
         await measureRunPhase("workspace.checkout.git_ref", () => execFile("git", ["-C", cloneTmpDir, "checkout", repoRef], {
           // Untranslated Git messages keep missing-ref classification locale independent.
-          timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
+          timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS, env: { ...buildRepositoryGitEnv(process.env), LC_ALL: "C", LANGUAGE: "C" },
         }));
       } catch (error) {
         // Only a ref that a complete fresh clone cannot resolve is a missing ref;
@@ -208,7 +204,7 @@ export async function materializeManagedProjectWorkspace(
         );
       }
     }
-    if (input.gitObjectSource) await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000 });
+    if (input.gitObjectSource) await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000, env: buildRepositoryGitEnv(process.env) });
     await input.beforePublish?.(cloneTmpDir);
   } catch (error) {
     await fs
@@ -256,7 +252,7 @@ export async function ensureManagedRepositoriesIgnored(cwd: string, options: { p
   let excludePath: string;
   try {
     const result = await execFile("git", ["-C", cwd, "rev-parse", "--git-path", "info/exclude"], {
-      timeout: 10_000, env: { ...process.env, LC_ALL: "C" },
+      timeout: 10_000, env: { ...buildRepositoryGitEnv(process.env), LC_ALL: "C" },
     });
     excludePath = path.resolve(cwd, result.stdout.trim());
   } catch (error) {
