@@ -707,7 +707,7 @@ export function createPostgresRunDispatchAdapter(
           // sweep push the row an operator just released back into the future.
           // Compared at millisecond precision because Postgres keeps
           // microseconds and a JS Date does not.
-          sql`date_trunc('milliseconds', ${heartbeatRuns.scheduledRetryAt}) = date_trunc('milliseconds', ${input.previousScheduledRetryAt}::timestamptz)`,
+          sql`date_trunc('milliseconds', ${heartbeatRuns.scheduledRetryAt}) = date_trunc('milliseconds', ${input.previousScheduledRetryAt.toISOString()}::timestamptz)`,
         ),
       )
       .returning({ id: heartbeatRuns.id });
