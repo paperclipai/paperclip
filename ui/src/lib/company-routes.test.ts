@@ -120,6 +120,17 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/audit")).toBe("/audit");
   });
 
+  it("treats /records and nested slash-path database routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/records")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/records/aeo/competitors")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/records/item/rec-1")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/records/aeo/competitors")).toBeNull();
+    expect(applyCompanyPrefix("/records", "PAP")).toBe("/PAP/records");
+    expect(applyCompanyPrefix("/records/aeo/competitors", "PAP")).toBe("/PAP/records/aeo/competitors");
+    expect(applyCompanyPrefix("/records/item/rec-1", "PAP")).toBe("/PAP/records/item/rec-1");
+    expect(toCompanyRelativePath("/PAP/records/aeo/competitors")).toBe("/records/aeo/competitors");
+  });
+
   it("treats /tools routes as board routes that need a company prefix", () => {
     expect(isBoardPathWithoutPrefix("/tools")).toBe(true);
     expect(isBoardPathWithoutPrefix("/tools/runtime")).toBe(true);
@@ -146,12 +157,12 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/timeline")).toBe("/timeline");
   });
 
-  it.each(["cases", "status"])("keeps the active company on /%s navigation links", (root) => {
-    expect(isBoardPathWithoutPrefix(`/${root}`)).toBe(true);
-    expect(extractCompanyPrefixFromPath(`/${root}`)).toBeNull();
-    expect(applyCompanyPrefix(`/${root}`, "PAP")).toBe(`/PAP/${root}`);
-    expect(applyCompanyPrefix(`/PAP/${root}`, "REA")).toBe(`/PAP/${root}`);
-    expect(toCompanyRelativePath(`/PAP/${root}`)).toBe(`/${root}`);
+  it("keeps the active company on /status navigation links", () => {
+    expect(isBoardPathWithoutPrefix("/status")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/status")).toBeNull();
+    expect(applyCompanyPrefix("/status", "PAP")).toBe("/PAP/status");
+    expect(applyCompanyPrefix("/PAP/status", "REA")).toBe("/PAP/status");
+    expect(toCompanyRelativePath("/PAP/status")).toBe("/status");
   });
 
   it("treats Skill Studio create mode as an unprefixed board route", () => {

@@ -392,7 +392,7 @@ export function environmentRoutes(
   function assertCanAccessInstanceEnvironments(req: Request) {
     if (req.actor.type === "agent") throw boardAccessRequired(req);
     if (req.actor.type !== "board") {
-      throw forbidden("Instance environment management is restricted to board operators");
+      throw forbidden("Instance environment management is restricted to users");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     throw forbidden("Instance admin access required");

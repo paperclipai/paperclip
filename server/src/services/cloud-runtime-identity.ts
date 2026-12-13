@@ -1,4 +1,4 @@
-import { activateCloudBootstrapDiagnostics, beginCloudBootstrapPhase, measureCloudBootstrapPhase } from "./cloud-bootstrap-diagnostics.js";
+import { activateCloudBootstrapDiagnostics, beginCloudBootstrapPhase, createCloudBootstrapIdentityQueryScope, measureCloudBootstrapPhase } from "./cloud-bootstrap-diagnostics.js";
 import { DEFAULT_JSON_BODY_LIMIT_BYTES } from "../http/body-limits.js";
 import { parseIdleCapabilities, type IdleCapabilities } from "./idle-incoming-wake-capability.js";
 import { createHash, createPublicKey, timingSafeEqual, verify, type JsonWebKey } from "node:crypto";
@@ -410,7 +410,8 @@ export async function applyCloudRuntimeIdentityAssertion(input: {
   const opened = beginCloudBootstrapPhase("identity.transaction_open");
   let settled = (_failed = false) => {};
   let transactionFailed = true;
-  const row = await input.db.transaction(async (tx) => {
+  const queries = createCloudBootstrapIdentityQueryScope();
+  const row = await queries.run(() => input.db.transaction(async (tx) => {
     opened();
     try {
       const existing = await measureCloudBootstrapPhase("identity.read", () => readPersistedIdentity(tx));
@@ -445,9 +446,10 @@ export async function applyCloudRuntimeIdentityAssertion(input: {
       }
       return durable;
     } finally {
+      queries.settling();
       settled = beginCloudBootstrapPhase("identity.transaction_settle");
     }
-  }).then((result) => {
+  })).then((result) => {
     transactionFailed = false;
     return result;
   }).finally(() => {

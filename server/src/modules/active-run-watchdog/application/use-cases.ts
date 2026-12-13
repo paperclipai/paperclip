@@ -193,7 +193,7 @@ export function createRecordWatchdogDecision(deps: RecordWatchdogDecisionDeps) {
     if (!boardActor && !assignedRecoveryOwner) {
       throw new WatchdogDecisionApplicationError(
         "not_authorized",
-        "Only the board or the assigned recovery owner can record watchdog decisions",
+        "Only a user or the assigned recovery owner can record watchdog decisions",
       );
     }
 

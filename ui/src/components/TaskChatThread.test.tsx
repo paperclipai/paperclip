@@ -25,6 +25,7 @@ import type {
   TaskBrowser,
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
+import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
 import { genericPendingRequestConfirmationInteraction, pendingConnectionIntentInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { TaskChatScrollNavigation, useTaskChatScrollNavigation } from "./task-chat/scroll-navigation";
@@ -673,11 +674,13 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     render(<Component {...props} composerDisabledReason="Could not load task pause state." />);
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(container.textContent).toContain("Taking longer than usual");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
+    expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     expect(refresh).toHaveBeenCalledTimes(1);
     await act(async () => { acknowledge(); });
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-    expect(container.textContent).toContain("Taking longer than usual");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
+    expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     render(<Component {...props} interruption={{ intentId: "new-intent", responsibility: "system", state: "retry_scheduled",
       nextRetryAt: new Date(Date.now() + 30_000).toISOString(), canRetry: true, userAction: null,
       sourceRunIds: [], observedRunId: null }} />);
@@ -1026,6 +1029,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     const onAdd = async () => {};
     const indexSpy = vi.spyOn(runAnswerVisibility, "indexVisibleAgentCommentIdsByRun");
     const lookupSpy = vi.spyOn(runAnswerVisibility, "hasIndexedVisibleRunAnswer");
+    vi.useFakeTimers();
     try {
       const props = {
         issueId: "bulk-saved-chat",
@@ -1036,7 +1040,10 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
         comments,
       };
       render(<TaskChatThread {...props} />);
-      await settleThreadLayout();
+      for (let frame = 0; frame < 3; frame++) {
+        await act(async () => { vi.advanceTimersToNextFrame(); });
+      }
+      expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
       expect(transcriptHookRuns.native.at(-1)).toEqual([]);
       expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
       expect(indexSpy).toHaveBeenCalledTimes(1);
@@ -1049,6 +1056,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     } finally {
       indexSpy.mockRestore();
       lookupSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 
@@ -6438,6 +6446,45 @@ describe("TaskChatThread live transcript", () => {
       },
     });
     expect(container.textContent).not.toContain("no longer attached");
+  });
+
+  it.each(["comment first", "history first", "navigate away"])("keeps one visible answer across independent completion reads (%s)", async (order) => {
+    const run = nativePlanRun("handoff");
+    const body = "I’d pick 7.";
+    const at = new Date("2026-08-25T18:00:04Z");
+    const props = { issueId: "chat", conversationMode: true, compactHistory: true, comments: [], onAdd: async () => {} };
+    const linkedRuns = [{ ...run, runId: run.id, status: "succeeded", finishedAt: at.toISOString() }];
+    const comments = [{ id: "reply", body, runId: run.id, createdByRunId: run.id, companyId: "company", issueId: props.issueId,
+      authorType: "agent" as const, authorAgentId: run.agentId, authorUserId: null, createdAt: at, updatedAt: at,
+      metadata: null, presentation: null }];
+    const actual = await vi.importActual<typeof nativeTranscripts>("./transcript/useNativeRunTranscripts");
+    vi.spyOn(nativeTranscripts, "useNativeRunTranscripts").mockImplementation(actual.useNativeRunTranscripts);
+    const event: HeartbeatRunEvent = {
+      id: 1, seq: 1, runId: run.id, companyId: "company", agentId: run.agentId,
+      createdAt: at, eventType: "item.completed", stream: null, level: null, color: null, message: null,
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: run.id,
+        eventType: "item.completed", itemId: "answer", emittedAt: at.toISOString(),
+        payload: { kind: "agentMessage", channel: "final", text: body } } },
+    };
+    vi.spyOn(heartbeatsApi, "conversationEvents").mockResolvedValueOnce([event]).mockResolvedValue([]);
+    const expectOneReply = () => expect(container.textContent?.split(body)).toHaveLength(2);
+    await act(async () => renderThread({ ...props, activeRun: run }));
+    expectOneReply();
+    // The active run can clear before either persisted query returns.
+    renderThread(props);
+    expectOneReply();
+    if (order === "navigate away") {
+      renderThread({ ...props, issueId: "other-chat" });
+      expect(container.textContent).not.toContain(body);
+      renderThread(props);
+      expect(container.textContent).not.toContain(body);
+      return;
+    }
+    renderThread({ ...props, ...(order === "comment first" ? { comments } : { linkedRuns }) });
+    expectOneReply();
+    renderThread({ ...props, comments, linkedRuns });
+    expectOneReply();
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
   });
 
   it.each(["done", "yielded"])(

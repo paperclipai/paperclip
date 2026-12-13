@@ -24,13 +24,13 @@ test("Runner dependency caching selects the package's pinned compiler before com
   assert.match(runner, /shared-key: release-runner-v2/);
 });
 
-test("the shared cache excludes workspace artifacts and only restores or saves the exact master-push source", () => {
+test("the shared cache restores dependencies for candidates and saves only the exact master-push source", () => {
   assert.match(runner, /cache-workspace-crates: false/);
   assert.match(runner, /cache-bin: false/);
   const saveIf = runner.match(/^\s*save-if: (.+)$/m)?.[1];
   assert.equal(saveIf, "${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}");
   const cacheStep = runner.split("      - name: Cache Runner Rust dependencies")[1].split("      - name: Install dependencies")[0];
-  assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], saveIf.replace("matrix.lane == 'rust' && ", ""));
+  assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], undefined);
   assert.doesNotMatch(runner, /cache-on-failure: true|cache-all-crates: true/);
 });
 
@@ -105,7 +105,7 @@ test("only the trusted Rust lane writes, and warms both build profiles before sa
       [{}, "b".repeat(40), false],
     ]) {
       const context = { matrix: { lane }, github: { ...base, ...overrides }, inputs: { ref } };
-      assert.equal(runInNewContext(expr(cache, "if"), context), trusted);
+      assert.doesNotMatch(cache, /^ +if:/m);
       assert.equal(runInNewContext(expr(cache, "save-if"), context), trusted && lane === "rust");
     }
   }

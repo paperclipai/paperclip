@@ -1194,6 +1194,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
                     prompt: "Environment",
                     required: true,
                     answerMode: "single_select",
+                    customAnswer: { enabled: false },
                     options: [
                       { id: "staging", label: "Staging" },
                       { id: "production", label: "Production" },

@@ -236,7 +236,7 @@ function createRequestConfirmationInteraction(
     kind: "request_confirmation",
     title: "Approve the proposed plan",
     summary:
-      "The responsible is waiting on a direct board decision before continuing from the plan document.",
+      "The responsible is waiting on a direct user decision before continuing from the plan document.",
     status: "pending",
     continuationPolicy: "wake_assignee",
     createdByAgentId: "agent-codex",
@@ -280,7 +280,7 @@ function createRequestCheckboxConfirmationInteraction(
     kind: "request_checkbox_confirmation",
     title: "Choose the stale drafts to delete",
     summary:
-      "The agent found several stale draft documents and needs the board to confirm exactly which ones to remove.",
+      "The agent found several stale draft documents and needs a user to confirm exactly which ones to remove.",
     status: "pending",
     continuationPolicy: "wake_assignee",
     createdByAgentId: "agent-codex",
@@ -1111,7 +1111,7 @@ export const agentAddressedRequestConfirmationInteraction =
     id: "interaction-confirmation-agent-addressed",
     title: "Confirm the deploy window with the release agent",
     summary:
-      "Directed to the release agent, who owns this response without waiting on the board.",
+      "Directed to the release agent, who owns this response without waiting for a user.",
     addresseeAgentId: "agent-codex",
   });
 
@@ -1133,7 +1133,7 @@ export const humanOnlyRequestConfirmationInteraction =
   createRequestConfirmationInteraction({
     id: "interaction-confirmation-human-only",
     title: "Approve the customer-facing announcement",
-    summary: "Reserved for a human on the board because it commits the organization publicly.",
+    summary: "Reserved for a user because it commits the organization publicly.",
     requestedResolverPolicy: "human_only",
   });
 
@@ -1188,7 +1188,7 @@ export const withdrawnRequestConfirmationInteraction =
     result: {
       version: 1,
       outcome: "withdrawn",
-      reason: "Plan superseded by a newer revision; no board decision needed.",
+      reason: "Plan superseded by a newer revision; no user decision needed.",
     },
   });
 

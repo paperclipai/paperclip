@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { hasRetiredCaseHandoffContinuation } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
@@ -111,14 +112,16 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
     eq(nativeRunResults.companyId, binding.companyId), eq(nativeRunResults.issueId, binding.issueId),
     eq(nativeRunResults.completionContractId, binding.completionContractId), eq(nativeRunResults.schemaStatus, "accepted"),
   )).limit(1);
-  const validated = validatePrpStructuredRunResult(snapshot.semanticResult);
-  if (!accepted || !validated.ok || accepted.canonicalSha256 !== nativeSha256({
-    binding, result: validated.result, terminal: snapshot.terminal, turnId: accepted.turnId ?? null,
-  })) throw new Error("native_task_session_publication_result_mismatch");
+  if (!accepted) throw new Error("native_task_session_publication_result_mismatch");
   const receipt = (outcome: Outcome): Receipt => ({ schema: "paperclip.native-task-session-publication.v1",
     companyId: binding.companyId, issueId: binding.issueId, agentId: binding.agentId, runId: binding.runId,
     taskKey: context.taskKey, adapterType: context.adapterType, sessionId: snapshot.identity.sessionId,
     resultId: accepted.id, outcome });
+  if (hasRetiredCaseHandoffContinuation(snapshot.semanticResult)) return receipt("unsupported");
+  const validated = validatePrpStructuredRunResult(snapshot.semanticResult);
+  if (!validated.ok || accepted.canonicalSha256 !== nativeSha256({
+    binding, result: validated.result, terminal: snapshot.terminal, turnId: accepted.turnId ?? null,
+  })) throw new Error("native_task_session_publication_result_mismatch");
   if (context.taskKey !== binding.issueId || input.recoveryReady === false) return receipt("unsupported");
   const cancellation = record(run.resultJson?.nativeCancellation), stop = readRunCancellation(run.resultJson);
   if (!issue || ["cancelled", "interrupted", "failed", "timed_out"].includes(run.status) || issue.companyId !== binding.companyId

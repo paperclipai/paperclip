@@ -16,8 +16,6 @@ import {
   authUsers,
   agentWakeupRequests,
   activityLog,
-  caseHandoffs,
-  cases,
   companies,
   createDb,
   documentRevisions,
@@ -48,7 +46,6 @@ import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
-import { caseHandoffService } from "../services/case-handoffs.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
@@ -197,8 +194,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   afterEach(async () => {
     await heartbeatService(db).drainActiveRunExecutions();
-    await db.delete(caseHandoffs);
-    await db.delete(cases);
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(workspaceOperations);
@@ -791,61 +786,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
-  it.each(["awaiting_release", "pending_dispatch"] as const)("preserves an accepted %s agent transfer at both recovery boundaries", async state => {
-    const { companyId, coderId, managerId, sourceIssue } = await seedCompany();
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    if (state === "awaiting_release") {
-      const runId = randomUUID();
-      await seedHeartbeatRun({ companyId, agentId: coderId, runId, issueId: sourceIssue.id, status: "failed" });
-      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId })
-        .where(eq(issues.id, sourceIssue.id));
-    }
-    const [observed] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
-    const toAgentId = state === "awaiting_release" ? managerId : coderId;
-    const receipt = await caseHandoffService(db).handoff(companyId,
-      { type: "board", source: "local_implicit" }, {
-        idempotencyKey: randomUUID(),
-        case: { create: { caseType: "work", title: "Continue accepted work" } },
-        bindIssueId: observed!.id,
-        expectedIssueStatusVersion: observed!.statusVersion,
-        toAgentId,
-        phase: "verification",
-        instructions: "Verify the saved work after the source execution settles.",
-        workflow_document_text: "Implementation → verification → done.",
-      });
-    expect(receipt.state).toBe(state);
-    const [pending] = await db.select().from(issues).where(eq(issues.id, observed!.id));
-    if (state === "awaiting_release") expect(pending).toMatchObject({
-      status: observed!.status,
-      statusVersion: observed!.statusVersion,
-      lastStatusDecisionId: observed!.lastStatusDecisionId,
-      assigneeAgentId: observed!.assigneeAgentId,
-      executionRunId: observed!.executionRunId,
-      checkoutRunId: observed!.checkoutRunId,
-    });
-    else expect(pending).toMatchObject({ status: "todo", assigneeAgentId: coderId });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id));
-    const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id);
-    const enqueueWakeup = vi.fn(async () => null);
-    const recovery = recoveryService(db, { enqueueWakeup });
-    // A fresh issue snapshot alone cannot identify the ledger's successor.
-    // The locked mutation boundary must consult the accepted handoff too.
-    expect(await recovery.escalateStrandedAssignedIssue({
-      issue: pending!, previousStatus: state === "awaiting_release" ? "in_progress" : "todo", latestRun: null,
-      comment: "The original assignee is not invokable.",
-    })).toBeNull();
-    expect(await recovery.reconcileStrandedAssignedIssues()).toMatchObject({ escalated: 0, issueIds: [] });
-    expect(await db.select().from(issues).where(eq(issues.id, pending!.id))).toEqual([pending]);
-    expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))
-      .toMatchObject([{ state, toAgentId }]);
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id))).toEqual(comments);
-    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id)).toEqual(activities);
-    expect(await db.select().from(issueRecoveryActions)).toEqual([]);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
-  });
-
   it.each([false, true])("settles escalation on a one-connection pool (legacy recovery issue: %s)", async (legacyRecoveryIssue) => {
     const { sourceIssue } = await seedCompany();
     if (legacyRecoveryIssue) {
@@ -1237,7 +1177,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       invocationSource: "manual",
       status: "cancelled",
-      error: "Cancelled by a board operator",
+      error: "Cancelled by a user",
       errorCode: "cancelled",
       resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
       startedAt: new Date("2026-07-15T20:00:00.000Z"),
@@ -1262,7 +1202,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       invocationSource: "manual",
       status: "cancelled",
-      error: "Interrupted by board comment",
+      error: "Interrupted by a user comment",
       errorCode: "operator_interrupted",
       startedAt: new Date("2026-07-15T20:00:00.000Z"),
       finishedAt: new Date("2026-07-15T20:01:00.000Z"),

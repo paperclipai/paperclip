@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage } from "@paperclipai/shared";
-import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 
 const model = "test-model";
 const response = {
@@ -418,6 +418,59 @@ describe("Google Antigravity provider failures", () => {
     const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "claude", model: "m" });
     observed.observe(failed({ provider: "claude", category: "overloaded", message: "Overloaded", httpStatus: 529, retryability: "transient" }));
     expect(observed.forTerminal("turn", terminal)).toBeNull();
+  });
+});
+
+describe("a usage limit followed by a later attempt error", () => {
+  // Staging PAPERCLIP-BACKEND-6G: an Antigravity quota failed the turn, then the
+  // post-turn agent-directory checkpoint met a busy lock. The run kept
+  // native_provider_usage_limit but lost the typed failure and showed the lock error.
+  const quota = {
+    schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "turn", category: "quota_exhausted",
+    message: "Google Antigravity reached its quota limit. Resets in 6h21m15s.",
+    retryAt: "2026-12-12T21:51:59.159Z", retryability: "requires_action",
+  };
+  const busy = "Agent directory operation is already active";
+  const quotaTurn = (providerFailure: Record<string, unknown>): PrpEvent =>
+    ({ ...event, payload: { status: "failed", error: { code: "ANTIGRAVITY_PROVIDER_REFUSED", providerFailure } } });
+
+  it("remembers the first typed usage limit a failed turn reported", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "m" });
+    expect(observed.usageLimitFailure()).toBeNull();
+    observed.observe({ ...quotaTurn(quota), sourceKind: "control_plane" });
+    expect(observed.usageLimitFailure()).toBeNull();
+    observed.observe(quotaTurn(quota));
+    expect(observed.usageLimitFailure()).toEqual(quota);
+    observed.observe({ ...quotaTurn({ ...quota, category: "rate_limit", message: "later" }), turnId: "turn-2" });
+    expect(observed.usageLimitFailure()).toEqual(quota);
+  });
+
+  it("does not remember a failure that is not a usage limit", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "m" });
+    observed.observe(quotaTurn({ ...quota, category: "authentication", message: "API key not valid." }));
+    expect(observed.usageLimitFailure()).toBeNull();
+  });
+
+  it("keeps the observed limit and its message when the attempt ends on an error without one", () => {
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: null, observedUsageLimit: quota as never, errorMessage: busy,
+    })).toEqual({ providerFailure: quota, message: quota.message });
+  });
+
+  it("prefers the error's own provider failure and message", () => {
+    const own = { ...quota, message: "Quota from the error" };
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: own as never, observedUsageLimit: quota as never, errorMessage: "error text",
+    })).toEqual({ providerFailure: own, message: "error text" });
+  });
+
+  it("leaves other failure codes and unobserved limits unchanged", () => {
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_session_interrupted", errorFailure: null, observedUsageLimit: quota as never, errorMessage: busy,
+    })).toEqual({ providerFailure: null, message: busy });
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: null, observedUsageLimit: null, errorMessage: busy,
+    })).toEqual({ providerFailure: null, message: busy });
   });
 });
 

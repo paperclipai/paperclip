@@ -2,7 +2,12 @@ import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } fr
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
-import { assertProjectStorageEnvironment, listProjectWorkspaceProviders, projectStorageForEnvironment } from "../project-workspace-provider.js";
+import {
+  assertProjectStorageEnvironment,
+  evaluateProjectStorageEnvironment,
+  evaluateRetainedPluginTaskWorkspaceOwnership,
+  listProjectWorkspaceProviders,
+} from "../project-workspace-provider.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -41,6 +46,7 @@ import {
   prepareProjectRepositoryWorkspaces,
   WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY,
 } from "./workspaces.js";
+import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -402,29 +408,22 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     && !restartRecovery && !portablePreparationLeaseId && !remoteAuthority;
   let detachedWorkspaceId: string | null = null;
   for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
-    const owner = parseObject(workspace?.metadata?.runnerTaskWorkspaceOwner);
-    const hasOwner = Object.keys(owner).length > 0;
-    if (workspace?.providerType === "adapter_managed" && taskWorkspaceOwner
-      && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
-      && owner.pluginKey === taskWorkspaceOwner.pluginKey) {
-      const reassigned = typeof owner.agentId === "string" && owner.agentId !== agent.id
-        && owner.environmentId === taskWorkspaceOwner.environmentId && owner.driverKey === taskWorkspaceOwner.driverKey;
-      // The default task path names a directory inside one environment. Keep the
-      // old row and files there when the assignee starts on another environment.
-      const movedTaskDirectory = canReplaceTaskDirectory && owner.agentId === agent.id
-        && readNonEmptyString(owner.environmentId) && owner.environmentId !== taskWorkspaceOwner.environmentId
-        && readNonEmptyString(owner.pluginKey) && readNonEmptyString(owner.driverKey) && readNonEmptyString(taskWorkspaceOwner.driverKey)
-        && issueRef.executionWorkspaceId === workspace.id && workspace.sourceIssueId === issueRef.id
-        && workspace.status === "active" && !workspace.metadata?.runnerTaskFreshWorkspace
-        && !workspace.projectId && !workspace.projectWorkspaceId && !workspace.repoUrl && !workspace.branchName
-        && workspace.strategyType === "project_primary" && workspace.cwd === `/workspaces/${issueRef.id}`;
-      if (reassigned || movedTaskDirectory) {
-        detachedWorkspaceId = workspace.id;
-        continue;
-      }
+    if (!workspace) continue;
+    const ownerDecision = evaluateRetainedPluginTaskWorkspaceOwnership({
+      workspace,
+      agentId: agent.id,
+      adapterType: agent.adapterType,
+      environment: selectedEnvironmentForConfig,
+      allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
+      canReplaceTaskDirectory: Boolean(canReplaceTaskDirectory),
+      issueId: issueRef?.id ?? null,
+      issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
+    });
+    if (ownerDecision === "detach_and_replace") {
+      detachedWorkspaceId = workspace.id;
+      continue;
     }
-    if ((pluginTaskWorkspace && workspace && workspace.providerType !== "plugin" && !hasOwner)
-        || (hasOwner && (!taskWorkspaceOwner || Object.entries(taskWorkspaceOwner).some(([key, value]) => owner[key] !== value)))) {
+    if (ownerDecision === "mismatch") {
       throw new WorkspaceValidationFailure("The retained workspace belongs to a different agent, environment, or storage provider.",
         { reason: "plugin_workspace_owner_mismatch" });
     }
@@ -447,6 +446,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     trustPreset,
     isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
     effectiveExecutionWorkspaceMode,
+    adapterType: agent.adapterType,
     issue: issueRef
       ? {
           companyId: agent.companyId,
@@ -863,13 +863,16 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   if (pluginTaskWorkspace && !pluginPrepared && !controllerOnly && !remoteAuthority
     && selectedEnvironmentForConfig && !projectExecutionWorkspacePolicy?.storageProviderPluginId
     && resolvedWorkspace.projectId && resolvedWorkspace.workspaceId) {
-    const environmentStorage = projectStorageForEnvironment(
-      selectedEnvironmentForConfig,
-      await listProjectWorkspaceProviders(db, agent.companyId),
-    );
-    if (environmentStorage?.pluginId) {
+    const coreStorageCheck = evaluateProjectStorageEnvironment({
+      storageProviderPluginId: null,
+      providers: await listProjectWorkspaceProviders(db, agent.companyId),
+      environment: selectedEnvironmentForConfig,
+      adapterType: agent.adapterType,
+      guidance: "Use an agent in a compatible environment, or choose a workspace source from a project for this environment.",
+    });
+    if (!coreStorageCheck.compatible) {
       throw projectStorageEnvironmentIncompleteFailure({
-        message: `This project's workspace storage (Core / local) does not support the environment "${selectedEnvironmentForConfig.name}". Use an agent in a compatible environment, or choose a workspace source from a project for this environment.`,
+        message: coreStorageCheck.error.message,
         projectId: resolvedWorkspace.projectId,
         storageProviderPluginId: null,
         environmentId: selectedEnvironmentForConfig.id,
@@ -1779,6 +1782,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
   const workspaceRealization = realizationResult.workspaceRealization;
   const executionTarget = realizationResult.executionTarget;
+  assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
   if (ensureTaskWorkspace && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && executionTarget.runnerTask) {
     if (executionTarget.leaseId !== acquiredEnvironment.lease.id) throw new Error("Workspace Launcher lease changed before task admission");
     const ensure = ensureTaskWorkspace;

@@ -129,6 +129,45 @@ describe("Cloud direct PostHog event shape", () => {
     expect(noTask.uuid).not.toBe(taskA.uuid);
   });
 
+  it("attaches Cloud-only stack_url and run_id and distinguishes same-millisecond runs by uuid", () => {
+    const event: TelemetryEvent = {
+      name: "agent.task_run",
+      occurredAt: "2026-12-10T15:39:09.184Z",
+      dimensions: {
+        agent_id: "f64b0fa4-755e-4a10-ad4f-88653fb272b5",
+        state: "failed",
+        task_id: "d0519470-5cec-46ae-9f9a-e3599f751f4e",
+        failure_cause: "platform_error",
+      },
+    };
+    const stackConfig = { ...config, stackUrl: "https://paperclip.staging.paperclip.app" };
+    const runA = buildPostHogDirectEvent(
+      event,
+      { companyId: "company-1", runId: "5e51a0de-e718-4d57-9ad8-cb01887b075c" },
+      meta,
+      stackConfig,
+    )!;
+    const runB = buildPostHogDirectEvent(
+      event,
+      { companyId: "company-1", runId: "94fdfee8-8d65-4183-9fd4-a8ebcbd677f2" },
+      meta,
+      stackConfig,
+    )!;
+    const noRun = buildPostHogDirectEvent(event, { companyId: "company-1" }, meta, stackConfig)!;
+
+    expect(runA.properties).toMatchObject({
+      stack_id: "stack-123",
+      stack_url: "https://paperclip.staging.paperclip.app",
+      task_id: "d0519470-5cec-46ae-9f9a-e3599f751f4e",
+      run_id: "5e51a0de-e718-4d57-9ad8-cb01887b075c",
+      state: "failed",
+      failure_cause: "platform_error",
+    });
+    expect(runA.uuid).not.toBe(runB.uuid);
+    expect(runA.uuid).not.toBe(noRun.uuid);
+    expect(noRun.properties).not.toHaveProperty("run_id");
+  });
+
   it("keeps every generated fallback rule tied to an enum in the shared contract", () => {
     const domains = PAPERCLIP_ENUM_DESCRIPTIONS as Record<string, Record<string, Record<string, string>>>;
     for (const [eventName, rules] of Object.entries(UNKNOWN_ENUM_FALLBACKS)) {

@@ -21,6 +21,7 @@ import {
 import {
   ISSUE_PRIORITIES,
   isUuidLike,
+  mergeLegacyLabelsIntoKvLabels,
   parseEventCursor,
   parseLabelFilterExpr,
   parseSchemaRef,
@@ -308,10 +309,14 @@ export async function createChannelPost(
     channelPath: normalizedChannel.path,
   });
 
-  const mergedKvLabels = validateWritableKvLabelsOrThrow({
+  const validatedKvLabels = validateWritableKvLabelsOrThrow({
     ...(input.labels ?? {}),
     ...(input.kvLabels ?? {}),
   });
+  const mergedKvLabels = mergeLegacyLabelsIntoKvLabels(
+    validatedKvLabels,
+    (input.tagLabels ?? []).map((name) => ({ name })),
+  );
 
   const combinedBlocks: SchemaBlock[] = [...(input.blocks ?? [])];
   if (input.schema) {

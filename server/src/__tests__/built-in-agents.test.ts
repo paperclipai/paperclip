@@ -671,7 +671,7 @@ describeEmbeddedPostgres("built-in agents", () => {
         name: "Briefs Agent",
         role: "general",
         title: null,
-        capabilities: "Prepares concise operational briefs for the board and agent company.",
+        capabilities: "Prepares concise operational briefs for users and agents in the organization.",
         adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex", model: "gpt-5.4" },
       },
@@ -1126,7 +1126,7 @@ describeEmbeddedPostgres("built-in agents", () => {
       name: "Briefs Agent",
       role: "general",
       title: null,
-      capabilities: "Prepares concise operational briefs for the board and agent company.",
+      capabilities: "Prepares concise operational briefs for users and agents in the organization.",
     });
     expect(readBuiltInAgentMarker(row?.metadata)).toEqual({ key: "briefs", featureKeys: ["briefs"] });
   });

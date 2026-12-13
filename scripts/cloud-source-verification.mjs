@@ -1,7 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { createActionsReader, GitHubActionsRateLimitError } from "./github-actions-reader.mjs";
-import { deferredProducer, requestDeferredProducer, sourceAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
+import { deferredProducer, isWorkflowJob, requestDeferredProducer, sourceAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 import { createRunnerLossRetry } from "./cloud-readiness-runner-loss.mjs";
 
 const repository = "paperclipai/paperclip";
@@ -57,7 +57,7 @@ export async function readSourceVerification(sha, api, { failFast = false, onJob
   for (let page = 1; page <= 10; page += 1) {
     const batch = await api(`/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
     if (!Array.isArray(batch.jobs)) throw new Error("Cloud readiness job listing is malformed.");
-    jobs.push(...batch.jobs);
+    jobs.push(...batch.jobs.filter((job) => isWorkflowJob(job, run)));
     if (batch.jobs.length < 100) break;
     if (page === 10) throw new Error("Cloud readiness job listing is incomplete.");
   }

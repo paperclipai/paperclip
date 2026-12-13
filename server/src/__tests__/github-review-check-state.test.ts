@@ -55,10 +55,13 @@ describe("GitHub review lookups by source comment and delivery", () => {
       run: { id: newest!.id, status: "succeeded" }, state: "incomplete", status: "completed",
     });
 
-    // Another delivery id on the same endpoint selects no run.
+    // Another delivery id on the same endpoint selects no run; queued reviews
+    // still report GitHub status `in_progress` so they appear in "In progress checks".
     const unmatched = { ...f.action, payload: { ...f.action.payload,
       event: { ...f.event, deliveryId: randomUUID() } } };
-    expect(await githubReviewCheckState(db, unmatched)).toMatchObject({ run: undefined, state: "queued" });
+    expect(await githubReviewCheckState(db, unmatched)).toMatchObject({
+      run: undefined, state: "queued", status: "in_progress",
+    });
   });
 
   it("reads source comments, deliveries and wake runs through their indexes", async () => {

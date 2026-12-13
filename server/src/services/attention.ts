@@ -65,6 +65,7 @@ import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { presentReviewQuestion } from "./question-interaction-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -1653,7 +1654,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 issueId: approval.linkedIssueId ?? null,
               },
             },
-            whyNow: "Approval is pending a board decision.",
+            whyNow: "Approval is pending a user decision.",
             decisionVerbs: decisionVerbs(
               { id: "approve", label: "Approve", description: "Approve the request." },
               { id: "reject", label: "Reject", description: "Reject the request." },
@@ -1768,7 +1769,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 bundleTitle: decision.bundleId ? bundleTitleMap.get(decision.bundleId) ?? null : null,
               },
             },
-            whyNow: "An agent decision is waiting for a board response.",
+            whyNow: "An agent decision is waiting for a user response.",
             decisionVerbs: decisionVerbs({ id: "decide", label: "Review", description: "Review and choose an option." }),
             inlineResolvable: true,
             entryRule: "decisions.status = 'open'",
@@ -2736,7 +2737,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       );
       return feed.items.map((item) => {
         const interaction = interactionById.get(item.subject.id);
-        return interaction ? { ...item, interaction } : item;
+        return interaction ? { ...item, interaction: presentReviewQuestion(interaction) } : item;
       });
     },
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
