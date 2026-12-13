@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { IPINFO_TOOLS, isIpinfoConnection, isCurrentIpinfoCatalogEntry, ipinfoClient, ipinfoRisk } from "./ipinfo/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -44,6 +45,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: vercelRisk, isCurrent: isCurrentVercelCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       vercelClient(headers, request, settings(connection).teamId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "ipinfo", name: "IPinfo",
+    matches: isIpinfoConnection, tools: IPINFO_TOOLS,
+    risk: ipinfoRisk, isCurrent: isCurrentIpinfoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      ipinfoClient(headers, request, signal, deadlineAt),
   },
   {
     sourceTemplateKey: "linkedin", name: "LinkedIn",

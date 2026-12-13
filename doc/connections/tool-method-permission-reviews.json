@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "ipinfo",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Look up single or batch IP geolocation, hostnames, and ASN organizations, inspect current egress IP geolocation, and read account quota usage via the IPinfo REST API.",
+      "keyPermissions": "Copy your API token from the IPinfo dashboard under Token.",
+      "evidence": [
+        "https://ipinfo.io/developers",
+        "https://ipinfo.io"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live on 2026-12-13 via vaulted IPinfo Bearer API token (CON-45): connected in Paperclip UI (4 read-only actions available, all Allowed, Track D ipinfo-default-v1 enabled) and executed all 4 tools (ipinfo_get_account, ipinfo_lookup_ip, ipinfo_get_current_ip, ipinfo_batch_lookup) via Paperclip Runner returning monthly quota (6/50,000 used, 49,994 remaining, no raw token returned), 8.8.8.8 (Mountain View, CA, US, AS15169 Google LLC), current egress IP geolocation, and 2/2 batch lookup including 1.1.1.1 (AS13335 Cloudflare, Inc.). Not run: reconnect and revocation."
     }
   ]
 }
