@@ -15,7 +15,7 @@ import { readNativeWorkspaceSyncReference } from "./native-runtime/native-worksp
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { canContinueCancelledRun, userStopBoundaryAt } from "./run-cancellation.js";
+import { canContinueCancelledRun, readRunCancellation, userStopBoundaryAt } from "./run-cancellation.js";
 import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
 import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor } from "./cancelled-native-startup.js";
 import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeGatedRunNeverLaunched, nativeRunNeverLaunched, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
@@ -37,6 +37,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { firstTurnDeliveredCommentIds, historyReadDeliveredCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
@@ -50,7 +51,7 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "contextSnapshot" |
   "runnerProfileJson" | "processPid" | "processGroupId" | "processStartedAt" |
   "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage">;
-const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source",
+const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", "chatConversationId",
   "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId"];
 const continuationContext = sql<Run["contextSnapshot"]>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
@@ -247,6 +248,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.queuedCommentRequestId && !queuedRequest) return null;
   const chatRequest = input.durableChatRequest;
   let savedChatRequestId: string | undefined;
+  let savedGitHubConversationId: string | undefined;
   if (chatRequest) {
     assertDurableChatWakeupRequest(chatRequest, { companyId, issueId, agentId, commentId,
       requestedByActorType: input.actorType ?? undefined, requestedByActorId: actorId });
@@ -259,6 +261,9 @@ export async function admitExplicitNativeContinuation(input: {
     if (!receipt || !commentId || !queuedCommentIdsFromWakePayload(receipt.payload).includes(commentId)) return null;
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
+    const context = receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+    if (context?.source === "chat:github" && typeof context.chatConversationId === "string")
+      savedGitHubConversationId = context.chatConversationId;
   }
   let partiallyDeliveredQueue = false;
   if (queuedRequest) {
@@ -384,7 +389,6 @@ export async function admitExplicitNativeContinuation(input: {
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= userStopBoundaryAt(run)!) return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
     if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     const { busy, coordinator } = await lockSourceCoordinator(db, companyId, run.id);
     if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
@@ -397,6 +401,18 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
+    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt) {
+      // GitHub supersession stops the old review only after it has an independent
+      // queued wake. That authorized wake can predate the system cancellation.
+      const cancellation = readRunCancellation(run.resultJson);
+      const queuedReplacement = commentId && savedGitHubConversationId &&
+        run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
+        cancellation?.expected && cancellation.source === "control_plane" && cancellation.initiator.type === "system" &&
+        run.contextSnapshot?.source === "chat:github" && run.contextSnapshot.chatConversationId === savedGitHubConversationId &&
+        (await undeliveredLegacyUserCommentIds(db, companyId, issueId, agentId, [commentId])).length > 0;
+      if (!queuedReplacement) return blocked("message_predates_stop",
+        "This message arrived before the previous run stopped. Send a new message to continue.");
+    }
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)
       || taskRetry?.sourceRunId === run.id && run.errorCode === "adapter_failed"
         && await isFailedNativePreparationRetryAncestor(db, run, coordinator);
