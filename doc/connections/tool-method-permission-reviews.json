@@ -3390,7 +3390,7 @@
         "https://app.nocodb.com/"
       ],
       "reviewedAt": "2026-12-13",
-      "liveProof": "verified-live: Connected NocoDB Cloud live in Chrome via vaulted xc-token API token (Reads 5 Allowed, Writes 3 Allowed, Track D nocodb-default-v1 ON), and executed a real Paperclip Runner task (CON-51) invoking all 5 read-only tools live (workspace dotta w49wgsth, base Getting Started prj659shwr89q6z, 4 tables including Paperclip Test Items me06drkcctsz957, 2 seeded records Paperclip Test Item / Paperclip Test Item 2, and get_record ID 1 with zero mutations). (Write tools and reconnect/revocation verified via unit tests only; live account kept mutation-free.)",
+      "liveProof": "verified-live: Connected NocoDB Cloud live in Chrome via vaulted xc-token API token (Reads 5 Allowed, Writes 3 Allowed, Track D nocodb-default-v1 ON), and executed a real Paperclip Runner task (CON-51) invoking all 5 read-only tools live (workspace dotta w49wgsth, base Getting Started prj659shwr89q6z, 4 tables including Paperclip Test Items me06drkcctsz957, 2 seeded records Paperclip Test Item / Paperclip Test Item 2, and get_record ID 1 with zero mutations). (Write tools verified via unit tests only; live account kept mutation-free. Reconnect and revocation not run.)",
       "keyPermissions": "Create an API token in NocoDB Cloud under Account Settings -> Tokens. Access is scoped to the workspaces and bases visible to the token owner."
     }
   ]
