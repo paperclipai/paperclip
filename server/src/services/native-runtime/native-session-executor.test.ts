@@ -8,6 +8,7 @@ import * as harnessStorage from "./native-harness-backup-storage.js";
 import * as stagedAttachmentRecovery from "./native-staged-attachment-recovery.js";
 import * as controllerRecovery from "./native-controller-recovery.js";
 import * as nativeSshCommandRunner from "./native-ssh-command-runner.js";
+import * as adapterSsh from "@paperclipai/adapter-utils/ssh";
 import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
@@ -4054,6 +4055,7 @@ describe("remote provider pack manifest", () => {
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
       expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({
         providerPackAuthorityDigest: admitted.digest,
+        providerPackRoot: workspacePackRoot,
         providerNodeCommand: `${workspacePackRoot}/${admitted.payload.artifacts.nodeCommand.path}`,
       });
 
@@ -4214,6 +4216,65 @@ describe("remote provider pack manifest", () => {
       else await expect(preparation).resolves.toMatchObject({ source: mode, root: "/workspace/.paperclip-runtime/paperclip-runner/provider-pack",
         manifest: selectedPack.manifest });
       expect(syncIn).toHaveBeenCalledTimes(mode === "uploaded" || mode === "failed-final" ? 1 : 0);
+    }
+    {
+      let sshTransferred = false;
+      const streamSpy = vi.spyOn(adapterSsh, "streamDirectoryToSsh").mockImplementation(async (call) => {
+        expect(call.spec).toMatchObject({ host: "remote-host.example", username: "runner" });
+        expect(call).toMatchObject({
+          sourceDir: root,
+          targetDir: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/provider-pack",
+          mode: 0o700,
+        });
+        sshTransferred = true;
+      });
+      try {
+        const sshExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
+          expect(command.timeoutMs).toBeGreaterThan(0);
+          expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+          const verification = command.args?.[0] === "-e";
+          return {
+            pid: null,
+            startedAt: null,
+            exitCode: verification && !sshTransferred ? 1 : 0,
+            timedOut: false,
+            signal: null,
+            stdout: command.args?.[0] === "--version" ? "1.18.34\n" : "",
+            stderr: verification && !sshTransferred ? "manifest mismatch" : "",
+          };
+        });
+        const sshRunner = { execute: sshExecute };
+        const sshSpec = {
+          host: "remote-host.example",
+          port: 22,
+          username: "runner",
+          remoteWorkspacePath: "/Users/runner/workspace",
+          privateKey: null,
+          knownHosts: null,
+          strictHostKeyChecking: true,
+        };
+        await expect(
+          prepareRemoteProviderPackOnTarget({
+            target: {
+              kind: "remote",
+              transport: "ssh",
+              remoteCwd: "/Users/runner/workspace",
+              spec: sshSpec,
+              runner: sshRunner,
+            } as never,
+            runner: sshRunner,
+            configuredProviderPackRoot: selectedPack.configuredRoot,
+            manifest: selectedPack.manifest,
+          }),
+        ).resolves.toMatchObject({
+          source: "uploaded",
+          root: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/provider-pack",
+          manifest: selectedPack.manifest,
+        });
+        expect(streamSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        streamSpy.mockRestore();
+      }
     }
     const cursorPath = "provider-assets/cursor/linux-x64";
     await mkdir(join(root, cursorPath), { recursive: true });
