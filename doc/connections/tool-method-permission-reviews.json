@@ -3376,6 +3376,39 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "microlink",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Reviewed read-only Microlink public REST adapter (5 tools: microlink_extract_metadata, microlink_capture_screenshot, microlink_render_pdf, microlink_inspect_headers, microlink_get_insights; 50 req/day free tier).",
+      "evidence": [
+        "https://microlink.io/docs/api/getting-started/overview",
+        "https://api.microlink.io"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via keyless public rest-public method against https://api.microlink.io (probe GET /?url=https://example.com HTTP 200), verified 5 read-only tools defaulted to Allowed in UI with Track D microlink-default-v1 enabled, and ran real Paperclip Runner task CON-49 returning live metadata (Example Domain), PNG screenshot (2560x1600, 250 kB), and HTTP 200 headers (cloudflare) for https://example.com.",
+      "evidenceLimit": "Public free-tier read-only live proof only; reconnect and Pro API key flows were not run live."
+    },
+    {
+      "app": "microlink",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Reviewed read-only Microlink Pro REST adapter authenticated with x-api-key (same 5 read-only tools as rest-public with higher Pro rate limits).",
+      "evidence": [
+        "https://microlink.io/docs/api/getting-started/overview",
+        "https://microlink.io/pricing"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run",
+      "keyPermissions": "Microlink Pro API key (x-api-key) grants higher rate limits on the same read-only API endpoints.",
+      "evidenceLimit": "Unit-tested for x-api-key wire auth and secret redaction; live Pro account verification not run (no paid Pro key)."
     }
   ]
 }
