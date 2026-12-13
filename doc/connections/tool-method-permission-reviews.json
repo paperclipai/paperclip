@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "opencage",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Forward geocode addresses (opencage_forward_geocode), reverse geocode coordinates with timezone and currency annotations (opencage_reverse_geocode), and inspect daily rate-limit quota (opencage_get_rate_limit) via the OpenCage Geocoding API v1.",
+      "evidence": [
+        "https://opencagedata.com/api",
+        "https://api.opencagedata.com/geocode/v1/json"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `key` query param with `Authorization` stripped against `https://api.opencagedata.com/geocode/v1`), verified all 3 read-only tools (`Reads 3 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-64 across all 3 tools (`opencage_forward_geocode` `Berlin`: `Berlin, Germany` / `52.5173885, 13.3951309`; `opencage_reverse_geocode`: `Unter den Linden 26, 10117 Berlin, Germany` / `Europe/Berlin` / `EUR`; `opencage_get_rate_limit`: `limit: 2500`, `remaining: 2492`). Reconnect and revocation not run live.",
+      "keyPermissions": "Copy or create an API key from https://opencagedata.com/dashboard."
     }
   ]
 }
