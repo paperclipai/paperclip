@@ -665,6 +665,8 @@ describe("runner backlog task creation", () => {
       .send({
         title: "HTTP child across incompatible storage",
         assigneeAgentId: f.sandboxAgent.id,
+        projectWorkspaceId: null,
+        executionWorkspaceId: null,
         executionWorkspaceSettings: { mode: "isolated_workspace" },
       });
     expect(inheritedChild.status, JSON.stringify(inheritedChild.body)).toBe(201);
@@ -685,6 +687,8 @@ describe("runner backlog task creation", () => {
         title: "HTTP parentId follow-up across incompatible storage",
         parentId: f.pluginParentIssue.id,
         assigneeAgentId: f.sandboxAgent.id,
+        projectWorkspaceId: null,
+        executionWorkspaceId: null,
       });
     expect(inheritedViaRootRoute.status, JSON.stringify(inheritedViaRootRoute.body)).toBe(201);
     const [storedViaRootRoute] = await db.select().from(issues).where(eq(issues.id, inheritedViaRootRoute.body.id));
@@ -703,6 +707,8 @@ describe("runner backlog task creation", () => {
       .send({
         title: "HTTP explicit incompatible project",
         projectId: f.pluginProjectId,
+        projectWorkspaceId: null,
+        executionWorkspaceId: null,
         assigneeAgentId: f.sandboxAgent.id,
       });
     expect(explicitIncompatible.status).toBe(409);
@@ -813,6 +819,41 @@ describe("runner backlog task creation", () => {
         source: "task_default",
         selection: { kind: "task_directory" },
       },
+    });
+
+    const [seededLowTrustCoreTask] = await db.insert(issues).values({
+      companyId: f.companyId,
+      projectId: f.coreProjectId,
+      projectWorkspaceId: f.coreWorkspaceId,
+      title: "Low-trust Core repo task",
+      status: "todo",
+      assigneeAgentId: f.pluginAgent.id,
+      createdByUserId: "user-1",
+      executionPolicy: {
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: {
+            mode: "low_trust_review",
+            projectIds: [f.coreProjectId],
+            allowedAgentIds: [f.pluginAgent.id, f.pluginPeerAgent.id],
+          },
+        },
+      },
+    }).returning();
+
+    const unsavedSandboxEnvHandoff = await request(app)
+      .patch(`/api/issues/${seededLowTrustCoreTask!.id}`)
+      .set("X-Paperclip-Run-Id", f.pluginRunId)
+      .send({
+        assigneeAgentId: f.pluginPeerAgent.id,
+        executionWorkspaceSettings: {
+          mode: "isolated_workspace",
+          environmentId: f.sandboxEnv.id,
+        },
+      });
+    expect(unsavedSandboxEnvHandoff.status, JSON.stringify(unsavedSandboxEnvHandoff.body)).toBe(409);
+    expect(unsavedSandboxEnvHandoff.body).toMatchObject({
+      details: { code: "project_environment_incompatible" },
     });
   });
 

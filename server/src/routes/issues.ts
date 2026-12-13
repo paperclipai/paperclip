@@ -14732,6 +14732,8 @@ export function issueRoutes(
         );
         normalizedChildren.push({
           ...child,
+          ...(Boolean(child.projectId) ? { projectIdExplicit: true } : {}),
+          workspaceSelectionActor: req.actor,
           id: childIssueId,
           executionPolicy,
           ...(sourceTrust ? { sourceTrust } : {}),
@@ -16451,6 +16453,7 @@ export function issueRoutes(
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
 
       if (
+        svc.assertReassignmentStorageCompatible &&
         req.actor.type === "agent" &&
         nextAssigneeAgentId &&
         (nextAssigneeAgentId !== existing.assigneeAgentId ||
@@ -16458,32 +16461,43 @@ export function issueRoutes(
           updateFields.projectWorkspaceId !== undefined ||
           updateFields.executionWorkspaceId !== undefined)
       ) {
+        const isolatedWorkspacesEnabled =
+          (await instanceSettings.get()).experimental.enableIsolatedWorkspaces === true;
+        const effectiveNextProjectWorkspaceId =
+          updateFields.projectWorkspaceId === undefined
+            ? existing.projectWorkspaceId
+            : (updateFields.projectWorkspaceId as string | null);
+        const effectiveNextExecutionWorkspaceId =
+          !isolatedWorkspacesEnabled || updateFields.executionWorkspaceId === undefined
+            ? existing.executionWorkspaceId
+            : (updateFields.executionWorkspaceId as string | null);
+        const effectiveNextExecutionWorkspacePreference =
+          !isolatedWorkspacesEnabled || updateFields.executionWorkspacePreference === undefined
+            ? existing.executionWorkspacePreference
+            : (updateFields.executionWorkspacePreference as string | null);
         const explicitWorkspaceFieldsChanged =
-          updateFields.executionWorkspaceId !== undefined ||
           updateFields.projectWorkspaceId !== undefined ||
-          updateFields.executionWorkspacePreference !== undefined ||
-          updateFields.executionWorkspaceSettings !== undefined;
+          (isolatedWorkspacesEnabled &&
+            (updateFields.executionWorkspaceId !== undefined ||
+              updateFields.executionWorkspacePreference !== undefined ||
+              updateFields.executionWorkspaceSettings !== undefined));
         const parsedNextWorkspaceSettings =
-          updateFields.executionWorkspaceSettings !== undefined
+          isolatedWorkspacesEnabled && updateFields.executionWorkspaceSettings !== undefined
             ? parseIssueExecutionWorkspaceSettings(updateFields.executionWorkspaceSettings)
             : null;
         const normalizedNextWorkspaceSettings =
-          updateFields.executionWorkspaceSettings !== undefined
-            ? (parsedNextWorkspaceSettings ? { ...parsedNextWorkspaceSettings } : null)
-            : existing.executionWorkspaceSettings;
+          !isolatedWorkspacesEnabled || updateFields.executionWorkspaceSettings === undefined
+            ? existing.executionWorkspaceSettings
+            : (parsedNextWorkspaceSettings ? { ...parsedNextWorkspaceSettings } : null);
         const workspaceBindingValueChanged =
-          (updateFields.projectWorkspaceId !== undefined &&
-            updateFields.projectWorkspaceId !== existing.projectWorkspaceId) ||
-          (updateFields.executionWorkspaceId !== undefined &&
-            updateFields.executionWorkspaceId !== existing.executionWorkspaceId) ||
-          (updateFields.executionWorkspacePreference !== undefined &&
-            updateFields.executionWorkspacePreference !== existing.executionWorkspacePreference) ||
-          (updateFields.executionWorkspaceSettings !== undefined &&
-            !isDeepStrictEqual(
-              normalizedNextWorkspaceSettings,
-              existing.executionWorkspaceSettings,
-            ));
-        await svc.assertReassignmentStorageCompatible?.({
+          effectiveNextProjectWorkspaceId !== existing.projectWorkspaceId ||
+          effectiveNextExecutionWorkspaceId !== existing.executionWorkspaceId ||
+          effectiveNextExecutionWorkspacePreference !== existing.executionWorkspacePreference ||
+          !isDeepStrictEqual(
+            normalizedNextWorkspaceSettings,
+            existing.executionWorkspaceSettings,
+          );
+        await svc.assertReassignmentStorageCompatible({
           companyId: existing.companyId,
           target: {
             ...existing,
@@ -16491,12 +16505,8 @@ export function issueRoutes(
               updateFields.projectId === undefined
                 ? existing.projectId
                 : (updateFields.projectId as string | null),
-            ...(updateFields.projectWorkspaceId !== undefined
-              ? { projectWorkspaceId: updateFields.projectWorkspaceId as string | null }
-              : {}),
-            ...(updateFields.executionWorkspaceId !== undefined
-              ? { executionWorkspaceId: updateFields.executionWorkspaceId as string | null }
-              : {}),
+            projectWorkspaceId: effectiveNextProjectWorkspaceId,
+            executionWorkspaceId: effectiveNextExecutionWorkspaceId,
             ...(workspaceBindingValueChanged
               ? {
                   workspacePendingSelection: null,
@@ -16504,10 +16514,7 @@ export function issueRoutes(
                 }
               : {}),
             executionPolicy: nextExecutionPolicy,
-            executionWorkspaceSettings:
-              updateFields.executionWorkspaceSettings === undefined
-                ? existing.executionWorkspaceSettings
-                : updateFields.executionWorkspaceSettings,
+            executionWorkspaceSettings: normalizedNextWorkspaceSettings,
           },
           previousProjectId: existing.projectId,
           explicitWorkspaceFieldsChanged,

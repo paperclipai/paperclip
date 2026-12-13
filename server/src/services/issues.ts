@@ -10233,17 +10233,24 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
-      const inheritedProjectWorkspaceId = childInheritsParentProject
-        ? (parent.projectWorkspaceId ?? null)
-        : null;
+      const isolatedWorkspacesEnabled = (
+        await instanceSettings.getExperimental()
+      ).enableIsolatedWorkspaces;
+      const inheritedProjectWorkspaceId =
+        issueData.projectWorkspaceId === undefined && childInheritsParentProject
+          ? (parent.projectWorkspaceId ?? null)
+          : null;
       const hasExplicitStorageWorkspaceOverride =
         issueData.workspaceSelection !== undefined ||
-        issueData.projectWorkspaceId !== undefined ||
-        issueData.executionWorkspaceId !== undefined;
+        issueData.projectWorkspaceId != null ||
+        (isolatedWorkspacesEnabled && issueData.executionWorkspaceId != null);
       const hasExplicitExecutionWorkspaceOverride =
-        hasExplicitStorageWorkspaceOverride ||
-        issueData.executionWorkspacePreference !== undefined ||
-        issueData.executionWorkspaceSettings !== undefined;
+        issueData.workspaceSelection !== undefined ||
+        issueData.projectWorkspaceId !== undefined ||
+        (isolatedWorkspacesEnabled &&
+          (issueData.executionWorkspaceId !== undefined ||
+            issueData.executionWorkspacePreference !== undefined ||
+            issueData.executionWorkspaceSettings !== undefined));
       let detachIncompatibleInheritedProjectWorkspace = false;
       let storageCompatibilityChecked = false;
       if (
@@ -10263,7 +10270,9 @@ export function issueService(db: Db) {
           projectId: storageProjectId,
           assigneeAgentId: issueData.assigneeAgentId,
           executionPolicy: issueData.executionPolicy,
-          executionWorkspaceSettings: issueData.executionWorkspaceSettings,
+          executionWorkspaceSettings: isolatedWorkspacesEnabled
+            ? issueData.executionWorkspaceSettings
+            : null,
         });
         if (!storageCompatibility.compatible) {
           if (issueData.projectIdExplicit) {
@@ -11006,10 +11015,12 @@ export function issueService(db: Db) {
             null);
         const hasExplicitStorageWorkspaceOverride =
           (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
-          issueData.projectWorkspaceId !== undefined ||
-          issueData.executionWorkspaceId !== undefined;
+          issueData.projectWorkspaceId != null ||
+          issueData.executionWorkspaceId != null;
         const hasExplicitExecutionWorkspaceOverride =
-          hasExplicitStorageWorkspaceOverride ||
+          (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
+          issueData.projectWorkspaceId !== undefined ||
+          issueData.executionWorkspaceId !== undefined ||
           issueData.executionWorkspacePreference !== undefined ||
           issueData.executionWorkspaceSettings !== undefined;
         let inheritedIndependentSettings: Record<string, unknown> | null = null;

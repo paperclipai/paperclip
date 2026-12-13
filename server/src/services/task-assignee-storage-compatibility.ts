@@ -12,6 +12,7 @@ import { parseObject } from "../adapters/utils.js";
 import { conflict, type HttpError } from "../errors.js";
 import { environmentService } from "./environments.js";
 import { isExecutionForcedToKubernetes } from "./execution-allowlist.js";
+import { executionWorkspaceService } from "./execution-workspaces.js";
 import {
   lowTrustIssueEnvironmentIdForResolution,
   ManagedSandboxUnavailableError,
@@ -328,7 +329,13 @@ export async function assertTaskReassignmentStorageCompatible(
           issueId: target.id,
           executionRunId: target.executionRunId,
         }));
-      if (!keptByActiveHolder) {
+      const pendingRecovery =
+        !keptByActiveHolder &&
+        (await executionWorkspaceService(reader as unknown as Db).hasPendingTaskWorkspaceRecovery(
+          { companyId: input.companyId, issueId: target.id },
+          reader as DbTransaction,
+        ));
+      if (!keptByActiveHolder && !pendingRecovery) {
         target = {
           ...target,
           projectWorkspaceId: null,
