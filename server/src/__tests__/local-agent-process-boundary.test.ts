@@ -1,8 +1,9 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import type { Server } from "node:http";
+import { Worker } from "node:worker_threads";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
@@ -11,9 +12,11 @@ import {
   chainBelongsToAgentRun,
   createLocalAgentProcessBoundary,
   defaultLocalProcessInspector,
+  type LocalProcessInfo,
   type LocalProcessInspector,
   findPeerPidInDarwinNetstat,
   findSocketInProcNet,
+  processHasExited,
 } from "../middleware/local-agent-process-boundary.js";
 
 const supported = process.platform === "linux" || process.platform === "darwin";
@@ -22,11 +25,12 @@ function startServer(
   serverEnvironment: NodeJS.ProcessEnv,
   host = "127.0.0.1",
   inspector?: LocalProcessInspector,
+  serverPid?: number,
 ): Promise<{ server: Server; url: string }> {
   const app = express();
   app.use(actorMiddleware({} as Db, {
     deploymentMode: "local_trusted",
-    localAgentProcessBoundary: createLocalAgentProcessBoundary({ serverEnvironment, inspector }),
+    localAgentProcessBoundary: createLocalAgentProcessBoundary({ serverEnvironment, inspector, serverPid }),
   }));
   app.get("/api/whoami", (req, res) => {
     res.json({ type: req.actor.type, source: req.actor.source ?? null });
@@ -127,17 +131,22 @@ const launchNonDumpableFetch = [
   "process.stdout.write(execFileSync('python3', ['-c', process.argv[1], process.argv[2]], { env }));",
 ].join("\n");
 
+const mainThreadExitsHoldingSocket = [
+  "import ctypes, socket, sys, threading, time",
+  "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)",
+  "held = socket.create_connection((sys.argv[1], int(sys.argv[2])))",
+  "threading.Thread(target=lambda: time.sleep(600)).start()",
+  "ctypes.CDLL(None).pthread_exit(None)",
+].join("\n");
+
 const idleNonDumpable = [
   "import ctypes, time",
   "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)",
   "time.sleep(600)",
 ].join("\n");
 
-async function startIdleAgentRunProcess(): Promise<{ child: ChildProcess; uninspectable: boolean }> {
-  const child = spawn("python3", ["-c", idleNonDumpable], {
-    env: { ...operatorEnvironment(), PAPERCLIP_RUN_ID: "77777777-7777-4777-8777-777777777777" },
-    stdio: "ignore",
-  });
+async function startIdleUninspectableProcess(env: NodeJS.ProcessEnv): Promise<{ child: ChildProcess; uninspectable: boolean }> {
+  const child = spawn("python3", ["-c", idleNonDumpable], { env, stdio: "ignore" });
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
     const uninspectable = await readdir(`/proc/${child.pid}/fd`)
@@ -148,7 +157,24 @@ async function startIdleAgentRunProcess(): Promise<{ child: ChildProcess; uninsp
   return { child, uninspectable: false };
 }
 
-function inspectorForLaunchedProcesses(): LocalProcessInspector {
+async function leaveExitedChild(): Promise<number> {
+  const worker = new Worker([
+    "const { spawn } = require('node:child_process');",
+    "const { parentPort } = require('node:worker_threads');",
+    "parentPort.postMessage(spawn('sleep', ['0.2'], { stdio: 'ignore' }).pid);",
+  ].join("\n"), { eval: true });
+  const pid = await new Promise<number>((resolve) => worker.once("message", resolve));
+  await worker.terminate();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const status = await readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
+    if (processHasExited(status)) return pid;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`process ${pid} did not stay behind as an exited child`);
+}
+
+function inspectorForLaunchedProcesses(keep: ReadonlySet<number> = new Set()): LocalProcessInspector {
   const linux = defaultLocalProcessInspector("linux")!;
   return {
     ...linux,
@@ -159,7 +185,7 @@ function inspectorForLaunchedProcesses(): LocalProcessInspector {
       return Promise.all(owners.map(async (owner) => {
         if (owner === null || typeof owner !== "object") return owner;
         const launched = await Promise.all(owner.candidates.map(async (pid) =>
-          root !== undefined && (await linux.ancestorPids(pid))?.includes(root) ? [pid] : []));
+          keep.has(pid) || (root !== undefined && (await linux.ancestorPids(pid))?.includes(root)) ? [pid] : []));
         return { candidates: launched.flat() };
       }));
     },
@@ -174,7 +200,10 @@ describe.skipIf(process.platform !== "linux").each(["127.0.0.1", "::1"])(
     let otherAgentRun: { child: ChildProcess; uninspectable: boolean };
 
     beforeAll(async () => {
-      otherAgentRun = await startIdleAgentRunProcess();
+      otherAgentRun = await startIdleUninspectableProcess({
+        ...operatorEnvironment(),
+        PAPERCLIP_RUN_ID: "77777777-7777-4777-8777-777777777777",
+      });
       ({ server, url } = await startServer({}, host, inspectorForLaunchedProcesses()));
     });
 
@@ -191,6 +220,66 @@ describe.skipIf(process.platform !== "linux").each(["127.0.0.1", "::1"])(
           .resolves.toEqual({ type: "none", source: "none" });
       } finally {
         await new Promise((resolve) => hostWide.server.close(resolve));
+      }
+    });
+
+    it("keeps board access for an operator process the server cannot inspect while a child of the server has exited", async () => {
+      const exited = await leaveExitedChild();
+      const withExitedChild = await startServer({}, host, inspectorForLaunchedProcesses(new Set([exited])));
+      try {
+        await expect(runChild(process.execPath, ["-e", launchNonDumpableFetch, nonDumpableFetch, withExitedChild.url, "keep"], operatorEnvironment()))
+          .resolves.toEqual({ type: "board", source: "local_implicit" });
+      } finally {
+        await new Promise((resolve) => withExitedChild.server.close(resolve));
+      }
+    });
+
+    it("keeps board access for an operator process the server cannot inspect while an older process it cannot inspect runs beside the server", async (context) => {
+      const older = await startIdleUninspectableProcess(operatorEnvironment());
+      const laterServer = spawn("sleep", ["600"], { stdio: "ignore" });
+      try {
+        if (!older.uninspectable) context.skip();
+        const besideServer = await startServer({}, host, inspectorForLaunchedProcesses(new Set([older.child.pid!])), laterServer.pid);
+        try {
+          await expect(runChild(process.execPath, ["-e", launchNonDumpableFetch, nonDumpableFetch, besideServer.url, "keep"], operatorEnvironment()))
+            .resolves.toEqual({ type: "board", source: "local_implicit" });
+        } finally {
+          await new Promise((resolve) => besideServer.server.close(resolve));
+        }
+      } finally {
+        older.child.kill();
+        laterServer.kill();
+      }
+    });
+
+    it("keeps a process the server cannot inspect as a possible owner while a thread runs after its main thread exits", async () => {
+      const listener = net.createServer();
+      await new Promise<void>((resolve) => listener.listen(0, host, resolve));
+      const accepted = new Promise<net.Socket>((resolve) => listener.once("connection", resolve));
+      const child = spawn("python3", ["-c", mainThreadExitsHoldingSocket, host, String((listener.address() as AddressInfo).port)], {
+        env: operatorEnvironment(),
+        stdio: "ignore",
+      });
+      try {
+        const peer = await accepted;
+        const deadline = Date.now() + 3_000;
+        let status = "";
+        while (Date.now() < deadline && (!/^State:\s+Z/m.test(status) || !/^Threads:\s+2$/m.test(status))) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          status = await readFile(`/proc/${child.pid}/status`, "utf8").catch(() => "");
+        }
+        expect(status).toMatch(/^State:\s+Z/m);
+        const owners = await defaultLocalProcessInspector("linux")!.findPeerPids([{
+          remoteAddress: peer.remoteAddress!,
+          remotePort: peer.remotePort!,
+          localAddress: peer.localAddress!,
+          localPort: peer.localPort!,
+        }]);
+        expect(owners).toEqual([{ candidates: expect.arrayContaining([child.pid]) }]);
+        peer.destroy();
+      } finally {
+        child.kill("SIGKILL");
+        await new Promise((resolve) => listener.close(resolve));
       }
     });
 
@@ -262,6 +351,12 @@ describe("local process identification", () => {
     const server = { address: "127.0.0.1", port: 3100 };
     expect(findPeerPidInDarwinNetstat(output, peer, server)).toBe(200);
     expect(findPeerPidInDarwinNetstat(output.replace("process:pid", "pid"), peer, server)).toBe("unsupported");
+  });
+
+  it("treats a process as exited only when every thread has exited", () => {
+    expect(processHasExited("Name:\tesbuild\nState:\tZ (zombie)\nTgid:\t41\nThreads:\t1\n")).toBe(true);
+    expect(processHasExited("Name:\tpython3\nState:\tZ (zombie)\nTgid:\t42\nThreads:\t2\n")).toBe(false);
+    expect(processHasExited("Name:\tpython3\nState:\tS (sleeping)\nTgid:\t43\nThreads:\t1\n")).toBe(false);
   });
 
   it("treats processes under the runner daemon as an agent run but not the daemon itself", () => {
@@ -374,7 +469,7 @@ describe("connections owned by processes the server cannot inspect", () => {
     { pid: 40, ppid: 1, executable: "/bin/sh", environment: new Map([["PAPERCLIP_RUN_ID", "run-1"]]) },
   ];
 
-  function boundaryFor(candidates: number[] | null, chains: Record<number, ReturnType<typeof operatorChain>>) {
+  function boundaryFor(candidates: number[] | null, chains: Record<number, LocalProcessInfo[]>) {
     const inspector: LocalProcessInspector = {
       async findPeerPids(sockets) {
         return sockets.map(() => candidates ? { candidates } : null);
@@ -383,11 +478,16 @@ describe("connections owned by processes the server cannot inspect", () => {
         return new Map(pids.map((pid) => [pid, chains[pid] ?? null]));
       },
       async ancestorPids(pid) {
-        return [pid];
+        return [pid, 2];
       },
     };
-    return createLocalAgentProcessBoundary({ inspector, serverEnvironment: {} });
+    return createLocalAgentProcessBoundary({ inspector, serverEnvironment: {}, serverPid: 10 });
   }
+
+  const serverChain = [{ pid: 10, ppid: 2, executable: "/usr/bin/node", environment: new Map<string, string>(), startTime: 500 }];
+  const besideServer = (pid: number, startTime: number, ppid = 2, environment = new Map<string, string>()) => [
+    { pid, ppid, executable: null, environment, startTime },
+  ];
 
   const socket = { remoteAddress: "::1", remotePort: 2001, localAddress: "::1", localPort: 3100 };
 
@@ -405,6 +505,31 @@ describe("connections owned by processes the server cannot inspect", () => {
   it("refuses board access when an uninspectable process has no readable ancestry", async () => {
     expect(await boundaryFor([31, 33], { 31: operatorChain(31) }).classify({ ...socket })).toBe("agent_run");
     expect(await boundaryFor([31, 34], { 31: operatorChain(31), 34: operatorChain(34).slice(0, 1) })
+      .classify({ ...socket })).toBe("agent_run");
+  });
+
+  it("keeps board access when an uninspectable process beside the server started before the server", async () => {
+    const boundary = boundaryFor([31, 35], { 10: serverChain, 31: operatorChain(31), 35: besideServer(35, 100) });
+    expect(await boundary.classify({ ...socket })).toBe("operator");
+  });
+
+  it("refuses board access when an uninspectable process beside the server started after the server", async () => {
+    expect(await boundaryFor([31, 35], { 10: serverChain, 31: operatorChain(31), 35: besideServer(35, 900) })
+      .classify({ ...socket })).toBe("agent_run");
+    expect(await boundaryFor([31, 35], { 31: operatorChain(31), 35: besideServer(35, 100) })
+      .classify({ ...socket })).toBe("agent_run");
+  });
+
+  it("refuses board access when an older uninspectable process does not hang under the server's ancestors", async () => {
+    expect(await boundaryFor([31, 35], { 10: serverChain, 31: operatorChain(31), 35: besideServer(35, 100, 1) })
+      .classify({ ...socket })).toBe("agent_run");
+    expect(await boundaryFor([31, 35], { 10: serverChain, 31: operatorChain(31), 35: besideServer(35, 100, 77) })
+      .classify({ ...socket })).toBe("agent_run");
+  });
+
+  it("refuses board access when an older uninspectable process beside the server carries an agent-run marker", async () => {
+    const marked = besideServer(35, 100, 2, new Map([["PAPERCLIP_RUN_ID", "run-2"]]));
+    expect(await boundaryFor([31, 35], { 10: serverChain, 31: operatorChain(31), 35: marked })
       .classify({ ...socket })).toBe("agent_run");
   });
 
