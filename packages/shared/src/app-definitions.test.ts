@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,40 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes GrowthBook in the app store with Bearer API key primary, OAuth DCR secondary, 4 reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "growthbook");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/growthbook.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    auth: "api_key",
+    transport: "mcp_remote",
+    defaults: { serverUrl: "https://mcp.growthbook.io/mcp" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    transport: "mcp_remote",
+    ownershipModes: ["dcr"],
+    defaults: {
+      serverUrl: "https://mcp.growthbook.io/mcp",
+      scopesHint: ["openid", "profile", "email", "offline_access"],
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["growthbook_api_read", "growthbook_list_skills", "growthbook_read_skill"]),
+  );
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toEqual(["growthbook_api_write"]);
+  expect(app!.agentInstructions?.id).toBe("growthbook-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
 });
