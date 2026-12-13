@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2051,5 +2051,32 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Framer in the app store with OAuth DCR, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "framer");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/framer.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/framer-dark.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: {
+      serverUrl: "https://mcp.framer.com/mcp",
+      scopesHint: ["mcp:project"],
+    },
+  });
+  expect(app!.agentInstructions?.id).toBe("framer-default-v1");
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toEqual(["list_projects", "list_workspaces", "open_project", "read_docs", "view_image"]);
+  expect(app!.reviewedTools?.write).toEqual(["create_project", "create_upload_url", "submit_feedback"]);
+  expect(app!.reviewedTools?.destructive).toEqual(["exec"]);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
