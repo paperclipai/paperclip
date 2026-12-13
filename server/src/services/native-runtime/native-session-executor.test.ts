@@ -5960,6 +5960,48 @@ describe("remote provider checkpoint restores", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("streams SSH runner files via streamFileToSsh when target spec is present and wraps failures", async () => {
+    const sshSpec = {
+      host: "remote-host.example",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/Users/runner/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    };
+    const execute = vi.fn();
+    const streamSpy = vi.spyOn(adapterSsh, "streamFileToSsh").mockResolvedValue(undefined);
+    try {
+      await stageRemoteRunnerFile({
+        target: { kind: "remote", transport: "ssh", remoteCwd: "/Users/runner/workspace", spec: sshSpec } as never,
+        runner: { execute } as never,
+        sourcePath: "/opt/paperclip-runner/paperclip-runnerd",
+        targetPath: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
+        mode: 0o700,
+      });
+      expect(streamSpy).toHaveBeenCalledWith(expect.objectContaining({
+        spec: sshSpec,
+        sourcePath: "/opt/paperclip-runner/paperclip-runnerd",
+        targetPath: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
+        mode: 0o700,
+        timeoutMs: 300_000,
+      }));
+      expect(execute).not.toHaveBeenCalled();
+
+      streamSpy.mockRejectedValueOnce(new Error("gzip: No space left on device"));
+      await expect(stageRemoteRunnerFile({
+        target: { kind: "remote", transport: "ssh", remoteCwd: "/Users/runner/workspace", spec: sshSpec } as never,
+        runner: { execute } as never,
+        sourcePath: "/opt/paperclip-runner/paperclip-runnerd",
+        targetPath: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
+        mode: 0o700,
+      })).rejects.toThrow("runner_remote_staging_failed");
+    } finally {
+      streamSpy.mockRestore();
+    }
+  });
+
   it("stages and verifies read-only context with non-contiguous archive entries", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-readonly-restore-"));
     const sourcePath = join(root, "source");

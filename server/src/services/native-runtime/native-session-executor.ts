@@ -265,7 +265,7 @@ import {
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
 import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { streamDirectoryToSsh } from "@paperclipai/adapter-utils/ssh";
+import { streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -15481,6 +15481,7 @@ export function assertRemoteRunnerBuildMetadata(
 }
 
 const REMOTE_RUNNER_STAGE_TIMEOUT_MS = 300_000;
+const REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS = 60_000;
 
 export async function stageRemoteRunnerFile(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
@@ -15488,6 +15489,7 @@ export async function stageRemoteRunnerFile(input: {
   sourcePath: string;
   targetPath: string;
   mode: number;
+  signal?: AbortSignal;
 }): Promise<void> {
   const runner = input.runner;
   if (runner.syncIn) {
@@ -15504,6 +15506,24 @@ export async function stageRemoteRunnerFile(input: {
         ],
       },
     ]);
+    return;
+  }
+  if (input.target.transport === "ssh" && input.target.spec) {
+    try {
+      await streamFileToSsh({
+        spec: input.target.spec,
+        sourcePath: input.sourcePath,
+        targetPath: input.targetPath,
+        mode: input.mode,
+        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+        signal: input.signal,
+      });
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      throw remoteStagingFailure("runner_remote_staging_failed", {
+        stderr: error instanceof Error ? error.message : String(error),
+      });
+    }
     return;
   }
   const bytes = await readFile(input.sourcePath);
@@ -17486,7 +17506,12 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     if (input.restartRecovery?.kind === "reattach_remote_runner" && input.controllerPersistence?.runnerArtifact) return;
     if (input.restartRecovery?.kind !== "reattach_remote_runner") {
       if (!input.runnerRemoteBinaryPath?.trim()) {
-        const platform = await runner.execute({ command: "sh", args: ["-c", "uname -s; uname -m"], bypassSession: true, timeoutMs: 10000 });
+        const platform = await runner.execute({
+          command: "sh",
+          args: ["-c", "uname -s; uname -m"],
+          bypassSession: true,
+          timeoutMs: target.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10000,
+        });
         const [os, arch] = platform.stdout.trim().split(/\r?\n/);
         if (platform.exitCode !== 0 || platform.timedOut || os !== (process.platform === "darwin" ? "Darwin" : "Linux")
           || ![process.arch === "x64" ? "x86_64" : "aarch64", process.arch].includes(arch)) {
@@ -20604,7 +20629,7 @@ export function createRemoteNativeArtifactPreparation(input: {
             args: ["-c", "uname -s; uname -m"],
             cwd: remoteTarget.remoteCwd,
             bypassSession: true,
-            timeoutMs: 10_000,
+            timeoutMs: remoteTarget.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10_000,
           });
           const [remoteOs = "", remoteArch = ""] = platform.stdout
             .trim()

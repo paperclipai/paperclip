@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pipeline, Transform } from "node:stream";
+import { createGzip } from "node:zlib";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOperation, type SandboxSyncResult } from "./sandbox-managed-runtime.js";
 import {
@@ -938,6 +939,148 @@ export async function streamDirectoryToSsh(input: {
           return;
         }
         maybeFinish();
+      });
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (input.signal && onAbort) input.signal.removeEventListener("abort", onAbort);
+    await auth.cleanup();
+  }
+}
+
+export async function streamFileToSsh(input: {
+  spec: SshConnectionConfig;
+  sourcePath: string;
+  targetPath: string;
+  mode: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (input.signal?.aborted) {
+    throw input.signal.reason instanceof Error ? input.signal.reason : new Error("SSH file upload aborted");
+  }
+  const targetPath = input.targetPath.trim();
+  if (!targetPath || targetPath.endsWith("/") || targetPath === "." || targetPath.includes("\0")) {
+    throw new Error("SSH file target path is required");
+  }
+  if (!Number.isInteger(input.mode) || input.mode < 0 || input.mode > 0o777) {
+    throw new Error("Invalid SSH file mode");
+  }
+  const sourceStat = await fs.stat(input.sourcePath);
+  if (!sourceStat.isFile()) throw new Error("SSH file source must be a regular file");
+
+  const auth = await createSshAuthArgs(input.spec);
+  const directory = path.posix.dirname(targetPath);
+  const quotedDirectory = shellQuote(directory);
+  const quotedTarget = shellQuote(targetPath);
+  const quotedTempTemplate = shellQuote(path.posix.join(directory, ".paperclip-runner-file.XXXXXX"));
+  const remoteScript =
+    `umask 077; mkdir -p ${quotedDirectory} && ` +
+    `paperclip_stage_file=$(mktemp ${quotedTempTemplate}) && ` +
+    `trap 'rm -f "$paperclip_stage_file"' EXIT HUP INT TERM && ` +
+    `gzip -dc > "$paperclip_stage_file" && ` +
+    `chmod ${input.mode.toString(8)} "$paperclip_stage_file" && ` +
+    `[ ! -d ${quotedTarget} ] && mv -f "$paperclip_stage_file" ${quotedTarget}`;
+  const sshArgs = [
+    ...auth.args,
+    "-p",
+    String(input.spec.port),
+    `${input.spec.username}@${input.spec.host}`,
+    `sh -c ${shellQuote(remoteScript)}`,
+  ];
+
+  const maxStderr = 16 * 1024;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const source = createReadStream(input.sourcePath);
+      const gzip = createGzip({ level: 1 });
+      const ssh = spawn("ssh", sshArgs, {
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+
+      let sshStderr = "";
+      let gzipEnded = false;
+      let stdinFinished = false;
+      let settled = false;
+
+      const terminate = () => {
+        source.destroy();
+        gzip.destroy();
+        try { ssh.stdin?.end(); } catch {}
+        try { ssh.kill("SIGTERM"); } catch {}
+        if (!killEscalation) {
+          killEscalation = setTimeout(() => {
+            try { ssh.kill("SIGKILL"); } catch {}
+          }, 5_000);
+          killEscalation.unref?.();
+        }
+      };
+
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        terminate();
+        reject(error);
+      };
+
+      const timeoutMs = input.timeoutMs ?? 300_000;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => fail(new Error("SSH file upload timed out")), timeoutMs);
+      }
+
+      if (input.signal) {
+        onAbort = () => {
+          const reason = input.signal?.reason;
+          fail(reason instanceof Error ? reason : new Error("SSH file upload aborted"));
+        };
+        if (input.signal.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      ssh.stderr?.on("data", (chunk) => {
+        if (sshStderr.length < maxStderr) sshStderr += String(chunk).slice(0, maxStderr - sshStderr.length);
+      });
+      ssh.stdin?.on("error", () => {});
+      ssh.stdin?.on("finish", () => {
+        stdinFinished = true;
+      });
+      source.on("error", fail);
+      gzip.on("error", fail);
+      gzip.on("end", () => {
+        gzipEnded = true;
+      });
+      ssh.on("error", fail);
+
+      source.pipe(gzip).pipe(ssh.stdin!);
+
+      ssh.on("close", (code) => {
+        if (killEscalation) {
+          clearTimeout(killEscalation);
+          killEscalation = undefined;
+        }
+        if (settled) return;
+        if (code !== 0) {
+          settled = true;
+          source.destroy();
+          gzip.destroy();
+          reject(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
+          return;
+        }
+        if (!gzipEnded || !stdinFinished) {
+          settled = true;
+          source.destroy();
+          gzip.destroy();
+          reject(new Error("SSH file upload ended before transfer completed"));
+          return;
+        }
+        settled = true;
+        resolve();
       });
     });
   } finally {

@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +21,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
-import { createSshCommandManagedRuntimeRunner, runSshCommand, streamDirectoryToSsh } from "./ssh.js";
+import { createSshCommandManagedRuntimeRunner, runSshCommand, streamDirectoryToSsh, streamFileToSsh } from "./ssh.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -196,5 +196,59 @@ describe("SSH command-managed argv", () => {
       mode: 0o700,
       excludeArgs: ["--checkpoint-action=exec=id"],
     })).rejects.toThrow("Invalid SSH directory exclusion argument");
+  });
+
+  it("streams a gzip-compressed file over SSH with atomic replacement, permissions, and directory refusal", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "ssh-file-stream-"));
+    roots.push(workspace);
+    const sourcePath = path.join(workspace, "runnerd");
+    const targetPath = path.join(workspace, "quote's dir", "paperclip-runnerd");
+    const payload = Buffer.from("paperclip-runnerd-binary-".repeat(2048));
+    await writeFile(sourcePath, payload, { mode: 0o644 });
+    const spec = {
+      host: "fixture.invalid", username: "fixture", port: 22,
+      remoteWorkspacePath: workspace, privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+    };
+
+    await streamFileToSsh({ spec, sourcePath, targetPath, mode: 0o700 });
+    expect(await readFile(targetPath)).toEqual(payload);
+    expect((await lstat(targetPath)).mode & 0o777).toBe(0o700);
+    expect(await readdir(path.dirname(targetPath))).toEqual(["paperclip-runnerd"]);
+
+    for (const kind of ["symlink", "hardlink"] as const) {
+      const outside = path.join(workspace, `outside-${kind}`);
+      const linked = path.join(workspace, `linked-${kind}`);
+      await writeFile(outside, "untouched");
+      if (kind === "symlink") await symlink(outside, linked);
+      else await link(outside, linked);
+      await streamFileToSsh({ spec, sourcePath, targetPath: linked, mode: 0o600 });
+      expect(await readFile(outside, "utf8")).toBe("untouched");
+      expect(await readFile(linked)).toEqual(payload);
+      expect((await lstat(linked)).isSymbolicLink()).toBe(false);
+      expect((await lstat(linked)).nlink).toBe(1);
+      expect((await lstat(linked)).mode & 0o777).toBe(0o600);
+    }
+
+    const dirTarget = path.join(workspace, "existing-dir");
+    await mkdir(dirTarget);
+    await expect(streamFileToSsh({ spec, sourcePath, targetPath: dirTarget, mode: 0o700 })).rejects.toThrow();
+    expect((await readdir(workspace)).filter((name) => name.startsWith(".paperclip-runner-file."))).toEqual([]);
+
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled-file-upload"));
+    await expect(streamFileToSsh({
+      spec,
+      sourcePath,
+      targetPath,
+      mode: 0o700,
+      signal: aborted.signal,
+    })).rejects.toThrow("cancelled-file-upload");
+
+    await expect(streamFileToSsh({
+      spec,
+      sourcePath: dirTarget,
+      targetPath,
+      mode: 0o700,
+    })).rejects.toThrow("SSH file source must be a regular file");
   });
 });
