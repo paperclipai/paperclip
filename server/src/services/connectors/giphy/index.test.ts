@@ -121,6 +121,26 @@ describe("GIPHY reviewed REST connector", () => {
       if (url === `https://api.giphy.com/v1/stickers/search?q=clap&limit=1&api_key=${SECRET_KEY}`) {
         return jsonResponse({ data: [{ id: "s1", type: "sticker", title: "Clap" }], pagination: { count: 1 } });
       }
+      if (url === `https://api.giphy.com/v1/stickers/trending?limit=2&rating=g&api_key=${SECRET_KEY}`) {
+        return jsonResponse({
+          data: [
+            {
+              id: "st1",
+              type: "sticker",
+              title: "Clap Sticker",
+              slug: "clap-sticker-st1",
+              url: "https://giphy.com/stickers/clap-sticker-st1",
+              embed_url: "https://giphy.com/embed/st1",
+              rating: "g",
+              images: {
+                original: { url: "https://media.giphy.com/media/st1/giphy.gif" },
+                fixed_height: { url: "https://media.giphy.com/media/st1/200.gif" },
+              },
+            },
+          ],
+          pagination: { total_count: 50, count: 1, offset: 0 },
+        });
+      }
       if (url === `https://api.giphy.com/v1/stickers/trending?limit=1&api_key=${SECRET_KEY}`) {
         return jsonResponse({ data: "not-an-array" });
       }
@@ -152,6 +172,20 @@ describe("GIPHY reviewed REST connector", () => {
     };
     expect(stickers.stickers[0]?.id).toBe("s1");
 
+    const trendingStickers = await client.invoke("giphy_trending_stickers", { limit: 2, rating: "g" }) as {
+      pagination: { totalCount?: number; count?: number; offset?: number };
+      stickers: Array<Record<string, unknown>>;
+    };
+    expect(trendingStickers.pagination).toEqual({ totalCount: 50, count: 1, offset: 0 });
+    expect(trendingStickers.stickers[0]).toMatchObject({
+      id: "st1",
+      type: "sticker",
+      title: "Clap Sticker",
+      rating: "g",
+      originalUrl: "https://media.giphy.com/media/st1/giphy.gif",
+      fixedHeightUrl: "https://media.giphy.com/media/st1/200.gif",
+    });
+
     await expect(client.invoke("giphy_trending_stickers", { limit: 1 })).rejects.toMatchObject({
       status: 502,
       details: { code: "giphy_invalid_response" },
@@ -168,6 +202,7 @@ describe("GIPHY reviewed REST connector", () => {
       `GET https://api.giphy.com/v1/gifs/search?q=cat&limit=2&offset=0&rating=g&lang=en&api_key=${SECRET_KEY}`,
       `GET https://api.giphy.com/v1/gifs/trending?limit=1&rating=g&api_key=${SECRET_KEY}`,
       `GET https://api.giphy.com/v1/stickers/search?q=clap&limit=1&api_key=${SECRET_KEY}`,
+      `GET https://api.giphy.com/v1/stickers/trending?limit=2&rating=g&api_key=${SECRET_KEY}`,
       `GET https://api.giphy.com/v1/stickers/trending?limit=1&api_key=${SECRET_KEY}`,
       `GET https://api.giphy.com/v1/trending/searches?api_key=${SECRET_KEY}`,
       `GET https://api.giphy.com/v1/gifs/categories?api_key=${SECRET_KEY}`,
