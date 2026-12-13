@@ -134,8 +134,7 @@
         "key": "write",
         "label": "Read and write",
         "description": "Read and manage Retool apps, workflows, and resources for the signed-in Retool user."
-      },
-      "quarantineNewEntries": true
+      }
     }
   ]
 }

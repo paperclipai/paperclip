@@ -183,7 +183,7 @@
     "packages/shared/src/app-definitions/razorpay.json": "e2abe5d6f56864c2dae26b34c738c175307339d5",
     "packages/shared/src/app-definitions/resend.json": "38f7595265f9ff6afdc84b9bce18602cd2c6ebfa",
     "packages/shared/src/app-definitions/responses-api.json": "29ad92e4c41a0dc0e3a3b07f518200bdc8e2e6ff",
-    "packages/shared/src/app-definitions/retool.json": "f1f94087d2c09da09d6c8ff9459b050ccc4e518d",
+    "packages/shared/src/app-definitions/retool.json": "e9fa2aef799ac56da90094ae64659f6ebc92b4ec",
     "packages/shared/src/app-definitions/sanity.json": "15968d52eb75008b170f45a82e79e0b77516b50d",
     "packages/shared/src/app-definitions/sentry.json": "0afeca8c0e76be5d8324fa6d18fb970a38bb2b88",
     "packages/shared/src/app-definitions/shopify.json": "f6bff7db55083d96060d8bd46a08aa38b33c3080",
