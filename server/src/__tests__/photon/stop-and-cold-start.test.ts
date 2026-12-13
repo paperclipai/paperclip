@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { linearControlCommand } from "../../services/chat-channels/inbound/surfaces.js";
 import { hasActivePhotonConversationWork } from "../../services/chat-channels/imessage-photon/runtime-callbacks.js";
-import { stopActiveConversationWork } from "../../services/chat-channels/imessage-photon/stop.js";
+import { stopActiveConversationWork } from "../../services/chat-channels/inbound/stop.js";
 import { telegramInboundControls } from "../../services/chat-channels/telegram/commands.js";
 import { formatPhotonPlainText } from "../../services/photon/adapter.js";
 import { buildPaperclipTaskMarkdown } from "../../services/heartbeat/task-markdown.js";
@@ -258,6 +258,9 @@ describe("iMessage Photon /stop interrupt and cold-start typing", () => {
     expect(plain).toContain("View all your open PRs (https://github.com/pulls)");
     expect(formatPhotonPlainText("snake_case_name and https://example.com/a_b_c")).toBe(
       "snake_case_name and https://example.com/a_b_c",
+    );
+    expect(formatPhotonPlainText("Call `__init__` and `*args` safely.")).toBe(
+      "Call __init__ and *args safely.",
     );
 
     const taskMd = buildPaperclipTaskMarkdown({

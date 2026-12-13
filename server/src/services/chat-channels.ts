@@ -32,8 +32,8 @@ import { isSupportedTelegramWebhookBaseUrl } from "./chat-channels/telegram/setu
 import { initializeGitHubWebhookRuntime } from "./chat-channels/github/webhook-runtime.js";
 import { githubInboundTaskTitle, githubInboundCommentText, githubAssignedAgentRequiresLowTrust, retainGitHubDeliveryAuthority, retainGitHubReviewReceipt } from "./chat-channels/github/task-preparation.js";
 import { applyChatTaskReviewContainment } from "./chat-channels/inbound/task-trust.js";
-import { photonConversationBindingIsComplete, photonControlTargetsConversation, photonReplyMetadata, recordPhotonInboundActivity } from "./chat-channels/imessage-photon/messages.js";
-import { stopActiveConversationWork } from "./chat-channels/imessage-photon/stop.js";
+import { endPhotonTyping, photonConversationBindingIsComplete, photonControlTargetsConversation, photonReplyMetadata, recordPhotonInboundActivity } from "./chat-channels/imessage-photon/messages.js";
+import { stopActiveConversationWork } from "./chat-channels/inbound/stop.js";
 import { deferTeamsSetupReply } from "./chat-channels/microsoft-teams/setup-replies.js";
 import { slackOrphanFollowUp, stripSlackTitleMentions, slackMessageMeetsMentionRequirement } from "./chat-channels/slack/messages.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -2243,10 +2243,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             return;
           }
           if (endpoint.provider === "imessage-photon") {
-            const adapter = runtime.get(endpoint.id)?.getProviderAdapter();
-            if (adapter && "endTyping" in adapter && typeof adapter.endTyping === "function") {
-              await (adapter.endTyping as (id: string) => Promise<void>)(thread.id).catch(() => {});
-            }
+            await endPhotonTyping(runtime.get(endpoint.id), thread.id);
           }
         }
         const responseText =

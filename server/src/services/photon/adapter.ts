@@ -106,7 +106,13 @@ export function formatPhotonPlainText(input: string): string {
       out.push(line);
       continue;
     }
-    let next = line
+    const codeSpans: string[] = [];
+    let next = line.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+      const token = `\uE000PHOTONCODE${codeSpans.length}\uE001`;
+      codeSpans.push(code);
+      return token;
+    });
+    next = next
       .replace(/^(\s*)#{1,6}\s+/, "$1")
       .replace(/^(\s*)>\s?/, "$1")
       .replace(/^(\s*)[-*]\s+/, "$1• ");
@@ -118,23 +124,25 @@ export function formatPhotonPlainText(input: string): string {
       const clean = label.trim();
       return clean && clean !== url ? `${clean} (${url})` : url;
     });
-    next = next.replace(/`([^`\n]+)`/g, "$1");
     next = next.replace(/\*\*([^*\n]+)\*\*/g, "$1");
     next = next.replace(/(^|[\s([{"'])__([^_\n]+)__(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
     next = next.replace(/~~([^~\n]+)~~/g, "$1");
     next = next.replace(/(^|[\s([{"'])\*([^*\n]+)\*(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
     next = next.replace(/(^|[\s([{"'])_([^_\n]+)_(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    if (codeSpans.length > 0) {
+      next = next.replace(/\uE000PHOTONCODE(\d+)\uE001/g, (_m, idx: string) => codeSpans[Number(idx)] ?? "");
+    }
     out.push(next);
   }
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function textOf(message: AdapterPostableMessage): string {
-  if (typeof message === "string") return formatPhotonPlainText(message);
-  if ("markdown" in message) return formatPhotonPlainText(message.markdown);
-  if ("raw" in message) return message.raw;
-  if ("ast" in message) return formatPhotonPlainText(stringifyMarkdown(message.ast));
-  if ("fallbackText" in message) return formatPhotonPlainText(message.fallbackText ?? "");
+function rawTextOf(message: AdapterPostableMessage): { text: string; formatMarkdown: boolean } {
+  if (typeof message === "string") return { text: message, formatMarkdown: true };
+  if ("markdown" in message) return { text: message.markdown, formatMarkdown: true };
+  if ("raw" in message) return { text: message.raw, formatMarkdown: false };
+  if ("ast" in message) return { text: stringifyMarkdown(message.ast), formatMarkdown: true };
+  if ("fallbackText" in message) return { text: message.fallbackText ?? "", formatMarkdown: true };
   throw new Error("Photon requires a reviewed text or poll publication");
 }
 
@@ -607,7 +615,31 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   ): Promise<{ id: string; messageIds: string[] }> {
     const chat = await this.chatInfo(id);
     if (chat.isArchived) throw new Error("Photon conversation is unavailable");
-    const text = textOf(message);
+    const extracted = rawTextOf(message);
+    let text = extracted.formatMarkdown
+      ? formatPhotonPlainText(extracted.text)
+      : extracted.text;
+    if (extracted.formatMarkdown && text !== extracted.text) {
+      const existingFirstPart = await this.state.read<SendRecord>(
+        `send:${publicationId}:text-0`,
+      );
+      if (existingFirstPart) {
+        const rawFirstPart = splitPhotonText(extracted.text)[0];
+        const rawDigest = createHash("sha256")
+          .update(
+            JSON.stringify({
+              chatGuid: chat.guid,
+              text: rawFirstPart,
+              replyTo: options.replyTo,
+              replaceMessageId: options.replaceMessageId,
+            }),
+          )
+          .digest("hex");
+        if (existingFirstPart.digest === rawDigest) {
+          text = extracted.text;
+        }
+      }
+    }
     const files =
       typeof message !== "string" && "files" in message
         ? (message.files ?? [])

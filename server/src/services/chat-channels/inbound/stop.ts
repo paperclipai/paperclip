@@ -172,7 +172,7 @@ export async function stopActiveConversationWork(
           errorCode: "cancelled",
         });
         stoppedRuns += 1;
-      } catch {
+      } catch (error) {
         const [stillActive] = await db
           .select({ id: heartbeatRuns.id })
           .from(heartbeatRuns)
@@ -183,9 +183,10 @@ export async function stopActiveConversationWork(
             ),
           )
           .limit(1);
-        if (!stillActive) {
-          stoppedRuns += 1;
+        if (stillActive) {
+          throw error;
         }
+        stoppedRuns += 1;
       }
     } else {
       const updated = await db
