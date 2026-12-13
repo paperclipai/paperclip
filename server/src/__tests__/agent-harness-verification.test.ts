@@ -41,6 +41,7 @@ describe("saved harness verification", () => {
   });
   it.each([
     ["fail", []], ["warn", ["claude_hello_probe_auth_required"]],
+    ["fail", ["claude_readiness_self_managed"]],
     ["warn", ["gemini_hello_probe_timed_out"]], ["pass", ["claude_hello_probe_skipped_custom_command"]],
     ["warn", ["claude_acp_anthropic_api_key_detected", "claude_acp_login_probe_unavailable"]],
     ["warn", ["cli_version_probe_mismatch"]], ["pass", [ADAPTER_AUTH_MISSING_CHECK_CODE]],
@@ -54,6 +55,8 @@ describe("saved harness verification", () => {
     ["warn", ["claude_acp_anthropic_api_key_detected", "claude_hello_probe_passed"]],
     ["pass", ["codex_hello_probe_succeeded"]], ["warn", ["ai_connection_api_key_reverified"]],
     ["pass", ["copilot_metadata_verified"]], ["warn", ["copilot_metadata_verified"]],
+    ["pass", ["claude_readiness_self_managed"]],
+    ["warn", ["claude_readiness_self_managed", "claude_anthropic_api_key_overrides_subscription"]],
   ] as const)("accepts %s with %j", (status, codes) => {
     expect(() => assertHarnessTestPassed(result(status, [...codes]))).not.toThrow();
   });

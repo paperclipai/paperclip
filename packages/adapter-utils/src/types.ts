@@ -784,6 +784,7 @@ export interface CreateConfigValues {
   fastMode: boolean;
   dangerouslyBypassSandbox: boolean;
   command: string;
+  selfManagedReadiness?: boolean;
   args: string;
   extraArgs: string;
   envVars: string;

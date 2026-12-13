@@ -693,4 +693,76 @@ describe("claude CLI local hello probe hardening", () => {
     expect(targetCheck).toBeTruthy();
     expect(targetCheck?.message).toContain("Paperclip host");
   });
+
+  it("skips managed probes and reports self-managed readiness for a custom command", async () => {
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "cli",
+        command: "/opt/wrappers/my-claude",
+        selfManagedReadiness: true,
+      },
+      executionTarget: null,
+      environmentName: null,
+    });
+
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    expect(result.status).toBe("pass");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "claude_readiness_self_managed",
+      level: "info",
+      detail: "/opt/wrappers/my-claude",
+    }));
+    expect(result.checks.some((check) => check.code.includes("hello_probe"))).toBe(false);
+    expect(result.checks.some((check) => check.code === "claude_hello_probe_skipped_custom_command")).toBe(false);
+  });
+
+  it("honors selfManagedReadiness for a claude-named custom command and suppresses the version-probe mismatch", async () => {
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "cli",
+        command: "/opt/wrappers/claude",
+        model: "claude-fable-5-1",
+        selfManagedReadiness: true,
+      },
+      executionTarget: null,
+      environmentName: null,
+    });
+
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    expect(result.status).toBe("pass");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "claude_readiness_self_managed",
+      level: "info",
+      detail: "/opt/wrappers/claude",
+    }));
+    expect(result.checks.some((check) => check.code === "claude_cli_version_probe_mismatch")).toBe(false);
+  });
+
+  it("still fails hard when a self-managed command is unresolvable", async () => {
+    ensureAdapterExecutionTargetCommandResolvable.mockRejectedValueOnce(new Error("not executable"));
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "cli",
+        command: "/opt/wrappers/my-claude",
+        selfManagedReadiness: true,
+      },
+      executionTarget: null,
+      environmentName: null,
+    });
+
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "claude_command_unresolvable",
+      level: "error",
+    }));
+    expect(result.checks.some((check) => check.code === "claude_readiness_self_managed")).toBe(false);
+  });
 });
