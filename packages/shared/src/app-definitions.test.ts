@@ -2065,8 +2065,11 @@ it("exposes Wix in the app store with OAuth DCR, dark branding, 35 reviewed tool
   expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.reviewedTools?.unlisted).toBe("write");
   expect(app!.reviewedTools?.read).toHaveLength(25);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["ListWixSites", "GetSiteContext", "SearchWixRESTDocumentation"]));
   expect(app!.reviewedTools?.write).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["CreateSiteFromTemplate", "UploadImageToWixSite"]));
   expect(app!.reviewedTools?.destructive).toHaveLength(4);
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["ExecuteWixAPI", "CallWixSiteAPI", "ManageWixSite", "UploadHeadlessWebsiteFiles"]));
   expect(app!.agentInstructions?.id).toBe("wix-default-v1");
   expect(app!.agentInstructions?.version).toBe(1);
 });
