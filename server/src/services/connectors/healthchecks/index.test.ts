@@ -331,5 +331,23 @@ describe("Healthchecks.io REST connector", () => {
     });
     expect(dispatched).toBe(true);
     expect(signalAborted).toBe(true);
+
+    let preAbortedCalls = 0;
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException("timeout", "TimeoutError"));
+    const expiredClient = healthchecksClient(
+      { Authorization: `Bearer ${secret}` },
+      async () => {
+        preAbortedCalls += 1;
+        return jsonResponse(sampleCheck);
+      },
+      preAborted.signal,
+      Date.now() + 5_000,
+    );
+    await expect(expiredClient.invoke("healthchecks_create_check", { name: "Never Sent" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "healthchecks_deadline_exceeded" },
+    });
+    expect(preAbortedCalls).toBe(0);
   });
 });

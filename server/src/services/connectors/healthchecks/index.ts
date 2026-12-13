@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { HttpError } from "../../../errors.js";
 import { createGovernedRestTransport, extractBearerAuthorization, type GovernedRestRequest } from "../rest-transport.js";
 import { HEALTHCHECKS_API_URL, healthchecksOperations } from "./catalog.js";
@@ -14,6 +15,7 @@ export {
 export type HealthchecksRequest = GovernedRestRequest;
 
 const MAX_BYTES = 4 * 1024 * 1024;
+const WRITE_TRACK_HEADER = "X-Paperclip-Healthchecks-Write";
 const record = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const failure = (status: number, code: string, message: string) => new HttpError(status, message, { code });
@@ -101,8 +103,15 @@ export function healthchecksClient(
     message: "Reconnect Healthchecks.io to restore its API key.",
   });
 
+  const dispatchedWrites = new Set<string>();
+
   const wireRequest: HealthchecksRequest = (url, init) => {
     const nextHeaders = new Headers(init.headers);
+    const writeId = nextHeaders.get(WRITE_TRACK_HEADER);
+    if (writeId) {
+      nextHeaders.delete(WRITE_TRACK_HEADER);
+      dispatchedWrites.add(writeId);
+    }
     nextHeaders.delete("Authorization");
     nextHeaders.set("X-Api-Key", token);
     return request(url, { ...init, headers: nextHeaders });
@@ -174,13 +183,15 @@ export function healthchecksClient(
   }
 
   async function sendWrite(path: string, jsonBody?: Record<string, unknown>): Promise<unknown> {
+    const writeId = crypto.randomUUID();
+    const writeHeaders = { [WRITE_TRACK_HEADER]: writeId };
     try {
       const response = jsonBody === undefined
-        ? await transport.send({ path, method: "POST" })
-        : await transport.send({ path, method: "POST", jsonBody });
+        ? await transport.send({ path, method: "POST", headers: writeHeaders })
+        : await transport.send({ path, method: "POST", headers: writeHeaders, jsonBody });
       return response.body;
     } catch (error) {
-      if (error instanceof HttpError && error.status === 504) {
+      if (error instanceof HttpError && error.status === 504 && dispatchedWrites.has(writeId)) {
         throw failure(
           504,
           "healthchecks_outcome_unknown",
@@ -188,6 +199,8 @@ export function healthchecksClient(
         );
       }
       throw error;
+    } finally {
+      dispatchedWrites.delete(writeId);
     }
   }
 

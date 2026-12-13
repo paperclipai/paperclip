@@ -39,7 +39,7 @@
   "agentInstructions": {
     "id": "healthchecks-default-v1",
     "version": 1,
-    "text": "When working with Healthchecks.io:\n- Inspect existing checks, recent pings, and status flips before creating, pausing, or resuming monitors.\n- Never pause production monitors or create new checks unless the user explicitly asks to change monitoring state.\n- Include check status, last ping time, and grace/timeout windows when summarizing incident or uptime findings."
+    "text": "When working with Healthchecks.io: inspect existing checks, recent pings, and status flips before creating, pausing, or resuming monitors, and never pause production monitors or create new checks unless the user explicitly asks to change monitoring state. Send only check names, slugs, tags, schedules, and non-secret descriptions—never credentials or sensitive payloads. If a read fails, report the error clearly; if a write fails or times out, inspect current check state before retrying."
   },
   "methods": [
     {
