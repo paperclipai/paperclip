@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "apify",
+      "provider": "Apify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/apify.svg",
+      "sourceUrl": "https://docs.apify.com/img/apify_logo.svg"
     }
   ]
 }
