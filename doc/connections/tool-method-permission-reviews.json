@@ -3,6 +3,23 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "pandadoc",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read PandaDoc documents, document details, templates, contacts, and folders, and create documents from templates, send documents, or create contacts via the reviewed REST adapter against https://api.pandadoc.com/public/v1.",
+      "evidence": [
+        "https://developers.pandadoc.com/reference/about",
+        "https://app.pandadoc.com/a/#/settings/api-dashboard/configuration"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create a Sandbox or Production API key in PandaDoc API Dashboard. Paperclip invokes only reviewed document/template/contact/folder reads and document/contact writes; destructive document deletion is excluded in v1.",
+      "evidenceLimit": "Live-verified read-only document, document details, template, and contact calls against https://api.pandadoc.com/public/v1; document creation/send and contact creation writes are unit-tested."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",

@@ -420,6 +420,12 @@
       "localAsset": "/brands/apps/pagerduty.svg"
     },
     {
+      "slug": "pandadoc",
+      "provider": "PandaDoc",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pandadoc.png"
+    },
+    {
       "slug": "planetscale",
       "provider": "PlanetScale",
       "catalogVisible": false,
