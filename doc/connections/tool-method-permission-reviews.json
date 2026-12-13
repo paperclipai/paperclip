@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "convex",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Reviewed native REST adapter covering 9 Convex deployment tools (6 read: deployment state, list tables, get shapes, list functions, list env var names, run query; 3 write: run mutation, run action, update env vars).",
+      "evidence": [
+        "https://docs.convex.dev/http-api/",
+        "https://docs.convex.dev/cli/deploy-key-types"
+      ],
+      "keyPermissions": "Generate a Deploy Key in Convex Dashboard -> Settings -> URL & Deploy Key. Access is scoped to the targeted deployment.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with deployment `silent-echidna-542` and Deploy Key against `https://silent-echidna-542.convex.cloud`, discovered 9 reviewed REST tools (6 read, 3 write) all defaulted to Allowed with Agent instructions ON, and executed a real Paperclip agent task invoking `convex_get_deployment_state`, `convex_list_tables`, and `convex_get_shapes` returning live state `running` and tables `_scheduled_jobs`, `_file_storage`."
     }
   ]
 }

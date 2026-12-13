@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1607,6 +1607,7 @@ describe("AppDefinition catalog", () => {
       "aws:aws-role:accessLevel",
       "aws:aws-role:endpointRegion",
       "clickhouse:mcp-oauth:serviceId",
+      "convex:rest-api-key:deployment",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
       "shopify:storefront-mcp:storeDomain",
@@ -2043,5 +2044,15 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/canva.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Convex in the app store with deployment scoping, agent instructions, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "convex");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/convex.png");
+  expect(app!.agentInstructions?.id).toBe("convex-default-v1");
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://{deployment}.convex.cloud");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

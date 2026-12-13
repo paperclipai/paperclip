@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { CONVEX_TOOLS, isConvexConnection, isCurrentConvexCatalogEntry, convexClient, convexRisk, resolveConvexBaseUrl } from "./convex/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "convex", name: "Convex",
+    matches: isConvexConnection, tools: CONVEX_TOOLS,
+    risk: convexRisk, isCurrent: isCurrentConvexCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      convexClient(resolveConvexBaseUrl(connection.config) ?? "", headers, request, { signal, deadlineAt }),
   },
 ];
 
