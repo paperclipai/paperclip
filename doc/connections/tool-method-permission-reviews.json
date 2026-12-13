@@ -1660,6 +1660,21 @@
       "liveProof": "not-run"
     },
     {
+      "app": "ngrok",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List and inspect reserved domains, endpoints, tunnels, tunnel sessions, and manage IP policies and reserved domain metadata via ngrok REST API v2.",
+      "evidence": [
+        "https://ngrok.com/docs/api/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (GET https://api.ngrok.com/api_keys and /reserved_domains with ngrok-version: 2; live Paperclip Runner verification via ngrok_list_reserved_domains, ngrok_list_endpoints, ngrok_list_ip_policies)",
+      "keyPermissions": "Actions permitted by the ngrok API key (read reserved domains, endpoints, tunnels, sessions, and manage IP policies). Paperclip cannot expand an API key's permissions."
+    },
+    {
       "app": "netlify",
       "method": "mcp-oauth",
       "auth": "oauth",

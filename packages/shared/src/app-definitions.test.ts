@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,6 +2036,29 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes ngrok in the app store with REST API key, light/dark SVGs, and Allowed defaults", () => {
+  const ngrok = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "ngrok");
+  expect(ngrok).toBeDefined();
+  expect(ngrok!.branding).toEqual({
+    logoUrl: "/brands/apps/ngrok.svg",
+    darkLogoUrl: "/brands/apps/ngrok-dark.svg",
+  });
+  expect(ngrok!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(ngrok!.methods[0]?.transport).toBe("rest_api");
+  expect(ngrok!.methods[0]?.defaults).toEqual({
+    serverUrl: "https://api.ngrok.com",
+  });
+  expect(ngrok!.methods[0]?.consoleLinks?.keys).toBe("https://dashboard.ngrok.com/api");
+  expect(recommendedDefaultsForApp(ngrok!, "rest-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(ngrok!.agentInstructions).toMatchObject({
+    id: "ngrok-default-v1",
+    version: 1,
+  });
 });
 
 it("exposes Canva in the app store with Allowed read/write defaults", () => {

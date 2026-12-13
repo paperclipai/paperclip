@@ -396,6 +396,13 @@
       "darkAsset": "/brands/apps/netlify-dark.svg"
     },
     {
+      "slug": "ngrok",
+      "provider": "ngrok",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ngrok.svg",
+      "darkAsset": "/brands/apps/ngrok-dark.svg"
+    },
+    {
       "slug": "neon",
       "provider": "Neon",
       "catalogVisible": true,
