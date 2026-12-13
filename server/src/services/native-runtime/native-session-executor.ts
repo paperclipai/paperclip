@@ -312,7 +312,7 @@ import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKe
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import {
-  dispatchToolCallback, recoverToolCallback, toolCallbackOwnedByThisProcess, type SemanticInputAdmission,
+  dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -6345,7 +6345,7 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
       const orphaned = (event: Record<string, unknown>) => {
         const callId = toolInputCallId(event);
         return options.remoteRunnerGone === true && callId !== null
-          && !toolCallbackOwnedByThisProcess(identity.runId, callId);
+          && !toolCallbackRunningInThisProcess(identity.runId, callId);
       };
       const unanswered = (control.committedEvents as unknown[]).map(record)
         .filter(event => isToolInputEvent(event) && !answered.has(event.sourceEventId) && !orphaned(event));
@@ -6507,7 +6507,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   if (!prior || prior.run.runtimeMode !== "native") return refuse("owner_missing");
   if (!TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.run.status)) return refuse("owner_run_not_terminal");
-  const stoppedOwner = confirmedGonePluginTask && prior.run.status === "cancelled"
+  const stoppedOwner = remoteRunnerGone && prior.run.status === "cancelled"
     && prior.owner.phase === "terminal_failure" && prior.owner.failureCode === "native_retry_cancelled"
     && !prior.owner.resultId && hasAcknowledgedNativeRunStopReceipt(prior.run);
   if (!stoppedOwner && prior.owner.phase !== "committed") return refuse(`owner_${retirementReasonName("ownerPhase", prior.owner.phase)}`);

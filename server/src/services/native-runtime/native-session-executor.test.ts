@@ -18908,7 +18908,7 @@ describe("runnerd provider runtime wiring", () => {
   });
 
   it.each(["settled", "resumed-other-sandbox", "unsettled-journal", "restart-orphaned-tool-input",
-    "tool-input-running-here"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
+    "failed-tool-input-dispatch", "tool-input-running-here"] as const)("retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: %s", async mode => {
     const first = { ...scopedNativeExecution(`warm-created-sandbox-projection-${mode}`),
       schema: "paperclip.native-execution-input.v5" as const,
       provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
@@ -18922,13 +18922,19 @@ describe("runnerd provider runtime wiring", () => {
     await rm(root, { recursive: true, force: true });
     const close = vi.fn<() => Promise<void>>(async () => { throw new Error("Daytona sandbox lease sandbox-a is no longer active."); });
     const nextClose = vi.fn(async () => undefined);
-    const toolInputUnanswered = mode === "restart-orphaned-tool-input" || mode === "tool-input-running-here";
-    const settles = mode === "settled" || mode === "resumed-other-sandbox" || mode === "restart-orphaned-tool-input";
+    const toolInputUnanswered = mode === "restart-orphaned-tool-input" || mode === "failed-tool-input-dispatch"
+      || mode === "tool-input-running-here";
+    const settles = mode === "settled" || mode === "resumed-other-sandbox" || mode === "restart-orphaned-tool-input"
+      || mode === "failed-tool-input-dispatch";
     let finishRunningCallback = () => {};
     const runningCallback = mode === "tool-input-running-here"
       ? dispatchToolCallback(first.binding.runId, "connections-search-call",
         () => new Promise<void>(resolve => { finishRunningCallback = resolve; }))
-      : Promise.resolve();
+      : mode === "failed-tool-input-dispatch"
+        ? dispatchToolCallback(first.binding.runId, "connections-search-call",
+          async () => { throw new Error("dispatch aborted"); }).catch(() => undefined)
+        : Promise.resolve();
+    if (mode === "failed-tool-input-dispatch") await runningCallback;
     const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "done", completionClaim: { contractRevision: first.completionContract.contract.revision, objectiveSatisfied: true,
         criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
@@ -22711,6 +22717,203 @@ describe("runnerd provider runtime wiring", () => {
         resume.mockRestore();
       }
     },
+  );
+
+  it.each([
+    "cancelled-owner",
+    "cancelled-owner-with-failed-tool-input",
+    "running-tool-input-here",
+    "active-prior-lease",
+    "unacknowledged-stop",
+    "other-failure-code",
+  ] as const)(
+    "retires a cancelled ordinary gone remote sandbox owner with embedded Postgres only when safe: %s",
+    async mode => {
+      const dbModule = await import("@paperclipai/db");
+      const { resolveExternalTestDatabaseUrl } = await import("../../__tests__/helpers/external-test-database.js");
+      const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_DATABASE_URL");
+      const temporary = externalUrl
+        ? { connectionString: externalUrl, cleanup: () => dbModule.closeRegisteredClients(externalUrl) }
+        : await (await import("../../__tests__/helpers/embedded-postgres.js")).startEmbeddedPostgresTestDatabase(`retire-cancelled-remote-${mode}-`);
+      const pgDb = dbModule.createDb(temporary.connectionString);
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      const workspaceId = randomUUID();
+      const priorRunId = randomUUID();
+      const nextRunId = randomUUID();
+      const priorLeaseId = randomUUID();
+      const nextLeaseId = randomUUID();
+      const normalizedSessionId = `gone-remote-cancelled-${mode}-${randomUUID()}`;
+      const first = {
+        ...execution,
+        schema: "paperclip.native-execution-input.v5" as const,
+        executionMode: "default" as const,
+        planningContext: null,
+        runtimeContext: nativeRuntimeContextFixture(),
+        binding: { ...execution.binding, companyId, agentId, issueId, runId: priorRunId, executionWorkspaceId: workspaceId },
+        provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+        session: {
+          ...execution.session,
+          driverKind: "codex_app_server" as const,
+          normalizedSessionId,
+          lifecyclePolicy: { mode: "per_turn" as const, idleTimeoutMs: null },
+        },
+      } as NativeExecutionInput;
+      parseNativeExecutionInput(first);
+      const next = { ...first, binding: { ...first.binding, runId: nextRunId } };
+      const identity = {
+        runId: priorRunId,
+        normalizedSessionId,
+        runnerInstanceId: `runner-${mode}`,
+        environmentLeaseId: priorLeaseId,
+        turnId: "turn-cancelled-1",
+        itemId: "item-cancelled-1",
+      };
+      const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+      const hasUnansweredTool = mode === "cancelled-owner-with-failed-tool-input" || mode === "running-tool-input-here";
+      const toolCallId = `call-${mode}`;
+      let finishRunningCallback = () => {};
+      const runningCallback = mode === "running-tool-input-here"
+        ? dispatchToolCallback(priorRunId, toolCallId, () => new Promise<void>(resolve => { finishRunningCallback = resolve; }))
+        : mode === "cancelled-owner-with-failed-tool-input"
+          ? dispatchToolCallback(priorRunId, toolCallId, async () => { throw new Error("aborted"); }).catch(() => undefined)
+          : Promise.resolve();
+      if (mode === "cancelled-owner-with-failed-tool-input") await runningCallback;
+      try {
+        await mkdir(join(scoped, "control-plane"), { recursive: true });
+        await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+          ...durableControlPlaneState(identity),
+          commands: [{ type: "turn.start", status: "completed" }],
+          committedEvents: [
+            ...(hasUnansweredTool ? [{
+              eventType: "semantic_tool.input",
+              sourceEventId: `input-${toolCallId}`,
+              envelope: {
+                ...identity,
+                payload: {
+                  payload: {
+                    semantic_tool: {
+                      callId: toolCallId,
+                      operationId: "paperclip_call_assigned_tool",
+                      input: { name: "read_pull_request", arguments: {} },
+                    },
+                  },
+                },
+              },
+            }] : []),
+            { eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "needs_review" } } },
+          ],
+        }));
+
+        const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+        const controller = await currentNativeControllerIdentity();
+        await pgDb.insert(dbModule.companies).values({ id: companyId, name: "Gone Remote Cancelled", issuePrefix: "GRC" });
+        await pgDb.insert(dbModule.agents).values({ id: agentId, companyId, name: "Remote Reviewer" });
+        await pgDb.insert(dbModule.issues).values({ id: issueId, companyId, title: "Review PR", status: "in_progress", assigneeAgentId: agentId });
+        await pgDb.insert(dbModule.executionWorkspaces).values({
+          id: workspaceId,
+          companyId,
+          sourceIssueId: issueId,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          name: "review-workspace",
+        });
+        await pgDb.insert(dbModule.heartbeatRuns).values({
+          id: priorRunId,
+          companyId,
+          agentId,
+          nativeIssueId: issueId,
+          invocationSource: "assignment",
+          status: "cancelled",
+          errorCode: "cancelled",
+          runtimeMode: "native",
+          runnerProfileJson: { nativeExecutionInput: first },
+          resultJson: {
+            nativeCancellation: {
+              schema: "paperclip.native-cancellation.v1",
+              runId: priorRunId,
+              companyId,
+              issueId,
+              scope: "run",
+              reasonCode: "cancellation_run_only",
+              dispatched: true,
+              dispatchState: mode === "unacknowledged-stop" ? "requested" : "acknowledged",
+              intentAuditId: "intent-1",
+              acknowledgementAuditId: "ack-1",
+            },
+          },
+        });
+        await pgDb.insert(dbModule.nativeRunFinalizations).values({
+          runId: priorRunId,
+          companyId,
+          issueId,
+          phase: "terminal_failure",
+          failureCode: mode === "other-failure-code" ? "provider_failed" : "native_retry_cancelled",
+          resultId: null,
+          leaseOwner: null,
+          recoveryState: null,
+          controllerPid: controller.pid,
+          controllerProcessStartedAt: controller.processStartedAt,
+          controllerBootId: controller.bootId,
+        });
+        await pgDb.insert(dbModule.environmentLeases).values({
+          id: priorLeaseId,
+          companyId,
+          heartbeatRunId: priorRunId,
+          executionWorkspaceId: workspaceId,
+          provider: "daytona",
+          providerLeaseId: "sandbox-prior-a",
+          status: mode === "active-prior-lease" ? "active" : "released",
+          releasedAt: mode === "active-prior-lease" ? null : new Date(),
+          cleanupStatus: mode === "active-prior-lease" ? null : "success",
+        });
+
+        state.createBackend.mockClear();
+        const home = join(isolatedStateDirectory, `gone-remote-cancelled-${mode}`);
+        await mkdir(home, { recursive: true });
+        await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+        const launch = {
+          db: pgDb,
+          execution: next,
+          runnerInstanceId: "replacement-runner",
+          runnerIngressAuthorized: true,
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "revision",
+          managedAiAccountIdentity: "account",
+          runnerEnvironment: { ANTHROPIC_API_KEY: "synthetic-fixture" },
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/home/daytona/workspace",
+            leaseId: nextLeaseId,
+            runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+            sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-next-b" },
+          } as never,
+        };
+
+        if (mode === "cancelled-owner" || mode === "cancelled-owner-with-failed-tool-input") {
+          await expect(createRunnerdBackend(launch)).resolves.toBeDefined();
+          expect(state.createBackend).toHaveBeenCalledOnce();
+          expect(existsSync(join(scoped, "continuity-breaks"))).toBe(true);
+        } else if (mode === "running-tool-input-here") {
+          await expect(createRunnerdBackend(launch)).rejects.toThrow(
+            "retirement_refused=journal_tool_input_unanswered(semantic.paperclip_call_assigned_tool.no_result)",
+          );
+          expect(state.createBackend).not.toHaveBeenCalled();
+          expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
+        } else {
+          await expect(createRunnerdBackend(launch)).rejects.toThrow("retirement_refused=owner_terminal_failure");
+          expect(state.createBackend).not.toHaveBeenCalled();
+          expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
+        }
+      } finally {
+        finishRunningCallback();
+        await runningCallback;
+        await temporary.cleanup();
+      }
+    },
+    120_000,
   );
 
   it.each(["plugin-receipt", "verified-backup"] as const)(
