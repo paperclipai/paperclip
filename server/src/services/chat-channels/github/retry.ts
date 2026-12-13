@@ -77,3 +77,10 @@ export function githubPublicationRetry(error: unknown, attempts: number) {
       : {}),
   };
 }
+
+/** A later authorization denial cannot disprove an earlier ambiguous write. */
+export function githubPublicationMayHaveWritten(action: { status: string; result: Record<string, unknown> | null }) {
+  return action.result?.replyWriteStarted === true || ["received", "processing"].includes(action.status) ||
+    (action.status === "failed" && (action.result?.retryable === true || action.result?.code === "publication_failed")) ||
+    (action.status === "cancelled" && Number(action.result?.attempts ?? 0) > 1);
+}

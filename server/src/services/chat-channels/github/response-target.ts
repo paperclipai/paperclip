@@ -23,6 +23,8 @@ export const baseThreadId = (threadId: string) => threadId.replace(/:rc:[1-9][0-
 export const isMainPullResponse = (source: GitHubResponseSource) =>
   !source.replyId && isMainPullThread(source.conversation.externalThreadId);
 
+export const githubResponseActionKey = (deliveryId: string) => `github_response:${deliveryId}`;
+
 export const requestResponseMarker = (source: GitHubResponseSource) => `<!-- paperclip-response:${createHash("sha256")
   .update(`${source.endpoint.companyId}:${source.endpoint.id}:${source.delivery.id}`).digest("hex")} -->`;
 

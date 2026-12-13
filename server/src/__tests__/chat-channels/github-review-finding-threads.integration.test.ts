@@ -212,12 +212,14 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
 
     it.each([
       "merged pull request",
+      "inherited board follow-up",
       "failed original reply after publishing a finding",
       "confirmed original reply after publishing a finding",
     ] as const)("requires a published reply to complete a signed author follow-up (%s)", async (scenario) => {
       const f = await subscribedGitHubFixture("github:paperclipai/paperclip:418:rc:83000");
       const author = { id: 42, login: "octocat", type: "User" };
-      const merged = scenario === "merged pull request";
+      const inherited = scenario === "inherited board follow-up";
+      const merged = scenario === "merged pull request" || inherited;
       let failOriginalReply = scenario === "failed original reply after publishing a finding";
       if (!merged) {
         const saved = await f.management.configuration(f.endpoint.id, "owner-user");
@@ -306,9 +308,30 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         cursor = page.nextCursor;
       } while (cursor);
       expect(wakeBody).toContain("Fixed the earlier finding.");
+      let replySession = session;
+      if (inherited) {
+        const parent = await initializeRunIdentity(db, {
+          companyId: f.companyId, runId: run.id, issueId, responsibleUserId: "owner-user",
+          messageIds: [wake.wakeCommentId], cause: "instruction",
+        });
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+        const [boardMessage] = await db.insert(issueComments).values({ companyId: f.companyId, issueId,
+          authorType: "user", authorUserId: "owner-user", body: "Please send that reply to GitHub.",
+        }).returning();
+        const [followUp] = await db.insert(heartbeatRuns).values({
+          companyId: f.companyId, agentId: f.assignedAgentId, nativeIssueId: issueId, status: "running",
+          runtimeMode: "native", contextSnapshot: { source: "issue_comment", wakeCommentId: boardMessage.id },
+        }).returning();
+        await initializeRunIdentity(db, {
+          companyId: f.companyId, runId: followUp.id, issueId, responsibleUserId: "owner-user",
+          parentContextId: parent.id, messageIds: [boardMessage.id], cause: "instruction",
+        });
+        await db.update(issues).set({ executionRunId: followUp.id }).where(eq(issues.id, issueId));
+        replySession = { ...session, runId: followUp.id };
+      }
       const review = githubChatReviewService(db, f.providerFetch);
-      expect(await review.execute(session, "read_pull_request", { section: "metadata" })).toMatchObject({ pull: { merged } });
-      const finish = (summary: string) => nativeCompletionFeedback(db, run.id, {
+      expect(await review.execute(replySession, "read_pull_request", { section: "metadata" })).toMatchObject({ pull: { merged } });
+      const finish = (summary: string) => nativeCompletionFeedback(db, replySession.runId, {
         schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary,
         completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
         evidence: [], verification: [], attentionRequests: [], artifacts: [],
@@ -349,7 +372,7 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         return;
       }
       const reply = { body: "Thanks, the change addresses the finding.", idempotencyKey: "merged-author-reply" };
-      await expect(review.execute(session, "comment", reply)).resolves.toMatchObject({ status: "processed" });
+      await expect(review.execute(replySession, "comment", reply)).resolves.toMatchObject({ status: "processed" });
       await expect(finish("Replied in the original thread.")).resolves.toContain("Completion report accepted");
       expect(replyTargets).toContain("/repos/paperclipai/paperclip/pulls/418/comments/83000/replies");
       expect(f.responseWrites.filter(write => write.body.startsWith(reply.body))).toEqual([

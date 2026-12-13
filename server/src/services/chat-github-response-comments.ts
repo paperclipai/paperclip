@@ -23,7 +23,7 @@ import { githubRunReplyState } from "./chat-run-publications.js";
 import { logActivity } from "./activity-log.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
-import { isMainPullResponse, legacyPullResponseMarkers, pullResponseMarker, requestResponseMarker,
+import { githubResponseActionKey, isMainPullResponse, legacyPullResponseMarkers, pullResponseMarker, requestResponseMarker,
   retireLegacyResponsePlaceholder, stagePullResponse, type GitHubResponseSource } from "./chat-channels/github/response-target.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -33,7 +33,6 @@ type Source = GitHubResponseSource;
 type Comment = { id: number; body?: string; html_url: string; user?: { login?: string } };
 const generation = (endpoint: Source["endpoint"]) => (endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
 const stoppedAcknowledgement = Symbol("stopped GitHub acknowledgement");
-const actionKey = (deliveryId: string) => `github_response:${deliveryId}`;
 const statusMarker = "<!-- paperclip-response-kind:status -->";
 // The complete status notices posted before the kind marker existed.
 const legacyStatusBodies = new Set(["Work is paused. Your request is saved. See the Paperclip task for details.",
@@ -70,7 +69,7 @@ async function findResponseComment(source: Source, api: Api, legacyMarkers: stri
 async function stageResponse(db: Db, source: Source) {
   const lookup = () => db.select().from(chatActions).where(and(
     eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
-    eq(chatActions.providerActionId, actionKey(source.delivery.id)),
+    eq(chatActions.providerActionId, githubResponseActionKey(source.delivery.id)),
   )).then(rows => rows[0]);
   const existing = await lookup();
   const response = existing ?? await db.transaction(async tx => {
@@ -79,7 +78,7 @@ async function stageResponse(db: Db, source: Source) {
       companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
       conversationId: source.conversation.id, deliveryId: source.delivery.id,
       principalId: source.delivery.principalId, kind: "github_response_comment",
-      providerActionId: actionKey(source.delivery.id),
+      providerActionId: githubResponseActionKey(source.delivery.id),
       payload: { botExternalId: source.endpoint.botExternalId, agentId: source.endpoint.assignedAgentId },
       status: "received",
     }).onConflictDoNothing().returning();

@@ -1,3 +1,4 @@
+import { githubPublicationMayHaveWritten } from "./chat-channels/github/retry.js";
 import { notifyChatNativeProgress } from "./chat-native-progress-notifications.js";
 import { allowsAutomaticRunPublication, chatRunProjectionWindow } from "./chat-run-publication-policy.js";
 import { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
@@ -147,25 +148,13 @@ export async function githubLatestTaskResponseUrl(
 /** A missing receipt is not proof that a provider write never arrived. */
 export async function githubRunReplyState(
   db: Db,
-  input: { companyId: string; issueId: string; runId: string; endpointId: string } & (
-    { sourceCommentId?: string; requireSettled?: boolean; requireThreadReply?: false } |
-    { sourceCommentId: string; requireSettled?: never; requireThreadReply: true }
-  ),
+  input: { companyId: string; issueId: string; runId: string; endpointId: string; sourceCommentId?: string; requireSettled?: boolean },
 ): Promise<"none" | "unsettled" | "confirmed"> {
   const actions = await db
     .select({
       status: chatActions.status,
       operation: sql<string>`${chatActions.payload}->>'operation'`,
       reviewId: sql<string | null>`${chatActions.payload}->>'reviewId'`,
-      // The response receipt proves the original thread was answered even
-      // if a later assessment step failed or never returned a result.
-      threadReplyConfirmed: input.requireThreadReply ? sql<boolean>`exists (select 1 from chat_actions response
-        where response.company_id = ${chatActions.companyId} and response.endpoint_id = ${chatActions.endpointId}
-          and response.conversation_id = ${chatActions.conversationId} and response.delivery_id = ${chatActions.deliveryId}
-          and response.kind = 'github_response_comment' and response.status = 'processed'
-          and response.result->>'replyRunId' = ${input.runId}
-          and response.result->>'final' = 'true'
-          and nullif(response.result->>'id', '') is not null and nullif(response.result->>'url', '') is not null)` : sql<boolean>`false`,
       result: sql<Record<string, unknown> | null>`case when ${chatActions.result} is null then null else jsonb_build_object(
         'reviewId', ${chatActions.result}->'reviewId', 'id', ${chatActions.result}->'id', 'url', ${chatActions.result}->'url', 'summaryUrl', ${chatActions.result}->'summaryUrl',
         'replyWriteStarted', ${chatActions.result}->'replyWriteStarted', 'retryable', ${chatActions.result}->'retryable',
@@ -192,9 +181,7 @@ export async function githubRunReplyState(
       sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
       sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
       sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
-      input.requireThreadReply
-        ? sql`${chatActions.payload}->>'operation' in ('comment', 'assessment')`
-        : sql`${chatActions.payload}->>'operation' in ('comment', 'formal_review', 'assessment')`,
+      sql`${chatActions.payload}->>'operation' in ('comment', 'formal_review', 'assessment')`,
       input.sourceCommentId ? sql`exists (select 1 from chat_message_links source_link
         where source_link.company_id = ${chatActions.companyId} and source_link.endpoint_id = ${chatActions.endpointId}
           and source_link.conversation_id = ${chatActions.conversationId} and source_link.delivery_id = ${chatActions.deliveryId}
@@ -202,14 +189,13 @@ export async function githubRunReplyState(
     ));
   let unsettled = false, confirmed = false;
   for (const action of actions) {
-    if (action.threadReplyConfirmed) return "confirmed";
     if (input.requireSettled && (action.status !== "processed" || action.result?.deliveryUnknown === true)) {
       unsettled = true;
     }
     // An assessment can publish findings before a later step fails or loses
     // authority. Those receipts count as review output for callers that do
     // not need proof of a reply in the original thread.
-    if (action.operation === "assessment" && !input.requireSettled && !input.requireThreadReply) {
+    if (action.operation === "assessment" && !input.requireSettled) {
       const [review] = await db
         .select({ receipts: chatGitHubReviews.publicationReceipts })
         .from(chatGitHubReviews)
@@ -235,10 +221,7 @@ export async function githubRunReplyState(
           confirmed = true;
         } else if (input.requireSettled) unsettled = true;
       }
-    } else if (action.result?.replyWriteStarted === true || ["received", "processing"].includes(action.status) ||
-      (action.status === "failed" && (action.result?.retryable === true || action.result?.code === "publication_failed")) ||
-      // A later authorization denial cannot disprove an earlier ambiguous write.
-      (action.status === "cancelled" && Number(action.result?.attempts ?? 0) > 1)) {
+    } else if (githubPublicationMayHaveWritten(action)) {
       unsettled = true;
     }
   }

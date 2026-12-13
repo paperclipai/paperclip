@@ -1,54 +1,70 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import {
-  chatConversations,
-  chatDeliveries,
-  chatEndpoints,
-  chatEndpointResources,
-  chatGitHubConfigurations,
-  chatMessageLinks,
-  type Db,
-  type heartbeatRuns,
-} from "@paperclipai/db";
-import { deriveCommentId } from "../../../modules/run-dispatch/index.js";
-import { githubChatPrincipalAccess } from "../../chat-github-access.js";
-import { githubRunReplyState } from "../../chat-run-publications.js";
-import { chatRunSourceMessageId } from "../run-origin.js";
+import { and, eq, sql } from "drizzle-orm";
+import { chatActions, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { HttpError } from "../../../errors.js";
+import { githubResponseActionKey } from "./response-target.js";
+import { githubPublicationMayHaveWritten } from "./retry.js";
+import { resolveGitHubToolScope } from "./tool-scope.js";
+
+async function githubThreadReplyState(db: Db, source: Awaited<ReturnType<typeof resolveGitHubToolScope>>) {
+  const binding = and(
+    eq(chatActions.companyId, source.endpoint.companyId),
+    eq(chatActions.endpointId, source.endpoint.id),
+    eq(chatActions.conversationId, source.conversation.id),
+    eq(chatActions.deliveryId, source.delivery.id),
+  );
+  // The request ledger has a unique provider action key per endpoint. It
+  // records a verified reply even if a later step of the assessment failed.
+  const [reply] = await db.select({ result: chatActions.result }).from(chatActions).where(and(
+    binding,
+    eq(chatActions.providerActionId, githubResponseActionKey(source.delivery.id)),
+    eq(chatActions.kind, "github_response_comment"),
+    eq(chatActions.status, "processed"),
+  ));
+  if (reply?.result?.replyRunId === source.run.id && reply.result.final === true && reply.result.id && reply.result.url) {
+    return "confirmed";
+  }
+
+  const actions = await db.select({
+    status: chatActions.status,
+    operation: sql<string>`${chatActions.payload}->>'operation'`,
+    result: chatActions.result,
+  }).from(chatActions).where(and(
+    binding,
+    eq(chatActions.kind, "github_review_publication"),
+    sql`${chatActions.payload}->'session'->>'companyId' = ${source.endpoint.companyId}`,
+    sql`${chatActions.payload}->'session'->>'agentId' = ${source.agent.id}`,
+    sql`${chatActions.payload}->'session'->>'issueId' = ${source.issue.id}`,
+    sql`${chatActions.payload}->'session'->>'runId' = ${source.run.id}`,
+    sql`${chatActions.payload}->>'operation' in ('comment', 'assessment')`,
+  ));
+  let unsettled = false;
+  for (const action of actions) {
+    if (action.status === "processed") {
+      // Older actions can attest to the exact comment or summary directly.
+      if (action.operation === "assessment" && action.result?.summaryUrl) return "confirmed";
+      if (action.operation === "comment") {
+        if (action.result?.id && action.result.url) return "confirmed";
+        unsettled = true;
+      }
+    } else if (githubPublicationMayHaveWritten(action)) {
+      unsettled = true;
+    }
+  }
+  return unsettled ? "unsettled" : "none";
+}
 
 export async function assertGitHubInlineReplyComplete(db: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
-  if (run.contextSnapshot?.source !== "chat:github" || run.status !== "running") return;
-  const sourceCommentId = deriveCommentId(run.contextSnapshot);
-  if (!sourceCommentId || sourceCommentId !== await chatRunSourceMessageId(db, run, {
-    provider: "github", allowLegacyWakeComment: true,
-  })) return;
+  if (run.status !== "running") return;
+  const source = await resolveGitHubToolScope(db, { companyId: run.companyId, agentId: run.agentId, runId: run.id, issueId })
+    .catch((error: unknown) => {
+      // A run without current GitHub authority has no GitHub reply obligation.
+      if (error instanceof HttpError && (error.status === 403 || error.status === 409)) return null;
+      throw error;
+    });
+  if (!source?.replyId || source.isIssue || source.delivery.normalizedEvent.githubAutomatic ||
+      source.delivery.normalizedEvent.githubIssue) return;
 
-  const [source] = await db.select({ endpoint: {
-    id: chatEndpoints.id, companyId: chatEndpoints.companyId, provider: chatEndpoints.provider,
-    allowUnlinkedPeople: chatEndpoints.allowUnlinkedPeople,
-  }, principalId: chatDeliveries.principalId }).from(chatMessageLinks)
-    .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatMessageLinks.deliveryId),
-      eq(chatDeliveries.companyId, chatMessageLinks.companyId), eq(chatDeliveries.endpointId, chatMessageLinks.endpointId),
-      eq(chatDeliveries.conversationId, chatMessageLinks.conversationId)))
-    .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId),
-      eq(chatConversations.companyId, chatMessageLinks.companyId), eq(chatConversations.endpointId, chatMessageLinks.endpointId)))
-    .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, chatConversations.companyId)))
-    .innerJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId),
-      eq(chatEndpointResources.companyId, chatConversations.companyId), eq(chatEndpointResources.endpointId, chatEndpoints.id)))
-    .innerJoin(chatGitHubConfigurations, and(eq(chatGitHubConfigurations.endpointId, chatEndpoints.id),
-      eq(chatGitHubConfigurations.companyId, chatEndpoints.companyId)))
-    .where(and(eq(chatMessageLinks.companyId, run.companyId), eq(chatMessageLinks.commentId, sourceCommentId),
-      eq(chatMessageLinks.direction, "inbound"), eq(chatConversations.issueId, issueId),
-      eq(chatEndpoints.provider, "github"), eq(chatEndpoints.assignedAgentId, run.agentId),
-      inArray(chatEndpoints.status, ["active", "verifying"]), eq(chatEndpointResources.enabled, true),
-      eq(chatEndpointResources.availability, "available"),
-      sql`${chatGitHubConfigurations.configuration}->>'toolsEnabled' = 'true'`,
-      sql`${chatConversations.externalThreadId} ~ '^github:[^:]+:[1-9][0-9]*:rc:[1-9][0-9]*$'`,
-      eq(chatDeliveries.state, "processed"),
-      sql`${chatDeliveries.normalizedEvent}->'githubManual'->>'event' in ('comment', 'mention')`,
-      sql`not (${chatDeliveries.normalizedEvent} ?| array['githubAutomatic', 'githubIssue'])`)).limit(1);
-  if (!source?.principalId || !(await githubChatPrincipalAccess(db, source.endpoint, source.principalId))?.allowed) return;
-
-  const reply = await githubRunReplyState(db, { companyId: run.companyId, issueId, runId: run.id,
-    endpointId: source.endpoint.id, sourceCommentId, requireThreadReply: true });
+  const reply = await githubThreadReplyState(db, source);
   if (reply === "unsettled") {
     throw new Error("The reply to this inline GitHub thread has no confirmed publication receipt yet. Reconcile the existing publication with its original idempotency key before reporting done.");
   }
