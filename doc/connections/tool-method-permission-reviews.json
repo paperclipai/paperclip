@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "novu",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Novu subscribers, workflows, topics, and notification activity, and create subscribers or trigger notification workflows via the reviewed REST adapter.",
+      "evidence": [
+        "https://docs.novu.co/api-reference/overview"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted ApiKey against `https://api.novu.co/v1`, probed `GET /v1/subscribers?page=0&limit=1`, verified all 7 tools (5 read, 2 write) defaulted to Allowed, and executed a strictly read-only Paperclip agent task invoking `novu_list_subscribers`, `novu_list_workflows`, `novu_list_topics`, and `novu_list_notifications`. (write mutations, reconnect, and token revocation not exercised live in automated run; write paths covered by unit tests)",
+      "keyPermissions": "Copy your environment API key from Novu Dashboard -> API Keys."
     }
   ]
 }
