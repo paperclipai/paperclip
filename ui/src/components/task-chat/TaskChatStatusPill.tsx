@@ -4,7 +4,7 @@ import { ChevronRight, Loader2, ShieldQuestion, OctagonX, Ban, Scissors } from "
 import type { TaskChatStatusItem } from "./task-chat-model";
 import { statusLabelIcon, toolTaxonomy } from "./tool-taxonomy";
 import { isGenericStatusLabel, whimsyWord } from "./status-whimsy";
-import { parseCssTimeMs } from "./motion-tokens";
+import { motionTokenMs } from "./motion-tokens";
 
 function elapsedLabel(ms?: number): string | null {
   if (ms == null) return null;
@@ -41,13 +41,6 @@ export function lineScrollOffset(scrollHeight: number, lineHeightPx: number): nu
     return 0;
   }
   return Math.max(0, Math.round(scrollHeight / lineHeightPx) - 1);
-}
-
-/** Read a `--motion-*` time token off :root in ms (0 when unset, e.g. jsdom). */
-function motionTokenMs(name: string): number {
-  const raw = getComputedStyle(document.documentElement).getPropertyValue(name);
-  const ms = parseCssTimeMs(raw);
-  return Number.isFinite(ms) ? ms : 0;
 }
 
 /**

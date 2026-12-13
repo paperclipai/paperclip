@@ -8,7 +8,8 @@ import type { ActivityPublication } from "../../../types/activity-publication.js
 export interface LifecycleEffects {
   setupRequiresPreparation(db: Db, companyId: string, environmentId: string | null | undefined,
     profile: Pick<CreateAgentData, "adapterType" | "adapterConfig">): Promise<boolean>;
-  environmentRequiresNewPlugin(db: Db, environmentId: string | null | undefined, selectedPluginIds: string[] | null): Promise<boolean>;
+  environmentChangeRequiresSetup(db: Db, beforeEnvironmentId: string | null | undefined, afterEnvironmentId: string | null | undefined,
+    selectedPluginIds: string[] | null): Promise<boolean>;
   notifyWork(db: Db): Promise<void>;
   /** The calling controller process, stamped on a lifecycle lease so restart recovery can settle a dead holder. */
   leaseHolder?(): Record<string, unknown> | null;
@@ -27,6 +28,9 @@ export interface LifecycleEffects {
   clearPrimary(db: Db, companyId: string, agentId: string): Promise<unknown>;
   prepareHire(db: Db, companyId: string, data: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData>;
   initializeHire(db: Db, agent: AgentHireRecord, options?: CreateAgentOptions): Promise<void>;
+  /** A headless agent skips the hire path, but still owns the per-agent state
+   * every agent row needs, such as its durable file root. */
+  initializeHeadless(db: Db, agent: { companyId: string; id: string }): Promise<void>;
   prepareHireApproval(db: Db, agent: AgentHireRecord, payload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch>;
   completeHireApproval(db: Db, agent: AgentHireRecord, previous: AgentHireRecord): Promise<void>;
 }

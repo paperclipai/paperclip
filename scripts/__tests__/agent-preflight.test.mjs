@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { PLUGIN_SDK_BUILD_MARKERS, pluginSdkBuildStep } from "../agent-preflight.mjs";
+import { parseArguments, PLUGIN_SDK_BUILD_MARKERS, pluginSdkBuildStep, preflight } from "../agent-preflight.mjs";
 
 // A worktree with the real ensure-plugin-build-deps script and a stand-in
 // compiler that emits dist/index.js next to the tsconfig it is given.
@@ -71,4 +72,41 @@ test("a failed build fails the preflight", t => {
 test("a build that reports success without its outputs fails the preflight", t => {
   const { root } = worktree(t);
   assert.throws(() => pluginSdkBuildStep(root, () => 0), /no completion marker/);
+});
+
+test("dependency-only setup uses PATH or the pinned mise pnpm and never probes Rust", { skip: process.platform === "win32" }, t => {
+  const { root } = worktree(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
+  mkdirSync(path.join(root, "packages/paperclip-runner"));
+  const bin = path.join(root, "bin");
+  const managed = path.join(root, "managed");
+  mkdirSync(bin);
+  mkdirSync(managed);
+  const script = (dir, name, body) => writeFileSync(path.join(dir, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  for (const tool of ["rustc", "cargo"]) script(bin, tool, 'echo probed > "$PROBE"');
+  const pnpm = 'case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline") echo installed > node_modules/.modules.yaml;; *) exit 2;; esac';
+  const env = { ...process.env, PATH: bin, PROBE: path.join(root, "rust-probe"), MANAGED: managed };
+  const run = () => preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
+  assert.throws(run, /Install pnpm@9.15.4 or make mise available/);
+
+  script(bin, "pnpm", pnpm);
+  script(bin, "mise", "exit 2");
+  assert.deepEqual(run().map(step => step.step), ["install", "plugin-sdk"]);
+  assert.equal(run()[0].action, "skipped");
+
+  // A generated shim can remain on PATH without an active pnpm version.
+  script(bin, "pnpm", "exit 127");
+  script(managed, "pnpm", pnpm);
+  script(bin, "mise", `test "$MISE_SAFE" = 1
+case "$*" in
+  "install pnpm@9.15.4") ;;
+  "which pnpm --tool pnpm@9.15.4") echo "$MANAGED/pnpm";;
+  *) exit 2;;
+esac`);
+  assert.equal(run()[0].action, "skipped");
+  rmSync(path.join(root, "node_modules/.modules.yaml"));
+  assert.equal(run()[0].action, "ran");
+  assert.equal(existsSync(env.PROBE), false);
+  assert.equal(existsSync(path.join(root, "packages/paperclip-runner/runner/target")), false);
 });

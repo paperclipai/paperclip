@@ -1,7 +1,9 @@
 import { and, eq, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, companyOnboardingSeeds, goals } from "@paperclipai/db";
-import type { ApplyOnboardingSeed } from "@paperclipai/shared";
+import { afterTransactionCommit, agents, companyOnboardingSeeds, goals, toolConnections } from "@paperclipai/db";
+import { resolveCloudTrialModel, type ApplyOnboardingSeed } from "@paperclipai/shared";
+import { getDefaultCloudTrialInferenceController } from "./cloud-trial-inference.js";
+import { trackAgentCreated, trackGoalCreated } from "@paperclipai/shared/telemetry";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { findActiveServerAdapter } from "../adapters/registry.js";
 import { agentService } from "./agents.js";
@@ -10,6 +12,9 @@ import { withDedicatedDbConnection } from "@paperclipai/db";
 import { PAPERCLIP_CORE_SKILL_KEYS } from "./company-skills.js";
 import { goalService } from "./goals.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
+import { getTelemetryClient, trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
+import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 /**
@@ -150,20 +155,64 @@ export function onboardingSeedService(db: Db) {
       if (agentId) {
         await agentSvc.update(agentId, { name: agentName, title: agentRole });
       } else {
-        const adapterType = seededAgentAdapterType();
+        const effectiveOnboarding = await getDefaultCloudTrialInferenceController().resolveOnboardingConfig(dbx);
+        const actorUserId = audit?.actorType === "user" ? audit.actorId : null;
+        trackCloudTrialExposure({
+          surface: "onboarding_seed",
+          userId: actorUserId,
+          companyId,
+          enabledOverride: effectiveOnboarding.trialInferenceEnabled,
+          onboardingVariantOverride: effectiveOnboarding.onboardingVariant,
+        });
+        const existingAiConnections = effectiveOnboarding.trialInferenceEnabled
+          ? await dbx
+              .select({ id: toolConnections.id })
+              .from(toolConnections)
+              .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai")))
+              .limit(1)
+          : [];
+        const useCloudTrial =
+          effectiveOnboarding.trialInferenceEnabled && existingAiConnections.length === 0;
+        const adapterType = useCloudTrial ? "paperclip_runner" : seededAgentAdapterType();
+        const trialModel = resolveCloudTrialModel(process.env.PAPERCLIP_CLOUD_TRIAL_MODEL);
+        const adapterConfig = useCloudTrial
+          ? {
+              ...seededAgentAdapterConfig("paperclip_runner"),
+              provider: "opencode",
+              model: trialModel,
+            }
+          : seededAgentAdapterConfig(adapterType);
         const created = await createAgentLifecycle(dbx).requestHire(companyId, {
           name: agentName,
           role: SEEDED_AGENT_ROLE,
           title: agentRole,
           adapterType,
-          adapterConfig: seededAgentAdapterConfig(adapterType),
-          runtimeConfig: {},
+          adapterConfig,
+          runtimeConfig: useCloudTrial ? { cloudTrialInference: true } : {},
           permissions: {},
           status: "idle",
           spentMonthlyCents: 0,
           lastHeartbeatAt: null,
-        }, { createdByUserId: audit?.actorType === "user" ? audit.actorId : null });
+        }, { createdByUserId: actorUserId });
         agentId = created.id;
+        try {
+          const telemetryClient = getTelemetryClient();
+          if (telemetryClient) {
+            const person = resolveTelemetryPerson({ runOwnerUserId: actorUserId });
+            withTelemetryActor({ companyId, person }, () =>
+              trackAgentCreated(telemetryClient, { agentRole: created.role, agentId: created.id }),
+            );
+          }
+        } catch (err) {
+          logger.warn({ err, companyId, agentId: created.id }, "failed to emit agent.created telemetry");
+        }
+        if (useCloudTrial) {
+          trackCloudPostHogEvent(
+            "cloud_trial.started",
+            { source: "onboarding_seed", model: trialModel },
+            { userId: actorUserId, companyId },
+          );
+        }
       }
     }
 
@@ -175,6 +224,7 @@ export function onboardingSeedService(db: Db) {
     companyId: string,
     seed: ApplyOnboardingSeed,
     preparedAgentId: string | null,
+    audit?: OnboardingSeedAuditActor,
   ): Promise<OnboardingSeedApplication> {
     const goalSvc = goalService(dbx);
 
@@ -216,6 +266,20 @@ export function onboardingSeedService(db: Db) {
           status: "active",
         });
         goalId = created.id;
+        const goalActorUserId = audit?.actorType === "user" ? audit.actorId : null;
+        const goalPerson = resolveTelemetryPerson({ runOwnerUserId: goalActorUserId });
+        afterTransactionCommit(() => {
+          try {
+            const telemetryClient = getTelemetryClient();
+            if (telemetryClient) {
+              withTelemetryActor({ companyId, person: goalPerson }, () =>
+                trackGoalCreated(telemetryClient, { goalLevel: created.level }),
+              );
+            }
+          } catch (err) {
+            logger.warn({ err, companyId, goalId: created.id }, "failed to emit goal.created telemetry");
+          }
+        });
       }
     }
 
@@ -286,7 +350,7 @@ export function onboardingSeedService(db: Db) {
       const preparedAgentId = await prepareAgent(database, companyId, seed, audit);
       const result = await database.transaction(async (tx) => {
         const dbx = tx as unknown as Db;
-        const applied = await applyWithin(dbx, companyId, seed, preparedAgentId);
+        const applied = await applyWithin(dbx, companyId, seed, preparedAgentId, audit);
 
         if (applied.changed && audit) {
           await logActivity(

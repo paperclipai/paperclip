@@ -170,7 +170,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
   function personCancelRequest(input: { companyId: string; issueId: string; runId: string }) {
     const requestedAt = new Date().toISOString();
     return {
-      cancellation: { reason: "Cancelled by a board operator", source: "operator", expected: true,
+      cancellation: { reason: "Cancelled by a user", source: "operator", expected: true,
         initiator: { id: "board-user", type: "user" }, recordedAt: requestedAt },
       cancelledByUserId: "board-user",
       cancelledByActorType: "user",

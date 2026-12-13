@@ -83,7 +83,12 @@ export async function runChatContinuity(context: JourneyContext, session: Target
       if (state) {
         const providerRuns = state.runs.filter(run => !chatContinuityResetRun(run));
         const resetRuns = state.runs.filter(chatContinuityResetRun);
-        if (providerRuns.length > providerCount || resetRuns.length > resetCount) throw new JourneyError("failed", "chat_continuity_extra_run");
+        // Reset identity is written during preparation. A queued/running reset
+        // has no marker yet, so classify excess work only after it settles.
+        const completedProviderRuns = providerRuns.filter(run => run.status === "succeeded");
+        if (completedProviderRuns.length > providerCount || resetRuns.length > resetCount) {
+          throw new JourneyError("failed", "chat_continuity_extra_run");
+        }
         const ready = providerRuns.length === providerCount && resetRuns.length === resetCount
           && state.runs.every(run => run.status === "succeeded")
           && providerRuns.every(run => run.nativePhase === "committed")

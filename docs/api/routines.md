@@ -45,7 +45,7 @@ POST /api/companies/{companyId}/routines
 }
 ```
 
-**Agents can only create routines assigned to themselves.** Board operators can assign to any agent.
+**Agents can only create routines assigned to themselves.** Users can assign to any agent.
 
 Fields:
 
@@ -102,6 +102,15 @@ GET /api/routines/{routineId}/revisions
 ```
 
 Returns append-only routine definition revisions newest first. Snapshots include routine fields and safe trigger metadata only; webhook secret values and `secretId` are never returned.
+
+## Description Comment Reactions
+
+```
+PUT    /api/routines/{routineId}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
+DELETE /api/routines/{routineId}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
+```
+
+Adds or removes a `done`, `check`, `thumbs_up` or `question` reaction on a routine description annotation comment. See [Comment Reactions](issues.md#comment-reactions) for the response shape and rules. Routine reactions do not wake an agent.
 
 ## Restore Revision
 
@@ -205,7 +214,7 @@ POST /api/routine-triggers/public/{publicId}/fire
 
 Fires a webhook trigger from an external system without a Paperclip login. Send
 `Content-Type: application/json` and a JSON object. The trigger authenticates the
-request using its own secret; an agent or board API key is not a substitute.
+request using its own secret; an agent or user API key is not a substitute.
 
 | Mode | Headers and signature |
 |------|-----------------------|
@@ -317,7 +326,7 @@ Returns recent run history for the routine. Defaults to 50 most recent runs.
 
 Agents can read all routines in their company but can only create and manage routines assigned to themselves:
 
-| Operation | Agent | Board |
+| Operation | Agent | User |
 |-----------|-------|-------|
 | List / Get | ✅ any routine | ✅ |
 | Create | ✅ own only | ✅ |

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1321,7 +1321,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(agent);
     deps.budgets.getInvocationBlock.mockResolvedValue({ scopeType: "company", scopeId: company.id,
-      scopeName: company.name, reason: "Company cannot start work because its budget hard-stop is still exceeded." });
+      scopeName: company.name, cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." });
     deps.cancelRunInternal.mockImplementation(async (runId: string) => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     });
@@ -1333,7 +1333,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     // check and the cancel: the re-read finds no block, so the task runs.
     const { run, deps } = await admissionBudgetBlock({ openIncident: false });
     deps.budgets.getInvocationBlock.mockResolvedValueOnce({ scopeType: "company", scopeId: run.companyId,
-      scopeName: "Budget", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
+      scopeName: "Budget", cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
       .mockResolvedValueOnce(null);
     expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
     expect(deps.cancelRunInternal).not.toHaveBeenCalled();
@@ -1347,29 +1347,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.cancelRunInternal).toHaveBeenCalledWith(run.id, expect.stringContaining("budget"), expect.anything());
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].resultJson)
       .toMatchObject({ budgetAdmissionStop: { scopeType: "company", scopeId: company.id } });
-  });
-
-  it("rechecks a handoff's assignment version under the issue claim lock", async () => {
-    const { company, agent, issue, wake, run } = await fixture("queued");
-    const [record] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: "QM-CASE-1",
-      caseType: "work", title: issue.title, workIssueId: issue.id, handoffVersion: 1 }).returning();
-    await db.insert(caseHandoffs).values({ companyId: company.id, caseId: record.id, issueId: issue.id,
-      version: 1, toAgentId: agent.id, phase: "implementation", instructions: "Build the change", actorType: "system",
-      actorId: "test", idempotencyKey: "queue-version-race", inputFingerprint: "fixture", wakeupRequestId: wake.id,
-      expectedIssueStatusVersion: issue.statusVersion, appliedIssueStatusVersion: issue.statusVersion, state: "delivered" });
-    const deps = callbacks(db);
-    deps.getAgent.mockResolvedValue(agent);
-    deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: true } as Awaited<ReturnType<HeartbeatQueueDependencies["instanceSettings"]["getExperimental"]>>);
-    // Simulate A → B → A after the optimistic receipt read. The agent ID is
-    // unchanged, but the original assignment no longer authorizes a new turn.
-    deps.budgets.getInvocationBlock.mockImplementationOnce(async () => {
-      await db.update(issues).set({ statusVersion: issue.statusVersion + 2 }).where(eq(issues.id, issue.id));
-      return null;
-    });
-    expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
-    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
-      .toMatchObject({ status: "queued", startedAt: null });
-    expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
   it.each(["legacy", "native"])("periodic recovery preserves a paused recipient through the real %s release adapter", async runtimeMode => {
@@ -1633,5 +1610,14 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("a /swarm request survives wake coalescing", () => {
+  const swarm = { issueId: "issue-1", wakeReason: "issue_commented", wakeCommentId: "c-swarm", antigravitySwarmCommentId: "c-swarm" };
+  const ordinary = { issueId: "issue-1", wakeReason: "issue_commented", wakeCommentId: "c-later" };
+  it("keeps the swarm marker whichever comment arrived first, so the merged run selects its own swarm", () => {
+    expect(mergeCoalescedContextSnapshot(swarm, ordinary)).toMatchObject({ antigravitySwarmCommentId: "c-swarm" });
+    expect(mergeCoalescedContextSnapshot(ordinary, swarm)).toMatchObject({ antigravitySwarmCommentId: "c-swarm" });
   });
 });

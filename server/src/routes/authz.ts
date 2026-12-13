@@ -3,6 +3,7 @@ import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -99,10 +100,10 @@ function pluginControlPage(path: string): [string, string] | null {
 // Every plugin management route is board-only, so a denial on any one of them
 // (often the list an agent reads first) also answers the plugin's other management steps.
 const PLUGIN_ROUTE = /^\/plugins(?:\/|$)/;
-const PLUGIN_ADMINISTRATION_SCOPE = "Plugin management is board-only throughout: listing, installing, configuring (including choosing a secret for a plugin setting), enabling, disabling, upgrading and removing plugins have no agent route either.";
+const PLUGIN_ADMINISTRATION_SCOPE = "Plugin management is user-only throughout: listing, installing, configuring (including choosing a secret for a plugin setting), enabling, disabling, upgrading and removing plugins have no agent route either.";
 
 const ENVIRONMENT_ROUTE = /^\/(?:companies\/[^/]+\/)?environments(?:\/|$)|^\/environment-(?:leases|custom-image-setup-sessions)(?:\/|$)/;
-const ENVIRONMENT_ADMINISTRATION_SCOPE = "Execution environments are board-only throughout: listing computers, reading which coding harnesses they support, testing (probing) them and changing them have no agent route either.";
+const ENVIRONMENT_ADMINISTRATION_SCOPE = "Execution environments are user-only throughout: listing computers, reading which coding harnesses they support, testing (probing) them and changing them have no agent route either.";
 function environmentControlPage(path: string): [string, string] | null {
   if (!ENVIRONMENT_ROUTE.test(path) || getHiddenSettings().has("instance.environments")) return null;
   return ["environment settings", "/<prefix>/company/settings/instance/environments"];
@@ -130,7 +131,7 @@ function boardControlPage(req: Request) {
  * action to the person instead of searching other routes for one that does not exist.
  */
 export function boardAccessRequired(req: Request, controlPage?: BoardControlPage) {
-  if (req.actor.type !== "agent") return forbidden("Board access required");
+  if (req.actor.type !== "agent") return forbidden("User access required");
   const page = controlPage ?? boardControlPage(req);
   const deniedPath = deniedApiPath(req);
   const scope = PLUGIN_ROUTE.test(deniedPath) ? `${PLUGIN_ADMINISTRATION_SCOPE} `
@@ -138,9 +139,9 @@ export function boardAccessRequired(req: Request, controlPage?: BoardControlPage
   const where = page
     ? `They can do it in the Paperclip web app: link [Open ${page[0]}](${page[1]}), with this conversation's company prefix as <prefix>.`
     : "They can do it in the Paperclip web app or with their own board credentials. Link a page only if you already know its route; do not search for one.";
-  return forbidden("Board access required", {
+  return forbidden("User access required", {
     code: BOARD_ACCESS_REQUIRED_CODE,
-    remediation: `This action is board-only by design and this denial is final: no agent credential, tool or other API route can do it, so do not search for one. Stop working on this step and reply now: tell the person that a board user must do it. ${scope}${where}`,
+    remediation: `This action is user-only by design and this denial is final: no agent credential, tool or other API route can do it, so do not search for one. Stop working on this step and reply now: tell the person that a user must do it. ${scope}${where}`,
   });
 }
 
@@ -197,7 +198,7 @@ export function assertBoardOrAgent(req: Request) {
     assertBoardOrgAccess(req);
     return;
   }
-  throw forbidden("Board or agent access required");
+  throw forbidden("User or agent access required");
 }
 
 export function assertInstanceAdmin(req: Request) {
@@ -238,6 +239,25 @@ export function assertCompanyAccess(req: Request, companyId: string) {
     }
   }
   if (req.actor.type === "board" && req.actor.source !== "local_implicit") {
+    if (req.actor.source === "board_key") {
+      if (req.actor.keyCompanyId && req.actor.keyCompanyId !== companyId) {
+        throw forbidden("Board API key is scoped to another company", {
+          code: "company_scope_denied",
+        });
+      }
+      if (req.actor.keyScopes) {
+        const hasChannelRestriction = Array.isArray(req.actor.keyScopes.channels);
+        const actionsList = req.actor.keyScopes.actions;
+        const allowsWildcardAction =
+          Array.isArray(actionsList) &&
+          actionsList.some((action) => action.trim() === "*");
+        if (hasChannelRestriction || (Array.isArray(actionsList) && !allowsWildcardAction)) {
+          throw forbidden("Scoped board API key cannot access unrestricted company routes", {
+            code: "scope_denied",
+          });
+        }
+      }
+    }
     const allowedCompanies = req.actor.companyIds ?? [];
     if (!allowedCompanies.includes(companyId)) {
       throw forbidden("User does not have access to this company");
@@ -315,7 +335,7 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
  * Routes with bespoke not-found behavior (legacy `200 []` contracts,
  * audit-logged denials) should still compose `hasCompanyAccess` directly.
  */
-export async function getAccessibleResource<T extends { companyId: string }>(
+export async function getAccessibleResource<T extends { companyId: string } & DashboardConversationFields>(
   req: Request,
   res: Response,
   resource: T | null | undefined | Promise<T | null | undefined>,
@@ -323,7 +343,7 @@ export async function getAccessibleResource<T extends { companyId: string }>(
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
-  if (!resolved || !hasCompanyAccess(req, resolved.companyId)) {
+  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
     res.status(404).json(notFoundBody);
     return null;
   }

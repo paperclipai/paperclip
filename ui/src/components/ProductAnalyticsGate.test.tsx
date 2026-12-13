@@ -4,13 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetProductAnalyticsForTest } from "@/lib/analytics/product-analytics";
-import {
-  ANALYTICS_CONSENT_STORAGE_KEY,
-  resetAnalyticsConsentForTest,
-  storeAnalyticsChoice,
-} from "@/lib/analytics/consent";
-import { queryKeys } from "@/lib/queryKeys";
+import { captureProductAnalyticsEvent, resetProductAnalyticsForTest } from "@/lib/analytics/product-analytics";
 import { ProductAnalyticsGate } from "./ProductAnalyticsGate";
 
 const getSessionMock = vi.hoisted(() => vi.fn());
@@ -20,6 +14,7 @@ const posthogMock = vi.hoisted(() => ({
   identify: vi.fn(),
   group: vi.fn(),
   reset: vi.fn(),
+  capture: vi.fn(),
   opt_out_capturing: vi.fn(),
   opt_in_capturing: vi.fn(),
   has_opted_out_capturing: vi.fn(() => false),
@@ -70,14 +65,6 @@ function analyticsConfig(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function banner() {
-  return document.querySelector<HTMLElement>('section[aria-label="Analytics choice"]');
-}
-
-function bannerButton(name: string) {
-  return [...(banner()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === name)!;
-}
-
 function session(browserAnalytics: unknown) {
   return {
     session: { id: `paperclip:session:${ACTOR_ID}`, userId: ACTOR_ID },
@@ -108,7 +95,6 @@ describe("ProductAnalyticsGate", () => {
     vi.useRealTimers();
     container.remove();
     resetProductAnalyticsForTest();
-    resetAnalyticsConsentForTest();
     window.localStorage.clear();
     scriptDownload.hold = false;
     scriptDownload.pending = [];
@@ -118,7 +104,7 @@ describe("ProductAnalyticsGate", () => {
     vi.clearAllMocks();
   });
 
-  async function renderGate() {
+  async function renderGate(waitForSettle = true) {
     const root = createRoot(container);
     await act(async () => {
       root.render(
@@ -127,7 +113,7 @@ describe("ProductAnalyticsGate", () => {
         </QueryClientProvider>,
       );
     });
-    await settle();
+    if (waitForSettle) await settle();
     return root;
   }
 
@@ -146,9 +132,12 @@ describe("ProductAnalyticsGate", () => {
     act(() => root.unmount());
   });
 
-  it("loads posthog-js and identifies the user when the session carries a config", async () => {
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: false })));
+  it("loads posthog-js and identifies the user without showing any consent banner", async () => {
+    window.localStorage.setItem("paperclip.analyticsConsent", "denied");
+    Object.defineProperty(navigator, "globalPrivacyControl", { value: true, configurable: true });
+    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true })));
     const root = await renderGate();
+    expect(document.querySelector('section[aria-label="Analytics choice"]')).toBeNull();
     // PostHog's script comes through the same-origin proxy, never from PostHog directly.
     expect(injectedScripts().map((script) => new URL(script.src).pathname)).toEqual(["/_ph/static/array.js"]);
     expect(posthogMock.init).toHaveBeenCalledWith("phc_test", expect.objectContaining({ disable_session_recording: true }));
@@ -159,129 +148,37 @@ describe("ProductAnalyticsGate", () => {
     act(() => root.unmount());
   });
 
-  it("asks first and loads nothing for a visitor who must consent", async () => {
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true })));
-    const root = await renderGate();
-    expect(banner()).not.toBeNull();
-    expect(banner()?.textContent).toContain("Paperclip uses analytics to improve the product.");
-    expect(banner()?.querySelector("a")?.getAttribute("href")).toBe("https://paperclip.ing/privacy/");
-    expect(injectedScripts()).toHaveLength(0);
-    expect(posthogMock.init).not.toHaveBeenCalled();
-    act(() => root.unmount());
-  });
-
-  it("loads analytics at once when the visitor accepts, and remembers the choice", async () => {
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true, replayEnabled: true })));
-    const root = await renderGate();
-    await act(async () => {
-      bannerButton("Accept").click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(window.localStorage.getItem(ANALYTICS_CONSENT_STORAGE_KEY)).toBe("granted");
-    expect(banner()).toBeNull();
-    expect(injectedScripts()).toHaveLength(1);
-    expect(posthogMock.init).toHaveBeenCalledWith("phc_test", expect.objectContaining({ disable_session_recording: false }));
-    act(() => root.unmount());
-  });
-
-  it("keeps analytics off when the visitor declines", async () => {
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true })));
-    const root = await renderGate();
-    await act(async () => {
-      bannerButton("Decline").click();
-    });
-    await settle();
-    expect(window.localStorage.getItem(ANALYTICS_CONSENT_STORAGE_KEY)).toBe("denied");
-    expect(banner()).toBeNull();
-    expect(injectedScripts()).toHaveLength(0);
-    act(() => root.unmount());
-  });
-
-  it("treats Global Privacy Control as a decline for a visitor who must consent", async () => {
-    Object.defineProperty(navigator, "globalPrivacyControl", { value: true, configurable: true });
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true })));
-    const root = await renderGate();
-    expect(banner()).toBeNull();
-    expect(injectedScripts()).toHaveLength(0);
-    act(() => root.unmount());
-  });
-
-  it("keeps a stored decline across page loads", async () => {
-    window.localStorage.setItem(ANALYTICS_CONSENT_STORAGE_KEY, "denied");
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: false })));
-    const root = await renderGate();
-    expect(banner()).toBeNull();
-    expect(injectedScripts()).toHaveLength(0);
-    act(() => root.unmount());
-  });
-
-  it("opts out and stops recording now when the choice changes to off, and opts back in", async () => {
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: false, replayEnabled: true })));
-    const root = await renderGate();
-    expect(posthogMock.init).toHaveBeenCalledTimes(1);
-    act(() => storeAnalyticsChoice("denied"));
-    expect(posthogMock.opt_out_capturing).toHaveBeenCalledTimes(1);
-    expect(posthogMock.stopSessionRecording).toHaveBeenCalledTimes(1);
-    act(() => storeAnalyticsChoice("granted"));
-    expect(posthogMock.opt_in_capturing).toHaveBeenCalledTimes(1);
-    expect(posthogMock.startSessionRecording).toHaveBeenCalledTimes(1);
-    expect(posthogMock.init).toHaveBeenCalledTimes(1);
-    expect(injectedScripts()).toHaveLength(1);
-    act(() => root.unmount());
-  });
-
-  it("clears an earlier PostHog opt-out when the stored choice is on", async () => {
-    posthogMock.has_opted_out_capturing.mockReturnValueOnce(true);
-    window.localStorage.setItem(ANALYTICS_CONSENT_STORAGE_KEY, "granted");
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true })));
-    const root = await renderGate();
-    expect(posthogMock.opt_in_capturing).toHaveBeenCalledTimes(1);
-    act(() => root.unmount());
-  });
-
-  it("never initializes PostHog when the visitor turns analytics off while its script is downloading", async () => {
+  it("sends events queued before posthog-js loads once, in order and with their original timestamps", async () => {
     scriptDownload.hold = true;
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: false, replayEnabled: true })));
+    getSessionMock.mockResolvedValue(session(analyticsConfig()));
     const root = await renderGate();
-    expect(injectedScripts()).toHaveLength(1);
-    act(() => storeAnalyticsChoice("denied"));
+    const openedAt = new Date();
+    captureProductAnalyticsEvent("onboarding_opened", { step: "create_agent" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    const completedAt = new Date();
+    captureProductAnalyticsEvent("onboarding_step_completed", { step: "create_agent" });
+    expect(posthogMock.capture).not.toHaveBeenCalled();
+
     await act(async () => {
       for (const finish of scriptDownload.pending.splice(0)) finish();
       await Promise.resolve();
     });
-    expect(posthogMock.init).not.toHaveBeenCalled();
-    act(() => storeAnalyticsChoice("granted"));
-    expect(posthogMock.init).toHaveBeenCalledTimes(1);
-    expect(injectedScripts()).toHaveLength(1);
+
+    expect(posthogMock.capture.mock.calls).toEqual([
+      ["onboarding_opened", { step: "create_agent" }, { timestamp: openedAt }],
+      ["onboarding_step_completed", { step: "create_agent" }, { timestamp: completedAt }],
+    ]);
     act(() => root.unmount());
   });
 
-  it("stops analytics when another tab clears the choice and the visitor must be asked again", async () => {
-    window.localStorage.setItem(ANALYTICS_CONSENT_STORAGE_KEY, "granted");
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: true, replayEnabled: true })));
+  it("clears an earlier PostHog opt-out when initializing", async () => {
+    posthogMock.has_opted_out_capturing.mockReturnValueOnce(true);
+    getSessionMock.mockResolvedValue(session(analyticsConfig({ replayEnabled: true })));
     const root = await renderGate();
-    expect(posthogMock.init).toHaveBeenCalledTimes(1);
-    act(() => {
-      window.localStorage.removeItem(ANALYTICS_CONSENT_STORAGE_KEY);
-      window.dispatchEvent(new StorageEvent("storage", { key: ANALYTICS_CONSENT_STORAGE_KEY }));
-    });
-    expect(banner()).not.toBeNull();
-    expect(posthogMock.opt_out_capturing).toHaveBeenCalledTimes(1);
-    expect(posthogMock.stopSessionRecording).toHaveBeenCalledTimes(1);
-    act(() => root.unmount());
-  });
-
-  it("stops analytics when a session refresh says the visitor must consent", async () => {
-    getSessionMock.mockResolvedValue(session(analyticsConfig({ consentRequired: false })));
-    const root = await renderGate();
-    expect(posthogMock.init).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      queryClient.setQueryData(queryKeys.auth.session, session(analyticsConfig({ consentRequired: true })));
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    expect(banner()).not.toBeNull();
-    expect(posthogMock.opt_out_capturing).toHaveBeenCalledTimes(1);
+    expect(posthogMock.opt_in_capturing).toHaveBeenCalledTimes(1);
+    expect(posthogMock.startSessionRecording).toHaveBeenCalledTimes(1);
     act(() => root.unmount());
   });
 });

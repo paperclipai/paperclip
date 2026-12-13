@@ -23,6 +23,7 @@ import { companies, type Db } from "@paperclipai/db";
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import {
+  canRefreshAdapterModels,
   listServerAdapters,
   findServerAdapter,
   findActiveServerAdapter,
@@ -56,7 +57,7 @@ import { assertBoardOrgAccess, assertCompanyAccess, assertInstanceAdmin, getActo
 import { BUILTIN_ADAPTER_TYPES } from "../adapters/builtin-adapter-types.js";
 import { agentRunnerAvailability, type RunnerTarget } from "../services/agent-runner-selection.js";
 import type { AgentRunnerAvailability } from "@paperclipai/shared";
-import { resolveAntigravityCandidateAdmission } from "../services/native-runtime/acpx-qualification.js";
+import { antigravityCandidateForRunnerTarget } from "../services/native-runtime/antigravity-release.js";
 
 const execFileAsync = promisify(execFile);
 let warnedMalformedAntigravityAdmission = false;
@@ -115,10 +116,12 @@ interface AdapterCapabilities {
 
 interface AdapterInfo extends AgentRunnerAvailability {
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
+  supportedAdapters?: string[];
   type: string;
   label: string;
   source: "builtin" | "external";
   modelsCount: number;
+  modelCatalogRefreshable: boolean;
   loaded: boolean;
   disabled: boolean;
   capabilities: AdapterCapabilities;
@@ -191,10 +194,13 @@ function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterP
     label: adapter.type, // ServerAdapterModule doesn't have a separate "label" field; type serves as label
     source: externalRecord ? "external" : "builtin",
     modelsCount: (adapter.models ?? []).length,
+    modelCatalogRefreshable: canRefreshAdapterModels(adapter.type),
     loaded: true, // If it's in the registry, it's loaded
     disabled: disabledSet.has(adapter.type),
     capabilities: buildAdapterCapabilities(adapter),
     ...agentRunnerAvailability(adapter.type, target, [...disabledSet]),
+    ...(adapter.type === "paperclip_runner" && target?.runnerTasks && target.supportedAdapters
+      ? { supportedAdapters: target.supportedAdapters } : {}),
     ...(adapter.acp ? { acp: adapter.acp } : {}),
     overriddenBuiltin: externalRecord ? BUILTIN_ADAPTER_TYPES.has(adapter.type) : undefined,
     overridePaused: BUILTIN_ADAPTER_TYPES.has(adapter.type) ? isOverridePaused(adapter.type) : undefined,
@@ -304,11 +310,11 @@ export function adapterRoutes(options: {
     // One shared implementation, with independent provider rollouts. Explicit
     // adapter-admin disabling still applies to both choices.
 
-    let candidate: ReturnType<typeof resolveAntigravityCandidateAdmission>;
-    if (typeof companyId === "string" && target?.driver === "local") {
+    let candidate: ReturnType<typeof antigravityCandidateForRunnerTarget>;
+    if (typeof companyId === "string" && target) {
       // An expired optional preview must not hide the ordinary adapter catalog.
       // Execution and model discovery still perform strict admission checks.
-      try { candidate = resolveAntigravityCandidateAdmission({ companyId }); }
+      try { candidate = antigravityCandidateForRunnerTarget(companyId, target); }
       catch (error) {
         candidate = undefined;
         // Expiry is ordinary catalog state. Invalid trusted startup JSON needs

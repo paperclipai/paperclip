@@ -296,7 +296,10 @@ function buildArtifactGroups(input: {
       groupBy: input.groupBy,
       issue: groupIssue,
     });
-    if (!existing) groups.set(groupId, group);
+    if (!existing) {
+      group.updatedAt = artifact.updatedAt;
+      groups.set(groupId, group);
+    }
 
     group.count += 1;
     if (!group.mediaKinds.includes(artifact.mediaKind)) {

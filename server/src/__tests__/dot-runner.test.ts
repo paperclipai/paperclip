@@ -19,7 +19,7 @@ import express, { type Request } from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations,
-  heartbeatRuns, mcpOauthGrants, issueAttachments, activityLog, agentWakeupRequests, issueComments, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workspaceOperations, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
+  heartbeatRuns, mcpOauthGrants, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workspaceOperations, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
@@ -44,6 +44,9 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
+import { continuesAutomatically } from "../services/continuation-cause.js";
+import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_DOT_RUNNER_TEST_DATABASE_URL");
 
@@ -115,7 +118,7 @@ describe("durable Dot Runner integration", () => {
     expect(() => resolveNativeRuntimeMode(input)).toThrow("experimental settings");
     expect(resolveNativeRuntimeMode({ ...input, enabled: false, dotEnabled: true })).toMatchObject({ kind: "native", profile: { backend: "openai_dot_mcp" } });
     expect(() => resolveNativeRuntimeMode({ ...input, enabled: false, dotEnabled: true,
-      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "anthropic/claude-sonnet-4-6" },
+      adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-5.6-sol" },
     })).toThrow("Paperclip Runner is experimental and disabled");
     expect(resolveHeartbeatNativeRuntimeMode({ ...input, enabled: false, dotEnabled: false,
       persisted: { runtimeMode: "native", runtimeModeReason: null, runtimeModeResolvedAt: new Date(), driverKind: "openai_dot_mcp" },
@@ -208,6 +211,29 @@ describe("durable Dot Runner integration", () => {
       references: { assignmentId: assignment!.id, runId: run!.id, revision: 1 } });
     return { run: run!, assignment: assignment! };
   }
+
+  it.each(["paperclip", "dot_conversation"] as const)("labels a current %s assignment before Dot accepts it", async requestOrigin => {
+    const f = await fixture(), { run, assignment } = await offeredWork(f);
+    const originId = requestOrigin === "dot_conversation"
+      ? `dot-intake:${f.snapshot.bindingId}:${f.snapshot.bindingGeneration}:${randomUUID()}`
+      : undefined;
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Current assignment",
+      assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress", originId }).returning();
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: task!.id,
+      nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: task!.id,
+      phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    try {
+      const work = await f.broker.read(f.principal, assignment.id);
+      expect(work).toMatchObject({ status: "offered", requestOrigin,
+        assignmentInstructions: requestOrigin === "paperclip"
+          ? expect.stringContaining("Accepting an offer starts work on the current assignment")
+          : expect.stringContaining("request from your Dot conversation"),
+      });
+      await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, task!.id));
+      await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
+    } finally { await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
+  }, 30000);
 
   function gateway(oauth: ReturnType<typeof createPublicMcpOAuth>, actor: Request["actor"]) {
     const personal = createPublicMcpOAuth(db, { ...oauth.config, resource: oauth.config.origin + "/mcp/paperclip" });
@@ -348,6 +374,263 @@ describe("durable Dot Runner integration", () => {
       if (statement.trim()) await db.execute(sql.raw(statement));
     }
   });
+
+  it("names an expired event subscription and recovers by subscribing again without pairing", async () => {
+    const f = await fixture();
+    try {
+      const pairing = await f.broker.createPairing({ companyId: f.company.id, agentId: (await db.insert(agents).values({
+        companyId: f.company.id, name: "Dot Renewal Check", adapterType: "paperclip_runner", status: "active",
+        adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true },
+      }).returning())[0]!.id, operatorId: f.userId });
+      const freshVerifier = randomBytes(32).toString("base64url");
+      const freshReq = (await f.oauth.authorize({ client_id: f.client.client_id, redirect_uri: "https://chatgpt.com/connector_platform/oauth/callback",
+        response_type: "code", resource: f.oauth.config.resource, code_challenge: createHash("sha256").update(freshVerifier).digest("base64url"), code_challenge_method: "S256" })).split("/").at(-1)!;
+      const freshConsent = await f.oauth.consent(freshReq, { type: "board", source: "session", userId: f.userId }, { decision: "approve", companyId: f.company.id, allowWrites: false });
+      const freshTokens = await f.oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id, redirect_uri: "https://chatgpt.com/connector_platform/oauth/callback",
+        resource: f.oauth.config.resource, code: new URL(freshConsent.redirectUrl).searchParams.get("code"), code_verifier: freshVerifier });
+      const paired = await f.broker.pair(await f.oauth.authenticate(freshTokens.access_token), pairing.pairingCode);
+      expect(paired.eventInstructions).toContain("refreshBefore");
+
+      await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
+      await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId)).rejects.toThrow("event subscription expired");
+      expect(await f.broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ status: "ready", subscriptionVerified: false, subscriptionExpired: true });
+      await f.events.subscribe(f.principal, f.subscription);
+      await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId)).resolves.toMatchObject({ bindingId: f.snapshot.bindingId });
+      expect(await f.broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ subscriptionVerified: true, subscriptionExpired: false });
+    } finally {
+      await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
+    }
+  }, 30000);
+
+  it("marks expired or unpaired Dot runs as non-retryable configuration_incomplete instead of looping", async () => {
+    const f = await fixture();
+    const hb = heartbeatService(db);
+    try {
+      const waitForSettledRun = async (runId: string, issueId: string, agentId: string) => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+          const [issueRow] = await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issueId));
+          const [agentRow] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId));
+          if (row && ["succeeded", "failed", "cancelled", "timed_out"].includes(row.status)
+              && issueRow?.executionRunId !== runId && agentRow?.status !== "running") return row;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw new Error(`Run ${runId} did not settle`);
+      };
+
+      // Case 1: event subscription expired after 24h
+      await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
+      const expiredIssue = await issueService(db).create(f.company.id, {
+        title: "Expired Dot subscription task",
+        status: "todo",
+        assigneeAgentId: f.agent.id,
+        responsibleUserId: f.userId,
+        trustExplicitResponsibleUserId: true,
+      });
+      const expiredWake = await hb.wakeup(f.agent.id, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId: expiredIssue.id },
+        contextSnapshot: { issueId: expiredIssue.id, taskId: expiredIssue.id },
+      });
+      expect(expiredWake?.id).toBeTruthy();
+      const expiredRun = await waitForSettledRun(expiredWake!.id, expiredIssue.id, f.agent.id);
+      expect(expiredRun).toMatchObject({
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        error: expect.stringContaining("event subscription expired"),
+        resultJson: expect.objectContaining({
+          configurationIncomplete: expect.objectContaining({ reason: "dot_subscription_expired" }),
+        }),
+      });
+      expect(classifyContinuationFailure(expiredRun as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
+      expect(continuesAutomatically(expiredRun)).toBe(false);
+      const [blockedExpiredIssue] = await db.select().from(issues).where(eq(issues.id, expiredIssue.id));
+      expect(blockedExpiredIssue?.status).toBe("blocked");
+      const [expiredAction] = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, f.company.id),
+        eq(issueRecoveryActions.sourceIssueId, expiredIssue.id),
+        eq(issueRecoveryActions.status, "active"),
+      ));
+      expect(expiredAction).toMatchObject({
+        kind: "configuration_validation",
+        cause: "configuration_incomplete",
+        ownerType: "board",
+        nextAction: expect.stringContaining("paperclip.dot.mailbox_updated"),
+      });
+      expect(expiredAction?.nextAction).not.toContain("secret");
+      const expiredComments = await db.select().from(issueComments).where(eq(issueComments.issueId, expiredIssue.id));
+      expect(expiredComments.some(c => c.body.includes("event subscription expired") || c.body.includes("paperclip.dot.mailbox_updated"))).toBe(true);
+
+      const sweepWake = vi.fn().mockResolvedValue(null);
+      const sweep = assignedWorkSweep(db, { enqueueWakeup: sweepWake, now: () => new Date(Date.now() + 20 * 60_000) });
+      const expiredCheck = await sweep.checkIssue({ companyId: f.company.id, issueId: expiredIssue.id });
+      expect(expiredCheck).toMatchObject({ verdict: { kind: "ok", clause: "waiting", reason: "credential" }, outcome: "ok" });
+      expect(sweepWake).not.toHaveBeenCalled();
+
+      // Case 2: paired Dot with invalid agent configuration (e.g. unmetered provider not acknowledged)
+      const [pairedAgentRow] = await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, f.agent.id));
+      const originalAdapterConfig = pairedAgentRow!.adapterConfig;
+      await db.update(agents).set({ adapterConfig: { ...originalAdapterConfig, allowUnmeteredProvider: false } }).where(eq(agents.id, f.agent.id));
+      const invalidConfigIssue = await issueService(db).create(f.company.id, {
+        title: "Invalid Dot config task",
+        status: "todo",
+        assigneeAgentId: f.agent.id,
+        responsibleUserId: f.userId,
+        trustExplicitResponsibleUserId: true,
+      });
+      const invalidConfigWake = await hb.wakeup(f.agent.id, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId: invalidConfigIssue.id },
+        contextSnapshot: { issueId: invalidConfigIssue.id, taskId: invalidConfigIssue.id },
+      });
+      expect(invalidConfigWake?.id).toBeTruthy();
+      const invalidConfigRun = await waitForSettledRun(invalidConfigWake!.id, invalidConfigIssue.id, f.agent.id);
+      expect(invalidConfigRun).toMatchObject({
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        resultJson: expect.objectContaining({
+          configurationIncomplete: expect.objectContaining({ reason: "dot_config_invalid" }),
+        }),
+      });
+      const [invalidConfigAction] = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, f.company.id),
+        eq(issueRecoveryActions.sourceIssueId, invalidConfigIssue.id),
+        eq(issueRecoveryActions.status, "active"),
+      ));
+      expect(invalidConfigAction).toMatchObject({
+        kind: "configuration_validation",
+        cause: "configuration_incomplete",
+        ownerType: "board",
+        nextAction: expect.stringContaining("configuration"),
+      });
+      expect(invalidConfigAction?.nextAction).not.toContain("Pair the Dot");
+      expect(invalidConfigAction?.nextAction).not.toContain("secret");
+      expect(await sweep.checkIssue({ companyId: f.company.id, issueId: invalidConfigIssue.id }))
+        .toMatchObject({ verdict: { kind: "ok", clause: "waiting", reason: "credential" }, outcome: "ok" });
+      await db.update(agents).set({ adapterConfig: originalAdapterConfig }).where(eq(agents.id, f.agent.id));
+
+      // Case 3: OpenAI Dot disabled in experimental settings
+      await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: false });
+      try {
+        const disabledIssue = await issueService(db).create(f.company.id, {
+          title: "Disabled Dot task",
+          status: "todo",
+          assigneeAgentId: f.agent.id,
+          responsibleUserId: f.userId,
+          trustExplicitResponsibleUserId: true,
+        });
+        const disabledWake = await hb.wakeup(f.agent.id, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: { issueId: disabledIssue.id },
+          contextSnapshot: { issueId: disabledIssue.id, taskId: disabledIssue.id },
+        });
+        expect(disabledWake?.id).toBeTruthy();
+        const disabledRun = await waitForSettledRun(disabledWake!.id, disabledIssue.id, f.agent.id);
+        expect(disabledRun).toMatchObject({
+          status: "failed",
+          errorCode: "configuration_incomplete",
+          resultJson: expect.objectContaining({
+            configurationIncomplete: expect.objectContaining({
+              reason: "dot_disabled",
+              actionUrl: "/instance/settings/experimental",
+            }),
+          }),
+        });
+        const [disabledAction] = await db.select().from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, f.company.id),
+          eq(issueRecoveryActions.sourceIssueId, disabledIssue.id),
+          eq(issueRecoveryActions.status, "active"),
+        ));
+        expect(disabledAction).toMatchObject({
+          kind: "configuration_validation",
+          cause: "configuration_incomplete",
+          ownerType: "board",
+          nextAction: expect.stringContaining("Enable OpenAI Dot"),
+        });
+        expect(disabledAction?.nextAction).not.toContain("Pair the Dot");
+        expect(disabledAction?.nextAction).not.toContain("secret");
+        expect(await sweep.checkIssue({ companyId: f.company.id, issueId: disabledIssue.id }))
+          .toMatchObject({ verdict: { kind: "ok", clause: "waiting", reason: "credential" }, outcome: "ok" });
+      } finally {
+        await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: true });
+      }
+
+      // Case 4: unpaired / revoked Dot
+      await f.broker.revoke(f.company.id, f.agent.id, f.userId);
+      const unpairedIssue = await issueService(db).create(f.company.id, {
+        title: "Unpaired Dot task",
+        status: "todo",
+        assigneeAgentId: f.agent.id,
+        responsibleUserId: f.userId,
+        trustExplicitResponsibleUserId: true,
+      });
+      const unpairedWake = await hb.wakeup(f.agent.id, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId: unpairedIssue.id },
+        contextSnapshot: { issueId: unpairedIssue.id, taskId: unpairedIssue.id },
+      });
+      expect(unpairedWake?.id).toBeTruthy();
+      const unpairedRun = await waitForSettledRun(unpairedWake!.id, unpairedIssue.id, f.agent.id);
+      expect(unpairedRun).toMatchObject({
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        resultJson: expect.objectContaining({
+          configurationIncomplete: expect.objectContaining({ reason: "dot_pairing_required" }),
+        }),
+      });
+      const [blockedUnpairedIssue] = await db.select().from(issues).where(eq(issues.id, unpairedIssue.id));
+      expect(blockedUnpairedIssue?.status).toBe("blocked");
+      const [unpairedAction] = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, f.company.id),
+        eq(issueRecoveryActions.sourceIssueId, unpairedIssue.id),
+        eq(issueRecoveryActions.status, "active"),
+      ));
+      expect(unpairedAction).toMatchObject({
+        kind: "configuration_validation",
+        cause: "configuration_incomplete",
+        ownerType: "board",
+        nextAction: expect.stringContaining("Pair the Dot"),
+      });
+      expect(unpairedAction?.nextAction).not.toContain("secret");
+      const unpairedCheck = await sweep.checkIssue({ companyId: f.company.id, issueId: unpairedIssue.id });
+      expect(unpairedCheck).toMatchObject({ verdict: { kind: "ok", clause: "waiting", reason: "credential" }, outcome: "ok" });
+      expect(sweepWake).not.toHaveBeenCalled();
+
+      // Case 5: missing Grok Bot binding stays on the Grok error path without Dot pairing wording
+      await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId, "grok_bot"))
+        .rejects.toMatchObject({ message: expect.stringContaining("External provider is disabled"), reason: undefined });
+      await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
+      try {
+        await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId, "grok_bot"))
+          .rejects.toMatchObject({ message: expect.stringContaining("Grok Bot"), reason: undefined });
+      } finally {
+        await instanceSettingsService(db).updateExperimental({ enableGrokBot: false, enableNativeRunner: false });
+      }
+
+      // Case 6: legacy pre-fix adapter_failed runs still classify as configuration_incomplete
+      expect(classifyAdapterFailureForRecovery({
+        errorCode: "adapter_failed",
+        error: "Dot must be paired with a verified event subscription and a completed event test.",
+        resultJson: null,
+      })).toEqual({ kind: "configuration_incomplete" });
+      expect(classifyAdapterFailureForRecovery({
+        errorCode: "adapter_failed",
+        error: "Dot's event subscription expired. Ask the Dot to subscribe to paperclip.dot.mailbox_updated again; it does not need a new pairing.",
+        resultJson: null,
+      })).toEqual({ kind: "configuration_incomplete" });
+    } finally {
+      await f.events.stop();
+    }
+  }, 30000);
 
   it.each(["revoked binding", "removed subscription"])("handles an automatic event-test race with a %s", async change => {
     const f = await fixture();
@@ -906,6 +1189,10 @@ describe("durable Dot Runner integration", () => {
     expect(issuer.body).toMatchObject({ issuer: oauth.config.origin + "/mcp/runner/oauth", client_id_metadata_document_supported: true,
       scopes_supported: ["paperclip:agent", "offline_access"], device_authorization_endpoint: oauth.config.origin + "/mcp/runner/oauth/device_authorization" });
     expect((await request(app).get("/.well-known/oauth-authorization-server")).body.issuer).toBe(oauth.config.origin);
+    // A client that follows the 401 challenge must ask for renewable access.
+    const challenge = await request(app).post("/mcp/runner").send({});
+    expect(challenge.status).toBe(401);
+    expect(challenge.headers["www-authenticate"]).toContain('scope="paperclip:agent offline_access"');
     const verifier = randomBytes(32).toString("base64url");
     const input = { client_id: clientId, redirect_uri: redirectUri, response_type: "code", resource: oauth.config.resource,
       company_id: f.company.id, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" };
@@ -923,7 +1210,12 @@ describe("durable Dot Runner integration", () => {
     expect(redirect.searchParams.get("iss")).toBe(issuer.body.issuer);
     const tokens = await oauth.token({ grant_type: "authorization_code", client_id: clientId, redirect_uri: redirectUri,
       resource: oauth.config.resource, code: redirect.searchParams.get("code"), code_verifier: verifier });
-    expect((await oauth.authenticate(tokens.access_token)).grant).toMatchObject({ purpose: "agent", agentId: null, scopes: ["paperclip:agent"] });
+    expect((await oauth.authenticate(tokens.access_token)).grant).toMatchObject({ purpose: "agent", agentId: null, scopes: ["paperclip:agent", "offline_access"] });
+    // Omitted scope: the client still gets a refresh token and renews past the 15-minute access token.
+    expect(tokens.refresh_token).toEqual(expect.any(String));
+    const renewed = await oauth.token({ grant_type: "refresh_token", client_id: clientId, resource: oauth.config.resource, refresh_token: tokens.refresh_token });
+    expect(renewed.refresh_token).toEqual(expect.any(String));
+    expect(renewed.refresh_token).not.toBe(tokens.refresh_token);
     await expect(personal.authenticate(tokens.access_token)).rejects.toThrow();
     await expect(oauth.authorize({ ...input, scope: "paperclip:read" })).rejects.toMatchObject({ code: "invalid_scope" });
     await f.events.unsubscribe(f.principal, f.subscription);
@@ -982,11 +1274,17 @@ describe("durable Dot Runner integration", () => {
       const [boundRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
       const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.id, boundRun!.completionContractId!));
       const runtimeContext = nativeRuntimeContextFixture();
-      await writeFile(join(root, "AGENTS.md"), "Use Paperclip tools to save the report.");
+      const agentInstructions = "Use Paperclip tools to save the report.";
+      const lastInstruction = "File the report on the current task.";
+      const longInstructions = `${agentInstructions}\n`.repeat(130) + lastInstruction;
+      await writeFile(join(root, "AGENTS.md"), provider === "openai_dot" ? longInstructions : agentInstructions);
+      const taskPrompt = provider === "openai_dot"
+        ? `${"Earlier synthetic context. ".repeat(180)}\n\n${issue!.description}`
+        : issue!.description!;
       runtimeContext.instructions.bundle.rootPath = root;
       runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
       const execution = buildNativeExecutionInput({ companyId: f.company.id, agentId: f.agent.id, runId: run!.id, issue: issue!,
-        taskPrompt: issue!.description!, normalizedSessionId: prepared.normalizedSessionId, provider, dotBinding: f.snapshot,
+        taskPrompt, normalizedSessionId: prepared.normalizedSessionId, provider, dotBinding: f.snapshot,
         workspace: { id: randomUUID(), cwd: root, repoUrl: null, repoRef: null, branchName: null }, runtimeContext,
         completionContract: { id: contract!.id, sha256: contract!.canonicalSha256,
           schemaVersion: contract!.schemaVersion, contract: contract!.contractJson as unknown as StrictCompletionContractInput } });
@@ -1028,12 +1326,27 @@ describe("durable Dot Runner integration", () => {
         expect(JSON.stringify(f.received)).not.toContain("17 + 25");
         const work = await f.broker.read(f.principal, assignment!.id) as Awaited<ReturnType<typeof f.broker.read>> & { tools: unknown };
         expect(work.accounting).toEqual({ usage: null, cost: null });
+        if (provider === "openai_dot") {
+          expect(work).toMatchObject({
+            instructions: expect.stringContaining(lastInstruction),
+            text: expect.stringContaining(issue!.description!),
+            completionInstructions: expect.stringMatching(/paperclip_dot_tool.*paperclip_finish.*paperclip_block.*paperclip_dot_finish/),
+          });
+        }
         expect(work.status).toBe("offered");
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
         expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
         await f.broker.operation(f.principal, assignment!.id, randomUUID(), "accept", {});
+        if (provider === "openai_dot") {
+          const readId = randomUUID();
+          await f.broker.operation(f.principal, assignment!.id, readId, "tool", { name: "read_current_wake_comments", arguments: {} });
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, readId))
+              .toMatchObject({ status: "completed", isError: true, result: { code: "paperclip_runner_tool_not_advertised" } });
+          }, { timeout: 5000 });
+        }
         expect(JSON.stringify(work)).not.toContain("fixture-gateway-secret");
         let uploadedDeliverableId: string | undefined;
         if (provider === "grok_bot") {
@@ -1228,7 +1541,10 @@ describe("durable Dot Runner integration", () => {
           phase: "workspace_finalize", status: "succeeded", exitCode: 0, cwd: root, finishedAt: new Date() });
         await finalizeNativeRun({ db, runId: run!.id, workspaceFinalizeStatus: "succeeded" });
         await finalizeNativeRun({ db, runId: run!.id, workspaceFinalizeStatus: "succeeded" });
-        expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run!.id))).toHaveLength(1);
+        expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run!.id)))
+          .toMatchObject([{ resultJson: {
+            result: { summary: result.summary }, terminal: { runTerminalState: "succeeded" },
+          } }]);
         expect((await db.select().from(issues).where(eq(issues.id, issue!.id)))[0]?.status).toBe("done");
         expect(await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.requestId, writeId))).toHaveLength(1);
         expect(startupOutcome).toMatchObject({ exitCode: 0, model: null, nativeFinalization: { providerSessionId: null, driverKind: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp" } });

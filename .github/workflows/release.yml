@@ -80,12 +80,14 @@ env:
   # moves to a new number and meets the same lag. Waiting is cheap; a
   # half-published release is not.
   #
-  # Packages are published and verified one at a time, so the publish jobs'
-  # timeout-minutes went to 150 alongside this: a 30-minute build plus four
-  # packages each lagging the full budget still finishes inside the job,
-  # instead of the job timing out mid-batch and leaving the same
-  # half-published state this budget exists to avoid.
-  NPM_PUBLISH_VERIFY_ATTEMPTS: "180"
+  # Raised to 75 minutes on 2026-12-11 after @paperclipai/server took 56
+  # minutes to become registry-visible during the 2026-12-09 nightly
+  # (09:30:23Z -> 10:26:28Z), timing out the 30-minute budget before tagging
+  # and Docker builds. Visibility polling now runs concurrently across all
+  # packages, so wall-clock polling is bounded by the single slowest package
+  # (75 min) while publish job timeout-minutes stay at 170 (build + publish +
+  # 75-min poll + 20-min install deadline + headroom).
+  NPM_PUBLISH_VERIFY_ATTEMPTS: "450"
   NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"
 
 jobs:
@@ -403,7 +405,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -540,7 +542,7 @@ jobs:
       canary_version: ${{ steps.select.outputs.canary_version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -655,7 +657,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.select_nightly.outputs.sha }}
           fetch-depth: 0
@@ -792,7 +794,7 @@ jobs:
       mode: ${{ steps.select.outputs.mode }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -944,7 +946,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.select_beta.outputs.sha }}
           fetch-depth: 0
@@ -1084,7 +1086,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -1176,7 +1178,7 @@ jobs:
       notes_ref: ${{ steps.notes.outputs.notes_ref }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0
@@ -1335,7 +1337,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.preflight_stable.outputs.sha }}
@@ -1403,7 +1405,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.preflight_stable.outputs.sha }}
@@ -1568,7 +1570,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: master
           fetch-depth: 0

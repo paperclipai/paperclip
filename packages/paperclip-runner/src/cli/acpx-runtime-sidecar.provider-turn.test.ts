@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -366,7 +366,7 @@ describe("ACPX sidecar provider-started Claude turns", () => {
   }, 20_000);
 
   it("leaves non-Claude agents without a provider-turn listener", async () => {
-    const { sidecar, send, observed, cleanup } = await open({ agent: "codex", turns: [{ state: { live: 1 }, cycle: completedCycle }] });
+    const { sidecar, root, send, observed, cleanup } = await open({ agent: "codex", turns: [{ state: { live: 1 }, cycle: completedCycle }] });
     try {
       await send("turn.start", { turnId: "turn-1", message: "Start." });
       const terminal = await sidecar.next(frame => frame.eventType === "runtime.turn_terminal");
@@ -374,6 +374,8 @@ describe("ACPX sidecar provider-started Claude turns", () => {
       await expect.poll(() => observed().offered, { timeout: 5_000 }).toBe(true);
       expect(observed().listenerRegistered).toBeUndefined();
       expect(sidecar.pending(frame => frame.eventType === "runtime.turn_started")).toBe(0);
+      await sidecar.close();
+      expect(readdirSync(root).filter(name => name.startsWith("observed.") && name.endsWith(".tmp"))).toEqual([]);
     } finally { await cleanup(); }
   }, 20_000);
 });

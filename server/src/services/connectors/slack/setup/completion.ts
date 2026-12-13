@@ -134,6 +134,14 @@ export function createSlackCompletion(store: SlackRegistrationStore) {
       const safeCode = code === "slack_configuration_token_invalid" ? "slack_install_token_invalid" : code === "slack_install_account_missing" ? code : code === "chat_identity_link_conflict" || code === "chat_identity_already_linked" ? "slack_install_account_conflict" : code === "slack_install_identity_mismatch" || code === "chat_bot_identity_changed"
         ? "slack_install_identity_mismatch" : (code === "chat_provider_permissions_missing" || code === "slack_install_scopes_missing" || code === "slack_setup_permission_denied") ? "slack_install_scopes_missing"
         : code === "chat_bot_identity_in_use" ? "slack_bot_already_connected" : "slack_configuration_incomplete";
+      logger.warn({
+        endpointId,
+        appId: row.appId,
+        safeCode,
+        errorCode: typeof code === "string" ? code : undefined,
+        errorStatus: typeof object(error).status === "number" ? object(error).status : undefined,
+        errorName: error instanceof Error ? error.name : undefined,
+      }, "Slack setup completion failed");
       await setFailure(row, "credentials_saved", safeCode, lease);
       await audit(row, actor, "configuration_failed", safeCode);
       return;

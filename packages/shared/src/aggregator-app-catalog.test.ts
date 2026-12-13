@@ -16,6 +16,10 @@ describe("public aggregator app catalog", () => {
     expect(COMPOSIO_APP_TOOLKITS.every(toolkit => findComposioCatalogApp(toolkit))).toBe(true);
     expect(findComposioCatalogApp("circleback_mcp")?.name).toBe("Circleback");
     expect(findComposioCatalogApp("notion")?.name).toBe("Notion");
+    expect(findComposioCatalogApp("slack")).toBeUndefined();
+    expect(findComposioCatalogApp("slackbot")).toBeUndefined();
+    expect(findAggregatorApp("composio", "slack")).toBeUndefined();
+    expect(findAggregatorApp("composio", "slackbot")).toBeUndefined();
     expect(findComposioCatalogApp("made-up-toolkit")).toBeUndefined();
   });
 

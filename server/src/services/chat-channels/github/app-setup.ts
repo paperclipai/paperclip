@@ -188,7 +188,10 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
       if (prepared.credentials.installationId !== credentials.installationId) await persistCredentials(record.endpoint, prepared.credentials, lease, userId);
       if (prepared.inventory) await reconcileProviderResourceRows(record.endpoint, prepared.inventory, lease);
       await lease.assertOwned();
-      await db.update(chatEndpoints).set({ setup: { ...record.endpoint.setup, github: { ...record.endpoint.setup.github, stage: "repositories", managementUrl: prepared.managementUrl } }, updatedAt: new Date() }).where(eq(chatEndpoints.id, endpointId));
+      await db.update(chatEndpoints).set({
+        setup: sql`jsonb_set(${chatEndpoints.setup}, '{github}', coalesce(${chatEndpoints.setup}->'github', '{}'::jsonb) || ${JSON.stringify({ stage: "repositories", ...(prepared.managementUrl ? { managementUrl: prepared.managementUrl } : {}) })}::jsonb)`,
+        updatedAt: new Date(),
+      }).where(eq(chatEndpoints.id, endpointId));
     });
     return listResources(endpointId);
   }

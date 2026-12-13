@@ -17,7 +17,9 @@ function producer(status: "blocked" | "done", runId: string, decisionId: string)
   // Execute only the actual committed event-object projection, no server/DB import.
   return runInNewContext("(" + source.slice(start, end) + "\n})", {
     input: { companyId: "company", issueId: "task", runId, assessmentId: "assessment-" + runId, decision: { statusAction: "transition", toStatus: status } },
-    issue: { status: "in_progress" }, decisionRow: { id: decisionId }, reasonCode: "work_report", materialized: [],
+    issue: { status: "in_progress", assigneeAgentId: null, assigneeUserId: null },
+    updated: { status, assigneeAgentId: null, assigneeUserId: null },
+    decisionRow: { id: decisionId }, reasonCode: "work_report", materialized: [],
   }, { timeout: 100 }) as Record<string, unknown>;
 }
 function fixture() {

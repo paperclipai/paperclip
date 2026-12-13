@@ -19,19 +19,20 @@ vi.mock("../services/heartbeat-run-privacy.js", () => ({
   getHeartbeatRunReadDecisions: async (_db: unknown, _access: unknown, _actor: unknown, runs: { issueId?: string }[]) =>
     runs.map(run => run.issueId !== "hidden"),
 }));
-vi.mock("../services/case-access.js", () => ({
-  canActorReadCase: async (_db: unknown, _actor: unknown, record: { id: string }) => record.id !== "hidden-case",
-}));
-function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}) {
-  return { select: (fields: Record<string, unknown>) => {
+function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}, conversationAgentId: string | null = null) {
+  return { select: (fields: Record<string, unknown> = {}) => {
     let table = "";
     const query = {
       from: (value: Parameters<typeof getTableName>[0]) => { table = getTableName(value); return query; },
       innerJoin: (_table: unknown, condition: SQL) => { onPredicate("join", condition); return query; },
       where: (condition: SQL) => { onPredicate("where", condition); return query; },
+      orderBy: () => query,
+      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(table === "instance_settings"
+        ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }] : []).then(resolve),
       limit: async () => {
-        if (table === "issues") return [{ id: "task", identifier: "PAP-1234" }];
+        if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications", conversationAgentId }];
         if (table === "company_memberships") return fields.name ? [{ name: "Alex Example", image: "/alex.png" }] : [{ id: "membership" }];
+        if (table === "issue_comments") return fields.id ? [{ id: "verified-comment" }] : [{ body: "Ready for review" }];
         if (table === "agents") return [{ name: "Coder", appearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" } }];
         return [];
       },
@@ -46,7 +47,7 @@ describe("authenticated activity notifications", () => {
     const pending = new Promise<void>(resolve => { release = resolve; });
     const started = new Promise<void>(resolve => { entered = resolve; });
     const db = database(), select = db.select;
-    db.select = fields => {
+    db.select = (fields = {}) => {
       const query = select(fields);
       if (fields.identifier) {
         const limit = query.limit;
@@ -86,7 +87,7 @@ describe("authenticated activity notifications", () => {
     const db = database();
     const select = db.select;
     const identifierRead = vi.fn();
-    db.select = fields => {
+    db.select = (fields = {}) => {
       if (fields.identifier) {
         identifierRead();
         if (identifierRead.mock.calls.length <= 3) throw new Error("Identifier lookup unavailable");
@@ -138,9 +139,9 @@ describe("authenticated activity notifications", () => {
     }
   });
 
-  it("preserves only an authorized handoff task identity for empty case-panel refresh", async () => {
+  it.each(["authenticated", "local_trusted"] as const)("delivers useful task content through the real socket (%s)", async deploymentMode => {
     const server = createServer();
-    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode: "authenticated",
+    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode,
       resolveCloudActor: async () => ({ userId: "viewer", companyIds: ["company"] }) });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -149,26 +150,134 @@ describe("authenticated activity notifications", () => {
       await once(socket, "open");
       const messages: Array<{ payload: Record<string, unknown> }> = [];
       socket.on("message", data => messages.push(JSON.parse(data.toString())));
-      const activity = (entityId: string, issueId: string, action = "case.handoff_applied") => publishLiveEvent({
+      const activity = (entityId: string, action: string, details: Record<string, unknown>) => publishLiveEvent({
         companyId: "company", type: "activity.logged", payload: {
-          action, entityType: "case", entityId, issueId,
-          details: { instructions: "private handoff instructions", phase: "verification" },
+          action, entityType: "issue", entityId, actorType: "system", issueTitle: "Spoofed title", details,
+          notificationDetails: { bodySnippet: "Spoofed preview" },
         },
       });
-      activity("hidden-case", "visible");
-      activity("visible-case", "hidden");
-      const first = once(socket, "message");
-      activity("visible-case", "visible");
-      await first;
-      expect(messages).toHaveLength(1);
-      expect(messages[0].payload).toEqual({ action: "case.handoff_applied", entityType: "case", entityId: "visible-case", issueId: "visible", actorType: null, actorId: null });
-      const second = once(socket, "message");
-      activity("visible-case", "visible", "case.updated");
-      await second;
-      expect(messages[1].payload).toEqual({ action: "case.updated", entityType: "case", entityId: "visible-case", actorType: null, actorId: null });
+      const changes = { status: { from: "in_progress", to: "done" }, description: { from: "private old", to: "private new" } };
+      if (deploymentMode === "authenticated") activity("hidden", "issue.comment_added", { bodySnippet: "Hidden comment" });
+      let delivery = once(socket, "message");
+      activity("visible", "issue.updated", { source: "comment", changes, secret: "private token" });
+      await delivery;
+      delivery = once(socket, "message");
+      activity("visible", "issue.comment_added", { commentId: "comment-1", bodySnippet: "Ready for review", changes, secret: "private token" });
+      await delivery;
+      expect(messages).toHaveLength(2);
+      expect(messages[0].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {
+        source: "comment", status: "done", statusFrom: "in_progress", descriptionChanged: true,
+      } });
+      expect(messages[1].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {
+        commentId: "comment-1", bodySnippet: "Ready for review", status: "done", statusFrom: "in_progress", descriptionChanged: true,
+      } });
+      if (deploymentMode === "authenticated") {
+        expect(messages[1].payload).not.toHaveProperty("details");
+        expect(JSON.stringify(messages)).not.toMatch(/private token|private old|private new|Spoofed|Hidden comment/);
+      }
     } finally {
       socket.terminate();
       await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it.each(["authenticated", "local_trusted"] as const)("withholds retired case activity events on %s sockets", async deploymentMode => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode,
+      resolveCloudActor: async () => ({ userId: "viewer", companyIds: ["company"] }) });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    try {
+      await once(socket, "open");
+      const messages: Array<{ payload: Record<string, unknown> }> = [];
+      socket.on("message", data => messages.push(JSON.parse(data.toString())));
+      publishLiveEvent({
+        companyId: "company",
+        type: "activity.logged",
+        payload: {
+          action: "case.updated",
+          entityType: "case",
+          entityId: "visible-case",
+          issueId: "visible",
+          details: { phase: "verification" },
+        },
+      });
+      const next = once(socket, "message");
+      publishLiveEvent({
+        companyId: "company",
+        type: "activity.logged",
+        payload: {
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: "visible",
+          actorType: "system",
+        },
+      });
+      await next;
+      expect(messages).toHaveLength(1);
+      expect(messages[0].payload).toMatchObject({ action: "issue.updated", entityType: "issue", entityId: "visible" });
+    } finally {
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("delivers an agent setup progress update to the page with only the checklist id", async () => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: "viewer", companyIds: ["company"] }) });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    try {
+      await once(socket, "open");
+      const message = once(socket, "message");
+      publishLiveEvent({ companyId: "company", type: "agent_setup_progress.updated", payload: { progressId: "progress-1", token: "never-sent" } });
+      const [data] = await message;
+      const event = JSON.parse(data.toString());
+      expect(event).toMatchObject({ type: "agent_setup_progress.updated", payload: { progressId: "progress-1" } });
+      expect(event.payload).toEqual({ progressId: "progress-1" });
+    } finally {
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("delivers personal Recents receipts only to the owner's connections, without details", async () => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => ({ userId: String(req.headers["x-test-viewer"]), companyIds: ["company"] }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`;
+    const alice = new WebSocket(url, { headers: { "x-test-viewer": "alice" } });
+    const bob = new WebSocket(url, { headers: { "x-test-viewer": "bob" } });
+    try {
+      await Promise.all([once(alice, "open"), once(bob, "open")]);
+      const bobMessages: unknown[] = [];
+      bob.on("message", (data) => bobMessages.push(JSON.parse(data.toString())));
+      const aliceMessage = once(alice, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "recent_tasks.recorded", entityType: "company", entityId: "company",
+        actorType: "user", actorId: "alice", details: { userId: "alice" },
+      } });
+      const [data] = await aliceMessage;
+      expect(JSON.parse(data.toString()).payload).toEqual({ action: "recent_tasks.recorded", entityType: "company", entityId: "company" });
+      // A later event for Bob proves the earlier one was withheld, not just slow.
+      const bobMessage = once(bob, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "recent_tasks.removed", entityType: "company", entityId: "company",
+        actorType: "user", actorId: "bob", details: { userId: "bob" },
+      } });
+      await bobMessage;
+      expect(bobMessages).toHaveLength(1);
+      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed" } });
+    } finally {
+      alice.terminate(); bob.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
@@ -247,7 +356,7 @@ describe("authenticated activity notifications", () => {
       socket.on("message", (data) => messages.push(JSON.parse(data.toString())));
       const activity = (entityId: string, actorType = "user") => publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
         action: "issue.created", entityType: "issue", entityId, actorType, actorId: actorType === "user" ? "viewer" : "agent",
-        issueIdentifier: "SPOOF-1",
+        issueIdentifier: "SPOOF-1", issueTitle: "Untrusted title",
         details: { bodySnippet: "private comment", secret: "not for the socket" },
       } });
       if (deploymentMode === "authenticated") activity("hidden");
@@ -255,7 +364,7 @@ describe("authenticated activity notifications", () => {
       activity("visible");
       await first;
       expect(messages).toHaveLength(1);
-      expect(messages[0].payload).toMatchObject({ action: "issue.created", entityType: "issue", entityId: "visible", issueIdentifier: "PAP-1234", actorType: "user", actorId: "viewer", actorName: "Alex Example", actorImage: "/alex.png" });
+      expect(messages[0].payload).toMatchObject({ action: "issue.created", entityType: "issue", entityId: "visible", issueIdentifier: "PAP-1234", issueTitle: "Fix task notifications", notificationDetails: {}, actorType: "user", actorId: "viewer", actorName: "Alex Example", actorImage: "/alex.png" });
       if (deploymentMode === "authenticated") expect(messages[0].payload).not.toHaveProperty("details");
       const second = once(socket, "message");
       activity("visible", "agent");
@@ -269,8 +378,8 @@ describe("authenticated activity notifications", () => {
         details: { title: "Secret new title", hiddenAt: null },
       } });
       await third;
-      // A rename or hide is flagged with a closed boolean; its content stays off the socket.
       expect(messages[2].payload.taskIdentityChanged).toBe(true);
+      expect(messages[2].payload.notificationDetails).toEqual({});
       if (deploymentMode === "authenticated") expect(JSON.stringify(messages[2].payload)).not.toContain("Secret new title");
     } finally {
       socket.terminate();
@@ -281,6 +390,44 @@ describe("authenticated activity notifications", () => {
 
 
 describe("activity profile query boundaries", () => {
+  it.each([
+    ["chat agent", "system", "conversation", { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 2 }, true],
+    ["chat agent", "user", "viewer", { status: "todo", source: "comment", reopened: true, reopenedFrom: "done" }, true],
+    [null, "user", "viewer", { status: "done" }, false],
+    ["chat agent", "user", "viewer", { status: "todo", projectId: "another project" }, false],
+    ["chat agent", "user", "viewer", { status: "todo", _previous: { hiddenAt: null } }, false],
+  ] as const)("classifies display updates only for a chat with a known edit (%j, %s, %s, %j)", async (agent, actorType, actorId, details, expected) => {
+    const result = await activityToastIdentity(database(undefined, agent) as never, "company-A", {
+      entityType: "issue", entityId: "task-A", action: "issue.updated", actorType, actorId, details,
+    });
+    expect("chatTaskPanelsUnchanged" in result && result.chatTaskPanelsUnchanged === true).toBe(expected);
+  });
+
+  it("passes only the native committer's top-level panel hint without a database read", async () => {
+    const db = { select: vi.fn() };
+    const event = { action: "issue.status_decision_recorded", entityType: "issue", entityId: "chat-1",
+      actorType: "system", actorId: "native-status-committer", details: { runId: "private", chatTaskPanelsUnchanged: true } };
+    const actor = { actorType: event.actorType, actorId: event.actorId };
+    expect(await activityToastIdentity(db as never, "company", event)).toEqual(actor);
+    expect(await activityToastIdentity(db as never, "company", { ...event, chatTaskPanelsUnchanged: true }))
+      .toEqual({ ...actor, chatTaskPanelsUnchanged: true });
+    expect(await activityToastIdentity(db as never, "company", { ...event, actorType: "user", chatTaskPanelsUnchanged: true }))
+      .toEqual({ ...actor, actorType: "user" });
+    expect(db.select).not.toHaveBeenCalled();
+  });
+
+  it("only sends the steered comment ID from the authorized issue and company", async () => {
+    const where = vi.fn();
+    const db = database((_kind, condition) => where(new PgDialect().sqlToQuery(condition)));
+    const commentId = "55b2f474-2895-4638-ad18-f838cc63a1e6";
+    const result = await activityToastIdentity(db as never, "company-A", {
+      action: "issue.queued_comment_steered", entityType: "issue", entityId: "task-A",
+      details: { commentId, targetRunId: "private", bodySnippet: "private" },
+    });
+    expect(result).toEqual({ actorType: null, actorId: null, commentInputId: "verified-comment" });
+    expect(where).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ params: ["company-A", "task-A", commentId] }));
+  });
+
   it("reads the task identifier within its company even when there is no actor", async () => {
     const predicates: { sql: string; params: unknown[] }[] = [];
     const db = database((_kind, condition) => {
@@ -290,9 +437,10 @@ describe("activity profile query boundaries", () => {
     expect(await activityToastIdentity(db as never, "company-A", {
       action: "issue.updated", entityType: "issue", entityId: "task-A", actorType: "system",
     })).toMatchObject({ issueIdentifier: "PAP-1234" });
-    expect(predicates).toEqual([
-      { sql: '("issues"."company_id" = $1 and "issues"."id" = $2)', params: ["company-A", "task-A"] },
-    ]);
+    expect(predicates[0]).toEqual({ sql: '("issues"."company_id" = $1 and "issues"."id" = $2)', params: ["company-A", "task-A"] });
+    // Titles are secret-checked on write, so a title-only toast reads no run history.
+    expect(predicates).toHaveLength(2);
+    expect(predicates[1]).toEqual({ sql: '"instance_settings"."singleton_key" = $1', params: ["default"] });
   });
 
   it("requires the exact company, human actor, and active membership before reading a person profile", async () => {

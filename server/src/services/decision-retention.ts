@@ -140,10 +140,24 @@ export function decisionRetentionService(
   async function syncItems(companyId: string, items: readonly RetentionSource[]) {
     if (items.length === 0) return new Map<string, DecisionRetentionState>();
     const unique = [...new Map(items.map(item => [itemSourceKey(item), item])).values()];
+    const sourceIds = unique.map(item => item.subject.id);
+    // Read-only fast path: in the steady state where every item already has a
+    // matching retention row with the same activity timestamp, avoid opening a
+    // write transaction on every read.
+    const initialRows = await db.select().from(decisionRetention).where(and(
+      eq(decisionRetention.companyId, companyId),
+      inArray(decisionRetention.sourceId, sourceIds),
+    ));
+    const initialByKey = new Map(initialRows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
+    const needsSync = unique.some((item) => {
+      const row = initialByKey.get(itemSourceKey(item));
+      return !row || row.sourceActivityAt.getTime() !== new Date(item.activityAt).getTime();
+    });
+    if (!needsSync) return initialByKey;
     return db.transaction(async tx => {
       const select = () => tx.select().from(decisionRetention).where(and(
         eq(decisionRetention.companyId, companyId),
-        inArray(decisionRetention.sourceId, unique.map(item => item.subject.id)),
+        inArray(decisionRetention.sourceId, sourceIds),
       ));
       let rows = await select();
       const existing = new Set(rows.map(row => sourceKey(row.sourceKind, row.sourceId)));
