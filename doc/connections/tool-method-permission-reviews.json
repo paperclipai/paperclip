@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "hacker-news",
+      "method": "public-api",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search Hacker News stories and comments by relevance or date (hacker_news_search, hacker_news_search_by_date), read front-page stories (hacker_news_get_front_page), inspect items with bounded comment trees (hacker_news_get_item), and fetch user profiles (hacker_news_get_user) via the public Algolia HN Search API.",
+      "evidence": [
+        "https://hn.algolia.com/api",
+        "https://hn.algolia.com/api/v1/search"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with zero credentials (`auth: none`, `Authorization` stripped) against `https://hn.algolia.com/api/v1`, verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-61 across 4 tools (`hacker_news_get_front_page`: `nbHits: 30`; `hacker_news_search` `paperclip`: `nbHits: 6,121` / `Universal Paperclips`; `hacker_news_get_item(1)`: `Y Combinator` by `pg`; `hacker_news_get_user(pg)`: karma `157,316`). (`hacker_news_search_by_date` and error/abort paths verified by unit tests)"
     }
   ]
 }
