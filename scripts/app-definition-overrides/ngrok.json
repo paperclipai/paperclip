@@ -20,7 +20,7 @@
     "id": "ngrok-default-v1",
     "version": 1,
     "label": "ngrok agent workflow guidance",
-    "text": "When working with ngrok, start with `ngrok_list_reserved_domains`, `ngrok_list_endpoints`, `ngrok_list_tunnels`, or `ngrok_list_ip_policies` to inspect current account state before making changes. Use the returned resource IDs (`rd_...`, `ep_...`, `ipp_...`) with detail or update tools rather than guessing IDs. Before retrying an uncertain write (`ngrok_create_ip_policy` or `ngrok_create_ip_policy_rule`), re-list policies to avoid creating duplicate entries."
+    "text": "When working with ngrok, start with `ngrok_list_reserved_domains`, `ngrok_list_endpoints`, `ngrok_list_tunnels`, or `ngrok_list_ip_policies` to inspect current account state before making changes. Use the returned resource IDs (`rd_...`, `ep_...`, `ipp_...`) with detail or update tools rather than guessing IDs. Before retrying an uncertain `ngrok_create_ip_policy`, re-list policies with `ngrok_list_ip_policies` to avoid duplicates; before retrying an uncertain `ngrok_create_ip_policy_rule`, confirm in the ngrok Dashboard or with the user since `ngrok_list_ip_policies` does not return individual rules."
   },
   "methods": [
     {
