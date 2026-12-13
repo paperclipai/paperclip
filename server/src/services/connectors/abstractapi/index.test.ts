@@ -337,5 +337,59 @@ describe("Abstract API reviewed REST connector", () => {
     }) as Record<string, unknown>;
     expect(attempts).toBe(2);
     expect((recovered.email_domain as Record<string, unknown>).domain).toBe("example.com");
+
+    let httpDateAttempts = 0;
+    const httpDateRetryClient = abstractApiClient(AUTH_HEADERS, async () => {
+      httpDateAttempts++;
+      if (httpDateAttempts === 1) {
+        return new Response(JSON.stringify({ error: { message: "Rate limit" } }), {
+          status: 429,
+          headers: {
+            "content-type": "application/json",
+            "retry-after": new Date(Date.now() - 1000).toUTCString(),
+          },
+        });
+      }
+      return jsonResponse(SAMPLE_FULL);
+    });
+    const httpDateRecovered = await httpDateRetryClient.invoke("abstractapi_email_domain", {
+      email: "alice@example.com",
+    }) as Record<string, unknown>;
+    expect(httpDateAttempts).toBe(2);
+    expect((httpDateRecovered.email_domain as Record<string, unknown>).domain).toBe("example.com");
+
+    let longNumericAttempts = 0;
+    const longNumericClient = abstractApiClient(AUTH_HEADERS, async () => {
+      longNumericAttempts++;
+      return new Response(JSON.stringify({ error: { message: "Rate limit" } }), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": "60" },
+      });
+    });
+    await expect(
+      longNumericClient.invoke("abstractapi_email_domain", { email: "alice@example.com" }),
+    ).rejects.toMatchObject({ status: 429, details: { code: "abstractapi_request_failed" } });
+    expect(longNumericAttempts).toBe(1);
+
+    let futureDateAttempts = 0;
+    const futureDateClient = abstractApiClient(
+      AUTH_HEADERS,
+      async () => {
+        futureDateAttempts++;
+        return new Response(JSON.stringify({ error: { message: "Rate limit" } }), {
+          status: 429,
+          headers: {
+            "content-type": "application/json",
+            "retry-after": new Date(Date.now() + 60_000).toUTCString(),
+          },
+        });
+      },
+      undefined,
+      Date.now() + 5_000,
+    );
+    await expect(
+      futureDateClient.invoke("abstractapi_email_domain", { email: "alice@example.com" }),
+    ).rejects.toMatchObject({ status: 429, details: { code: "abstractapi_request_failed" } });
+    expect(futureDateAttempts).toBe(1);
   });
 });

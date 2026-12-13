@@ -203,12 +203,19 @@ export function isAbstractApiConnection(connection: {
   );
 }
 
-function parseRetryDelayMs(response: Response, attempt: number): number {
+function parseRetryDelayMs(response: Response, attempt: number): number | null {
   const raw = response.headers.get("retry-after")?.trim();
-  if (raw && /^\d+$/.test(raw)) {
-    return Math.min(Number(raw) * 1000, MAX_RATE_LIMIT_DELAY_MS);
+  if (raw) {
+    if (/^\d+$/.test(raw)) {
+      return Number(raw) * 1000;
+    }
+    const parsedDateMs = Date.parse(raw);
+    if (!Number.isNaN(parsedDateMs)) {
+      return Math.max(0, parsedDateMs - Date.now());
+    }
+    return null;
   }
-  return Math.min(DEFAULT_RATE_LIMIT_DELAY_MS * (attempt + 1), MAX_RATE_LIMIT_DELAY_MS);
+  return DEFAULT_RATE_LIMIT_DELAY_MS * (attempt + 1);
 }
 
 function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
@@ -250,7 +257,7 @@ export function abstractApiClient(
     let response = await request(finalUrl, finalInit);
     for (let attempt = 0; attempt < MAX_RATE_LIMIT_RETRIES && response.status === 429; attempt++) {
       const delayMs = parseRetryDelayMs(response, attempt);
-      if (Date.now() + delayMs >= deadlineAt) break;
+      if (delayMs === null || delayMs > MAX_RATE_LIMIT_DELAY_MS || Date.now() + delayMs >= deadlineAt) break;
       await response.body?.cancel().catch(() => {});
       await waitWithSignal(delayMs, init.signal ?? signal);
       response = await request(finalUrl, finalInit);
