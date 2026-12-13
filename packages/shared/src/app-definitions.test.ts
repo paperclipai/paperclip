@@ -545,13 +545,31 @@ describe("AppDefinition catalog", () => {
   it("offers Fireflies browser sign-in and a vaulted bearer key on the same official MCP endpoint", () => {
     const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "fireflies")!;
     expect(getAppDefinitionForUrl("https://api.fireflies.ai/mcp")?.slug).toBe("fireflies");
+    expect(getAppDefinitionForUrl("https://app.fireflies.ai/view/meeting-123")?.slug).toBe("fireflies");
+    expect(app.agentInstructions?.id).toBe("fireflies-default-v1");
+    expect(app.agentInstructions?.version).toBe(1);
+    expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(app.reviewedTools?.read).toHaveLength(15);
+    expect(app.reviewedTools?.write).toHaveLength(6);
+    expect(app.reviewedTools?.destructive).toHaveLength(4);
+    expect(app.reviewedTools?.read).toEqual(
+      expect.arrayContaining(["fireflies_get_user", "fireflies_get_transcripts", "fireflies_search"]),
+    );
+    expect(app.reviewedTools?.write).toEqual(
+      expect.arrayContaining(["fireflies_share_meeting", "fireflies_create_soundbite"]),
+    );
+    expect(app.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining(["fireflies_revoke_meeting_access", "fireflies_update_meeting_privacy"]),
+    );
     expect(app.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
     expect(app.methods[0]).toMatchObject({
       transport: "mcp_remote", auth: "oauth", ownershipModes: ["dcr"],
+      askFirstRiskLevels: [],
       defaults: { serverUrl: "https://api.fireflies.ai/mcp", scopesHint: ["email", "profile"] },
     });
     expect(app.methods[1]).toMatchObject({
       auth: "api_key", defaults: { serverUrl: "https://api.fireflies.ai/mcp" },
+      askFirstRiskLevels: [],
       credentialFields: [{ key: "authorization", secret: true, type: "password", required: true }],
       keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
     });

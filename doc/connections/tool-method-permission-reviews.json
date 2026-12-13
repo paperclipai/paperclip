@@ -669,8 +669,8 @@
         "https://api.fireflies.ai/.well-known/oauth-protected-resource",
         "https://docs.fireflies.ai/mcp-tools/overview"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Fireflies API key against https://api.fireflies.ai/mcp in Paperclip Chrome UI (25 actions discovered, Read 15 / Write 10 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking fireflies_get_user and fireflies_get_transcripts against the live Fireflies account.",
       "keyPermissions": "Use an API key for an account with write access to the meetings your agents need to share, rename, move or turn into soundbites. Paperclip cannot increase the key’s permissions."
     },
     {
