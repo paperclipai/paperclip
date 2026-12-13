@@ -1,4 +1,5 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { nameLocalProviderCommand } from "./process-title.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -988,8 +989,11 @@ export async function runAdapterExecutionTargetProcess(
     target?.kind === "remote" && target.transport === "ssh"
       ? sanitizeRemoteExecutionEnv(options.env)
       : options.env;
+  const isLocal = !target || target.kind === "local";
+  const localProcessSandbox = isLocal ? options.localProcessSandbox : null;
+  const named = isLocal && !localProcessSandbox ? nameLocalProviderCommand(command, args, env) : { command, args };
 
-  const result = await runChildProcess(runId, command, args, {
+  const result = await runChildProcess(runId, named.command, named.args, {
     cwd: options.cwd,
     env,
     stdin: options.stdin,
@@ -998,7 +1002,7 @@ export async function runAdapterExecutionTargetProcess(
     onLog: options.onLog,
     onSpawn: options.onSpawn,
     terminalResultCleanup: options.terminalResultCleanup,
-    localProcessSandbox: target?.kind === "local" || !target ? options.localProcessSandbox : null,
+    localProcessSandbox,
     remoteExecution: adapterExecutionTargetToRemoteSpec(target),
   });
   // Closing an SSH client on timeout/disconnect does not prove the remote

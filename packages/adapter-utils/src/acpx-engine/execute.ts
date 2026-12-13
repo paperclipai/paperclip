@@ -1,4 +1,5 @@
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
+import { namedLocalProviderExecutable, nameLocalProviderShellCommand } from "../process-title.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
@@ -2680,6 +2681,9 @@ async function buildRuntime(input: {
         acpxAgent,
         inheritHostEnvironment: !useRemoteProcessSession,
       }).env;
+      if (!executionTargetIsRemote && runtimeEnv.CLAUDE_CODE_EXECUTABLE) {
+        runtimeEnv = { ...runtimeEnv, CLAUDE_CODE_EXECUTABLE: namedLocalProviderExecutable(runtimeEnv.CLAUDE_CODE_EXECUTABLE, runtimeEnv) };
+      }
     }
   } catch (err) {
     // On a partial concurrent bring-up failure, ONE bridge may have started while
@@ -2744,9 +2748,12 @@ async function buildRuntime(input: {
   const relayArgv = processSessionBridge?.agentCommand
     ? [process.execPath, processSessionBridge.agentCommand].map((part) => part.replaceAll("\\", "/"))
     : null;
+  const localAgentCommand = agentCommand && !configuredCommand && !executionTargetIsRemote && process.platform === "linux"
+    ? nameLocalProviderShellCommand(agentCommand, runtimeEnv)
+    : agentCommand;
   const overrideCommand = relayArgv
     ? relayArgv.map((part) => JSON.stringify(part)).join(" ")
-    : agentCommand;
+    : localAgentCommand;
   // ACPX launches only argv arrays on Windows; keep POSIX command identities unchanged.
   const overrides = overrideCommand
     ? { [acpxAgent]: process.platform === "win32" ? relayArgv ?? splitWindowsAgentCommand(overrideCommand) : overrideCommand }
