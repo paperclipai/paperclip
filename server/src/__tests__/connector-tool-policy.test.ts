@@ -35,17 +35,17 @@ describe("reviewed connector risk dispatch", () => {
     expect(classifyRisk({ name: "new_tool", annotations: { readOnlyHint: true } }, "braintrust")).toBe("write");
   });
 
-  it("classifies Circleback's sharing and feedback tools as writes the generic verbs miss", () => {
+  it("classifies Circleback's sharing, mutation, and feedback tools accurately with drift quarantine", () => {
     // Red without the reviewed policy: "share" and "submit" are not generic write verbs.
     expect(classifyRisk({ name: "ShareMeeting" }, "custom")).toBe("read");
-    for (const name of ["ShareMeeting", "ShareFolder", "SubmitFeedback", "UpdateMeeting", "UpdateCalendarEvent",
-      "CreateActionItem", "UpdateActionItem", "CreateTag", "UpdateTag", "CreateFolder", "UpdateFolder"]) {
+    for (const name of ["CreateActionItem", "CreateTag", "CreateFolder", "SetCalendarEventRecording", "SubmitFeedback"]) {
       expect(classifyRisk({ name }, "circleback")).toBe("write");
     }
-    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder"]) {
+    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder", "ShareMeeting", "ShareFolder",
+      "UpdateActionItem", "UpdateCalendarEvent", "UpdateFolder", "UpdateMeeting", "UpdateTag"]) {
       expect(classifyRisk({ name }, "circleback")).toBe("destructive");
     }
-    for (const name of ["SearchMeetings", "ReadMeetings", "GetTranscriptsForMeetings", "SearchTranscripts",
+    for (const name of ["SearchMeetings", "ReadMeetings", "GetMeetingTranscript", "ListAssigneeOptions",
       "SearchActionItems", "SearchCalendarEvents", "SearchEmails", "FindProfiles", "FindCompanies", "ListTags",
       "ListFolders", "ReadFolders", "ListTeams", "SearchSupportArticles",
       "DisplayMeetings", "DisplayActionItems", "DisplayCalendarEvents"]) {
@@ -55,7 +55,7 @@ describe("reviewed connector risk dispatch", () => {
     expect(classifyRisk({ name: "ExportMeetings", annotations: { readOnlyHint: true } }, "circleback")).toBe("write");
     expect(classifyRisk({ name: "SearchMeetings", annotations: { readOnlyHint: false } }, "circleback")).toBe("write");
     expect(classifyRisk({ name: "SearchMeetings", annotations: { destructiveHint: true } }, "circleback")).toBe("destructive");
-    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(false);
+    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(true);
   });
 
   it("classifies SpreadJam reviewed read, write, and destructive tools conservatively", () => {

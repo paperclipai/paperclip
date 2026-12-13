@@ -689,9 +689,8 @@
         "https://circleback.ai/.well-known/oauth-protected-resource/api/mcp",
         "https://circleback.ai/.well-known/oauth-authorization-server"
       ],
-      "reviewedAt": "2026-11-12",
-      "liveProof": "not-run",
-      "evidenceLimit": "Public metadata and the provider's tool reference only. Circleback documents scope=user user:write as its default grant and scope=user as read-only; write tools then fail and ask the user to reconnect. The unauthenticated 401 challenge also names scope=\"user user:write\". No Paperclip account connection, discovery, governed write or revocation was run."
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "kitful",
