@@ -62,8 +62,7 @@
       },
       "warnings": [
         "A You.com account for browser sign-in, or a You.com API key from you.com/platform for higher rate limits; a keyless free profile is also available."
-      ],
-      "quarantineNewEntries": true
+      ]
     },
     {
       "key": "mcp-api-key",
@@ -101,8 +100,7 @@
       },
       "warnings": [
         "A You.com account for browser sign-in, or a You.com API key from you.com/platform for higher rate limits; a keyless free profile is also available."
-      ],
-      "quarantineNewEntries": true
+      ]
     },
     {
       "key": "mcp-free",
@@ -123,8 +121,7 @@
       },
       "warnings": [
         "The free profile is keyless and exposes a reduced read-only tool set with You.com rate limits."
-      ],
-      "quarantineNewEntries": true
+      ]
     }
   ]
 }

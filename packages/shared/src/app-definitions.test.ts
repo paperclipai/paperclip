@@ -2062,10 +2062,8 @@ it("exposes You.com with reviewed read-only tools, Track D instructions, and All
   expect(app!.agentInstructions?.id).toBe("youcom-default-v1");
   expect(app!.methods.find((m) => m.key === "mcp-oauth")).toMatchObject({
     oauthClientRegistration: "dcr",
-    quarantineNewEntries: true,
   });
   expect(app!.methods.find((m) => m.key === "mcp-api-key")).toMatchObject({
-    quarantineNewEntries: true,
     keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
   });
   expect(app!.reviewedTools?.unlisted).toBe("write");
