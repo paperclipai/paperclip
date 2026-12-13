@@ -964,7 +964,6 @@ describe("AppDefinition catalog", () => {
       "embat",
       "kernel",
       "klaviyo",
-      "local-falcon",
       "manufact",
       "monday",
       "oreilly",
@@ -976,7 +975,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(109);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2059,5 +2058,28 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Local Falcon in the app store with hosted MCP API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "local-falcon");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/local-falcon.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    defaults: { serverUrl: "https://mcp.localfalcon.com/mcp", mcpSessionRequired: true },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(40);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.destructive).toHaveLength(20);
+  expect(app!.agentInstructions?.id).toBe("local-falcon-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

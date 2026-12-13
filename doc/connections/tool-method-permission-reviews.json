@@ -1560,21 +1560,20 @@
     },
     {
       "app": "local-falcon",
-      "method": "mcp-oauth",
-      "auth": "oauth",
+      "method": "mcp-api-key",
+      "auth": "api_key",
       "policy": "explicit",
-      "requestedScopes": [
-        "api",
-        "offline_access"
-      ],
+      "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Account-authorized scans/campaigns; subscription credits apply.",
+      "supportedActions": "Account-wide Local Falcon API key access over official hosted MCP (63 tools: 40 read, 3 write, 20 destructive; subscription credits apply to scans/campaigns and GBP tools write live to Google).",
       "evidence": [
-        "https://docs.localfalcon.com/",
-        "https://mcp.localfalcon.com/.well-known/oauth-protected-resource"
+        "https://www.localfalcon.com/mcp",
+        "https://www.localfalcon.com/api/credentials",
+        "https://mcp.localfalcon.com/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "2026-12-13: Connected Local Falcon live via vaulted API key against https://mcp.localfalcon.com/mcp (with mcpSessionRequired: true) on local Paperclip instance; discovered 63 actions (Reads 40 Allowed, Writes 23 Allowed — 3 write + 20 destructive, zero quarantined) with Track D local-falcon-default-v1 enabled. Real Paperclip agent task CON-39 (Connector Tester on Claude Sonnet 4.6) ran strictly read-only viewLocalFalconAccountInformation, listAllLocalFalconLocations, and listLocalFalconScanReports, returning account key 57b842b45d353cb (dotta@paperclip.ing, Agency, 174 usable credits), 0 saved locations, and 0 scan reports with 0 credits consumed and zero mutations.",
+      "evidenceLimit": "Read-only live proof only; writes, destructive actions, credit-spending scans/campaigns, Google Business Profile mutations, reconnect, and key revocation were not run live."
     },
     {
       "app": "make",

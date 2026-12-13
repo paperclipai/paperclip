@@ -84,7 +84,6 @@ export const APP_STORE_HIDDEN_SLUGS = new Set([
   "embat",
   "kernel",
   "klaviyo",
-  "local-falcon",
   "manufact",
   "monday",
   "oreilly",

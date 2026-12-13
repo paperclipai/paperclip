@@ -353,7 +353,7 @@
     {
       "slug": "local-falcon",
       "provider": "Local Falcon",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/local-falcon.png"
     },
     {
