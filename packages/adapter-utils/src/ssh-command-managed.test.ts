@@ -251,4 +251,55 @@ describe("SSH command-managed argv", () => {
       mode: 0o700,
     })).rejects.toThrow("SSH file source must be a regular file");
   });
+
+  it("terminates active streamFileToSsh uploads on timeout and mid-transfer abort while preserving the prior destination", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "ssh-file-stream-cancel-"));
+    roots.push(workspace);
+    const sourcePath = path.join(workspace, "runnerd");
+    const targetPath = path.join(workspace, "paperclip-runnerd");
+    await writeFile(sourcePath, Buffer.alloc(64 * 1024, 0x42));
+    await writeFile(targetPath, "prior-binary");
+    const spec = {
+      host: "fixture.invalid", username: "fixture", port: 22,
+      remoteWorkspacePath: workspace, privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+    };
+    const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+
+    const spawnStalled = () => {
+      let markReady!: () => void;
+      let markClosed!: () => void;
+      const ready = new Promise<void>((resolve) => { markReady = resolve; });
+      const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+      let child: ReturnType<typeof actual.spawn> | undefined;
+      vi.mocked(spawn).mockImplementationOnce((_file, _args, options) => {
+        child = actual.spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], options);
+        child.once("close", () => markClosed());
+        markReady();
+        return child;
+      });
+      return { ready, closed, getChild: () => child };
+    };
+
+    const timedOut = spawnStalled();
+    const timeoutUpload = streamFileToSsh({ spec, sourcePath, targetPath, mode: 0o700, timeoutMs: 150 });
+    const timeoutRejection = expect(timeoutUpload).rejects.toThrow("SSH file upload timed out");
+    await timedOut.ready;
+    await timeoutRejection;
+    await timedOut.closed;
+    expect(timedOut.getChild()?.killed).toBe(true);
+    expect(await readFile(targetPath, "utf8")).toBe("prior-binary");
+    expect((await readdir(workspace)).filter((name) => name.startsWith(".paperclip-runner-file."))).toEqual([]);
+
+    const cancelled = spawnStalled();
+    const controller = new AbortController();
+    const abortUpload = streamFileToSsh({ spec, sourcePath, targetPath, mode: 0o700, signal: controller.signal });
+    const abortRejection = expect(abortUpload).rejects.toThrow("mid-transfer-cancel");
+    await cancelled.ready;
+    controller.abort(new Error("mid-transfer-cancel"));
+    await abortRejection;
+    await cancelled.closed;
+    expect(cancelled.getChild()?.killed).toBe(true);
+    expect(await readFile(targetPath, "utf8")).toBe("prior-binary");
+    expect((await readdir(workspace)).filter((name) => name.startsWith(".paperclip-runner-file."))).toEqual([]);
+  });
 });
