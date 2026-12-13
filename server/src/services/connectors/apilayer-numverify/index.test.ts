@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 import { restConnectorFor } from "../rest-registry.js";
 import {
@@ -185,6 +185,71 @@ describe("apilayer-numverify connector", () => {
       details: { code: "numverify_rate_limited" },
     });
     expect(failFastCalls).toBe(1);
+
+    vi.useFakeTimers();
+    try {
+      const baseNow = new Date("2026-12-13T16:00:00.000Z").getTime();
+      vi.setSystemTime(baseNow);
+
+      let httpDateCalls = 0;
+      const httpDateClient = numverifyClient(
+        { Authorization: "Bearer ok" },
+        async () => {
+          httpDateCalls++;
+          if (httpDateCalls === 1) {
+            return jsonResponse({ success: false, error: { code: 106 } }, 429, {
+              "retry-after": new Date(baseNow + 2000).toUTCString(),
+            });
+          }
+          return jsonResponse({ US: { country_name: "United States", dialling_code: "+1" } });
+        },
+        undefined,
+        baseNow + 30_000,
+      );
+      const httpDatePromise = httpDateClient.probe();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await httpDatePromise).toEqual({ connected: true, countryCount: 1 });
+      expect(httpDateCalls).toBe(2);
+
+      const midWaitController = new AbortController();
+      let midWaitCalls = 0;
+      const midWaitClient = numverifyClient(
+        { Authorization: "Bearer ok" },
+        async () => {
+          midWaitCalls++;
+          return jsonResponse({ success: false, error: { code: 106 } }, 429, { "retry-after": "3" });
+        },
+        midWaitController.signal,
+        baseNow + 30_000,
+      );
+      const midWaitPromise = midWaitClient.probe();
+      const midWaitAssertion = expect(midWaitPromise).rejects.toMatchObject({
+        status: 504,
+        details: { code: "numverify_deadline_exceeded" },
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      midWaitController.abort();
+      await midWaitAssertion;
+      expect(midWaitCalls).toBe(1);
+
+      let deadlineFailCalls = 0;
+      const deadlineClient = numverifyClient(
+        { Authorization: "Bearer ok" },
+        async () => {
+          deadlineFailCalls++;
+          return jsonResponse({ success: false, error: { code: 106 } }, 429, { "retry-after": "3" });
+        },
+        undefined,
+        Date.now() + 2000,
+      );
+      await expect(deadlineClient.probe()).rejects.toMatchObject({
+        status: 429,
+        details: { code: "numverify_rate_limited" },
+      });
+      expect(deadlineFailCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
 
     const apiKeyErrClient = numverifyClient({ Authorization: "Bearer bad" }, async () =>
       jsonResponse({ success: false, error: { code: 101, type: "invalid_access_key" } }),
