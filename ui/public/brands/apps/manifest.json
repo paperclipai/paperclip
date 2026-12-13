@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "smartlead",
+      "provider": "Smartlead",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/smartlead.png"
     }
   ]
 }
