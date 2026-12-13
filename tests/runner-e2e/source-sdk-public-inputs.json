@@ -101,7 +101,7 @@
     "packages/shared/src/app-definitions/brex.json": "08fce55d3993b5368e90289432b209517c0675cc",
     "packages/shared/src/app-definitions/browser-use-cloud.json": "28ae41d20c1ed6750d8767679e6167ceed56ed5e",
     "packages/shared/src/app-definitions/buffer.json": "290c1f78f6ec2fd9c6b883b9f74a40abbb9647e3",
-    "packages/shared/src/app-definitions/buildkite.json": "74d3ea2e5334ced4bfbcde7ddc908430d9b56e42",
+    "packages/shared/src/app-definitions/buildkite.json": "b1f8f8a1863b38076d6176883e23c75f2b133c93",
     "packages/shared/src/app-definitions/calendly.json": "cdedf7bed6940ec375042b6e1982b7af6e2d7284",
     "packages/shared/src/app-definitions/candid.json": "7d9668da949918163ef3d4b4be85bf7b559613d5",
     "packages/shared/src/app-definitions/chat-completions-api.json": "021e0df41be5bdc3801f33586adf91c22bb080ae",
