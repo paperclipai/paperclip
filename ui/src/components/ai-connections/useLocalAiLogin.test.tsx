@@ -39,7 +39,7 @@ it("checks once under StrictMode, preserves renaming and navigation, and cancels
   expect(api.cancelLocalLogin).not.toHaveBeenCalled();
   flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Connect')!.click());
   await vi.waitFor(() => expect(api.connectLocal).toHaveBeenCalledWith("company", expect.objectContaining({ name: "Renamed", localSessionId: "attempt-1" })));
-  flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Start sign-in again')!.click());
+  flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Restart sign-in')!.click());
   await vi.waitFor(() => expect(api.startLocalLogin).toHaveBeenCalledTimes(2));
   expect(api.cancelLocalLogin).toHaveBeenCalledTimes(1);
   expect(api.cancelLocalLogin.mock.invocationCallOrder[0]).toBeLessThan(api.startLocalLogin.mock.invocationCallOrder[1]);
@@ -48,7 +48,7 @@ it.each(["anthropic", "openai"] as const)("waits for the %s authorization card b
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required" });
   flushSync(() => root.render(<Harness provider={provider} />));
   await vi.waitFor(() => expect(host.textContent).toContain("Preparing browser sign-in"));
-  expect(host.textContent).not.toContain("Start sign-in again");
+  expect(host.textContent).not.toContain("Restart sign-in");
   expect(api.startLocalLogin).toHaveBeenCalledTimes(1);
 
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://example.test/authorize", code: "ABCD-12345" });
@@ -56,14 +56,14 @@ it.each(["anthropic", "openai"] as const)("waits for the %s authorization card b
   await vi.waitFor(() => expect(host.querySelector('a[href="https://example.test/authorize"]')).not.toBeNull());
   if (provider === "anthropic") expect(host.querySelector('input[aria-label="Authorization code"]')).not.toBeNull();
   else expect(host.textContent).toContain("ABCD-12345");
-  const retry = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Start sign-in again");
+  const retry = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Restart sign-in");
   expect(retry).toBeTruthy();
 
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required" });
   flushSync(() => retry!.click());
   await vi.waitFor(() => expect(api.startLocalLogin).toHaveBeenCalledTimes(2));
   await vi.waitFor(() => expect(host.textContent).toContain("Preparing browser sign-in"));
-  expect(host.textContent).not.toContain("Start sign-in again");
+  expect(host.textContent).not.toContain("Restart sign-in");
   expect(api.cancelLocalLogin).toHaveBeenCalledTimes(1);
 });
 
@@ -100,7 +100,7 @@ it("explicit retry can replace an attempt opened in another authentication host"
   api.startLocalLogin.mockRejectedValueOnce(new Error("Another sign-in is still open."));
   flushSync(() => root.render(<Harness />));
   await vi.waitFor(() => expect(host.textContent).toContain("Another sign-in"));
-  flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Start sign-in again')!.click());
+  flushSync(() => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Restart sign-in')!.click());
   await vi.waitFor(() => expect(host.textContent).toContain("ABCD-12345"));
   expect(api.startLocalLogin).toHaveBeenLastCalledWith("company", expect.objectContaining({ restart: true }));
 });
@@ -158,7 +158,7 @@ it("hides a failed device prompt and lets the user restart sign-in", async () =>
   expect(host.textContent).not.toContain("OLD-CODE");
   expect(host.querySelector('a[href="https://auth.openai.com/codex/device"]')).toBeNull();
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://auth.openai.com/codex/device", code: "NEW-CODE" });
-  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Start sign-in again")!.click());
+  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")!.click());
   await vi.waitFor(() => expect(host.textContent).toContain("NEW-CODE"));
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });
@@ -186,15 +186,15 @@ it("immediately triggers check after submitting a hosted Google redirect URL", a
     .mockResolvedValueOnce({ status: "sign_in_required", authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=hosted" })
     .mockResolvedValueOnce({ status: "ready", accountLabel: "hosted.user@example.test" });
   flushSync(() => root.render(<Harness provider="google" hostedRedirect />));
-  await vi.waitFor(() => expect(host.querySelector('input[aria-label="Antigravity redirect URL"]')).not.toBeNull());
+  await vi.waitFor(() => expect(host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).not.toBeNull());
   expect(api.checkLocalLogin).toHaveBeenCalledTimes(1);
 
-  const input = host.querySelector('input[aria-label="Antigravity redirect URL"]') as HTMLInputElement;
+  const input = host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement;
   flushSync(() => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:41234/?state=hosted&code=abc123");
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL")!.click());
+  flushSync(() => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Submit")!.click());
 
   await vi.waitFor(() => expect(api.submitLocalLoginCode).toHaveBeenCalledWith("company", "attempt-1", "http://127.0.0.1:41234/?state=hosted&code=abc123"));
   await vi.waitFor(() => expect(api.checkLocalLogin).toHaveBeenCalledTimes(2));

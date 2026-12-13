@@ -354,10 +354,10 @@ describe("company route cross-company authorization", () => {
 
     const archive = await request(app).post(`/api/companies/${companyAId}/archive`).send({});
     expect(archive.status).toBe(403);
-    expect(archive.body.error).toContain("Board access required");
+    expect(archive.body.error).toContain("User access required");
     const remove = await request(app).delete(`/api/companies/${companyAId}`);
     expect(remove.status).toBe(403);
-    expect(remove.body.error).toContain("Board access required");
+    expect(remove.body.error).toContain("User access required");
   });
 
   it("covers board actor access for non-member, viewer, active member, local trusted board, and instance admin without target membership", async () => {

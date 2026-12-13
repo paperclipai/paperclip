@@ -39,7 +39,7 @@ const tarGz = options => gzipSync(tar(options));
 function pin(archive, { content = executable } = {}) {
   const entries = [{ path: "agy", sha256: sha256(content), size: content.length, executable: true }];
   return {
-    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.15-5514532022517760/darwin-arm/fixture.tar.gz",
+    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/darwin-arm/fixture.tar.gz",
     archiveFormat: "tar.gz", archiveSize: archive.length, archiveSha512: sha512(archive), archiveSha256: sha256(archive),
     archiveMember: "antigravity", executable: "agy", executableSha512: sha512(content), entries, closureSha256: sha256(JSON.stringify(entries)),
   };
@@ -67,23 +67,22 @@ async function fixture(t, { archive = tarGz(), platforms } = {}) {
   return { root, home, archivePath, api, provision, destination };
 }
 
-test("the CLI route pins Google's 1.5.15 archives for macOS ARM and both Linux targets", async () => {
+test("the CLI route pins Google's 1.5.19 archives for macOS and both Linux targets", async () => {
   assert.equal(declaration.schema, "paperclip.antigravity_cli_distribution.v1");
-  assert.equal(declaration.version, "1.5.15");
-  assert.equal(declaration.build, "1.5.15-5514532022517760");
+  assert.equal(declaration.version, "1.5.19");
+  assert.equal(declaration.build, "1.5.19-4821414830800896");
   assert.deepEqual(declaration.args, ["acp"]);
   assert.deepEqual(declaration.environment, { AGY_CLI_DISABLE_AUTO_UPDATE: "1" });
-  assert.deepEqual(Object.keys(declaration.platforms).sort(), ["darwin-arm64", "linux-arm64", "linux-x64"]);
-  const sizes = { "darwin-arm64": 86_166_538, "linux-x64": 101_464_790, "linux-arm64": 92_373_221 };
+  assert.deepEqual(Object.keys(declaration.platforms).sort(), ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
+  const sizes = { "darwin-arm64": 85_928_527, "darwin-x64": 91_516_270, "linux-x64": 103_658_205, "linux-arm64": 94_382_838 };
   for (const [target, size] of Object.entries(sizes)) {
     const [platform, architecture] = target.split("-");
     const item = await antigravityCliDistribution(platform, architecture);
     assert.equal(item.archiveSize, size);
     assert.equal(item.closureSha256, sha256(JSON.stringify(item.entries)));
     assert.equal(item.entries[0].path, "agy");
-    assert.match(item.url, /^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-cli\/1\.5\.15-5514532022517760\//);
+    assert.match(item.url, /^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-cli\/1\.5\.19-4821414830800896\//);
   }
-  await assert.rejects(antigravityCliDistribution("darwin", "x64"), /no pinned distribution for darwin\/x64/);
   await assert.rejects(antigravityCliDistribution("win32", "x64"), /no pinned distribution for win32\/x64/);
 });
 
@@ -91,7 +90,7 @@ test("a declaration that points away from Google's versioned bucket or breaks it
   const archive = tarGz();
   for (const change of [
     item => ({ ...item, url: item.url.replace("storage.googleapis.com", "example.com") }),
-    item => ({ ...item, url: item.url.replace("1.5.15-5514532022517760", "latest") }),
+    item => ({ ...item, url: item.url.replace("1.5.19-4821414830800896", "latest") }),
     item => ({ ...item, url: item.url.replace("https:", "http:") }),
     item => ({ ...item, closureSha256: "0".repeat(64) }),
     item => ({ ...item, archiveSha512: "abc" }),
@@ -137,7 +136,7 @@ test("setup verifies the archive and executable, installs beside the registry-se
   assert.deepEqual((await readdir(f.destination)).sort(), [".paperclip-antigravity-cli-closure.json", "agy"]);
   const record = JSON.parse(await readFile(join(f.destination, ".paperclip-antigravity-cli-closure.json"), "utf8"));
   assert.equal(record.schema, "paperclip.antigravity_cli_closure.v1");
-  assert.equal(record.build, "1.5.15-5514532022517760");
+  assert.equal(record.build, "1.5.19-4821414830800896");
   assert.deepEqual(record.entries, first.entries);
   assert.equal(await readFile(join(registry, "agy_acp_server.par"), "utf8"), "registry server");
   // A re-run verifies in place and needs neither the archive nor the network.

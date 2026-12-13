@@ -106,6 +106,9 @@ const SETUP_FAILURE_CHECK = String.raw`const setupFailure=(prefix,stage,error)=>
  for(const field of failureDetail(error).split(' ').filter(Boolean))if(!fields.some(value=>value.startsWith(field.split('=')[0]+'='))&&!(field==='reason=git_storage_guard_unavailable'&&fields.includes('git=storage_guard_unavailable')))fields.push(field);
  return prefix+': '+fields.join(' ');};`;
 const SANDBOX_SETUP_CAUSE = /^remote_workspace_(prepare|repository|restore)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}$/;
+// A recovered-copy check names its own refusal or the filesystem errno; never a path.
+const SANDBOX_RECOVERY_ATTACHMENT_CAUSE =
+  /^remote_workspace_recovery_attachment_invalid: reason=(?:invalid_attachment|unsafe_attachment|missing_workspace|attachment_proof_changed|filesystem)(?: code=E[A-Z0-9]{1,20})?$/;
 
 type RemoteWorkspaceOperation = "prepare" | "repository" | "archive_helper" | "capture" | "download" | "upload" | "restore" | "cleanup" | "recovery_attachment";
 
@@ -293,7 +296,9 @@ async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspace
     if (reported) throw new Error(reported);
     const cause = operation === "capture" || operation === "archive_helper"
       ? output.find(value => value.length <= 1024 && SANDBOX_CAPTURE_CAUSE.test(value))
-      : output.find(value => value.length <= 1024 && SANDBOX_SETUP_CAUSE.exec(value)?.[1] === operation);
+      : operation === "recovery_attachment"
+        ? output.find(value => value.length <= 1024 && SANDBOX_RECOVERY_ATTACHMENT_CAUSE.test(value))
+        : output.find(value => value.length <= 1024 && SANDBOX_SETUP_CAUSE.exec(value)?.[1] === operation);
     const status = [`operation=${operation}`,
       Number.isSafeInteger(result.exitCode) ? `exit=${result.exitCode}` : null,
       typeof result.signal === "string" && /^SIG[A-Z0-9]{1,12}$/.test(result.signal) ? `signal=${result.signal}` : null,
@@ -331,7 +336,10 @@ const fs=require('node:fs/promises'),path=require('node:path');
  if(input.remove!==true){process.stdout.write('present');return}
  await fs.rename(destination,retiring);await discard();
  process.stdout.write('removed');
-})().catch(()=>{process.stderr.write('remote_workspace_recovery_attachment_invalid');process.exitCode=1});`;
+})().catch(e=>{const known=['invalid_attachment','unsafe_attachment','missing_workspace','attachment_proof_changed'];
+ const code=typeof e?.code==='string'&&/^E[A-Z0-9]{1,20}$/.test(e.code)?' code='+e.code:'';
+ process.stderr.write('remote_workspace_recovery_attachment_invalid: reason='+(known.includes(e?.message)?e.message:'filesystem')+code);
+ process.exitCode=1});`;
 
 /** Reuse a restored attachment only with its exact provenance. User edits to
  * its files remain intact; unknown destinations are never overwritten. */
@@ -353,6 +361,19 @@ export async function removeRemoteRecoveryAttachment(input: {
     input.remoteCwd, JSON.stringify({ operationId: input.operationId, provenance: input.provenance, remove: true })]);
   if (output !== "removed" && output !== "missing") throw new Error("remote_workspace_recovery_attachment_invalid");
   return output === "removed";
+}
+
+// The recovered-copy script exits 1 after writing one closed reason. Any other
+// failure, such as an SSH connection error (exit 255) with no reason, is not a
+// refusal by the script.
+const RECOVERY_ATTACHMENT_REFUSAL = new RegExp(
+  `^remote_workspace_operation_failed: operation=recovery_attachment exit=1; ${SANDBOX_RECOVERY_ATTACHMENT_CAUSE.source.slice(1)}`);
+
+/** The sandbox ran the recovered-copy check and refused it with its closed
+ * reason. Timeouts, provider transport failures and unexplained exits are not
+ * refusals. */
+export function isRemoteRecoveryAttachmentRefusal(error: unknown): error is RemoteWorkspaceOperationError {
+  return error instanceof RemoteWorkspaceOperationError && RECOVERY_ATTACHMENT_REFUSAL.test(error.message);
 }
 
 // A fresh clone from a network remote is blobless (--filter=blob:none): it gets
@@ -570,12 +591,12 @@ export async function captureRemoteWorkspaceArchive(input: {
     // same sandbox. Transfer a verified standalone source without writing to
     // it, then normalize and seal it on the controller. Failed verification
     // retains the original disk-full failure and never permits source cleanup.
-    try { return await captureReadOnlyWorkspaceArchive(input); }
+    try { return { ...(await captureReadOnlyWorkspaceArchive(input)), usedReadOnlyFallback: true as const }; }
     catch (cause) {
       // The read-only copy writes nothing to the sandbox. When only its
-      // connection dropped, a later copy-back can succeed, so finalization
-      // keeps its bounded retry. Any other fallback failure keeps the
-      // disk-full code, which finalization does not retry.
+      // connection dropped or timed out, a later copy-back can succeed, so
+      // finalization keeps its bounded retry. Any other fallback failure keeps
+      // the disk-full code, which finalization does not retry.
       if (isTransientReadOnlyCaptureFailure(cause)) throw cause;
       throw new Error(error.message, { cause });
     }
@@ -583,9 +604,14 @@ export async function captureRemoteWorkspaceArchive(input: {
 }
 
 const TRANSIENT_READONLY_CAPTURE_FAILURE =
-  /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=operation_failed transport=(?:transport_closed|provider_unavailable|provider_rate_limited|sandbox_state_transition)(?: |$)/;
-function isTransientReadOnlyCaptureFailure(error: unknown) {
+  /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=(?:operation_failed|timed_out) transport=(?:transport_closed|transport_timeout|provider_unavailable|provider_rate_limited|sandbox_state_transition)(?: |$)/;
+const READONLY_CAPTURE_TIMEOUT_FAILURE =
+  /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=(?:operation_failed|timed_out) transport=transport_timeout(?: |$)/;
+export function isTransientReadOnlyCaptureFailure(error: unknown) {
   return error instanceof Error && TRANSIENT_READONLY_CAPTURE_FAILURE.test(error.message);
+}
+export function isReadOnlyCaptureTimeout(error: unknown) {
+  return error instanceof Error && READONLY_CAPTURE_TIMEOUT_FAILURE.test(error.message);
 }
 
 /** Captures a sandbox directory without writing to the sandbox. The copy is
@@ -616,22 +642,17 @@ export async function captureReadOnlyWorkspaceArchive(input: {
       files: [{ kind: "directory", sourcePath: input.remoteCwd, targetPath: copy,
         followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize));
     stage = "verify";
-    const verificationStarted = performance.now();
-    const verificationSignal = AbortSignal.timeout(120_000);
-    const remaining = () => { verificationSignal.throwIfAborted(); return Math.max(1, Math.ceil(120_000 - (performance.now() - verificationStarted))); };
-    const received = await readWorkspaceInventory(copy, true, verificationSignal);
+    const copyVerificationSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
+    const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
     const same = (observed: typeof before) => observed.sha256 === before.sha256
       && observed.byteSize === before.byteSize && observed.entries === before.entries;
-    if (!same(received) || !same(await inspect(remaining()))) throw new Error("remote_workspace_readonly_capture_changed");
-    const finalVerificationBudget = remaining();
+    if (!same(received) || !same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
     const captureSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
     const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
     captureSignal.throwIfAborted();
     stage = "verify";
-    const finalVerificationSignal = AbortSignal.timeout(finalVerificationBudget);
-    if (!same(await inspect(finalVerificationBudget))) throw new Error("remote_workspace_readonly_capture_changed");
-    finalVerificationSignal.throwIfAborted();
+    if (!same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
     // Only the sealed portable archive remains a candidate for durable upload.
     await removeTaskDirectoryTree(copy);
     const savedRoot = root;
@@ -681,7 +702,10 @@ async function captureSandboxWorkspaceArchive(input: {
     await readPair(attempt,'captured',true);
     try{await fs.rename(attempt,canonical);attempt=undefined}catch(e){if(!['EEXIST','ENOTEMPTY'].includes(e.code))throw e;}
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
-   }process.stdout.write(JSON.stringify(result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
+   }
+   const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
+   const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
+   process.stdout.write(JSON.stringify(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{...result,availableBytes}:result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
   })().catch(error=>{
    const gitOperation='remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace';
    process.stderr.write(typeof error?.stderr==='string'&&error.stderr.trim()===gitOperation?gitOperation
@@ -694,9 +718,11 @@ async function captureSandboxWorkspaceArchive(input: {
       +(own?' '+(helper?own.split(' ').map(field=>'helper_'+field).join(' '):own):'');
     })());process.exitCode=1;
   });`;
-  const { layout, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory])) as {
-    manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured";
+  const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory])) as {
+    manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
   };
+  const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
+    ? availableBytes : undefined;
   if (!["legacy", "captured"].includes(layout) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
@@ -711,7 +737,13 @@ async function captureSandboxWorkspaceArchive(input: {
     timing.transferMs = elapsedSince(transferStarted);
     const transferred = await lstat(archivePath);
     if (!transferred.isFile() || transferred.size !== receipt.byteSize) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
-    return { ...receipt, archivePath, cleanup: () => rm(root, { recursive: true, force: true }) };
+    return {
+      ...receipt,
+      archivePath,
+      cleanup: () => rm(root, { recursive: true, force: true }),
+      usedReadOnlyFallback: false as const,
+      ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}),
+    };
   } catch (error) {
     await rm(root, { recursive: true, force: true });
     if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);

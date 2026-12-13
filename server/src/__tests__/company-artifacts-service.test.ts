@@ -809,6 +809,20 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     ]);
   });
 
+  it("orders task groups by their newest artifact, not by the task's own activity", async () => {
+    const { companyId, issueId } = await seedArtifacts();
+    await db.update(issues).set({ updatedAt: new Date("2026-06-01T00:00:00.000Z") }).where(eq(issues.id, issueId));
+
+    const grouped = await companyArtifactsService(db, createStorageService()).list(companyId, {
+      groupBy: "task",
+      limit: 10,
+    });
+    expect(grouped.groups?.map((group) => group.issue.identifier)).toEqual(["PAP-2", "PAP-1"]);
+    for (const group of grouped.groups ?? []) {
+      expect(group.updatedAt).toBe(group.previewArtifacts[0]?.updatedAt);
+    }
+  });
+
   it("paginates grouped task lists with the active group cursor", async () => {
     const { companyId } = await seedArtifacts();
 

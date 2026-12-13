@@ -30,6 +30,7 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { PageTabBar } from "../components/PageTabBar";
 import { RoutineTableRow, nextRoutineStatus } from "../components/RoutineList";
+import { routineEditPath, routinePath } from "../components/routine-page/routine-routes";
 import {
   RoutineRunVariablesDialog,
   type RoutineRunDialogSubmitData,
@@ -40,7 +41,6 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { RoutinesToolbar, type RoutineGroupBy } from "@/components/RoutinesToolbar";
 import { auditSectionHref } from "./audit/audit-navigation";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
-import { routinePath } from "../components/routine-page/routine-routes";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import type { RoutineListItem } from "@paperclipai/shared";
@@ -59,6 +59,7 @@ import {
   type FolderSelection,
 } from "../components/folders/FolderControls";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 type RoutinesTab = "routines" | "runs";
 
@@ -399,6 +400,7 @@ export function Routines() {
     },
   });
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
@@ -415,7 +417,8 @@ export function Routines() {
     onMutate: ({ id }) => {
       setRunningRoutineId(id);
     },
-    onSuccess: async (_, { id }) => {
+    onSuccess: async (run, { id }) => {
+      recordRoutineRunInRecents(run);
       setRunDialogRoutine(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(selectedCompanyId!) }),
@@ -724,7 +727,8 @@ export function Routines() {
                           agentById={agentById}
                           runningRoutineId={runningRoutineId}
                           statusMutationRoutineId={statusMutationRoutineId}
-                          href={`/routines/${routine.id}`}
+                          href={routinePath(routine.id)}
+                          configureHref={routineEditPath(routine.id)}
                           runNowButton
                           divider={false}
                           onRunNow={handleRunNow}

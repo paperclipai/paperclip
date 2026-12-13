@@ -276,6 +276,64 @@ describe("background preloads", () => {
     await expect(readFromIssueChatBootstrap(client, key, "ABC-4", (bootstrap) => bootstrap.interactions, read)).resolves.toEqual([{ id: "new" }]);
     expect(read).toHaveBeenCalledOnce();
   });
+
+  it("serializes concurrent background warmups and skips tasks warmed under another alias", async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let releaseFirst!: () => void;
+    chatBootstrap.mockImplementationOnce(async (_companyId: string, refs: string[]) => {
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      concurrent--;
+      return respondWith(refs);
+    }).mockImplementation(async (_companyId: string, refs: string[]) => {
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      await Promise.resolve();
+      concurrent--;
+      return respondWith(refs);
+    });
+
+    const first = loadIssueChatBootstraps(client, "company-1", ["ABC-1", "ABC-2"], { background: true });
+    await Promise.resolve();
+    // Second caller asks by UUID only for ABC-1 plus a cold task ABC-3 while the first is in flight.
+    const second = loadIssueChatBootstraps(client, "company-1", [
+      { id: idFor(1), identifier: null },
+      { id: idFor(3), identifier: "ABC-3" },
+    ], { background: true });
+    await Promise.resolve();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(maxConcurrent).toBe(1);
+    expect(requestedRefs()).toEqual(["ABC-1,ABC-2", idFor(3)]);
+  });
+
+  it("lets a foreground open bypass an in-flight background warmup immediately", async () => {
+    let releaseBackground!: () => void;
+    chatBootstrap.mockImplementationOnce(async (_companyId: string, refs: string[]) => {
+      await new Promise<void>((resolve) => { releaseBackground = resolve; });
+      return respondWith(refs);
+    });
+
+    const bg = loadIssueChatBootstraps(client, "company-1", ["ABC-1", "ABC-2"], { background: true });
+    await Promise.resolve();
+    const fg = startIssueChatBootstrap(client, "company-1", "ABC-9");
+    await fg;
+    expect(requestedRefs()).toEqual(["ABC-1,ABC-2", "ABC-9"]);
+    releaseBackground();
+    await bg;
+  });
+
+  it("deduplicates mixed identifier and id+identifier aliases within one call", async () => {
+    await loadIssueChatBootstraps(client, "company-1", [
+      "ABC-4",
+      { id: idFor(4), identifier: "ABC-4" },
+      { id: idFor(5), identifier: "ABC-5" },
+      "ABC-5",
+    ], { background: true });
+    expect(requestedRefs()).toEqual([`ABC-4,${idFor(5)}`]);
+  });
 });
 
 describe("safeguards", () => {

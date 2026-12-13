@@ -1,4 +1,5 @@
 import { createToolGatewayService } from "../services/tool-gateway.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { commitToolActionReview } from "../services/tool-action-review.js";
 import { googleWorkspaceSelectedScopes, defaultGitHubReviewPolicy, SLACK_CHAT_BOT_SCOPES, SLACK_BOT_TOOL_SCOPES } from "@paperclipai/shared";
 import { createHash, randomBytes, randomUUID, generateKeyPairSync } from "node:crypto";
@@ -7,7 +8,7 @@ import { createServer } from "node:http";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { createDb, authUsers, activityLog, agentApiKeys, companies, companySecrets, companySecretVersions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolPolicies, toolRateLimitCounters, connectionGrants, connectionGrantMembers, connectionGrantDelegations, toolAccessAuditEvents, toolOauthStates, issueThreadInteractions, connectionIntentDeliveries, agents, companyMemberships, heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolConnections, toolConnectionInstalls, aiConnectionPools, toolMcpGateways, toolMcpGatewayTokens, toolActionRequests, toolCatalogEntries, toolInvocations, toolCallEvents, toolProfileEntries, toolProfiles, toolProfileBindings, plugins, adapterAuthSessions, environments, routines, chatGitHubReviews } from "@paperclipai/db";
-import { findSatisfiedToolConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { findSatisfiedConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { redactRunnerApiPayloads } from "../services/native-runtime/runner-api-log-redaction.js";
@@ -297,6 +298,66 @@ describe("connection management with production default agents", () => {
     })]));
     const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "fixture-profile", name: "Fixture profile", defaultAction: "deny", entries: [] });
     expect(profile, JSON.stringify(profile)).toMatchObject({ status: 201 });
+  });
+
+  it("saves a large connection's agent access without repeating authorization reads for every target and action", async () => {
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const userId = f.responsibleUserId!;
+    const cookie = await server.humanSession(userId);
+    await server.db.insert(principalPermissionGrants).values(["tools:manage_connections", "agents:configure"].map(permissionKey => ({
+      companyId: f.companyId, principalType: "user" as const, principalId: userId, permissionKey,
+    }))).onConflictDoNothing();
+    const peers = await server.db.insert(agents).values(Array.from({ length: 40 }, (_, index) => ({
+      companyId: f.companyId, name: `Access target ${index}`, adapterType: "process",
+    }))).returning();
+    const [application] = await server.db.insert(toolApplications).values({ companyId: f.companyId, name: "Shared catalog", type: "mcp_http" }).returning();
+    const connections = await server.db.insert(toolConnections).values(Array.from({ length: 3 }, (_, index) => ({
+      companyId: f.companyId, applicationId: application.id, uid: randomUUID(), name: `Shared account ${index}`,
+      transport: "mcp_remote" as const, authKind: "none" as const, status: "active" as const,
+    }))).returning();
+    const connection = connections[0];
+    await server.db.insert(toolConnectionInstalls).values(connections.map(row => ({
+      companyId: f.companyId, connectionId: row.id, targetType: "company" as const, targetId: f.companyId,
+    })));
+    const catalog = await server.db.insert(toolCatalogEntries).values(Array.from({ length: 50 }, (_, index) => ({
+      companyId: f.companyId, applicationId: application.id, connectionId: connection.id,
+      name: `action_${index}`, toolName: `action_${index}`, versionHash: `action_${index}`,
+    }))).returning();
+    const [profile] = await server.db.insert(toolProfiles).values({
+      companyId: f.companyId, profileKey: `app:${connection.id}`, name: connection.name,
+    }).returning();
+    await server.db.insert(toolProfileEntries).values(catalog.map(entry => ({
+      companyId: f.companyId, profileId: profile.id, selectorType: "catalog_entry" as const,
+      applicationId: application.id, connectionId: connection.id, catalogEntryId: entry.id,
+    })));
+    const finish = () => fetch(`${server.apiUrl}/api/companies/${f.companyId}/tools/apps/${connection.id}/finish`, {
+      method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
+      body: JSON.stringify({ enabledCatalogEntryIds: catalog.map(entry => entry.id), askFirstCatalogEntryIds: [], access: { agentIds: [f.agentId, peers[0].id] } }),
+    });
+    const meter = meterDatabaseStatements(server.db, server.databaseUrl);
+    try {
+      meter.startLog();
+      const response = await finish();
+      const body = await response.json();
+      const statements = meter.stopLog();
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      expect(body.profileBindings.map((row: { targetId: string }) => row.targetId).sort()).toEqual([f.agentId, peers[0].id].sort());
+      expect(body.profileEntries).toHaveLength(50);
+      for (const table of ["company_memberships", "principal_permission_grants", "tool_catalog_entries"]) {
+        expect(statements.filter(entry => entry.sql.includes(`from "${table}"`)).length, table).toBeLessThan(30);
+      }
+      // Company-wide install expansion still reads the company roster. It must
+      // not add one agent lookup per target in each referenced account.
+      expect(statements.filter(entry => entry.sql.includes('from "agents"')).length).toBeLessThan(80);
+      // A fresh request must still check all referenced accounts with current grants.
+      await server.db.update(principalPermissionGrants).set({ scope: { connectionIds: [connection.id] } }).where(and(
+        eq(principalPermissionGrants.companyId, f.companyId), eq(principalPermissionGrants.principalId, userId),
+        eq(principalPermissionGrants.permissionKey, "tools:manage_connections"),
+      ));
+      const denied = await finish();
+      expect(denied.status).toBe(403);
+      expect(await server.db.select().from(toolProfileBindings).where(eq(toolProfileBindings.profileId, profile.id))).toHaveLength(2);
+    } finally { meter.uninstall(); }
   });
 
   it("checks effective-profile connection access once for hundreds of tools on the same account", async () => {

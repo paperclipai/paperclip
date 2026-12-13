@@ -66,8 +66,8 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse" });
       expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse" });
       expect(projections.get(dot.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Dot" });
-      // Runs, coordinators, interactions, recoveries, and one read per provider.
-      expect(select).toHaveBeenCalledTimes(6);
+      // Runs, coordinators, recoveries, and one read per provider (interactions are skipped for non-succeeded runs).
+      expect(select).toHaveBeenCalledTimes(5);
     } finally { select.mockRestore(); }
   });
 

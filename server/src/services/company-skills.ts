@@ -3942,7 +3942,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   function actorStarClause(actor: SkillActor) {
     if (actor.type === "agent" && actor.agentId) return eq(companySkillStars.agentId, actor.agentId);
     if (actor.type === "user" && actor.userId) return eq(companySkillStars.userId, actor.userId);
-    throw unprocessable("Skill stars require an agent or board user actor.");
+    throw unprocessable("Skill stars require an agent or user actor.");
   }
 
   async function starSkill(companyId: string, skillId: string, actor: SkillActor) {
@@ -4028,7 +4028,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   function assertCanMutateComment(comment: CompanySkillComment, actor: SkillActor) {
     if (actor.type === "user") return;
     if (actor.type === "agent" && actor.agentId && comment.authorAgentId === actor.agentId) return;
-    throw unprocessable("Only the comment author or a board user can modify this skill comment.");
+    throw unprocessable("Only the comment author or a user can modify this skill comment.");
   }
 
   async function updateComment(
@@ -6314,9 +6314,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       onConflict?: PackageSkillConflictStrategy;
       /** Managed plugin namespaces may share a slug while retaining separate canonical records. */
       allowSlugCollision?: boolean;
+      skipInventoryRefresh?: boolean;
     },
   ): Promise<ImportPackageSkillResult[]> {
-    await ensureSkillInventoryCurrent(companyId);
+    if (!options?.skipInventoryRefresh) await ensureSkillInventoryCurrent(companyId);
     const normalizedFiles = normalizePackageFileMap(files);
     const importedSkills = readInlineSkillImports(companyId, normalizedFiles);
     if (importedSkills.length === 0) return [];
@@ -6330,7 +6331,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
 
     const conflictStrategy = options?.onConflict ?? "skip";
-    const existingSkills = await listFull(companyId);
+    const existingSkills = await readFullSkillRows(companyId);
     const existingByKey = new Map(existingSkills.map((skill) => [skill.key, skill]));
     const existingBySlug = new Map(
       existingSkills.map((skill) => [normalizeSkillSlug(skill.slug) ?? skill.slug, skill]),
@@ -7641,6 +7642,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     browseProjectWorkspace,
     scanProjectWorkspaces,
     importPackageFiles,
+    refreshInventory: ensureSkillInventoryCurrent,
     auditSkill,
     installUpdate,
     resetSkill,

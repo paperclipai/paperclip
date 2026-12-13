@@ -54,6 +54,7 @@ import {
   WhoAvatar,
 } from "./SectionTable";
 import type { ResponsibilityViewProps } from "./view-props";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 /** The sections under the bar, in order. Each is one table whose header bar is just the word. */
 export const ONE_SCREEN_V2_SECTIONS = ["routines", "skills", "projects", "tasks", "runs", "artifacts"] as const;
@@ -326,9 +327,11 @@ export function ResponsibilityOneScreenV2({
   }, [responsibility, agentsById]);
   const firstAgentId = working[0]?.id ?? null;
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runNow = useMutation({
     mutationFn: (routine: ResponsibilityRoutineSummary) => routinesApi.run(routine.id, {}),
-    onSuccess: async () => {
+    onSuccess: async (run) => {
+      recordRoutineRunInRecents(run);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.runs(responsibility.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.responsibilities.detail(responsibility.id) }),

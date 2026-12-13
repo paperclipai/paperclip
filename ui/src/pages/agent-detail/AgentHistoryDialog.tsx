@@ -57,11 +57,11 @@ function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefin
     if (revision.createdByAgentId) {
       return agents?.find((candidate) => candidate.id === revision.createdByAgentId)?.name ?? "An agent";
     }
-    if (revision.createdByUserId && revision.createdByUserId !== "local-board") {
+    if (revision.createdByUserId) {
       const entry = directory?.users.find((candidate) => candidate.principalId === revision.createdByUserId);
-      return entry?.user?.name?.trim() || entry?.user?.email || "Former member";
+      return entry?.user?.name?.trim() || entry?.user?.email || (revision.createdByUserId === "local-board" ? "Local user" : "Former member");
     }
-    return "Board";
+    return "Unknown";
   };
 }
 

@@ -18,6 +18,7 @@ import {
   execute as claudeExecute,
   listClaudeSkills,
   syncClaudeSkills,
+  canDiscoverClaudeModels,
   listClaudeModels,
   refreshClaudeModels,
   testEnvironment as claudeTestEnvironment,
@@ -646,7 +647,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         )
       : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.170.0"),
   agentConfigurationDoc:
-    "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A board operator creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.\n",
+    "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A user creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.\n",
   getConfigSchema: () => ({
     fields: [
       {
@@ -1011,6 +1012,29 @@ const piLocalAdapter: ServerAdapterModule = {
   agentConfigurationDoc: piAgentConfigurationDoc,
 };
 
+const headlessAdapter: ServerAdapterModule = {
+  type: "headless",
+  runtimeToolDelivery: "invocation_context",
+  execute: async (ctx) => {
+    ctx.onDispatch?.();
+    return { exitCode: 0, signal: null, timedOut: false };
+  },
+  testEnvironment: async () => ({
+    adapterType: "headless",
+    status: "pass",
+    checks: [],
+    testedAt: new Date().toISOString(),
+  }),
+  models: [],
+  supportsLocalAgentJwt: false,
+  agentConfigurationDoc: `# headless agent configuration
+
+Adapter: headless (Headless (CLI / SDK))
+
+Pull-only headless identity. Headless agents pull tasks and subscribe to board events using their agent API key rather than being spawned by the heartbeat runner.
+`,
+};
+
 const adaptersByType = new Map<string, ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
@@ -1040,6 +1064,7 @@ function registerBuiltInAdapters() {
     openclawGatewayAdapter,
     processAdapter,
     httpAdapter,
+    headlessAdapter,
   ]) {
     adaptersByType.set(adapter.type, adapter);
   }
@@ -1140,7 +1165,7 @@ export function registerServerAdapter(adapter: ServerAdapterModule): void {
 
 export function unregisterServerAdapter(type: string): void {
   assertExternalAdapterCodeAllowed();
-  if (type === processAdapter.type || type === httpAdapter.type) return;
+  if (type === processAdapter.type || type === httpAdapter.type || type === headlessAdapter.type) return;
   if (builtinFallbacks.has(type)) {
     pausedOverrides.delete(type);
     const fallback = builtinFallbacks.get(type);
@@ -1205,6 +1230,14 @@ function declaredModelsForAdapter(type: string): { id: string; label: string }[]
     : null;
 }
 
+export function canRefreshAdapterModels(type: string): boolean {
+  if (getDeclaredAdapterModels()?.[type]?.length) return false;
+  const adapter = findActiveServerAdapter(type);
+  if (adapter === claudeLocalAdapter) return canDiscoverClaudeModels();
+  if (adapter === codexLocalAdapter) return false;
+  return Boolean(adapter?.refreshModels || adapter?.listModels);
+}
+
 export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
@@ -1249,9 +1282,9 @@ export function listServerAdapters(): ServerAdapterModule[] {
  */
 export function listEnabledServerAdapters(disabled: string[]): ServerAdapterModule[] {
   const disabledSet = disabled.length > 0 ? new Set(disabled) : null;
-  return disabledSet
-    ? Array.from(adaptersByType.values()).filter((a) => !disabledSet.has(a.type))
-    : Array.from(adaptersByType.values());
+  return Array.from(adaptersByType.values()).filter(
+    (a) => a.type !== headlessAdapter.type && (!disabledSet || !disabledSet.has(a.type)),
+  );
 }
 
 export async function detectAdapterModel(

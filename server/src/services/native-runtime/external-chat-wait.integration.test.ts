@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "../../__tests__/helpers/full-database-response-capture.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -133,7 +133,8 @@ describe("native external-chat response wait", () => {
       | "discord"
       | "github"
       | "microsoft-teams"
-      | "slack" = "telegram",
+      | "slack"
+      | "imessage-photon" = "telegram",
     attentionRequests: PrpStructuredRunResult["attentionRequests"] = [],
     resultOverrides: Partial<PrpStructuredRunResult> = {},
     deferCompletion = false,
@@ -732,7 +733,7 @@ describe("native external-chat response wait", () => {
     };
   }
 
-  async function seedBoardAnsweredTurn(withLink = true, provider: "github" | "slack" = "github", oversized = false, nativeSlackForm = false) {
+  async function seedBoardAnsweredTurn(withLink = true, provider: "github" | "slack" | "imessage-photon" = "github", oversized = false, nativeSlackForm = false, delivered = true) {
     const fixture = await seedWaitTurn(provider);
     if (provider === "slack") {
       await db.update(chatEndpointResources).set({ type: "channel" }).where(eq(chatEndpointResources.id, fixture.resourceId));
@@ -827,15 +828,20 @@ describe("native external-chat response wait", () => {
       else process.env.PAPERCLIP_PUBLIC_URL = previousPublicUrl;
     }
     const publicationKey = `interaction:${interaction.id}:${fixture.endpointId}`;
-    const [publication] = await db
-      .update(chatPublications)
-      .set({
-        state: "published",
-        providerMessageId: `${provider}-question`,
-        publishedAt: new Date(),
-      })
-      .where(eq(chatPublications.idempotencyKey, publicationKey))
-      .returning();
+    const [publication] = delivered
+      ? await db
+          .update(chatPublications)
+          .set({
+            state: "published",
+            providerMessageId: `${provider}-question`,
+            publishedAt: new Date(),
+          })
+          .where(eq(chatPublications.idempotencyKey, publicationKey))
+          .returning()
+      : await db
+          .select()
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, publicationKey));
     expect(publication).toBeTruthy();
     await interactionSvc.answerQuestions(
       { id: fixture.issueId, companyId: fixture.companyId },
@@ -988,6 +994,50 @@ describe("native external-chat response wait", () => {
     expect(JSON.stringify(responses)).toContain("cobalt");
   });
 
+  it("attests an iMessage Photon question answered in Paperclip after its native reply prompt was published", async () => {
+    const fixture = await seedBoardAnsweredTurn(true, "imessage-photon");
+    const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
+    expect(publication!.payload.card?.actions).toEqual([
+      { type: "link", label: "Open in Paperclip", url: expect.stringContaining(fixture.issueId) },
+    ]);
+    const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
+    expect(tokens).toEqual([
+      expect.objectContaining({ kind: "photon_interaction", status: "expired", result: { code: "interaction_resolved_elsewhere" } }),
+    ]);
+    const denials: string[] = [];
+    await attestReviewedExternalChatRun({ db, ...fixture, contextSnapshot: { ...fixture.context }, onDenied: reason => denials.push(reason) });
+    expect(denials).toEqual([]);
+    expect(await resolveExternalChatQuestionResponse(db, fixture, fixture.context, "read", true)).not.toBeNull();
+    await attestAnswer(fixture);
+    expect(fixture.context.paperclipWake).toMatchObject({ externalChatProvider: "imessage-photon" });
+    await db.update(heartbeatRuns).set({ contextSnapshot: fixture.context }).where(eq(heartbeatRuns.id, fixture.runId));
+    const responses = await materializeExternalChatQuestionResponseInput({ db, binding: fixture, contextSnapshot: fixture.context });
+    expect(responses).toHaveLength(1);
+    expect(JSON.stringify(responses)).toContain("cobalt");
+    expect(responses[0]!.interactionId).toBe(fixture.interactionId);
+  });
+
+  it.each(["github", "slack", "slack_native_form", "imessage-photon"] as const)(
+    "attests a %s question answered in Paperclip before its chat card was delivered",
+    async variant => {
+      const provider = variant === "slack_native_form" ? "slack" : variant;
+      const fixture = await seedBoardAnsweredTurn(true, provider, false, variant === "slack_native_form", false);
+      const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
+      expect(publication).toMatchObject({ state: "cancelled", publishedAt: null, providerMessageId: null });
+      const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
+      expect(tokens.every(token => token.status === "expired")).toBe(true);
+      const denials: string[] = [];
+      await attestReviewedExternalChatRun({ db, ...fixture, contextSnapshot: { ...fixture.context }, onDenied: reason => denials.push(reason) });
+      expect(denials).toEqual([]);
+      await attestAnswer(fixture);
+      await db.update(heartbeatRuns).set({ contextSnapshot: fixture.context }).where(eq(heartbeatRuns.id, fixture.runId));
+      const responses = await materializeExternalChatQuestionResponseInput({ db, binding: fixture, contextSnapshot: fixture.context });
+      expect(responses).toHaveLength(1);
+      expect(JSON.stringify(responses)).toContain("cobalt");
+      expect(responses[0]!.interactionId).toBe(fixture.interactionId);
+    },
+  );
+
   it.each((["github", "slack"] as const).flatMap(provider => [true, false].map(withLink => ({ provider, withLink }))))(
     "attests a native $provider question answered in Board without inventing a provider action (link: $withLink)",
     async ({ provider, withLink }) => {
@@ -1053,7 +1103,7 @@ describe("native external-chat response wait", () => {
     },
   );
 
-  it.each((["github", "slack", "slack_native_form"] as const).flatMap(variant => ([
+  it.each((["github", "slack", "slack_native_form", "imessage-photon"] as const).flatMap(variant => ([
     "different_user",
     "viewer",
     "membership_revoked",
@@ -1063,6 +1113,8 @@ describe("native external-chat response wait", () => {
     "wrong_target",
     "wrong_wake",
     "unpublished",
+    "cancelled_after_delivery",
+    "delivery_failed",
     "provider_action",
     "deleted_source",
     "endpoint_paused",
@@ -1070,11 +1122,14 @@ describe("native external-chat response wait", () => {
     "answer_hash",
     "unsuperseded_token",
     "foreign_callback",
-  ] as const).filter(change => variant === "github"
+    "direct_messages_disabled",
+  ] as const).filter(change => variant === "imessage-photon" ? change !== "resource_revoked" : change !== "direct_messages_disabled")
+    .filter(change => variant === "github"
     ? change !== "unsuperseded_token" && change !== "foreign_callback"
     : change !== "generation" && change !== "missing_runtime"
-      && (variant === "slack_native_form" || (change !== "unsuperseded_token" && change !== "foreign_callback")))
-    .map(change => ({ variant, provider: variant === "github" ? "github" as const : "slack" as const, change }))))(
+      && (variant === "slack_native_form" || change !== "foreign_callback")
+      && (variant !== "slack" || change !== "unsuperseded_token"))
+    .map(change => ({ variant, provider: variant === "slack_native_form" ? "slack" as const : variant, change }))))(
     "rejects $variant Board answer authority after $change",
     async ({ variant, provider, change }) => {
       const fixture = await seedBoardAnsweredTurn(true, provider, false, variant === "slack_native_form");
@@ -1082,7 +1137,7 @@ describe("native external-chat response wait", () => {
         await db
           .update(chatActions)
           .set({ status: "issued", result: null })
-          .where(and(eq(chatActions.companyId, fixture.companyId), eq(chatActions.kind, "question_form_submit")));
+          .where(and(eq(chatActions.companyId, fixture.companyId), inArray(chatActions.kind, ["question_form_submit", "photon_interaction"])));
       if (change === "foreign_callback") {
         const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
         const card = publication!.payload.card!;
@@ -1173,6 +1228,16 @@ describe("native external-chat response wait", () => {
           .update(chatPublications)
           .set({ state: "pending", publishedAt: null, providerMessageId: null })
           .where(eq(chatPublications.id, fixture.publicationId));
+      if (change === "cancelled_after_delivery")
+        await db
+          .update(chatPublications)
+          .set({ state: "cancelled" })
+          .where(eq(chatPublications.id, fixture.publicationId));
+      if (change === "delivery_failed")
+        await db
+          .update(chatPublications)
+          .set({ state: "failed", publishedAt: null, providerMessageId: null })
+          .where(eq(chatPublications.id, fixture.publicationId));
       if (change === "provider_action")
         await db
           .insert(chatActions)
@@ -1206,6 +1271,11 @@ describe("native external-chat response wait", () => {
           .update(chatEndpointResources)
           .set({ enabled: false })
           .where(eq(chatEndpointResources.id, fixture.resourceId));
+      if (change === "direct_messages_disabled")
+        await db
+          .update(chatEndpoints)
+          .set({ allowDirectMessages: false })
+          .where(eq(chatEndpoints.id, fixture.endpointId));
       if (change === "answer_hash")
         await db
           .update(issueQuestionResponseDeliveries)

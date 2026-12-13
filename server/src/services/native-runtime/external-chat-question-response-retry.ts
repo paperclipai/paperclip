@@ -35,7 +35,7 @@ export async function resolveQuestionResponseRetryAdmission(
     const query = tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, current.retryOfRunId),
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId)));
     const [parent] = await (lockMode === "read" ? query : lockMode === "nonblocking"
-      ? query.for("update", { noWait: true }) : query.for("update"));
+      ? query.for("share", { noWait: true }) : query.for("share"));
     if (!parent || seen.has(parent.id)) return null;
     const parentContext = record(parent.contextSnapshot);
     const recovery = record(record(parent.resultJson).executionRecovery);

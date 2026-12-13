@@ -75,6 +75,11 @@ export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
 });
 export type CreateConnectionGrantDelegation = z.infer<typeof createConnectionGrantDelegationSchema>;
+export const DEDICATED_ACCOUNT_SHARE_LIMIT = 1000;
+export const replaceDedicatedAccountAgentsSchema = z.object({
+  agentIds: z.array(z.string().guid()).max(DEDICATED_ACCOUNT_SHARE_LIMIT),
+}).strict();
+export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);
 export const toolConnectionStatusSchema = z.enum(["draft", "active", "disabled", "archived"]);
 export const toolConnectionInstallTargetTypeSchema = z.enum(["company", "agent"]);
@@ -544,6 +549,11 @@ export const connectToolAppSchema = z.object({
 
 export type ConnectToolApp = z.infer<typeof connectToolAppSchema>;
 
+export const probeGenericMcpSchema = z.object({
+  link: z.string().trim().url().max(2000),
+});
+export type ProbeGenericMcp = z.infer<typeof probeGenericMcpSchema>;
+
 export const reconnectToolAppSchema = z.object({
   credentialValues: z.record(z.string().trim().min(1).max(200), z.string().min(1)),
 });
@@ -589,6 +599,13 @@ export const startToolOAuthSchema = z.object({
 }).default({});
 
 export type StartToolOAuth = z.infer<typeof startToolOAuthSchema>;
+
+export const completeToolOAuthCodeSchema = z.object({
+  input: z.string().trim().min(1, "Paste an authorization code or callback URL").max(8192),
+  state: z.string().trim().min(1).max(512).optional(),
+}).strict();
+
+export type CompleteToolOAuthCode = z.infer<typeof completeToolOAuthCodeSchema>;
 
 export const upsertToolCatalogEntrySchema = z.object({
   applicationId: z.string().guid(),

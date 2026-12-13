@@ -34,8 +34,8 @@ export const LATE_REQUIREMENT = `Also support --max-length as a positive integer
 
 const definitions = [
   ["agentmail-setup", "Request an AgentMail inbox in the thread", "I'd like you to acquire an email address with AgentMail and tell me the address once it exists. If I choose Not now, explain that no inbox was created and finish without connecting.", 2],
-  ["provider-decline", "Decline external providers", "Connect HubSpot so you can read my recent contacts. If I choose None for now, explain that you could not retrieve the contacts and finish without connecting.", 2],
-  ["provider-second", "Choose and reuse the second external provider", "Connect HubSpot and read my recent contacts. Report the contact names and verification code returned by the service.", 2],
+  ["provider-decline", "Decline external providers", "Connect Salesforce so you can read my recent contacts. If I choose None for now, explain that you could not retrieve the contacts and finish without connecting.", 2],
+  ["provider-second", "Choose and reuse the second external provider", "Connect Salesforce and read my recent contacts. Report the contact names and verification code returned by the service.", 2],
   ["provider-native", "Prefer a built-in connection over external providers", "Connect Jira so you can read my recent issues. If I choose Not now, explain that you could not retrieve the issues and finish without connecting.", 2],
   [
     "build-revise",

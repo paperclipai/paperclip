@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
   connectionGrants,
@@ -33,7 +33,7 @@ import {
   toolMcpAppViews,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { createConnectionContentDeletion, requestConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { createConnectionContentDeletion, initialContentDeletionProgress, requestConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 import { forgetHandoffAfterDeletedRuns } from "../services/tool-access/connections/run-copies.js";
 import {
   createGoogleTechnicalInformationRetention,
@@ -715,6 +715,81 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     }).returning();
     const started = await db.transaction(async (tx) => deleteGoogleContentWhenAccessEnds(tx as never, connection!, "connection_removed"));
     expect(Boolean(started)).toBe(google);
+  });
+
+  async function seedAbandonedCalls(runLogs: ReturnType<typeof memoryRunLogs>) {
+    const seed = await seedCompany(runLogs);
+    const summary = { summary: SECRET, sizeBytes: 42, sha256: "hash-42", redactedFields: [] };
+    const created = new Date(Date.now() - 26 * 60 * 60_000);
+    await db.update(toolInvocations).set({ createdAt: created }).where(eq(toolInvocations.companyId, seed.company.id));
+    await db.update(toolCallEvents).set({ createdAt: created }).where(eq(toolCallEvents.companyId, seed.company.id));
+    await db.update(toolAccessAuditEvents).set({ createdAt: created }).where(eq(toolAccessAuditEvents.companyId, seed.company.id));
+    await db.update(toolMcpAppViews).set({ createdAt: created }).where(eq(toolMcpAppViews.companyId, seed.company.id));
+    const abandoned = await db.insert(toolInvocations).values([
+      { companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, toolName: "search_threads", status: "awaiting_approval",
+        errorCode: "elicitation_required", argumentsSummary: summary, createdAt: created },
+      { companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, toolName: "search_threads", status: "pending",
+        argumentsSummary: summary, createdAt: created },
+    ]).returning();
+    return { seed, abandoned };
+  }
+
+  it("deletes calls a finished run left open after the connection is removed, and still waits for a running run's calls", async () => {
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const { seed, abandoned } = await seedAbandonedCalls(runLogs);
+    await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.id, seed.liveCall.id));
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId: seed.company.id, agentId: seed.agent.id, status: "running", startedAt: new Date(Date.now() - 10_000),
+    }).returning();
+    const [retried] = await db.insert(toolInvocations).values({
+      companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, executionRunId: retryRun!.id, agentId: seed.agent.id,
+      toolName: "search_threads", status: "executing", startedAt: new Date(),
+      argumentsSummary: { summary: SECRET, sizeBytes: 42, sha256: "hash-42", redactedFields: [] },
+      createdAt: new Date(Date.now() - 26 * 60 * 60_000),
+    }).returning();
+    const { deletion } = await requestConnectionContentDeletion(db, seed.connection, { actorType: "user", actorId: "board-user" }, "connection_removed");
+    await db.update(toolConnectionContentDeletions).set({ requestedAt: new Date(Date.now() - 25 * 60 * 60_000) })
+      .where(eq(toolConnectionContentDeletions.id, deletion.id));
+    await drain(service);
+
+    expect((await service.storedContent(seed.connection)).deletion).toMatchObject({ id: deletion.id, status: "pending" });
+    for (const call of abandoned) {
+      const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, call.id));
+      expect(row!.argumentsSummary?.summary).toBe("");
+    }
+    const [running] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, seed.liveCall.id));
+    expect(running!.resultSummary?.summary).toBe(SECRET);
+    const [retrying] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, retried!.id));
+    expect(retrying!.argumentsSummary?.summary).toBe(SECRET);
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [seed.liveRun.id, retryRun!.id]));
+    await db.update(toolConnectionContentDeletions).set({ notBefore: new Date(Date.now() - 1_000) }).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    await drain(service);
+
+    const finished = await service.storedContent(seed.connection);
+    expect(finished.deletion).toMatchObject({ id: deletion.id, status: "completed" });
+    expect(finished.stored.toolCalls).toBe(0);
+  });
+
+  it("finishes a removed connection's deletion that was already stuck waiting on a call its finished run left open", async () => {
+    const runLogs = memoryRunLogs();
+    const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    const { seed } = await seedAbandonedCalls(runLogs);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, seed.liveRun.id));
+    const { deletion } = await requestConnectionContentDeletion(db, seed.connection, { actorType: "user", actorId: "board-user" }, "connection_removed");
+    const stuck = initialContentDeletionProgress();
+    Object.assign(stuck, { phase: "done", waiting: true, counts: { ...stuck.counts, itemsInProgress: 1 } });
+    await db.update(toolConnectionContentDeletions).set({
+      requestedAt: new Date(Date.now() - 25 * 60 * 60_000),
+      progress: stuck as unknown as Record<string, unknown>,
+      notBefore: new Date(Date.now() - 1_000),
+    }).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    await drain(service);
+
+    const finished = await service.storedContent(seed.connection);
+    expect(finished.deletion).toMatchObject({ id: deletion.id, status: "completed", counts: { itemsInProgress: 0 } });
+    expect(finished.stored.toolCalls).toBe(0);
   });
 
   it("finishes once earlier work settles, even while the connection keeps making new calls", async () => {

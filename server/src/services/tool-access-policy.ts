@@ -1648,11 +1648,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     );
     const profileState = await effectiveProfiles(ctx, cache);
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
-    const permittedByProfile = !blockedByConnectionInstall && profileState.profiles.some((profile) => {
-      const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
-      return !matchingEntries.some((entry) => entry.effect === "exclude")
-        && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
-    });
+    const permittingProfiles = blockedByConnectionInstall
+      ? []
+      : profileState.profiles.filter((profile) => {
+          const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
+          return !matchingEntries.some((entry) => entry.effect === "exclude")
+            && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
+        });
+    const permittedByProfile = permittingProfiles.length > 0;
     const enabledPolicies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () => indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
@@ -1753,7 +1756,21 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (policy.policyType === "require_approval") {
         // The connection's Ask first control restricts an existing action grant;
         // it must never grant access to agents outside that connection's profile.
-        if (["app_gallery_finish", "connection_intent"].includes(String(policy.config?.source)) && !permittedByProfile) continue;
+        const source = policy.config?.source;
+        if (source === "app_gallery_finish" && !permittedByProfile) continue;
+        if (source === "connection_intent") {
+          if (!permittedByProfile) continue;
+          const intentConnectionId = typeof policy.config?.connectionId === "string" ? policy.config.connectionId : null;
+          const intentAgentId = typeof policy.config?.agentId === "string" ? policy.config.agentId : null;
+          if (intentConnectionId && intentAgentId) {
+            const expectedProfileKey = `connection-intent:${intentConnectionId}:${intentAgentId}`;
+            const hasPermittingIntentProfile = permittingProfiles.some((profile) =>
+              profile.profileKey === expectedProfileKey
+              && isConnectionAccessProfile(profile, intentConnectionId),
+            );
+            if (!hasPermittingIntentProfile) continue;
+          }
+        }
         if (blockedByConnectionInstall) {
           if (explicitBlock) {
             return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });

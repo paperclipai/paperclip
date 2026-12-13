@@ -5,11 +5,15 @@ import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskViews } from "./CoordinatorTaskViews";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { DesignSandboxTasks } from "./DesignSandboxTasks";
-import { useEffect, useMemo, useCallback, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { prefetchInboxMineIssues } from "../hooks/useInboxMineIssues";
+
+const DesignSandboxTasks = lazy(() =>
+  import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
+);
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -108,10 +112,19 @@ export function Issues() {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   // The merged surface is Combined Inbox + Task List only. With the flag off, and always in
   // the legacy shell, Tasks is the plain task list and Inbox keeps its pages.
-  return designSandbox ? <DesignSandboxTasks /> : coordinatorEnabled ? <CoordinatorTaskViews /> : streamlinedUiEnabled && combinedInboxTasksEnabled ? <StreamlinedTasks /> : <OrganizationIssues />;
+  return designSandbox ? (
+    <Suspense fallback={null}><DesignSandboxTasks /></Suspense>
+  ) : coordinatorEnabled ? (
+    <CoordinatorTaskViews />
+  ) : streamlinedUiEnabled && combinedInboxTasksEnabled ? (
+    <StreamlinedTasks />
+  ) : (
+    <OrganizationIssues />
+  );
 }
 
 function StreamlinedTasks() {
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { selectedCompanyId } = useCompany();
@@ -147,8 +160,12 @@ function StreamlinedTasks() {
     navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
   }, [navigate]);
 
+  const prefetchView = useCallback((next: TaskViewKey) => {
+    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId, undefined, { includeAuxiliary: true });
+  }, [queryClient, selectedCompanyId]);
+
   const viewsMenu = (
-    <TaskViewsMenu value={view} onChange={selectView} badgeCount={inboxBadge.inbox} />
+    <TaskViewsMenu value={view} onChange={selectView} onPrefetchView={prefetchView} badgeCount={inboxBadge.inbox} />
   );
 
   if (definition.surface === "inbox") {
@@ -314,6 +331,7 @@ function OrganizationIssues({
       includeAgentCreatedTasks,
       originKind,
       "infinite",
+      syncedSearch.trim(),
       issuePageSize,
       serverSortField,
       serverSortDir,
@@ -324,6 +342,7 @@ function OrganizationIssues({
     ],
     queryFn: ({ pageParam, signal }) => issuesApi.listCompact(selectedCompanyId!, {
       projection: streamlinedUiEnabled ? "index" : undefined,
+      q: syncedSearch.trim() || undefined,
       participantAgentId,
       inboxArchive,
       workspaceId: workspaceIdFilter,
@@ -346,13 +365,12 @@ function OrganizationIssues({
   });
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
+  const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
   // The task list is loaded once its first page of rows has rendered.
   usePageContentReady(!selectedCompanyId || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"));
   const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const hasMoreServerIssues = syncedSearch.trim().length === 0
-    && hasNextPage === true;
+  const hasMoreServerIssues = hasNextPage === true;
   const loadMoreServerIssues = useCallback(() => {
     if (!hasNextPage || isFetchingNextPage || fetchNextPageInFlightRef.current) return;
     fetchNextPageInFlightRef.current = true;
@@ -387,6 +405,7 @@ function OrganizationIssues({
       issues={issues ?? []}
       getArchiveAction={getArchiveAction}
       preloadTaskChats
+      pagedIssuesProvided
       isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
       isLoadingMoreIssues={isFetchingNextPage}
       agents={agents}
@@ -410,8 +429,10 @@ function OrganizationIssues({
       onUpdatedBeforeChange={setUpdatedBefore}
       updatedFilter={updatedFilter}
       onUpdatedFilterChange={handleUpdatedFilterChange}
-      hasMoreIssues={hasMoreServerIssues}
-      onLoadMoreIssues={loadMoreServerIssues}
+      hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
+      onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
+      loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
+      onRetryLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
       searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
         participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,

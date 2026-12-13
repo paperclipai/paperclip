@@ -1,4 +1,5 @@
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnection, toConnectionInstall } from "./projection.js";
 import { actorBinding } from "../actor.js";
@@ -186,6 +187,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
         profileId: string;
       }> = [];
       await db.transaction(async (tx) => {
+        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
         await lockToolConnectionRuntimeInputs(tx, connection.companyId, connection.id);
         if (markAccessConfigured) {
           // Preserve explicit install selections (including zero agents) across
@@ -242,9 +244,15 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           // still makes `finishApp`, which rebuilds `access` from the bindings,
           // read a target the operator already removed.
           //
-          // Only bindings tagged `source: "tool_connection_install"` are removed.
-          // A binding the operator authored through the access model carries a
-          // different source and must survive an uninstall.
+          // Only managed connection-access bindings are removed. For tool
+          // connections, `finishApp` (`app_gallery_finish`) and
+          // `putConnectionInstalls` (`tool_connection_install`) share the same
+          // `app:<connectionId>` access boundary, so removing an install target
+          // must also remove any `app_gallery_finish` binding for that target;
+          // otherwise the Permissions UI still displays the removed agent as
+          // Allowed while runtime denies it with `deny_connection_not_installed`.
+          // A binding authored outside the managed app access flow carries a
+          // different source and survives an uninstall.
           const [installProfile] = await tx
             .select({ id: toolProfiles.id })
             .from(toolProfiles)
@@ -256,6 +264,9 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             )
             .limit(1);
           if (installProfile) {
+            const managedSourceCondition = connection.connectionPurpose === "tool"
+              ? sql`${toolProfileBindings.metadata}->>'source' in ('tool_connection_install', 'app_gallery_finish')`
+              : sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`;
             for (const install of removals) {
               await tx
                 .delete(toolProfileBindings)
@@ -265,7 +276,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
                     eq(toolProfileBindings.profileId, installProfile.id),
                     eq(toolProfileBindings.targetType, install.targetType),
                     eq(toolProfileBindings.targetId, install.targetId),
-                    sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`,
+                    managedSourceCondition,
                   ),
                 );
             }

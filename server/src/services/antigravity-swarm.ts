@@ -50,7 +50,6 @@ export function antigravitySwarmRefusal(input: {
   if (input.workMode !== undefined && !antigravitySwarmWorkModeAllows(input.workMode)) {
     return "Swarm works only in a standard task: helpers change files, and this task's mode does not allow changes. Switch the task to Standard, then send /swarm.";
   }
-  if (input.remote) return "Swarm is not available for this agent: it runs only on this computer, not in a cloud or remote environment.";
   return null;
 }
 

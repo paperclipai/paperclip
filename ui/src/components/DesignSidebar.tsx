@@ -2,6 +2,7 @@ import type { Issue } from "@paperclipai/shared";
 import { Boxes, CircleCheck, CirclePlus, FolderOpen, History, LayoutDashboard, MessageCircle, Package, Repeat, Search, Unplug, Users } from "lucide-react";
 import { useCompany } from "@/context/CompanyContext";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { SidebarConnectApps } from "./SidebarConnectApps";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { SidebarSection } from "./SidebarSection";
@@ -15,7 +16,7 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 export type DesignSidebarRecentTask = Pick<Issue, "id" | "companyId" | "identifier" | "title">;
 
 /** Shared staged sidebar. The caller supplies company-scoped recent tasks and actions. */
-export function DesignSidebar({ onNewTask, recentTasks = [] }: { onNewTask: () => void; recentTasks?: readonly DesignSidebarRecentTask[] }) {
+export function DesignSidebar({ onNewTask, recentTasks = [], open = true }: { onNewTask: () => void; recentTasks?: readonly DesignSidebarRecentTask[]; open?: boolean }) {
   const { selectedCompany } = useCompany();
   const root = `/${selectedCompany?.issuePrefix ?? "PAP"}`;
   const companyRecentTasks = recentTasks.filter(task => task.companyId === selectedCompany?.id);
@@ -53,6 +54,7 @@ export function DesignSidebar({ onNewTask, recentTasks = [] }: { onNewTask: () =
             </SidebarSection>
           </div> : null}
         </nav>
+        <SidebarConnectApps paused={!open} />
         <div className="design-sidebar-account"><SidebarAccountMenu /></div>
       </div>
     </TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>

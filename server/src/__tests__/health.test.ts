@@ -63,6 +63,14 @@ function createApp(
 }
 
 describe("GET /health", () => {
+  it("exposes only valid deployment model preferences to the onboarding client", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_ONBOARDING_MODELS: '{"example_local":["preferred","compatible"]}',
+    });
+    const res = await request(app).get("/health");
+    expect(res.body.onboardingModels).toEqual({ example_local: ["preferred", "compatible"] });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockReadPersistedDevServerStatus.mockReturnValue(undefined);
@@ -128,6 +136,23 @@ describe("GET /health", () => {
     expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
     env.PAPERCLIP_AVAILABLE_HARNESSES = "invalid";
     expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
+  });
+
+  it("publishes deployment native connector yield overrides when configured", async () => {
+    const env: Record<string, string | undefined> = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+      PAPERCLIP_PRIMARY_HOST: "example.paperclip.app",
+      PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES: '{"box":"native","slack":"yield"}',
+    };
+    const app = createApp(undefined, testServerInfo, undefined, env);
+    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toEqual({
+      box: "native",
+      slack: "yield",
+    });
+    delete env.PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES;
+    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
+    env.PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES = "invalid";
+    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
   });
 
   it("lists operator-hidden settings and drops unknown keys", async () => {

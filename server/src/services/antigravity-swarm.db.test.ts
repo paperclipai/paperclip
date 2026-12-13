@@ -574,11 +574,17 @@ describe.skipIf(!support.supported)("trusted /swarm run selection (database)", (
     expect((receipt!.payload as Record<string, unknown>)._paperclipWakeContext).toMatchObject({ antigravitySwarmCommentId: f.comment.id });
   });
 
-  it.each([
-    ["a remote environment", { remote: true }, /this computer/],
-    ["Plan mode", { planning: true }, /Plan mode/],
-  ])("refuses in plain language in %s instead of running an ordinary request", async (_name, overrides, message) => {
-    await expect(resolve(await seed(), overrides)).rejects.toMatchObject({ code: "antigravity_swarm_unavailable", message: expect.stringMatching(message) });
+  it("accepts a /swarm request in a remote environment", async () => {
+    const f = await seed();
+    const run = await insertRun(f, {});
+    expect(await resolve(f, { remote: true, runId: run.id })).toMatchObject({ request: "two helpers" });
+  });
+
+  it("refuses in plain language in Plan mode instead of running an ordinary request", async () => {
+    await expect(resolve(await seed(), { planning: true })).rejects.toMatchObject({
+      code: "antigravity_swarm_unavailable",
+      message: expect.stringMatching(/Plan mode/),
+    });
   });
 
   it.each([
