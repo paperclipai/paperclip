@@ -431,7 +431,7 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       expect(JSON.stringify(answered.result)).not.toContain('"eu"');
     } finally {
       hung.release();
-      await abandonedDelivery.catch(() => undefined);
+      await Promise.resolve(abandonedDelivery).catch(() => undefined);
     }
   });
 
@@ -483,7 +483,7 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       expect(JSON.stringify(answered.result)).toContain('"us"');
     } finally {
       slow.release();
-      await firstDelivery.catch(() => undefined);
+      await Promise.resolve(firstDelivery).catch(() => undefined);
     }
   });
 
@@ -529,7 +529,7 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       expect(JSON.stringify(answered.result)).toContain('"us"');
     } finally {
       hung.release();
-      await abandonedDelivery.catch(() => undefined);
+      await Promise.resolve(abandonedDelivery).catch(() => undefined);
     }
   });
 });

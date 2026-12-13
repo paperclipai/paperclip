@@ -37,6 +37,7 @@ import {
 } from "./callback-dedupe.js";
 import {
   createTelegramCardState,
+  TelegramCardRenderPersistError,
   type TelegramCardCallbackUpdate,
 } from "./card-state.js";
 import { telegramIgnoresInboundMessage } from "./messages.js";
@@ -122,7 +123,7 @@ export function createTelegramInteractions(
 
   const { claimCallback } = createTelegramCallbackDedupe(persistence);
   const {
-    loadRenderedSelection,
+    loadConfirmedSelection,
     isCardCallbackRendered,
     applyCardCallbackCas,
     rollbackCardCallback,
@@ -138,12 +139,12 @@ export function createTelegramInteractions(
     const payload = input.publication.payload as SafeChatPublicationPayload;
     const selection = payload.card?.selection;
     if (!selection) return [];
-    const rendered = await loadRenderedSelection(
+    return loadConfirmedSelection(
       input.companyId,
       input.endpointId,
       input.publication.id,
+      defaultSelectionTokens(selection),
     );
-    return rendered ?? defaultSelectionTokens(selection);
   }
 
   async function sendTelegramCallbackAlert(
@@ -330,7 +331,16 @@ export function createTelegramInteractions(
               onRenderFailure: rollback,
             });
             await callbackClaim.complete();
-          } catch {
+          } catch (error) {
+            if (error instanceof TelegramCardRenderPersistError) {
+              await callbackClaim.release();
+              await sendTelegramCallbackAlert(
+                record.endpoint,
+                event,
+                TELEGRAM_CARD_EDIT_FAILED_NOTICE,
+              );
+              return;
+            }
             if (rolledBack === null) await rollback();
             const rendered =
               !rolledBack && casResult.appliedEntry

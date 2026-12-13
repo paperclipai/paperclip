@@ -15,11 +15,18 @@ const TELEGRAM_CARD_RECONCILE_MAX_PASSES = 6;
 const TELEGRAM_CARD_APPLIED_CALLBACKS_MAX = 64;
 
 const TELEGRAM_CARD_RENDERED_ENTRIES_MAX = 128;
-const TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS = 8;
+const TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS = 16;
 const TELEGRAM_API_REQUEST_TIMEOUT_MS = 45_000;
 const TELEGRAM_EDIT_MAX_REQUESTS = 3;
 export const TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS =
   TELEGRAM_API_REQUEST_TIMEOUT_MS * (TELEGRAM_EDIT_MAX_REQUESTS + 1);
+
+export class TelegramCardRenderPersistError extends Error {
+  constructor(cause?: unknown) {
+    super("Could not save confirmed Telegram card render state", { cause });
+    this.name = "TelegramCardRenderPersistError";
+  }
+}
 
 export function cardCallbackMarker(callbackId: string): string {
   return createHash("sha256")
@@ -413,8 +420,8 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     rendered: string[],
     attemptId: string,
     renderedSelection?: { version: number; selectedActionIds: string[] },
-  ): Promise<void> {
-    await updateRenderRecord(companyId, endpointId, publicationId, (record) => {
+  ): Promise<boolean> {
+    return updateRenderRecord(companyId, endpointId, publicationId, (record) => {
       const now = Date.now();
       const known = new Set(record.entries);
       const added = rendered.filter((entry) => !known.has(entry));
@@ -464,6 +471,29 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
   ): Promise<string[] | null> {
     const record = await loadRenderRecord(companyId, endpointId, publicationId);
     return record.renderedSelectedActionIds ?? null;
+  }
+
+  async function loadConfirmedSelection(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    defaultSelection: string[],
+  ): Promise<string[]> {
+    const [record, { state: saved }] = await Promise.all([
+      loadRenderRecord(companyId, endpointId, publicationId),
+      loadCardState(companyId, endpointId, publicationId),
+    ]);
+    const legacyFullyRendered =
+      record.renderedSelectedActionIds === undefined &&
+      saved?.selectedActionIds !== undefined &&
+      (saved.appliedCallbacks?.length ?? 0) > 0 &&
+      saved.appliedCallbacks!.every((entry) => record.entries.includes(entry));
+    const confirmed = legacyFullyRendered
+      ? saved!.selectedActionIds!
+      : (record.renderedSelectedActionIds ?? defaultSelection);
+    if (!saved?.selectedActionIds) return confirmed;
+    const active = new Set(saved.selectedActionIds);
+    return confirmed.filter((token) => active.has(token));
   }
 
   async function isCardCallbackRendered(
@@ -632,19 +662,28 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
             return;
           }
         }
-        await finishRenderAttempt(
-          input.companyId,
-          input.endpointId,
-          input.publicationId,
-          entries,
-          attemptId,
-          targetState.selectedActionIds !== undefined
-            ? {
-                version: targetVersion,
-                selectedActionIds: targetState.selectedActionIds,
-              }
-            : undefined,
-        ).catch(() => undefined);
+        let persisted = false;
+        let persistError: unknown;
+        try {
+          persisted = await finishRenderAttempt(
+            input.companyId,
+            input.endpointId,
+            input.publicationId,
+            entries,
+            attemptId,
+            targetState.selectedActionIds !== undefined
+              ? {
+                  version: targetVersion,
+                  selectedActionIds: targetState.selectedActionIds,
+                }
+              : undefined,
+          );
+        } catch (error) {
+          persistError = error;
+        }
+        if (!persisted) {
+          throw new TelegramCardRenderPersistError(persistError);
+        }
 
         const afterEdit = await loadCardState(
           input.companyId,
@@ -679,6 +718,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
   return {
     loadCardState,
     loadRenderedSelection,
+    loadConfirmedSelection,
     isCardCallbackRendered,
     updateCardStateCas,
     applyCardCallbackCas,

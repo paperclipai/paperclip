@@ -4,13 +4,18 @@ import type {
   ChatSdkStateRecord,
 } from "../../chat-sdk-state.js";
 import {
+  cardRenderedStorageKey,
   createTelegramCardState,
   TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS,
+  TelegramCardRenderPersistError,
 } from "./card-state.js";
 import type { TelegramCardState } from "./interaction-cards.js";
 
 function createMemoryPersistence(
-  options: { failRenderedReads?: () => boolean } = {},
+  options: {
+    failRenderedReads?: () => boolean;
+    failRenderedWrites?: () => "throw" | "cas_conflict" | false;
+  } = {},
 ): ChatSdkStatePersistence {
   const store = new Map<string, ChatSdkStateRecord>();
   const keyOf = (companyId: string, endpointId: string, key: string) =>
@@ -23,6 +28,15 @@ function createMemoryPersistence(
       return store.get(keyOf(scope.companyId, scope.endpointId, key)) ?? null;
     },
     async compareAndSet(input) {
+      if (input.key.startsWith("telegram-card-rendered:")) {
+        const mode = options.failRenderedWrites?.();
+        if (mode === "throw") {
+          throw new Error("state store write failed");
+        }
+        if (mode === "cas_conflict") {
+          return false;
+        }
+      }
       const fullKey = keyOf(input.companyId, input.endpointId, input.key);
       const current = store.get(fullKey) ?? null;
       if (input.expectedVersion === null) {
@@ -441,6 +455,144 @@ describe("Telegram card state under overlapping callback delivery", () => {
       const uncheckA2 = await first.apply("pub-empty", "cb-e2", "tok_a");
       await first.render("pub-empty", uncheckA2, okThread);
       expect(await first.renderedSelection("pub-empty")).toEqual([]);
+    });
+
+    it("fails loudly and never submits an unchecked option when saving the confirmed snapshot fails", async () => {
+      let writeMode: "throw" | "cas_conflict" | false = false;
+      const persistence = createMemoryPersistence({
+        failRenderedWrites: () => writeMode,
+      });
+      const card = instance(persistence);
+
+      const checkA = await card.apply("pub-uncheck-persist", "cb-1", "tok_a");
+      await card.render("pub-uncheck-persist", checkA, okThread);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-uncheck-persist",
+          [],
+        ),
+      ).toEqual(["tok_a"]);
+
+      const uncheckA = await card.apply("pub-uncheck-persist", "cb-2", "tok_a");
+      writeMode = "cas_conflict";
+      await expect(
+        card.render("pub-uncheck-persist", uncheckA, okThread),
+      ).rejects.toBeInstanceOf(TelegramCardRenderPersistError);
+
+      expect(await card.selected("pub-uncheck-persist")).toEqual([]);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-uncheck-persist",
+          [],
+        ),
+      ).toEqual([]);
+
+      writeMode = "throw";
+      const retryUncheck = await card.apply(
+        "pub-uncheck-persist",
+        "cb-2",
+        "tok_a",
+      );
+      await expect(
+        card.render("pub-uncheck-persist", retryUncheck, okThread),
+      ).rejects.toBeInstanceOf(TelegramCardRenderPersistError);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-uncheck-persist",
+          [],
+        ),
+      ).toEqual([]);
+
+      writeMode = false;
+      await card.render("pub-uncheck-persist", retryUncheck, okThread);
+      expect(await card.renderedSelection("pub-uncheck-persist")).toEqual([]);
+    });
+
+    it("keeps a newer confirmed selection when an older hung render finishes later and reconciles", async () => {
+      const persistence = createMemoryPersistence();
+      const first = instance(persistence);
+      const second = instance(persistence);
+
+      const v1 = await first.apply("pub-order", "cb-1", "tok_a");
+      let releaseV1FirstEdit!: () => void;
+      let v1Started!: () => void;
+      const v1Gate = new Promise<void>((resolve) => {
+        releaseV1FirstEdit = resolve;
+      });
+      const v1StartedPromise = new Promise<void>((resolve) => {
+        v1Started = resolve;
+      });
+      const renderedCards: string[] = [];
+      let v1EditCount = 0;
+      const slowV1Thread = {
+        id: "telegram:-100123:7",
+        adapter: {
+          async editMessage(
+            _threadId: string,
+            _messageId: string,
+            body: { card: unknown },
+          ) {
+            v1EditCount += 1;
+            if (v1EditCount === 1) {
+              v1Started();
+              await v1Gate;
+            }
+            renderedCards.push(JSON.stringify(body.card));
+          },
+        },
+      } as never;
+
+      const firstRender = first.render("pub-order", v1, slowV1Thread);
+      await v1StartedPromise;
+
+      const v2 = await second.apply("pub-order", "cb-2", "tok_b");
+      await second.render("pub-order", v2, okThread);
+      expect(await second.renderedSelection("pub-order")).toEqual([
+        "tok_a",
+        "tok_b",
+      ]);
+
+      releaseV1FirstEdit();
+      await firstRender;
+
+      expect(await first.renderedSelection("pub-order")).toEqual([
+        "tok_a",
+        "tok_b",
+      ]);
+      expect(
+        await first.cardState.loadConfirmedSelection("c1", "e1", "pub-order", []),
+      ).toEqual(["tok_a", "tok_b"]);
+      expect(renderedCards.at(-1)).toContain("☑ Alpha");
+      expect(renderedCards.at(-1)).toContain("☑ Beta");
+    });
+
+    it("preserves fully rendered legacy cards that lack a selection snapshot while rejecting unrendered legacy callbacks", async () => {
+      const persistence = createMemoryPersistence();
+      const card = instance(persistence);
+
+      const tapA = await card.apply("pub-legacy", "cb-leg-1", "tok_a");
+      await persistence.compareAndSet({
+        companyId: "c1",
+        endpointId: "e1",
+        key: cardRenderedStorageKey("pub-legacy"),
+        expectedVersion: null,
+        value: { entries: [tapA.appliedEntry!], attempts: [] },
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      expect(
+        await card.cardState.loadConfirmedSelection("c1", "e1", "pub-legacy", []),
+      ).toEqual(["tok_a"]);
+
+      await card.apply("pub-legacy", "cb-leg-2", "tok_b");
+      expect(
+        await card.cardState.loadConfirmedSelection("c1", "e1", "pub-legacy", []),
+      ).toEqual([]);
     });
   });
 });
