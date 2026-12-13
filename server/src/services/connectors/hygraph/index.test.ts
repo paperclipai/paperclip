@@ -128,6 +128,18 @@ describe("Hygraph REST/GraphQL connector", () => {
       client.invoke("hygraph_query", { query: "mutation { deleteArticle(where: { id: \"1\" }) { id } }" }),
     ).rejects.toMatchObject({ status: 400 });
     await expect(
+      client.invoke("hygraph_query", {
+        query: 'query Q { assets(where: { fileName: "#" }) { id } }\nmutation M { deleteAsset(where: { id: "1" }) { id } }',
+        operationName: "M",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      client.invoke("hygraph_query", {
+        query: "{ articles { id } }",
+        variables: { huge: "x".repeat(4 * 1024 * 1024 + 64) },
+      }),
+    ).rejects.toMatchObject({ status: 413, details: { code: "hygraph_input_too_large" } });
+    await expect(
       client.invoke("hygraph_mutate", { mutation: "{ articles { id } }" }),
     ).rejects.toMatchObject({ status: 400 });
     await expect(client.invoke("hygraph_get_asset", { id: "../bad" })).rejects.toMatchObject({ status: 400 });

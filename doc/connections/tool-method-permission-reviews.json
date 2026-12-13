@@ -3360,7 +3360,7 @@
         "https://hygraph.com/docs/api-reference/basics/authorization"
       ],
       "reviewedAt": "2026-12-13",
-      "liveProof": "verified-live: Connected live via Permanent Auth Token and Content API endpoint; verified read-only actions (hygraph_introspect_schema, hygraph_query, hygraph_list_assets) live; hygraph_mutate, reconnect, revocation, and secret-leak checks covered by unit tests (not run live).",
+      "liveProof": "verified-live: Connected live via Permanent Auth Token and Content API endpoint; verified read-only actions (hygraph_introspect_schema, hygraph_query, hygraph_list_assets) live; hygraph_mutate, reconnect, revocation, and secret-leak checks not-run live (mutation and redaction covered by unit tests).",
       "keyPermissions": "Create a Permanent Auth Token in Hygraph Project Settings -> Permanent Auth Tokens and copy your Content API endpoint URL from Project Settings -> Endpoints."
     }
   ]

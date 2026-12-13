@@ -32,11 +32,55 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+const MAX_READ_BODY_BYTES = 4 * 1024 * 1024;
+
 function stripGraphqlCommentsAndStrings(doc: string): string {
-  return doc
-    .replace(/#[^\n]*/g, " ")
-    .replace(/"""[\s\S]*?"""/g, '""')
-    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  let out = "";
+  let i = 0;
+  const len = doc.length;
+  while (i < len) {
+    if (doc[i] === "#") {
+      while (i < len && doc[i] !== "\n" && doc[i] !== "\r") i += 1;
+      out += " ";
+      continue;
+    }
+    if (doc[i] === '"' && doc[i + 1] === '"' && doc[i + 2] === '"') {
+      i += 3;
+      while (i < len) {
+        if (doc[i] === "\\" && doc[i + 1] === '"' && doc[i + 2] === '"' && doc[i + 3] === '"') {
+          i += 4;
+          continue;
+        }
+        if (doc[i] === '"' && doc[i + 1] === '"' && doc[i + 2] === '"') {
+          i += 3;
+          break;
+        }
+        i += 1;
+      }
+      out += '""';
+      continue;
+    }
+    if (doc[i] === '"') {
+      i += 1;
+      while (i < len) {
+        if (doc[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (doc[i] === '"') {
+          i += 1;
+          break;
+        }
+        if (doc[i] === "\n" || doc[i] === "\r") break;
+        i += 1;
+      }
+      out += '""';
+      continue;
+    }
+    out += doc[i];
+    i += 1;
+  }
+  return out;
 }
 
 function assertReadOnlyGraphql(doc: string): void {
@@ -210,7 +254,11 @@ export function hygraphClient(
     variables?: Record<string, unknown>;
     operationName?: string;
   }) {
-    pendingReadPostBody = JSON.stringify(payload);
+    const body = JSON.stringify(payload);
+    if (Buffer.byteLength(body, "utf8") > MAX_READ_BODY_BYTES) {
+      throw failure(413, "hygraph_input_too_large", "Hygraph request payload exceeded size limit.");
+    }
+    pendingReadPostBody = body;
     try {
       const res = await transport.send({ path: "", method: "GET" });
       return extractGraphqlData(res.body, sanitize, false);
