@@ -1805,6 +1805,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   providerNodeCommandSha256?: string;
   /** Digest of the build-owned provider-pack manifest that authorized remote artifacts. */
   providerPackAuthorityDigest?: string;
+  providerPackRoot?: string;
   acpxRuntimeDirectory?: string;
   harnessStateDirectory?: string;
   managedProfile?: {
@@ -3789,6 +3790,7 @@ function acpxRunnerLaunchProfile(
       options.acpxSidecarPath !== undefined ||
       options.acpxSidecarSha256 !== undefined ||
       options.providerPackAuthorityDigest !== undefined ||
+      options.providerPackRoot !== undefined ||
       command !== buildCommand ||
       !buildSidecarCandidates.includes(sidecarScript)
     ) {
@@ -3883,20 +3885,26 @@ function opencodeRunnerLaunchProfile(
 }
 
 function assertRemoteProviderPathsNotControllerHost(
-  runnerFilesystemRoot: string,
+  admittedPackRoot: string | undefined,
   providerPaths: readonly (readonly [string, string])[],
 ): void {
-  const normalizedRemoteRoot = posix.normalize(runnerFilesystemRoot).replace(/\/+$/, "");
-  const remoteRootPrefix = normalizedRemoteRoot.length > 1 ? `${normalizedRemoteRoot}/` : null;
+  const normalizedPackRoot = admittedPackRoot
+    ? posix.normalize(admittedPackRoot).replace(/\/+$/, "")
+    : "";
+  const packRootPrefix =
+    normalizedPackRoot.length > 1 && posix.isAbsolute(normalizedPackRoot)
+      ? `${normalizedPackRoot}/`
+      : null;
   for (const [label, candidate] of providerPaths) {
     const normalizedCandidate = posix.normalize(candidate);
-    const insideRemoteRoot = remoteRootPrefix !== null && (
-      normalizedCandidate === normalizedRemoteRoot ||
-      normalizedCandidate.startsWith(remoteRootPrefix)
+    const insidePackRoot = packRootPrefix !== null && (
+      normalizedCandidate === normalizedPackRoot ||
+      normalizedCandidate.startsWith(packRootPrefix)
     );
     if (
-      !insideRemoteRoot && (
+      !insidePackRoot && (
         candidate.startsWith("/Users/") ||
+        normalizedCandidate.startsWith("/Users/") ||
         /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
       )
     ) {
@@ -6594,7 +6602,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : [["ACPX sidecar", acpxSidecarPath]] as const),
       ] as const;
       assertRemoteProviderPathsNotControllerHost(
-        this.options.runnerFilesystemRoot,
+        this.options.providerPackRoot,
         providerPaths,
       );
       if (!this.options.providerNodeCommand) {

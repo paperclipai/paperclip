@@ -4055,6 +4055,7 @@ describe("remote provider pack manifest", () => {
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
       expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({
         providerPackAuthorityDigest: admitted.digest,
+        providerPackRoot: workspacePackRoot,
         providerNodeCommand: `${workspacePackRoot}/${admitted.payload.artifacts.nodeCommand.path}`,
       });
 
