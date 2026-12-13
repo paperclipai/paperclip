@@ -1271,8 +1271,8 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (_req, res) => {
-        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
+      staticUi.get(["/", "/index.html"], (req, res) => {
+        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist, req.path));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1304,7 +1304,7 @@ export async function createApp(
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist));
+          .end(readBrandedStaticIndexHtml(uiDist, req.path));
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
