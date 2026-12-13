@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "serper",
+      "provider": "Serper",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/serper.png",
+      "sourceUrl": "https://serper.dev/android-chrome-512x512.png"
     }
   ]
 }
