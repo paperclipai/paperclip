@@ -1524,6 +1524,27 @@ describe("AppDefinition catalog", () => {
         expect.stringContaining("publish to your connected CMS"),
       ]);
     }
+    expect(gauge.agentInstructions?.id).toBe("gauge-default-v1");
+    expect(gauge.reviewedTools).toMatchObject({
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    expect(gauge.reviewedTools?.read).toHaveLength(67);
+    expect(gauge.reviewedTools?.write).toHaveLength(35);
+    expect(gauge.reviewedTools?.destructive).toHaveLength(11);
+    expect(gauge.reviewedTools?.read).toEqual(
+      expect.arrayContaining(["list_categories", "list_competitors", "get_usage_limits", "get_category_overview"]),
+    );
+    expect(gauge.reviewedTools?.write).toEqual(
+      expect.arrayContaining(["create_topic", "create_prompts", "write_article"]),
+    );
+    expect(gauge.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining(["agents_run", "agents_cancel_run", "agents_remove_test_browser"]),
+    );
+    expect(recommendedDefaultsForApp(gauge)).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
   });
   it("connects Superagent's hosted server with an organization API key only", () => {
     const superagent = APP_DEFINITIONS.find((app) => app.slug === "superagent")!;
