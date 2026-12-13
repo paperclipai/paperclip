@@ -3293,6 +3293,21 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "clinicaltrials-gov",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "none",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search NIH ClinicalTrials.gov v2 studies, inspect trial protocols and posted results, and query registry version, size, and field value statistics.",
+      "evidence": [
+        "https://clinicaltrials.gov/api/v2",
+        "https://clinicaltrials.gov/data-api/api"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live with zero API key against `https://clinicaltrials.gov/api/v2`, probed `/version`, verified all 6 read-only REST tools default to Allowed with Track D agent instructions enabled, and executed a real Paperclip Runner agent task returning live NIH registry statistics and trial records."
     }
   ]
 }

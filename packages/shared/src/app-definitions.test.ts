@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2044,4 +2044,19 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/canva.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes ClinicalTrials.gov in the app store with public REST method and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "clinicaltrials-gov");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/clinicaltrials-gov.png");
+  expect(app!.agentInstructions?.id).toBe("clinicaltrials-gov-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-public",
+    transport: "rest_api",
+    auth: "none",
+    defaults: { serverUrl: "https://clinicaltrials.gov/api/v2" },
+  });
+  expect(recommendedDefaultsForApp(app!, "rest-public")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

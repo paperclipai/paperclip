@@ -843,6 +843,13 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "clinicaltrials-gov",
+      "provider": "ClinicalTrials.gov",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/clinicaltrials-gov.png",
+      "darkAsset": "/brands/apps/clinicaltrials-gov-dark.png"
     }
   ]
 }
