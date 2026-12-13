@@ -93,33 +93,61 @@ export function zepClient(
   async function readBoundedText(response: Response, isWrite: boolean): Promise<string> {
     const contentLength = Number(response.headers.get("content-length") ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_BYTES) {
-      throw outputLimitError;
+      await response.body?.cancel().catch(() => {});
+      throw isWrite
+        ? failure(502, "zep_outcome_unknown", "Zep's write response exceeded 4 MiB. Inspect graph state before retrying.")
+        : outputLimitError;
     }
     if (!response.body) {
-      const text = await withinDeadline(() => response.text());
-      if (Buffer.byteLength(text, "utf8") > MAX_BYTES) throw outputLimitError;
+      let text: string;
+      try {
+        text = await withinDeadline(() => response.text());
+      } catch (err) {
+        if (isWrite) {
+          throw failure(502, "zep_outcome_unknown", "Zep's write response timed out or was interrupted. Inspect graph state before retrying.");
+        }
+        throw err;
+      }
+      if (Buffer.byteLength(text, "utf8") > MAX_BYTES) {
+        throw isWrite
+          ? failure(502, "zep_outcome_unknown", "Zep's write response exceeded 4 MiB. Inspect graph state before retrying.")
+          : outputLimitError;
+      }
       return text;
     }
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await withinDeadline(() => reader.read());
-        if (done) break;
+        if (done) {
+          completed = true;
+          break;
+        }
         if (!value) continue;
         total += value.byteLength;
         if (total > MAX_BYTES) {
-          await reader.cancel().catch(() => {});
-          throw outputLimitError;
+          throw isWrite
+            ? failure(502, "zep_outcome_unknown", "Zep's write response exceeded 4 MiB. Inspect graph state before retrying.")
+            : outputLimitError;
         }
         chunks.push(value);
       }
     } catch (err) {
+      if (isWrite) {
+        if (err instanceof HttpError && (err.details as { code?: string } | undefined)?.code === "zep_outcome_unknown") {
+          throw err;
+        }
+        throw failure(502, "zep_outcome_unknown", "Zep's response was interrupted or timed out after the write. Inspect graph state before retrying.");
+      }
       if (err instanceof HttpError) throw err;
-      throw isWrite
-        ? failure(502, "zep_outcome_unknown", "Zep's response was interrupted after the write.")
-        : failure(502, "zep_request_failed", "Zep's response was interrupted.");
+      throw failure(502, "zep_request_failed", "Zep's response was interrupted.");
+    } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => {});
+      }
     }
     return Buffer.concat(chunks).toString("utf8");
   }
@@ -155,6 +183,11 @@ export function zepClient(
       reqHeaders["Content-Type"] = "application/json";
     }
 
+    // Pre-dispatch deadline check: nothing has been sent yet.
+    if (signal.aborted || deadlineAt - Date.now() <= 0) {
+      throw deadlineError;
+    }
+
     let response: Response;
     try {
       response = await withinDeadline(() =>
@@ -166,13 +199,15 @@ export function zepClient(
         }),
       );
     } catch (err) {
+      if (opts.isWrite) {
+        throw failure(502, "zep_outcome_unknown", "Zep did not return a result. Inspect graph state before retrying.");
+      }
       if (err instanceof HttpError) throw err;
-      throw opts.isWrite
-        ? failure(502, "zep_outcome_unknown", "Zep did not return a result. Inspect graph state before retrying.")
-        : failure(502, "zep_request_failed", "Failed to reach Zep API.");
+      throw failure(502, "zep_request_failed", "Failed to reach Zep API.");
     }
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       if (opts.isWrite && response.status >= 500) {
         throw failure(502, "zep_outcome_unknown", "Zep reported a server error after this write. Inspect state before retrying.");
       }

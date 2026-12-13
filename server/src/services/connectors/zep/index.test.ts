@@ -138,6 +138,23 @@ describe("Zep reviewed REST connector", () => {
       details: { code: "zep_deadline_exceeded" },
     });
 
+    // In-flight write cancellation reports zep_outcome_unknown (inspect before retry)
+    const inFlightController = new AbortController();
+    const inFlightReq = vi.fn(async () => {
+      inFlightController.abort();
+      return new Promise<Response>(() => {});
+    });
+    await expect(
+      zepClient(AUTH, inFlightReq, inFlightController.signal).invoke("zep_add_graph_data", {
+        userId: "u-1",
+        type: "text",
+        data: "hello",
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "zep_outcome_unknown" },
+    });
+
     const client = zepClient(AUTH, vi.fn());
     await expect(client.invoke("zep_list_users", { extra: 1 })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("zep_get_user", { userId: "../etc/passwd" })).rejects.toMatchObject({ status: 422 });
