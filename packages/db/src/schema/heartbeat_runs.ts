@@ -321,5 +321,15 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, sql`(coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId'))`)
       .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
       .concurrently(),
+    legacyInterruptQueueIdx: index("heartbeat_runs_legacy_interrupt_queue_idx")
+      .on(
+        table.companyId,
+        sql`(${table.resultJson} ->> 'queuedCommentInterruptQueueId')`,
+        table.agentId,
+      )
+      .where(
+        sql`${table.runtimeMode} = 'legacy' AND ${table.status} = 'cancelled' AND (${table.resultJson} ->> 'queuedCommentInterruptQueueId') IS NOT NULL`,
+      )
+      .concurrently(),
   }),
 );
