@@ -249,14 +249,14 @@ export function currencyfreaksClient(
             throw failure(404, "currencyfreaks_currency_not_found", `Missing exchange rate for ${fromRate === null ? from : to}.`);
           }
           const rate = toRate / fromRate;
-          const convertedAmount = Number((amount * rate).toFixed(6));
+          const convertedAmount = amount * rate;
           return sanitize({
             date: optionalString(body.date),
             base,
             from,
             to,
             amount,
-            rate: Number(rate.toFixed(6)),
+            rate,
             convertedAmount,
           });
         }
@@ -265,11 +265,12 @@ export function currencyfreaksClient(
           const query = typeof args.query === "string" ? args.query.toLowerCase() : undefined;
           const statusFilter = typeof args.status === "string" ? args.status : undefined;
           const limit = (args.limit as number | undefined) ?? 25;
+          const offset = (args.offset as number | undefined) ?? 0;
           const body = expectObject(await sendRead("/v2.0/supported-currencies"), "supported currencies");
           if (!isPlainObject(body.supportedCurrenciesMap)) {
             throw failure(502, "currencyfreaks_invalid_response", "CurrencyFreaks supported-currencies response is missing supportedCurrenciesMap.");
           }
-          const items: Array<Record<string, unknown>> = [];
+          const matched: Array<Record<string, unknown>> = [];
           for (const entry of Object.values(body.supportedCurrenciesMap)) {
             if (!isPlainObject(entry)) continue;
             const code = optionalString(entry.currencyCode);
@@ -282,33 +283,50 @@ export function currencyfreaksClient(
               const hay = `${code} ${currencyName ?? ""} ${countryName ?? ""}`.toLowerCase();
               if (!hay.includes(query)) continue;
             }
-            items.push({
+            matched.push({
               code,
               name: currencyName,
               countryCode: optionalString(entry.countryCode),
               countryName,
               status,
             });
-            if (items.length >= limit) break;
           }
-          return sanitize({ count: items.length, currencies: items });
+          const page = matched.slice(offset, offset + limit);
+          const hasMore = offset + page.length < matched.length;
+          return sanitize({
+            count: page.length,
+            totalCount: matched.length,
+            offset,
+            hasMore,
+            nextOffset: hasMore ? offset + page.length : null,
+            currencies: page,
+          });
         }
 
         case "currencyfreaks_list_currency_symbols": {
           const query = typeof args.query === "string" ? args.query.toLowerCase() : undefined;
           const limit = (args.limit as number | undefined) ?? 25;
+          const offset = (args.offset as number | undefined) ?? 0;
           const body = expectObject(await sendRead("/v2.0/currency-symbols"), "currency symbols");
           if (!isPlainObject(body.currencySymbols)) {
             throw failure(502, "currencyfreaks_invalid_response", "CurrencyFreaks currency-symbols response is missing currencySymbols.");
           }
-          const items: Array<{ code: string; name: string }> = [];
+          const matched: Array<{ code: string; name: string }> = [];
           for (const [code, rawName] of Object.entries(body.currencySymbols)) {
             if (typeof rawName !== "string") continue;
             if (query && !`${code} ${rawName}`.toLowerCase().includes(query)) continue;
-            items.push({ code, name: rawName });
-            if (items.length >= limit) break;
+            matched.push({ code, name: rawName });
           }
-          return sanitize({ count: items.length, symbols: items });
+          const page = matched.slice(offset, offset + limit);
+          const hasMore = offset + page.length < matched.length;
+          return sanitize({
+            count: page.length,
+            totalCount: matched.length,
+            offset,
+            hasMore,
+            nextOffset: hasMore ? offset + page.length : null,
+            symbols: page,
+          });
         }
       }
     },

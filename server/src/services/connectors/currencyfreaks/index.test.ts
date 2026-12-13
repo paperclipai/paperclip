@@ -114,27 +114,69 @@ describe("currencyfreaks REST connector", () => {
       from: "eur",
       to: "gbp",
       amount: 100,
-    })) as { from: string; to: string; convertedAmount: number };
+    })) as { from: string; to: string; rate: number; convertedAmount: number };
     expect(converted.from).toBe("EUR");
     expect(converted.to).toBe("GBP");
-    expect(converted.convertedAmount).toBeCloseTo(84.782609, 4);
+    expect(converted.rate).toBe(0.78 / 0.92);
+    expect(converted.convertedAmount).toBe(100 * (0.78 / 0.92));
+
+    const smallRateClient = currencyfreaksClient(
+      { Authorization: `Bearer ${TEST_SECRET}` },
+      async () =>
+        jsonResponse({
+          date: "2026-12-12 23:59:00+00",
+          base: "USD",
+          rates: { BTC: "0.000000015" },
+        }),
+    );
+    const btcConverted = (await smallRateClient.invoke("currencyfreaks_convert_currency", {
+      from: "USD",
+      to: "BTC",
+      amount: 1,
+    })) as { rate: number; convertedAmount: number };
+    expect(btcConverted.rate).toBe(1.5e-8);
+    expect(btcConverted.convertedAmount).toBe(1.5e-8);
 
     const supported = (await client.invoke("currencyfreaks_list_supported_currencies", {
       query: "euro",
       status: "AVAILABLE",
       limit: 5,
-    })) as { count: number; currencies: Array<{ code: string; name: string }> };
+    })) as { count: number; totalCount: number; offset: number; hasMore: boolean; nextOffset: number | null; currencies: Array<{ code: string; name: string }> };
     expect(supported.count).toBe(1);
+    expect(supported.totalCount).toBe(1);
+    expect(supported.offset).toBe(0);
+    expect(supported.hasMore).toBe(false);
+    expect(supported.nextOffset).toBeNull();
     expect(supported.currencies[0]?.code).toBe("EUR");
     expect(supported.currencies[0]?.name).not.toContain(TEST_SECRET);
 
-    const symbols = (await client.invoke("currencyfreaks_list_currency_symbols", {
-      query: "yen",
-      limit: 5,
-    })) as { count: number; symbols: Array<{ code: string }> };
-    expect(symbols.count).toBe(1);
-    expect(symbols.symbols[0]?.code).toBe("JPY");
-    expect(calls).toHaveLength(5);
+    const supportedPage1 = (await client.invoke("currencyfreaks_list_supported_currencies", {
+      limit: 1,
+      offset: 0,
+    })) as { count: number; totalCount: number; hasMore: boolean; nextOffset: number | null; currencies: Array<{ code: string }> };
+    expect(supportedPage1).toMatchObject({ count: 1, totalCount: 2, hasMore: true, nextOffset: 1 });
+    expect(supportedPage1.currencies[0]?.code).toBe("EUR");
+
+    const supportedPage2 = (await client.invoke("currencyfreaks_list_supported_currencies", {
+      limit: 1,
+      offset: 1,
+    })) as { count: number; totalCount: number; hasMore: boolean; nextOffset: number | null; currencies: Array<{ code: string }> };
+    expect(supportedPage2).toMatchObject({ count: 1, totalCount: 2, hasMore: false, nextOffset: null });
+    expect(supportedPage2.currencies[0]?.code).toBe("GBP");
+
+    const symbolsPage1 = (await client.invoke("currencyfreaks_list_currency_symbols", {
+      limit: 2,
+      offset: 0,
+    })) as { count: number; totalCount: number; hasMore: boolean; nextOffset: number | null; symbols: Array<{ code: string }> };
+    expect(symbolsPage1).toMatchObject({ count: 2, totalCount: 3, hasMore: true, nextOffset: 2 });
+
+    const symbolsPage2 = (await client.invoke("currencyfreaks_list_currency_symbols", {
+      limit: 2,
+      offset: 2,
+    })) as { count: number; totalCount: number; hasMore: boolean; nextOffset: number | null; symbols: Array<{ code: string }> };
+    expect(symbolsPage2).toMatchObject({ count: 1, totalCount: 3, hasMore: false, nextOffset: null });
+    expect(symbolsPage2.symbols[0]?.code).toBe("JPY");
+    expect(calls).toHaveLength(8);
   });
 
   it("rejects missing key, invalid inputs, and unknown keys for all 4 tools with zero network calls", async () => {
@@ -157,8 +199,10 @@ describe("currencyfreaks REST connector", () => {
       ["currencyfreaks_convert_currency", { from: "USD", to: "EUR", amount: 10, unexpected: true }],
       ["currencyfreaks_list_supported_currencies", { status: "UNKNOWN" }],
       ["currencyfreaks_list_supported_currencies", { limit: 0 }],
+      ["currencyfreaks_list_supported_currencies", { offset: -1 }],
       ["currencyfreaks_list_supported_currencies", { unexpected: true }],
       ["currencyfreaks_list_currency_symbols", { limit: 500 }],
+      ["currencyfreaks_list_currency_symbols", { offset: -1 }],
       ["currencyfreaks_list_currency_symbols", { unexpected: true }],
     ];
 

@@ -50,6 +50,7 @@ export const currencyfreaksOperations = [
       query: z.string().trim().min(1).max(80).optional().describe("Optional substring filter matching currency code, name, or country."),
       status: z.enum(["AVAILABLE", "DEPRECIATED"]).optional().describe("Optional availability status filter."),
       limit: z.number().int().min(1).max(100).optional().describe("Maximum currencies to return (1-100, default 25)."),
+      offset: z.number().int().min(0).max(10000).optional().describe("Optional 0-based pagination offset (default 0)."),
     }).strict(),
   ),
   operation(
@@ -60,6 +61,7 @@ export const currencyfreaksOperations = [
     z.object({
       query: z.string().trim().min(1).max(80).optional().describe("Optional substring filter matching currency code or name."),
       limit: z.number().int().min(1).max(100).optional().describe("Maximum entries to return (1-100, default 25)."),
+      offset: z.number().int().min(0).max(10000).optional().describe("Optional 0-based pagination offset (default 0)."),
     }).strict(),
   ),
 ] as const;
