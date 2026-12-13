@@ -86,7 +86,7 @@
     "packages/shared/src/app-definitions/21st-dev.json": "7d7d4f3d5b40996d1bb36f757b99164f85755287",
     "packages/shared/src/app-definitions/agentmail.json": "edd0799b1980d0f5f43b89c8f7a1173dc623f7fa",
     "packages/shared/src/app-definitions/airtable.json": "c9b216a2bbe693bc6167413255d41c33512d418d",
-    "packages/shared/src/app-definitions/algolia.json": "597f5fc07ade11f5ff5bebdb75856e6cf4590b98",
+    "packages/shared/src/app-definitions/algolia.json": "0d0e16c7ea167cc9fe873c3fcd22f8084c2edf7b",
     "packages/shared/src/app-definitions/anthropic.json": "6c7cd96eefb4db6dca244fcddeb1c4a585a2af14",
     "packages/shared/src/app-definitions/antigravity.json": "1e9949df7a878a7b124cb5e2831fb04ee3f4ca52",
     "packages/shared/src/app-definitions/api-key-generic.json": "09e6d4295513ac9f1002eaf37c34e7c2d00a3c05",
