@@ -2038,6 +2038,36 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
+it("exposes Cloudflare in the app store with reviewed tools, agent instructions, and Allowed defaults", () => {
+  const cf = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "cloudflare");
+  expect(cf).toBeDefined();
+  expect(cf!.branding?.logoUrl).toBe("/brands/apps/cloudflare.svg");
+  expect(cf!.methods.map((m) => m.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(recommendedDefaultsForApp(cf!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(recommendedDefaultsForApp(cf!, "mcp-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(cf!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(cf!.reviewedTools?.unlisted).toBe("write");
+  expect(cf!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["whoami", "d1_studio", "usage_alert", "workers_diagram"]),
+  );
+  expect(cf!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["search", "docs", "alerting_policies_create"]),
+  );
+  expect(cf!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["execute", "alerting_policies_delete", "alerting_policies_update"]),
+  );
+  expect(cf!.agentInstructions).toMatchObject({
+    id: "cloudflare-default-v1",
+    version: 1,
+  });
+});
+
 it("exposes Canva in the app store with Allowed read/write defaults", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "canva");
   expect(app).toBeDefined();

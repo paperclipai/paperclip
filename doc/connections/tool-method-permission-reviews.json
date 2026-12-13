@@ -389,8 +389,8 @@
         "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
         "https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://mcp.cloudflare.com/mcp discovered 12 tools; live Paperclip Runner read-only verification via whoami and docs)"
     },
     {
       "app": "cloudflare",
