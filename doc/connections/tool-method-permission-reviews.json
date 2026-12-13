@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "workos",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List and inspect WorkOS organizations, AuthKit users, SSO connections, and SCIM directories, create/update organizations, and send user invitations via the reviewed WorkOS REST adapter (9 tools: 6 read, 3 write).",
+      "evidence": [
+        "https://workos.com/docs/reference",
+        "https://dashboard.workos.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via WorkOS environment API key in Paperclip Chrome UI (probe GET https://api.workos.com/organizations?limit=1 succeeded, 9 actions loaded with Read 6 / Write 3 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking workos_list_organizations, workos_get_organization, and workos_list_connections against the live WorkOS Staging environment.",
+      "keyPermissions": "Copy an environment API key (sk_test_... or sk_live_...) from the WorkOS Dashboard under API Keys. Access is scoped to that WorkOS environment."
     }
   ]
 }

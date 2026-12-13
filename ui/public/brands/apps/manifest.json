@@ -843,6 +843,12 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "workos",
+      "provider": "WorkOS",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/workos.png"
     }
   ]
 }
