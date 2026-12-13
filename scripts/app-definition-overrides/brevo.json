@@ -426,7 +426,7 @@
       ],
       "consoleLinks": {
         "docs": "https://developers.brevo.com/",
-        "tokens": "https://app.brevo.com/settings/keys/api"
+        "keys": "https://app.brevo.com/settings/keys/api"
       },
       "riskTier": "S3",
       "capabilityProfile": {
