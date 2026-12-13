@@ -254,7 +254,7 @@ export function RecordHorizontalScrollArea({
     <div
       ref={ref}
       onScroll={handleScroll}
-      className={cn("scrollbar-while-scrolling overflow-x-auto", className)}
+      className={cn("scrollbar-while-scrolling overflow-x-auto overscroll-x-contain", className)}
     >
       {children}
     </div>
@@ -378,7 +378,7 @@ export function RecordFolderTreeRail({
                   variant="ghost"
                   size="icon-xs"
                   aria-label={`Actions for folder ${node.path}`}
-                  className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                  className="shrink-0 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
                 >
                   <MoreHorizontal className="size-3.5" />
                 </Button>
@@ -551,7 +551,10 @@ export function RecordViewToolbarActions({
             <ListFilter className="size-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-72 space-y-3 p-3">
+        <PopoverContent
+          align="end"
+          className="w-72 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-3 overflow-y-auto p-3"
+        >
           <form onSubmit={handleAddFilter} className="space-y-2.5">
             <div className="space-y-1">
               <Label htmlFor="record-filter-field" className="text-xs">
@@ -682,7 +685,7 @@ export function RecordViewToolbarActions({
             <ArrowUpDown className="size-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64 space-y-2.5 p-3">
+        <PopoverContent align="end" className="w-64 max-w-(--sz-record-popover-max-w) space-y-2.5 p-3">
           <div className="text-xs font-medium text-foreground">Sort by</div>
           <div className="flex items-center gap-1.5">
             <NativeSelect
@@ -770,7 +773,7 @@ export function RecordViewToolbarActions({
             }}
             placeholder="Type to search…"
             aria-label="Search records"
-            className="h-7 w-44 pr-6 pl-7 text-base md:text-xs"
+            className="h-7 w-36 pr-6 pl-7 text-base sm:w-44 md:text-xs"
           />
           {search ? (
             <button

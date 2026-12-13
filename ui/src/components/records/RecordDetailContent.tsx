@@ -100,13 +100,13 @@ export function RecordLinkedTasksSection({
   };
 
   return (
-    <div className="flex items-start gap-3 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20">
-      <div className="flex h-7 w-36 shrink-0 items-center gap-2 text-xs text-muted-foreground sm:w-44">
+    <div className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
+      <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
         <ListTodo className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">Tasks</span>
       </div>
 
-      <div className="min-w-0 flex-1 space-y-1 py-0.5">
+      <div className="w-full min-w-0 space-y-1 py-0.5 sm:flex-1">
         {linkedTasks.length > 0 ? (
           <ul className="space-y-0.5">
             {linkedTasks.map((task) => {
@@ -147,7 +147,7 @@ export function RecordLinkedTasksSection({
                         disabled={pending}
                         aria-label={`Unlink task ${displayId}`}
                         onClick={() => onUnlinkTask(task.issueId)}
-                        className="inline-flex size-4 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground disabled:opacity-50"
+                        className="inline-flex size-4 items-center justify-center rounded text-muted-foreground opacity-100 transition-opacity sm:opacity-0 sm:group-hover/task:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground disabled:opacity-50"
                       >
                         <X className="size-3" />
                       </button>
@@ -391,7 +391,7 @@ export function RecordDetailContent({
     <div className="space-y-5">
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
-          <div className="flex items-center gap-1">
+          <div className="flex min-w-0 flex-1 items-center gap-1">
             <Button asChild variant="ghost" size="xs" className="text-muted-foreground hover:text-foreground">
               <Link to={`/records/item/${record.id}`} aria-label="Open full page">
                 <Maximize2 className="size-3.5" />
@@ -510,9 +510,9 @@ export function RecordDetailContent({
         {activeColumns.map((col) => (
           <div
             key={col.id}
-            className="flex items-start gap-3 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20"
+            className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3"
           >
-            <div className="flex h-7 w-36 shrink-0 items-center gap-2 text-xs text-muted-foreground sm:w-44">
+            <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
               <RecordColumnIcon kind={col.kind} />
               <span className="truncate">
                 {col.name}
@@ -520,7 +520,7 @@ export function RecordDetailContent({
               </span>
             </div>
 
-            <div className="min-w-0 flex-1 py-0.5">
+            <div className="w-full min-w-0 py-0.5 sm:flex-1">
               {col.kind === "relation" ? (
                 <RecordRelationPicker
                   companyId={companyId}
@@ -891,7 +891,7 @@ export function RecordDetailDrawer({
           <SheetTitle>{recordQuery.data?.title ?? "Record"}</SheetTitle>
         </SheetHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-5 pt-3.5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3.5 pt-3 sm:p-5 sm:pt-3.5">
           {recordQuery.isLoading || queryView.kind === "reconnecting" ? (
             <div className="space-y-4">
               <Skeleton className="h-8 w-2/3" />

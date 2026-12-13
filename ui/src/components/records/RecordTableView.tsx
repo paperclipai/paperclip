@@ -165,7 +165,7 @@ const RecordTableRow = memo(function RecordTableRow({
     >
       <td
         className={cn(
-          "max-w-80 min-w-56 border-r border-border/50 px-2.5 py-1.5 align-middle last:border-r-0",
+          "max-w-80 min-w-44 border-r border-border/50 px-2.5 py-1.5 align-middle last:border-r-0 sm:min-w-56",
           !wrapContent && "h-9 whitespace-nowrap",
         )}
       >
@@ -197,7 +197,7 @@ const RecordTableRow = memo(function RecordTableRow({
             size="xs"
             aria-label={`Open ${record.title}`}
             onClick={() => onOpenRecord(record.id)}
-            className="h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground"
+            className="hidden h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground sm:inline-flex"
           >
             <PanelRightOpen className="size-3" />
             <span>Open</span>
@@ -288,7 +288,7 @@ export function RecordTableView({
           <tr className="border-b border-border text-xs text-muted-foreground">
             <th
               aria-sort={ariaSortFor("title")}
-              className="max-w-80 min-w-56 border-r border-border/50 px-2.5 py-2 font-normal last:border-r-0"
+              className="max-w-80 min-w-44 border-r border-border/50 px-2.5 py-2 font-normal last:border-r-0 sm:min-w-56"
             >
               {onSortColumn ? (
                 <button
@@ -362,7 +362,7 @@ export function RecordTableView({
                             variant="ghost"
                             size="icon-xs"
                             aria-label={`Column menu for ${col.name}`}
-                            className="shrink-0 opacity-0 transition-opacity group-hover/th:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                            className="shrink-0 opacity-100 transition-opacity sm:opacity-0 sm:group-hover/th:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
                           >
                             <MoreHorizontal className="size-3.5" />
                           </Button>

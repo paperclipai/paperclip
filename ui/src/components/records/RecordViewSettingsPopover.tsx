@@ -195,7 +195,10 @@ export function RecordViewSettingsPopover({
         </Button>
       </PopoverTrigger>
 
-      <PopoverContent align="end" className="w-80 p-0 text-xs">
+      <PopoverContent
+        align="end"
+        className="w-80 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) overflow-y-auto p-0 text-xs"
+      >
         <div className="flex items-center justify-between border-b border-border px-3 py-2">
           <div className="flex items-center gap-1.5">
             {panel !== "root" ? (
