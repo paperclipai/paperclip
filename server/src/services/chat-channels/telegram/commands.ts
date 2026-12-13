@@ -61,7 +61,8 @@ export function telegramGuidanceCommand(
     !command ||
     command === "new" ||
     command === "close" ||
-    command === "status"
+    command === "status" ||
+    command === "stop"
   )
     return null;
   if (command === "start") return "start";
@@ -414,6 +415,7 @@ export function telegramInboundControls(
     commandText === null ? null : linearControlCommand(commandText);
   const guidanceCommand = telegramGuidanceCommand(text, options?.botUsername);
   const bypassesControlChronology = controlCommand === "status" ||
+    controlCommand === "stop" ||
     (controlCommand === "new" && isForumTopic) || guidanceCommand !== null;
   return { controlCommand, guidanceCommand, isForumTopic, bypassesControlChronology };
 }

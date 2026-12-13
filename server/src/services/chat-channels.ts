@@ -32,7 +32,8 @@ import { isSupportedTelegramWebhookBaseUrl } from "./chat-channels/telegram/setu
 import { initializeGitHubWebhookRuntime } from "./chat-channels/github/webhook-runtime.js";
 import { githubInboundTaskTitle, githubInboundCommentText, githubAssignedAgentRequiresLowTrust, retainGitHubDeliveryAuthority, retainGitHubReviewReceipt } from "./chat-channels/github/task-preparation.js";
 import { applyChatTaskReviewContainment } from "./chat-channels/inbound/task-trust.js";
-import { photonConversationBindingIsComplete, photonControlTargetsConversation, photonReplyMetadata, recordPhotonInboundActivity } from "./chat-channels/imessage-photon/messages.js";
+import { endPhotonTyping, photonConversationBindingIsComplete, photonControlTargetsConversation, photonReplyMetadata, recordPhotonInboundActivity } from "./chat-channels/imessage-photon/messages.js";
+import { stopActiveConversationWork } from "./chat-channels/inbound/stop.js";
 import { deferTeamsSetupReply } from "./chat-channels/microsoft-teams/setup-replies.js";
 import { slackOrphanFollowUp, stripSlackTitleMentions, slackMessageMeetsMentionRequirement } from "./chat-channels/slack/messages.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -1954,7 +1955,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         ? telegramControls.controlCommand
         : isLinear ? linearControlCommand(message.text) : null;
       const guidanceCommand = telegramControls?.guidanceCommand ?? null;
-      const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? controlCommand === "status";
+      const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? (controlCommand === "status" || controlCommand === "stop");
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
       const destinationAllowed = thread.isDM
@@ -2219,11 +2220,47 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
+        let stopOutcome: Awaited<ReturnType<typeof stopActiveConversationWork>> | null = null;
+        if (controlCommand === "stop" && existingConversation && existingIssue) {
+          stopOutcome = await stopActiveConversationWork(db, {
+            endpoint,
+            conversationId: existingConversation.id,
+            issueId: existingIssue.id,
+            principalId: principalResolution.principal.id,
+            beforeTimestamp: activeDelivery.createdAt,
+            reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
+            lockCurrentPrincipalAuthorization,
+            heartbeat: options.heartbeat,
+          });
+          if (!stopOutcome.authorized) {
+            await db
+              .update(chatDeliveries)
+              .set({
+                state: "filtered",
+                redactedError: "Not authorized to stop work on this task",
+                updatedAt: new Date(),
+              })
+              .where(eq(chatDeliveries.id, activeDelivery.id));
+            return;
+          }
+          if (endpoint.provider === "imessage-photon") {
+            await endPhotonTyping(runtime.get(endpoint.id), thread.id);
+          }
+        }
         const responseText =
           controlCommand === "status"
             ? existingIssue
               ? `${taskLabel} — ${existingIssue.status}`
               : taskLabel
+            : controlCommand === "stop"
+              ? existingIssue
+                ? stopOutcome &&
+                  (stopOutcome.stoppedRuns > 0 ||
+                    stopOutcome.cancelledWakeups > 0 ||
+                    stopOutcome.cancelledInboundActions > 0)
+                  ? `Stopped active work on ${existingIssue.identifier}.`
+                  : `No active run to stop on ${existingIssue.identifier}.`
+                : "No task is active in this conversation."
             : controlCommand === "new"
               ? isTelegramForumTopic
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
@@ -2596,7 +2633,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           principalId: principalResolution.principal.id,
           actorUserId: taskUserId,
         });
-        const receiptActionId = taskEndpoint.provider === "slack" && receiptReactionSupported && runtimeContext
+        const receiptActionId = (taskEndpoint.provider === "slack" || taskEndpoint.provider === "imessage-photon") && receiptReactionSupported && runtimeContext
           ? await stageReceiptReaction(taskTx, {
               deliveryId: activeDelivery.id,
               endpoint: taskEndpoint,
@@ -2760,6 +2797,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       if (earlyReceiptReaction) {
         backgroundMessageTasks.add(earlyReceiptReaction);
         void earlyReceiptReaction.finally(() => backgroundMessageTasks.delete(earlyReceiptReaction));
+      }
+      if (endpoint.provider === "imessage-photon") {
+        const earlyTyping = thread.startTyping("Working…").catch(() => undefined);
+        backgroundMessageTasks.add(earlyTyping);
+        void earlyTyping.finally(() => backgroundMessageTasks.delete(earlyTyping));
       }
       // The open task can fetch the comment immediately, before attachments
       // finish preparing or the agent starts. Never publish an uncommitted row.
