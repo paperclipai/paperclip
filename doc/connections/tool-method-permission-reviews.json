@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "datadog",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Validate credentials, list and inspect dashboards, monitors, metrics, events, logs, and hosts, and create monitors, mute monitors, or post events through the reviewed Datadog REST adapter.",
+      "evidence": [
+        "https://docs.datadoghq.com/api/latest/",
+        "https://docs.datadoghq.com/account_management/api-app-keys/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via vaulted <DD_API_KEY>:<DD_APPLICATION_KEY> against `https://api.datadoghq.com` (`GET /api/v1/validate` verified), discovered 12 reviewed REST tools (9 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task (CON-3) invoking `datadog_validate`, `datadog_list_dashboards`, and `datadog_get_dashboard(5n3-dtq-zqi)` returning live `Paperclip Test Dashboard` and note widget `Paperclip Test Item.`.",
+      "keyPermissions": "Create a Datadog API Key and Application Key in Organization Settings -> API Keys / Application Keys and paste them as <DD_API_KEY>:<DD_APPLICATION_KEY>. Paperclip stores both keys together in its encrypted vault and sends DD-API-KEY and DD-APPLICATION-KEY headers."
     }
   ]
 }
