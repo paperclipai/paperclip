@@ -3,6 +3,23 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "replicate",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read Replicate account metadata, models, collections, hardware SKUs, and predictions, and create or cancel model predictions via the reviewed REST adapter against https://api.replicate.com/v1.",
+      "evidence": [
+        "https://replicate.com/docs/reference/http",
+        "https://replicate.com/account/api-tokens"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create a Replicate API token at https://replicate.com/account/api-tokens. Running predictions may incur usage charges; destructive model/deployment deletions are excluded in v1.",
+      "evidenceLimit": "Live-verified strictly read-only account, model, collection, and hardware calls against https://api.replicate.com/v1; billable prediction creation/cancellation is unit-tested."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",

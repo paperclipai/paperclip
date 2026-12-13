@@ -447,6 +447,13 @@
       "darkAsset": "/brands/apps/razorpay-dark.svg"
     },
     {
+      "slug": "replicate",
+      "provider": "Replicate",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/replicate.svg",
+      "darkAsset": "/brands/apps/replicate-dark.svg"
+    },
+    {
       "slug": "resend",
       "provider": "Resend",
       "catalogVisible": true,
