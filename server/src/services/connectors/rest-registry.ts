@@ -1,5 +1,6 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import { SURVEY_MONKEY_TOOLS, isSurveyMonkeyConnection, isCurrentSurveyMonkeyCatalogEntry, surveyMonkeyClient, surveyMonkeyRisk } from "./survey-monkey/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "survey-monkey", name: "SurveyMonkey",
+    matches: isSurveyMonkeyConnection, tools: SURVEY_MONKEY_TOOLS,
+    risk: surveyMonkeyRisk, isCurrent: isCurrentSurveyMonkeyCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      surveyMonkeyClient(headers, request, signal, deadlineAt),
   },
 ];
 

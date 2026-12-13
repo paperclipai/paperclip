@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "survey-monkey",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect SurveyMonkey account details, surveys, questions, collectors, and responses, and create draft surveys or collectors via the SurveyMonkey v3 REST API.",
+      "evidence": [
+        "https://api.surveymonkey.com/v3",
+        "https://api.surveymonkey.com/v3/docs"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (read-only): Connected live via vaulted Access Token against https://api.surveymonkey.com/v3, verified all 8 reviewed REST tools default to Allowed with Track D survey-monkey-default-v1 enabled, and ran real Paperclip Runner agent task executing surveymonkey_get_current_user and surveymonkey_list_surveys returning live user 532467268 (dotta@paperclip.ing, basic plan) and 0 surveys. Not run live: surveymonkey_create_survey, surveymonkey_create_collector, reconnect, and revocation (write response handling and secret redaction are covered by unit tests).",
+      "keyPermissions": "Create a private app in the SurveyMonkey Developer Portal (My Apps -> Settings), enable Users/Surveys/Collectors/Responses scopes, and copy the Access Token. The token stays encrypted in the Paperclip vault."
     }
   ]
 }
