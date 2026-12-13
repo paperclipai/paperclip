@@ -37,9 +37,8 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
 import { readObject } from "../lib/objects.js";
-import { readWakeChatConversationId } from "../modules/run-dispatch/index.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
@@ -53,7 +52,7 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "contextSnapshot" |
   "runnerProfileJson" | "processPid" | "processGroupId" | "processStartedAt" |
   "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage">;
-const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", "chatConversationId",
+const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", CHAT_CONVERSATION_ID_KEY,
   "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId"];
 const continuationContext = sql<Run["contextSnapshot"]>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
