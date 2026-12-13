@@ -894,4 +894,89 @@ describe("pi remote execution", () => {
     expect(result.summary).toBe("Hello 😀");
     expect(result.resultJson).toEqual({ stdout: rawStdout, stderr: "diagnostic stderr\n" });
   });
+
+  it("bounds the recovery history so the user prompt fits one argv element over SSH (#24655)", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pi-remote-argv-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const managedRemoteWorkspace = "/remote/workspace/.paperclip-runtime/runs/run-argv/workspace";
+    await mkdir(workspaceDir, { recursive: true });
+
+    const recoveryOutcomes = Array.from({ length: 150 }, (_, index) => ({
+      recoveryActionId: `recovery-${index}`,
+      decision: { result: "x".repeat(1400), action: `recovery-${index}` },
+    }));
+    const executionContinuation = {
+      version: 1,
+      companyId: "company-1",
+      issueId: "issue-1",
+      trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
+      originCommentIds: [],
+      objective: "Release ledger",
+      objectiveSource: { kind: "description", id: "issue-1", revision: "rev-1" },
+      messages: [],
+      interactionOutcomes: [],
+      completedWork: null,
+      recoveryOutcomes,
+      unresolvedInteractionIds: [],
+      coverage: { kind: "full_task_history", throughCommentId: null, summaryThroughCommentId: null },
+    };
+
+    await execute({
+      runId: "run-argv",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Pi Builder",
+        adapterType: "pi_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: {
+        command: "pi",
+        model: "openai/gpt-5.4-mini",
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: workspaceDir,
+          source: "project_primary",
+        },
+        executionContinuation,
+        paperclipWake: {
+          reason: "issue_commented",
+          issue: { id: "issue-1", identifier: "PAP-1", title: "Release ledger", description: "Release ledger", status: "in_progress", workMode: "standard" },
+          comments: [],
+          commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 },
+          fallbackFetchNeeded: false,
+          executionContinuation,
+        },
+      },
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    const call = runChildProcess.mock.calls[0] as unknown as
+      | [string, string, string[], { env: Record<string, string> }]
+      | undefined;
+    const userPrompt = call?.[2].at(-1) ?? "";
+    expect(Buffer.byteLength(userPrompt, "utf8")).toBeLessThanOrEqual(131072);
+    expect(userPrompt).toContain("recovery-149");
+    expect(userPrompt).toContain("bounded to fit one turn");
+  });
 });
