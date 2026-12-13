@@ -558,6 +558,7 @@ wait_for_npm_package_versions() {
   # rest of its budget. The subshell also keeps this trap from clobbering
   # the caller's cleanup trap.
   (
+    cd "${REPO_ROOT:-/tmp}"
     local status_dir
     local pids=()
     local specs=()
