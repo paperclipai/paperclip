@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "deepgram",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List Deepgram projects and models, inspect balances/usage/requests, run Deepgram Read text intelligence, transcribe public HTTPS audio URLs, and update project metadata via the reviewed Deepgram REST adapter (8 tools: 6 read, 2 write).",
+      "evidence": [
+        "https://developers.deepgram.com/reference/deepgram-api-overview",
+        "https://console.deepgram.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Deepgram project API key in Paperclip Chrome UI (probe GET https://api.deepgram.com/v1/projects succeeded, 8 actions loaded with Read 6 / Write 2 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking deepgram_list_projects, deepgram_list_models, and deepgram_analyze_text against the live Deepgram API.",
+      "keyPermissions": "Create an API key in the Deepgram Console under API Keys. Member keys support transcription, text intelligence, projects, and models; Admin/Owner keys unlock balances, usage, and request logs."
     }
   ]
 }

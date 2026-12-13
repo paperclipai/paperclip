@@ -843,6 +843,12 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "deepgram",
+      "provider": "Deepgram",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/deepgram.svg"
     }
   ]
 }
