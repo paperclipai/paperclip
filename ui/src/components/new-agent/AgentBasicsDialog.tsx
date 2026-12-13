@@ -31,6 +31,7 @@ import { resolveForcedKubernetesEnvironment } from "@/lib/forced-kubernetes-envi
 import { isNewAgentAdapterAllowed } from "@/lib/new-agent-adapters";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
 import { queryKeys } from "@/lib/queryKeys";
+import { createUuid } from "@/lib/uuid";
 import { cn } from "@/lib/utils";
 import { CONNECT_SOURCE_NAMES } from "../AdapterLoginChrome";
 import { AdapterMark } from "../AdapterMark";
@@ -111,7 +112,7 @@ export function AgentBasicsDialog({
   const { selectedCompanyId: companyId } = useCompany();
   const cache = useQueryClient();
   const appearanceDraft = useAgentAppearanceDraft(`${companyId}:new-agent`);
-  const setupId = useRef(setupAgentId ?? crypto.randomUUID());
+  const setupId = useRef(setupAgentId ?? createUuid());
   if (setupAgentId) setupId.current = setupAgentId;
   const saved = useRef<Agent | null>(null);
   const busy = useRef(false);

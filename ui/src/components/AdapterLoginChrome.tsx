@@ -833,7 +833,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
   const needsRetry = Boolean(login?.error) || login?.status === "expired";
   const safeAuthorizationUrl = isHttpAuthorizationUrl(login?.authorizationUrl) ? login.authorizationUrl : null;
   const awaitingBrowserSignIn = browserLogin && !ready && !login?.authorizationUrl && !needsRetry;
-  const showInlineRetry = Boolean(login && !login.preparing && !ready && !awaitingBrowserSignIn && (isolated || login.error) && !(primaryHandlesRetry && needsRetry));
+  const showInlineRetry = Boolean(login && !login.preparing && !ready && !awaitingBrowserSignIn && !browserLogin && (isolated || login.error) && !(primaryHandlesRetry && needsRetry));
   if (login && needsRetry && !ready) {
     return <ProviderSubscriptionCard adapterType={adapterType} providerName={connectSourceName(adapterType)}
       mode={adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
