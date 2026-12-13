@@ -21,6 +21,23 @@
       "evidenceLimit": "Official setup documentation and unauthenticated protocol metadata verified; authenticated tool inventory and account-bound read/write proof remain outstanding."
     },
     {
+      "app": "abstractapi",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Reviewed read-only Abstract API Email Reputation REST adapter (5 tools: abstractapi_email_report, abstractapi_deliverability, abstractapi_email_domain, abstractapi_email_risk, abstractapi_email_sender).",
+      "evidence": [
+        "https://docs.abstractapi.com/email-reputation",
+        "https://app.abstractapi.com/dashboard",
+        "https://emailreputation.abstractapi.com/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key against https://emailreputation.abstractapi.com/v1 (probe GET /?email=probe@example.com&fields=email_deliverability HTTP 200 with automatic HTTP 429 retry for 1 req/s free-tier rate limit), verified 5 read-only tools defaulted to Allowed in UI with Track D abstractapi-default-v1 enabled, and ran real Paperclip Runner task CON-48 returning live deliverability (undeliverable/invalid_mailbox, 5 MX records), domain WHOIS (gmail.com, age 11,445 days, MarkMonitor Inc.), and risk/breach assessment (address risk high, domain risk low, 0 breaches) for hello@gmail.com.",
+      "evidenceLimit": "Read-only live proof only; reconnect and API key revocation were not run live."
+    },
+    {
       "app": "linkedin",
       "method": "managed",
       "auth": "oauth",
