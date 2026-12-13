@@ -15,12 +15,12 @@ export function photonLinkPreviewRoutes(
 
   router.get("/p/:token/card.png", async (req, res, next) => {
     try {
-      const card = await readPhotonLinkPreviewCard(db, req.params.token);
-      if (!card) {
+      const resolved = await readPhotonLinkPreviewCard(db, req.params.token);
+      if (!resolved || resolved.previewExpired) {
         res.status(404).set("X-Robots-Tag", "noindex, nofollow").end();
         return;
       }
-      const png = await renderLinkPreviewCardPng(card);
+      const png = await renderLinkPreviewCardPng(resolved.card);
       res
         .status(200)
         .set("Content-Type", "image/png")
@@ -36,8 +36,8 @@ export function photonLinkPreviewRoutes(
 
   router.get("/p/:token", async (req, res, next) => {
     try {
-      const card = await readPhotonLinkPreviewCard(db, req.params.token);
-      if (!card) {
+      const resolved = await readPhotonLinkPreviewCard(db, req.params.token);
+      if (!resolved) {
         res
           .status(404)
           .set("Content-Type", "text/html; charset=utf-8")
@@ -48,8 +48,18 @@ export function photonLinkPreviewRoutes(
           );
         return;
       }
+      if (resolved.previewExpired) {
+        res
+          .status(302)
+          .set("Location", resolved.card.destinationPath)
+          .set("Cache-Control", "no-store")
+          .set("Referrer-Policy", "no-referrer")
+          .set("X-Robots-Tag", "noindex, nofollow")
+          .end();
+        return;
+      }
       const html = renderLinkPreviewHtml(
-        card,
+        resolved.card,
         req.params.token,
         getPublicOrigin() ?? resolveConfiguredPublicOrigin(),
       );

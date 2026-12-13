@@ -54,6 +54,7 @@ const apiPrefixes: Record<string, string> = {
   "computer-file-uploads.ts": "/api",
   "connection-intents.ts": "/api",
   "connection-event-wake.ts": "/",
+  "photon-link-previews.ts": "/",
   "ephemeral-enrollment.ts": "/api",
   "costs.ts": "/api",
   "dashboard.ts": "/api",
@@ -187,6 +188,8 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   "POST /api/chat-webhooks/{publicId}/{provider}",
   "POST /api/voice-webhooks/{publicId}/events",
   "POST /api/voice-webhooks/{publicId}/tools",
+  "GET /p/{token}",
+  "GET /p/{token}/card.png",
 ]);
 
 // The set of contract-first routes whose OpenAPI document leads the mounted
@@ -223,6 +226,7 @@ function normalizeExpressPath(routePath: string) {
 
 function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
+  if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
   if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;

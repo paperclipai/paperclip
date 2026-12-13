@@ -6,11 +6,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   approvals,
+  channels,
   chatEndpoints,
   chatSdkState,
   companies,
   createDb,
+  issueApprovals,
   issues,
+  projects,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
@@ -64,13 +67,13 @@ describe("Tier 2B dynamic link preview tokens, parsing, PNG rendering, and adapt
 
     expect(
       parseSameOriginPaperclipPreviewTarget(
-        "https://paperclip.example/PAP/issues/PAP-42",
+        "https://paperclip.example/PAP/issues/PAP-42?tab=docs#comment-123",
         "https://paperclip.example",
       ),
     ).toEqual({
       kind: "issue",
       ref: "PAP-42",
-      destinationPath: "/PAP/issues/PAP-42",
+      destinationPath: "/PAP/issues/PAP-42?tab=docs#comment-123",
     });
     expect(
       parseSameOriginPaperclipPreviewTarget(
@@ -233,8 +236,27 @@ pgSuite("Tier 2B dynamic link preview routes & privacy scoping (Postgres)", () =
 
     const openIssueId = randomUUID();
     const privateIssueId = randomUUID();
+    const childUnderPrivateParentId = randomUUID();
+    const privateProjectId = randomUUID();
+    const issueInPrivateProjectId = randomUUID();
+    const privateChannelId = randomUUID();
+    const issueInPrivateChannelId = randomUUID();
     const otherCompanyIssueId = randomUUID();
     const approvalId = randomUUID();
+    const privateLinkedApprovalId = randomUUID();
+
+    await db.insert(projects).values({
+      id: privateProjectId,
+      companyId: coA.companyId,
+      name: "Secret Project",
+      visibility: "private",
+    });
+    await db.insert(channels).values({
+      id: privateChannelId,
+      companyId: coA.companyId,
+      path: `secret-${privateChannelId.slice(0, 8)}`,
+      visibility: "private",
+    });
 
     await db.insert(issues).values([
       {
@@ -256,6 +278,36 @@ pgSuite("Tier 2B dynamic link preview routes & privacy scoping (Postgres)", () =
         assigneeAgentId: coA.agentId,
       },
       {
+        id: childUnderPrivateParentId,
+        companyId: coA.companyId,
+        identifier: "PAP-100",
+        title: "Child under private parent",
+        status: "in_progress",
+        visibility: "open",
+        privacyParentIssueId: privateIssueId,
+        assigneeAgentId: coA.agentId,
+      },
+      {
+        id: issueInPrivateProjectId,
+        companyId: coA.companyId,
+        identifier: "PAP-101",
+        title: "Open task in private project",
+        status: "in_progress",
+        visibility: "open",
+        projectId: privateProjectId,
+        assigneeAgentId: coA.agentId,
+      },
+      {
+        id: issueInPrivateChannelId,
+        companyId: coA.companyId,
+        identifier: "PAP-102",
+        title: "Open task in private channel",
+        status: "in_progress",
+        visibility: "open",
+        channelId: privateChannelId,
+        assigneeAgentId: coA.agentId,
+      },
+      {
         id: otherCompanyIssueId,
         companyId: coB.companyId,
         identifier: "OTH-7",
@@ -266,48 +318,64 @@ pgSuite("Tier 2B dynamic link preview routes & privacy scoping (Postgres)", () =
       },
     ]);
 
-    await db.insert(approvals).values({
-      id: approvalId,
+    await db.insert(approvals).values([
+      {
+        id: approvalId,
+        companyId: coA.companyId,
+        type: "hire_agent",
+        status: "pending",
+        requestedByAgentId: coA.agentId,
+        payload: { secretSalaryField: "$999999" },
+      },
+      {
+        id: privateLinkedApprovalId,
+        companyId: coA.companyId,
+        type: "tool_action",
+        status: "pending",
+        requestedByAgentId: coA.agentId,
+        payload: { issueId: privateIssueId },
+      },
+    ]);
+    await db.insert(issueApprovals).values({
       companyId: coA.companyId,
-      type: "hire_agent",
-      status: "pending",
-      requestedByAgentId: coA.agentId,
-      payload: { secretSalaryField: "$999999" },
+      issueId: privateIssueId,
+      approvalId: privateLinkedApprovalId,
     });
 
-    const openUrl = `${origin}/PAP/issues/PAP-42`;
+    const openUrl = `${origin}/PAP/issues/PAP-42#comment-abc`;
     const mintedIssueUrl = await mintPhotonLinkPreviewUrl(db, {
       companyId: coA.companyId,
       endpointId: coA.endpointId,
+      assignedAgentId: coA.agentId,
       baseUrl: origin,
       url: openUrl,
     });
     expect(mintedIssueUrl).toMatch(/^https:\/\/paperclip\.example\/p\/[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{22}$/);
 
-    const privateUrl = `${origin}/PAP/issues/PAP-99`;
-    expect(
-      await mintPhotonLinkPreviewUrl(db, {
-        companyId: coA.companyId,
-        endpointId: coA.endpointId,
-        baseUrl: origin,
-        url: privateUrl,
-      }),
-    ).toBe(privateUrl);
-
-    const crossCompanyUrl = `${origin}/OTH/issues/OTH-7`;
-    expect(
-      await mintPhotonLinkPreviewUrl(db, {
-        companyId: coA.companyId,
-        endpointId: coA.endpointId,
-        baseUrl: origin,
-        url: crossCompanyUrl,
-      }),
-    ).toBe(crossCompanyUrl);
+    for (const blockedUrl of [
+      `${origin}/PAP/issues/PAP-99`,
+      `${origin}/PAP/issues/PAP-100`,
+      `${origin}/PAP/issues/PAP-101`,
+      `${origin}/PAP/issues/PAP-102`,
+      `${origin}/OTH/issues/OTH-7`,
+      `${origin}/PAP/approvals/${privateLinkedApprovalId}`,
+    ]) {
+      expect(
+        await mintPhotonLinkPreviewUrl(db, {
+          companyId: coA.companyId,
+          endpointId: coA.endpointId,
+          assignedAgentId: coA.agentId,
+          baseUrl: origin,
+          url: blockedUrl,
+        }),
+      ).toBe(blockedUrl);
+    }
 
     const approvalUrl = `${origin}/PAP/approvals/${approvalId}`;
     const mintedApprovalUrl = await mintPhotonLinkPreviewUrl(db, {
       companyId: coA.companyId,
       endpointId: coA.endpointId,
+      assignedAgentId: coA.agentId,
       baseUrl: origin,
       url: approvalUrl,
     });
@@ -324,7 +392,7 @@ pgSuite("Tier 2B dynamic link preview routes & privacy scoping (Postgres)", () =
     expect(htmlRes.text).toContain('property="og:title" content="PAP-42 · Ship dynamic iMessage cards"');
     expect(htmlRes.text).toContain('property="og:description" content="In Progress · Assigned to Codie"');
     expect(htmlRes.text).toContain(`property="og:image" content="${origin}/p/${issueToken}/card.png"`);
-    expect(htmlRes.text).toContain('window.location.replace("/PAP/issues/PAP-42")');
+    expect(htmlRes.text).toContain('window.location.replace("/PAP/issues/PAP-42#comment-abc")');
 
     const pngRes = await request(app).get(`/p/${issueToken}/card.png`);
     expect(pngRes.status).toBe(200);
@@ -354,11 +422,15 @@ pgSuite("Tier 2B dynamic link preview routes & privacy scoping (Postgres)", () =
         title: "Expired",
         subtitle: "Paperclip task",
         status: "Done",
-        destinationPath: "/PAP/issues/PAP-1",
+        destinationPath: "/PAP/issues/PAP-1#comment-old",
+        previewExpiresAt: "2020-01-01T00:00:00Z",
       },
-      expiresAt: new Date("2020-01-01T00:00:00Z"),
+      expiresAt: null,
     });
-    expect((await request(app).get(`/p/${expiredToken}`)).status).toBe(404);
+    const expiredHtmlRes = await request(app).get(`/p/${expiredToken}`);
+    expect(expiredHtmlRes.status).toBe(302);
+    expect(expiredHtmlRes.headers.location).toBe("/PAP/issues/PAP-1#comment-old");
+    expect(expiredHtmlRes.text).not.toContain("Expired");
     expect((await request(app).get(`/p/${expiredToken}/card.png`)).status).toBe(404);
   });
 });

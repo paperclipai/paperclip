@@ -1,14 +1,23 @@
 import { randomBytes } from "node:crypto";
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, chatSdkState, issues } from "@paperclipai/db";
+import {
+  approvalReadSqlCondition,
+  issueReadSqlCondition,
+  type AuthorizationActor,
+} from "../authorization.js";
 
 export const LINK_PREVIEW_TTL_MS = 60 * 60 * 1000;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_REGEX = /^([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{22})$/;
 const STATE_KEY_PREFIX = "link-preview:";
+const PUBLIC_PREVIEW_PROBE_ACTOR: AuthorizationActor = {
+  type: "board",
+  userId: "__paperclip_public_preview_probe__",
+};
 
 export type PhotonLinkPreviewCardRecord = {
   schema: 1;
@@ -18,6 +27,7 @@ export type PhotonLinkPreviewCardRecord = {
   subtitle: string;
   status: string;
   destinationPath: string;
+  previewExpiresAt?: string;
 };
 
 function uuidToBase64Url(uuid: string): string | null {
@@ -78,9 +88,9 @@ export function parseSameOriginPaperclipPreviewTarget(
     return null;
   }
   if (parsed.origin !== baseOrigin) return null;
-  const destinationPath = parsed.pathname;
-  if (!isSafeRelativeDestinationPath(destinationPath)) return null;
-  const segments = destinationPath.split("/").filter(Boolean);
+  if (!isSafeRelativeDestinationPath(parsed.pathname)) return null;
+  const destinationPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  const segments = parsed.pathname.split("/").filter(Boolean);
   if (segments.length === 2 && segments[0]?.toLowerCase() === "issues") {
     return { kind: "issue", ref: decodeURIComponent(segments[1]!), destinationPath };
   }
@@ -129,6 +139,7 @@ export async function mintPhotonLinkPreviewUrl(
   input: {
     companyId: string;
     endpointId: string;
+    assignedAgentId: string;
     baseUrl: string | null | undefined;
     url: string;
     now?: Date;
@@ -139,13 +150,32 @@ export async function mintPhotonLinkPreviewUrl(
   const origin = normalizeOrigin(input.baseUrl);
   if (!origin) return input.url;
 
+  const sendingAgentActor: AuthorizationActor = {
+    type: "agent",
+    agentId: input.assignedAgentId,
+    companyId: input.companyId,
+  };
+  const now = input.now ?? new Date();
+  const previewExpiresAt = new Date(now.getTime() + LINK_PREVIEW_TTL_MS).toISOString();
+
   let card: PhotonLinkPreviewCardRecord | null = null;
   if (target.kind === "issue") {
+    const [publicReadable, agentReadable] = await Promise.all([
+      issueReadSqlCondition(db, PUBLIC_PREVIEW_PROBE_ACTOR),
+      issueReadSqlCondition(db, sendingAgentActor),
+    ]);
     const issueWhere = UUID_REGEX.test(target.ref)
-      ? and(eq(issues.companyId, input.companyId), eq(issues.id, target.ref))
+      ? and(
+          eq(issues.companyId, input.companyId),
+          eq(issues.id, target.ref),
+          publicReadable,
+          agentReadable,
+        )
       : and(
           eq(issues.companyId, input.companyId),
           eq(issues.identifier, target.ref.toUpperCase()),
+          publicReadable,
+          agentReadable,
         );
     const [issue] = await db
       .select({
@@ -153,13 +183,12 @@ export async function mintPhotonLinkPreviewUrl(
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
-        visibility: issues.visibility,
         assigneeAgentId: issues.assigneeAgentId,
       })
       .from(issues)
       .where(issueWhere)
       .limit(1);
-    if (!issue || issue.visibility !== "open") return input.url;
+    if (!issue) return input.url;
 
     let assigneeName: string | null = null;
     if (issue.assigneeAgentId) {
@@ -185,9 +214,14 @@ export async function mintPhotonLinkPreviewUrl(
       subtitle: assigneeName ? `Assigned to ${truncateText(assigneeName, 40)}` : "Paperclip task",
       status: statusLabel,
       destinationPath: target.destinationPath,
+      previewExpiresAt,
     };
   } else if (target.kind === "approval") {
     if (!UUID_REGEX.test(target.ref)) return input.url;
+    const [publicReadable, agentReadable] = await Promise.all([
+      approvalReadSqlCondition(db, PUBLIC_PREVIEW_PROBE_ACTOR),
+      approvalReadSqlCondition(db, sendingAgentActor),
+    ]);
     const [approval] = await db
       .select({
         id: approvals.id,
@@ -200,6 +234,8 @@ export async function mintPhotonLinkPreviewUrl(
         and(
           eq(approvals.companyId, input.companyId),
           eq(approvals.id, target.ref),
+          publicReadable,
+          agentReadable,
         ),
       )
       .limit(1);
@@ -230,6 +266,7 @@ export async function mintPhotonLinkPreviewUrl(
         : "Paperclip approval",
       status: formatStatusLabel(approval.status),
       destinationPath: target.destinationPath,
+      previewExpiresAt,
     };
   }
 
@@ -238,15 +275,13 @@ export async function mintPhotonLinkPreviewUrl(
   const token = encodeLinkPreviewToken(input.endpointId, secret);
   if (!token) return input.url;
 
-  const now = input.now ?? new Date();
-  const expiresAt = new Date(now.getTime() + LINK_PREVIEW_TTL_MS);
   await db.insert(chatSdkState).values({
     companyId: input.companyId,
     endpointId: input.endpointId,
     stateKey: `${STATE_KEY_PREFIX}${secret}`,
     version: 1,
     value: card,
-    expiresAt,
+    expiresAt: null,
   });
 
   return `${origin}/p/${token}`;
@@ -271,22 +306,27 @@ export async function readPhotonLinkPreviewCard(
   db: Db,
   token: string,
   now = new Date(),
-): Promise<PhotonLinkPreviewCardRecord | null> {
+): Promise<{ card: PhotonLinkPreviewCardRecord; previewExpired: boolean } | null> {
   const decoded = decodeLinkPreviewToken(token);
   if (!decoded) return null;
   const [row] = await db
-    .select({ value: chatSdkState.value })
+    .select({ value: chatSdkState.value, expiresAt: chatSdkState.expiresAt })
     .from(chatSdkState)
     .where(
       and(
         eq(chatSdkState.endpointId, decoded.endpointId),
         eq(chatSdkState.stateKey, `${STATE_KEY_PREFIX}${decoded.secret}`),
-        gt(chatSdkState.expiresAt, now),
       ),
     )
     .limit(1);
   if (!row || !isValidCardRecord(row.value)) return null;
-  return row.value;
+  const previewExpiryMs = row.value.previewExpiresAt
+    ? Date.parse(row.value.previewExpiresAt)
+    : row.expiresAt
+      ? row.expiresAt.getTime()
+      : Number.NaN;
+  const previewExpired = !Number.isFinite(previewExpiryMs) || previewExpiryMs <= now.getTime();
+  return { card: row.value, previewExpired };
 }
 
 function escapeXml(value: string): string {

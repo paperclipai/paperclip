@@ -244,6 +244,7 @@ export function createPhotonPublicationDelivery(db: Db, options: PhotonPublicati
             mintPhotonLinkPreviewUrl(db, {
               companyId: input.endpoint.companyId,
               endpointId: input.endpoint.id,
+              assignedAgentId: input.endpoint.assignedAgentId,
               baseUrl: getTaskBaseUrl(),
               url,
             }),
