@@ -258,4 +258,48 @@ describe("PubMed REST connector", () => {
     const abortedClient = pubmedClient({}, vi.fn(), controller.signal);
     await expect(abortedClient.probe()).rejects.toMatchObject({ status: 504 });
   });
+
+  it("ignores reference DOI/PMC IDs and preserves inline scientific XML markup without extra spaces", async () => {
+    const xmlWithRefsAndMarkup = `<?xml version="1.0" ?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>39000001</PMID>
+      <Article>
+        <Journal>
+          <JournalIssue><PubDate><Year>2025</Year></PubDate></JournalIssue>
+          <Title><i>Nature</i> Chemistry</Title>
+        </Journal>
+        <ArticleTitle>Catalytic CO<sub>2</sub> reduction by <i>Escherichia coli</i></ArticleTitle>
+        <Abstract>
+          <AbstractText>Measured CO<sub>2</sub> uptake at 10<sup>3</sup> ppm.</AbstractText>
+        </Abstract>
+      </Article>
+    </MedlineCitation>
+    <PubmedData>
+      <ArticleIdList>
+        <ArticleId IdType="pubmed">39000001</ArticleId>
+      </ArticleIdList>
+      <ReferenceList>
+        <Reference>
+          <ArticleIdList>
+            <ArticleId IdType="doi">10.1000/cited-reference-doi</ArticleId>
+            <ArticleId IdType="pmc">PMC9999999</ArticleId>
+          </ArticleIdList>
+        </Reference>
+      </ReferenceList>
+    </PubmedData>
+  </PubmedArticle>
+</PubmedArticleSet>`;
+    const client = pubmedClient({}, vi.fn(async () => new Response(xmlWithRefsAndMarkup, { status: 200 })));
+    const parsed = await client.invoke("pubmed_get_article_abstract", { pmid: "39000001" });
+    expect(parsed).toMatchObject({
+      pmid: "39000001",
+      title: "Catalytic CO2 reduction by Escherichia coli",
+      journal: "Nature Chemistry",
+      abstract: "Measured CO2 uptake at 103 ppm.",
+      doi: null,
+      pmcId: null,
+    });
+  });
 });

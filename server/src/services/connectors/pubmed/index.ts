@@ -75,7 +75,7 @@ function decodeXmlEntities(input: string): string {
 }
 
 function stripXmlTags(input: string): string {
-  return decodeXmlEntities(input.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+  return decodeXmlEntities(input.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim());
 }
 
 function firstTagText(xml: string, tag: string): string | null {
@@ -134,8 +134,11 @@ function parsePubmedArticleXml(xml: string, pmid: string) {
     if (term) meshTerms.push(term);
   }
 
-  const doi = xml.match(/<ArticleId\s+IdType="doi">([\s\S]*?)<\/ArticleId>/i)?.[1]?.trim() ?? null;
-  const pmcId = xml.match(/<ArticleId\s+IdType="pmc">([\s\S]*?)<\/ArticleId>/i)?.[1]?.trim() ?? null;
+  const pubmedDataBlock = xml.match(/<PubmedData\b[^>]*>([\s\S]*?)<\/PubmedData>/i)?.[1] ?? "";
+  const pubmedDataWithoutRefs = pubmedDataBlock.replace(/<ReferenceList\b[^>]*>[\s\S]*?<\/ReferenceList>/gi, "");
+  const articleIdListBlock = pubmedDataWithoutRefs.match(/<ArticleIdList\b[^>]*>([\s\S]*?)<\/ArticleIdList>/i)?.[1] ?? "";
+  const doi = articleIdListBlock.match(/<ArticleId\s+IdType="doi">([\s\S]*?)<\/ArticleId>/i)?.[1]?.trim() ?? null;
+  const pmcId = articleIdListBlock.match(/<ArticleId\s+IdType="pmc">([\s\S]*?)<\/ArticleId>/i)?.[1]?.trim() ?? null;
 
   return {
     pmid,
