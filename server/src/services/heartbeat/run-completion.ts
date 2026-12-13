@@ -895,6 +895,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
+      let issueCommentPersisted = false;
       try {
         const existingRunComment = issueId
           ? await measureRunPhase("response.resolve", () => findRunIssueComment(
@@ -973,6 +974,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             { agentId: agent.id, runId: livenessRun.id },
             { authorizationReason: presentationAuthorizationReason, completionReply: true },
           ));
+          issueCommentPersisted = true;
           await persistValidFencedSchemaBlocksOnComment(
             db,
             livenessRun.companyId,
@@ -1036,11 +1038,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       }
-      if (
-        resolvedPresentationDecision?.reasonCodes.includes(
-          "resolved_response_materialized",
-        )
-      ) {
+      if (issueCommentPersisted) {
         try {
           livenessRun =
             (await measureRunPhase("completion.liveness", () =>
@@ -1057,7 +1055,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           await onLog(
             "stderr",
             `[paperclip] Failed to re-classify run liveness after presentation: ${err instanceof Error ? err.message : String(err)}\n`,
-          );
+          ).catch(() => undefined);
         }
       }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
