@@ -111,6 +111,10 @@ export const NTFY_TOOLS = ntfyOperations.map((operation) => ({
   name: operation.name,
   description: operation.description,
   inputSchema: operation.inputSchema,
+  annotations: {
+    readOnlyHint: operation.risk === "read",
+    destructiveHint: false,
+  },
 }));
 
 const riskByName = new Map(ntfyOperations.map((operation) => [operation.name, operation.risk]));

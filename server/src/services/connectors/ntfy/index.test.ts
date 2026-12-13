@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { agents, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../../errors.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
+import { toolAccessService } from "../../tool-access.js";
+import { createToolGatewayService } from "../../tool-gateway.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 import { restConnectorFor } from "../rest-registry.js";
 import {
@@ -355,5 +360,170 @@ describe("ntfy REST connector", () => {
       details: { code: "ntfy_outcome_unknown" },
     });
     expect(signalAborted).toBe(true);
+  });
+});
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!embeddedPostgresSupport.supported)("ntfy gateway governance", () => {
+  let db: Db;
+  let stopDb: () => Promise<void>;
+
+  beforeAll(async () => {
+    const started = await startEmbeddedPostgresTestDatabase("paperclip-ntfy-gateway-");
+    stopDb = started.cleanup;
+    db = createDb(started.connectionString);
+  }, 60_000);
+
+  afterAll(async () => {
+    await stopDb?.();
+  });
+
+  it("discovers catalog for auth none, enforces Ask-first and Off write controls, and denies cross-company calls", async () => {
+    const actor = { actorType: "user" as const, actorId: "ntfy-operator" };
+    const [companyA] = await db
+      .insert(companies)
+      .values({ name: "ntfy Company A", issuePrefix: `NA${randomUUID().slice(0, 6)}` })
+      .returning();
+    const [companyB] = await db
+      .insert(companies)
+      .values({ name: "ntfy Company B", issuePrefix: `NB${randomUUID().slice(0, 6)}` })
+      .returning();
+    await db.insert(companyMemberships).values([
+      { companyId: companyA.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" },
+      { companyId: companyB.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" },
+    ]);
+
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === `${NTFY_API_URL}/v1/health`) {
+        return jsonResponse({ healthy: true, role: "active" });
+      }
+      if (url === `${NTFY_API_URL}/` && init?.method === "POST") {
+        return jsonResponse({ id: "pub1", event: "message", topic: "alerts", message: "ok" });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const common = {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    };
+    const service = toolAccessService(db, common);
+    const gateway = createToolGatewayService(db, { ...common, toolActionSigningSecret: "ntfy-fixture-signing-key" });
+
+    const connected = await service.connectGalleryApp(
+      companyA.id,
+      { galleryKey: "ntfy", connectionMethodKey: NTFY_METHOD },
+      actor,
+    );
+    expect(connected.catalog.map((entry) => [entry.toolName, entry.riskLevel, entry.status])).toEqual([
+      ["ntfy_check_health", "read", "active"],
+      ["ntfy_poll_messages", "read", "active"],
+      ["ntfy_publish_message", "write", "active"],
+    ]);
+
+    const publishEntry = connected.catalog.find((entry) => entry.toolName === "ntfy_publish_message")!;
+    await service.finishGalleryAppConnection(
+      companyA.id,
+      connected.connectionId,
+      {
+        enabledCatalogEntryIds: connected.catalog.map((entry) => entry.id),
+        askFirstCatalogEntryIds: [publishEntry.id],
+        access: "all_agents",
+      },
+      actor,
+    );
+
+    const [agentA] = await db.insert(agents).values({ companyId: companyA.id, name: "Agent A", role: "engineer" }).returning();
+    const [issueA] = await db.insert(issues).values({ companyId: companyA.id, title: "ntfy task A", assigneeAgentId: agentA.id }).returning();
+    const [runA] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: companyA.id,
+        agentId: agentA.id,
+        issueId: issueA.id,
+        scopeKind: "issue",
+        invocationSource: "on_demand",
+        status: "running",
+        responsibleUserId: actor.actorId,
+        contextSnapshot: { issueId: issueA.id },
+      })
+      .returning();
+
+    const sessionA = await gateway.createSession({ companyId: companyA.id, agentId: agentA.id, runId: runA.id, issueId: issueA.id });
+    const listedA = await gateway.listToolsForSession(sessionA.token);
+    const healthTool = listedA.find((tool) => tool.upstreamToolName === "ntfy_check_health")!;
+    const publishTool = listedA.find((tool) => tool.upstreamToolName === "ntfy_publish_message")!;
+    expect(healthTool).toBeTruthy();
+    expect(publishTool).toBeTruthy();
+
+    request.mockClear();
+    const healthOut = await gateway.executeTool({
+      sessionToken: sessionA.token,
+      tool: healthTool.name,
+      parameters: {},
+      idempotencyKey: randomUUID(),
+    });
+    expect(JSON.stringify(healthOut)).toContain('"healthy":true');
+
+    await expect(
+      gateway.executeTool({
+        sessionToken: sessionA.token,
+        tool: publishTool.name,
+        parameters: { topic: "alerts", message: "blocked by ask-first" },
+        idempotencyKey: randomUUID(),
+      }),
+    ).rejects.toMatchObject({ reasonCode: "approval_required" });
+    expect(request.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+
+    await service.finishGalleryAppConnection(
+      companyA.id,
+      connected.connectionId,
+      {
+        enabledCatalogEntryIds: connected.catalog.filter((entry) => entry.id !== publishEntry.id).map((entry) => entry.id),
+        askFirstCatalogEntryIds: [],
+        access: "all_agents",
+      },
+      actor,
+    );
+    request.mockClear();
+    await expect(
+      gateway.executeTool({
+        sessionToken: sessionA.token,
+        tool: publishTool.name,
+        parameters: { topic: "alerts", message: "blocked by off" },
+        idempotencyKey: randomUUID(),
+      }),
+    ).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+
+    const [agentB] = await db.insert(agents).values({ companyId: companyB.id, name: "Agent B", role: "engineer" }).returning();
+    const [issueB] = await db.insert(issues).values({ companyId: companyB.id, title: "ntfy task B", assigneeAgentId: agentB.id }).returning();
+    const [runB] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: companyB.id,
+        agentId: agentB.id,
+        issueId: issueB.id,
+        scopeKind: "issue",
+        invocationSource: "on_demand",
+        status: "running",
+        responsibleUserId: actor.actorId,
+        contextSnapshot: { issueId: issueB.id },
+      })
+      .returning();
+
+    const sessionB = await gateway.createSession({ companyId: companyB.id, agentId: agentB.id, runId: runB.id, issueId: issueB.id });
+    const listedB = await gateway.listToolsForSession(sessionB.token);
+    expect(listedB.filter((tool) => tool.upstreamToolName?.startsWith("ntfy_"))).toHaveLength(0);
+    await expect(
+      gateway.executeTool({
+        sessionToken: sessionB.token,
+        tool: healthTool.name,
+        parameters: {},
+        idempotencyKey: randomUUID(),
+      }),
+    ).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
   });
 });
