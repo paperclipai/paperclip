@@ -2345,7 +2345,7 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Search, list, read, save, and forget memories, documents, spaces, and profiles via the official Supermemory hosted MCP (22 tools: 17 read, 4 write, 1 destructive).",
+      "supportedActions": "Search, list, read, save, and forget memories, documents, spaces, and profiles via the official Supermemory hosted MCP (22 tools: 16 read, 4 write, 2 destructive).",
       "evidence": [
         "https://supermemory.ai/docs/supermemory-mcp/mcp",
         "https://mcp.supermemory.ai/mcp"

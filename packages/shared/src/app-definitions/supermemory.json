@@ -33,19 +33,19 @@
       "listSpaces",
       "who_am_i",
       "whoAmI",
-      "select-space",
       "memory-graph",
       "fetch-graph-data",
       "guided-save",
       "upload-file"
     ],
     "write": [
+      "select-space",
       "set-active-tag",
-      "add_memory",
       "save-memory",
       "prepare-file-upload"
     ],
     "destructive": [
+      "add_memory",
       "forget_memory"
     ],
     "unlisted": "write",

@@ -2054,12 +2054,12 @@ it("offers Supermemory API key and OAuth DCR on the hosted MCP with reviewed too
   expect(getAppDefinitionForUrl("https://mcp.supermemory.ai/mcp")?.slug).toBe("supermemory");
   expect(app.agentInstructions?.id).toBe("supermemory.usage");
   expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
-  expect(app.reviewedTools?.read).toHaveLength(17);
+  expect(app.reviewedTools?.read).toHaveLength(16);
   expect(app.reviewedTools?.write).toHaveLength(4);
-  expect(app.reviewedTools?.destructive).toHaveLength(1);
+  expect(app.reviewedTools?.destructive).toHaveLength(2);
   expect(app.reviewedTools?.read).toEqual(expect.arrayContaining(["who_am_i", "search_memory", "list_spaces"]));
-  expect(app.reviewedTools?.write).toEqual(expect.arrayContaining(["add_memory", "save-memory"]));
-  expect(app.reviewedTools?.destructive).toEqual(expect.arrayContaining(["forget_memory"]));
+  expect(app.reviewedTools?.write).toEqual(expect.arrayContaining(["select-space", "save-memory"]));
+  expect(app.reviewedTools?.destructive).toEqual(expect.arrayContaining(["add_memory", "forget_memory"]));
   expect(app.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
   for (const method of app.methods) {
     expect(recommendedDefaultsForApp(app, method.key).askFirstRiskLevels).toEqual([]);
