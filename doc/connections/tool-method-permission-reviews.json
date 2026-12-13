@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "zeplin",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read current Zeplin user profile, list and inspect projects, list and inspect screens, list project components, list styleguides, and create screen notes via the Zeplin REST API v1.",
+      "keyPermissions": "Create a Zeplin Personal Access Token in Zeplin Account Settings → Developer (https://app.zeplin.io/profile/developer). The token inherits the projects, screens, components, and styleguides accessible to your Zeplin user account; Paperclip cannot expand its provider permissions.",
+      "evidence": [
+        "https://docs.zeplin.dev/reference",
+        "https://api.zeplin.dev/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted Zeplin Personal Access Token against `https://api.zeplin.dev/v1`, discovered 8 reviewed REST actions (7 read, 1 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only Paperclip Runner agent task (`CON-28`) calling `zeplin_get_current_user`, `zeplin_list_projects`, `zeplin_list_screens`, and `zeplin_list_components` — returning live user `dotta`, project `Snack Overflow App`, screen `Market -v Full`, and component `Buttons / Primary / True / Default` with zero mutations. (write action `zeplin_create_screen_note` covered by unit tests rather than mutating the live workspace)"
     }
   ]
 }
