@@ -148,7 +148,8 @@ import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeSt
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
-  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
+  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap,
+  type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
@@ -7807,13 +7808,28 @@ function runnerdStateProvesNoRemoteTurnCommand(root: string): boolean {
 
 function runnerdStateProvesUnconnectedAuthority(
   root: string,
-  expected: { runId: string; normalizedSessionId: string; runnerInstanceId: string },
+  expected: UnconnectedAuthorityIdentity,
 ): boolean {
   try {
     return runnerdStateIsUnconnectedAuthority(readRunnerdControlPlaneState(root), expected);
   } catch {
     return false;
   }
+}
+
+function unconnectedAuthorityIdentity(
+  identity: Record<string, unknown>,
+  runId: string,
+  normalizedSessionId: string,
+): UnconnectedAuthorityIdentity {
+  return {
+    runId,
+    normalizedSessionId,
+    runnerInstanceId: String(identity.runnerInstanceId ?? ""),
+    environmentLeaseId: String(identity.environmentLeaseId ?? ""),
+    turnId: String(identity.turnId ?? ""),
+    itemId: String(identity.itemId ?? ""),
+  };
 }
 
 function runnerdStateProvesUnconnectedBootstrap(root: string): boolean {
@@ -16706,11 +16722,10 @@ export async function verifyRemoteRunnerOrSettledExit(
       && input.claim.remote.providerLeaseId === target.sandboxLeaseAcquisition?.providerLeaseId
       && input.claim.remote.remoteCwd === target.remoteCwd
       && input.controlPlaneRoot !== undefined
-      && runnerdStateProvesUnconnectedAuthority(input.controlPlaneRoot, {
-        runId: input.runId,
-        normalizedSessionId: input.normalizedSessionId,
-        runnerInstanceId: String(input.identity.runnerInstanceId ?? ""),
-      });
+      && runnerdStateProvesUnconnectedAuthority(
+        input.controlPlaneRoot,
+        unconnectedAuthorityIdentity(input.identity, input.runId, input.normalizedSessionId),
+      );
     if (unconnectedAuthority) return undefined;
     const noTurnCommand = input.controlPlaneRoot !== undefined
       && runnerdStateProvesNoRemoteTurnCommand(input.controlPlaneRoot);
@@ -18844,11 +18859,10 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const retainsFreshBootstrapRunnerState = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !durableIdentity) return false;
-    if (runnerdStateProvesUnconnectedAuthority(root, {
-      runId: input.execution.binding.runId,
-      normalizedSessionId: nativeSessionKey(input.execution),
-      runnerInstanceId: String(durableIdentity.runnerInstanceId ?? ""),
-    })) {
+    if (runnerdStateProvesUnconnectedAuthority(
+      root,
+      unconnectedAuthorityIdentity(durableIdentity, input.execution.binding.runId, nativeSessionKey(input.execution)),
+    )) {
       return true;
     }
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });

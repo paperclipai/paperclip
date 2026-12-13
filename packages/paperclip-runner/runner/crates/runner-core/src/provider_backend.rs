@@ -2161,8 +2161,8 @@ impl CodexCommandExecutor {
     // its own. Re-bind a saved session to the current profile only when:
     // - The saved release digest equals this startup's executable digest.
     //   State written before that field existed stays exact.
-    // - The saved config names this startup's command and proxy paths
-    //   (bind_opencode_launch_profile has already checked this).
+    // - Moved Node command and proxy paths rebind to the current startup
+    //   profile before `bind_opencode_launch_profile` validates and hashes them.
     // - No provider work is in flight: no active or ambiguous turn, startup
     //   attempt, receipt-limit interrupt, pending tool call, undelivered event
     //   or working goal. The next launch only loads the conversation. An

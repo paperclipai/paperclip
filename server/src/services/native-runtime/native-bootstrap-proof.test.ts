@@ -5,6 +5,7 @@ import {
   runnerdStateHasNoTurnCommand,
   runnerdStateIsIncompleteBootstrap,
   runnerdStateIsOpenedSessionBeforeTurn,
+  runnerdStateIsUnconnectedAuthority,
   runnerdStateIsUnconnectedBootstrap,
 } from "./native-bootstrap-proof.js";
 
@@ -93,5 +94,56 @@ describe("runnerdStateHasNoTurnCommand", () => {
         { sourceSeq: 2, eventType: "turn.accepted" },
       ],
     })).toBe(false);
+    expect(runnerdStateHasNoTurnCommand({
+      ...baseState,
+      ackedSourceSeq: 1,
+      bootstrapHistory: { adopted: true },
+      commands: [{ type: "run.attach", status: "failed" }],
+      committedEvents: [{ sourceSeq: 1, eventType: "session.resumed" }],
+    })).toBe(false);
+  });
+});
+
+describe("runnerdStateIsUnconnectedAuthority", () => {
+  const expected = {
+    runId: "run-1",
+    normalizedSessionId: "session-1",
+    runnerInstanceId: "runner-1",
+    environmentLeaseId: "lease-1",
+    turnId: "turn-1",
+    itemId: "item-1",
+  };
+  const validState = () => ({
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    identity: { ...expected },
+    bootstrapHistory: { adopted: false, credentialsIssued: 0 },
+    connectionCount: 0,
+    ackedSourceSeq: 0,
+    committedEvents: [],
+    leases: {},
+    tickets: { ticket_1: { usedAt: null } },
+    commands: [{ type: "run.attach", status: "pending" }],
+  });
+
+  it("accepts a fresh unconnected rotated authority matching all canonical identity fields", () => {
+    expect(runnerdStateIsUnconnectedAuthority(validState(), expected)).toBe(true);
+  });
+
+  it.each(["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const)(
+    "rejects mismatched %s",
+    (field) => {
+      const state = validState();
+      (state.identity as Record<string, unknown>)[field] = "other";
+      expect(runnerdStateIsUnconnectedAuthority(state, expected)).toBe(false);
+    },
+  );
+
+  it("rejects adopted journals, connected states, leases, used tickets, events, or turn commands", () => {
+    expect(runnerdStateIsUnconnectedAuthority({ ...validState(), bootstrapHistory: { adopted: true } }, expected)).toBe(false);
+    expect(runnerdStateIsUnconnectedAuthority({ ...validState(), connectionCount: 1 }, expected)).toBe(false);
+    expect(runnerdStateIsUnconnectedAuthority({ ...validState(), leases: { lease_1: {} } }, expected)).toBe(false);
+    expect(runnerdStateIsUnconnectedAuthority({ ...validState(), tickets: { ticket_1: { usedAt: "2026-12-13T00:00:00Z" } } }, expected)).toBe(false);
+    expect(runnerdStateIsUnconnectedAuthority({ ...validState(), ackedSourceSeq: 1, committedEvents: [{ sourceSeq: 1, eventType: "run.attached" }] }, expected)).toBe(false);
+    expect(runnerdStateIsUnconnectedAuthority({ ...validState(), commands: [{ type: "turn.start", status: "pending" }] }, expected)).toBe(false);
   });
 });
