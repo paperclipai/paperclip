@@ -241,4 +241,30 @@ describe("People Data Labs reviewed REST connector", () => {
     }
     expect(upstreamCalls).toBe(0);
   });
+
+  it("maps HTTP 401/403, 402, 429, and 5xx provider failures without leaking the API key", async () => {
+    for (const [httpStatus, expectedStatus, pattern] of [
+      [401, 401, /rejected this API key/i],
+      [403, 403, /rejected this API key/i],
+      [402, 402, /credits are exhausted/i],
+      [429, 429, /rate-limited/i],
+      [500, 502, /HTTP 500/i],
+    ] as const) {
+      const errClient = peopledatalabsClient(AUTH_HEADERS, async () =>
+        new Response(JSON.stringify({ status: httpStatus, error: { message: `Leaked ${SECRET_KEY}` } }), {
+          status: httpStatus,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      let caught: unknown;
+      try {
+        await errClient.invoke("peopledatalabs_clean_location", { location: "sf" });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toMatchObject({ status: expectedStatus, details: { code: "peopledatalabs_request_failed" } });
+      expect((caught as Error).message).toMatch(pattern);
+      expect((caught as Error).message).not.toContain(SECRET_KEY);
+    }
+  });
 });

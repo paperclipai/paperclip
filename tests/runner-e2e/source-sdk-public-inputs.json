@@ -78,7 +78,7 @@
     "packages/shared/src/antigravity-runtime.test.ts": "f9ebcc9430be51c342b42644b735f1434b405ec7",
     "packages/shared/src/api.ts": "90d373d646f56b9e85ba75afc91d3bc64d83bbc3",
     "packages/shared/src/app-definitions-url.test.ts": "3d53c33e9388c974239a993178dfc0d0ffa29283",
-    "packages/shared/src/app-definitions.generated.ts": "f8a7cc3403d879b80e9f6782aa78fd11c1ff4d86",
+    "packages/shared/src/app-definitions.generated.ts": "b3fc5b3187bd14b51d9f4f1facfa5c4b9185ac10",
     "packages/shared/src/app-definitions.ingestion-report.json": "a7b60c7c16a484a411989315e9f08d48258fa647",
     "packages/shared/src/app-definitions.test.ts": "c2b401aeed3a8636cef0f9522091519746d209d8",
     "packages/shared/src/app-definitions.ts": "28b662d319d79b8e91eb5c62ea74beaab2dc54cd",
