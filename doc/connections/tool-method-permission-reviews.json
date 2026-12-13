@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "marketstack",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Look up latest and historical end-of-day stock prices, search global ticker symbols, and search stock exchanges via the Marketstack v1 REST API using a vaulted API Access Key. All four reviewed tools are read-only; no write actions are exposed.",
+      "evidence": [
+        "https://marketstack.com/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API Access Key against https://api.marketstack.com, synced all 4 reviewed read-only REST tools (marketstack_get_latest_eod, marketstack_get_eod, marketstack_list_tickers, marketstack_list_exchanges) defaulted to Allowed with Track D marketstack-default-v1 enabled, and executed a real Paperclip agent task invoking marketstack_get_latest_eod, marketstack_list_tickers, and marketstack_list_exchanges live via transport rest_api. Not run: marketstack_get_eod, reconnect, and revocation were not separately exercised live.",
+      "keyPermissions": "Copy your API Access Key from the Marketstack dashboard at marketstack.com/dashboard."
     }
   ]
 }

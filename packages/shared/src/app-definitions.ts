@@ -57,6 +57,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "customer-io",
   "figma",
   "hubspot",
+  "marketstack",
   "dropbox",
   "attio",
   "canva",
