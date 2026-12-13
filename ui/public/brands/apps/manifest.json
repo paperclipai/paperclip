@@ -106,6 +106,12 @@
       "darkAsset": "/brands/apps/brex-dark.svg"
     },
     {
+      "slug": "browserbase",
+      "provider": "Browserbase",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/browserbase.svg"
+    },
+    {
       "slug": "candid",
       "provider": "Candid",
       "catalogVisible": false,

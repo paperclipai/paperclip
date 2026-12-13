@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "browserbase",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Browserbase projects, usage metrics, sessions, logs, and debug URLs (7 read tools) and create or release headless browser sessions (2 write tools) via the reviewed Browserbase REST API v1 adapter.",
+      "evidence": [
+        "https://docs.browserbase.com/reference/api/overview",
+        "https://api.browserbase.com/v1"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live with a vaulted Browserbase API key (`X-BB-API-Key`) against `https://api.browserbase.com/v1`, registered 9 reviewed REST actions (7 read, 2 write) all defaulted to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live project metadata, usage metrics, and session list. (write mutations not exercised in automated run)",
+      "keyPermissions": "Copy your Browserbase API key (`bb_live_...`) from Dashboard -> Settings -> API Keys. The key grants access to projects and browser sessions for your Browserbase workspace."
     }
   ]
 }
