@@ -34,6 +34,7 @@ import {
   resolveWorkspaceAfterLowTrustPreflight,
   WorkspaceValidationFailure,
   stripHostWorkspaceProvision,
+resolveHostExecutionWorkspaceConfig,
   assertGitWorktreeBaseWorkspaceReady,
   buildEffectiveRunWorkspaceConfigMetadata,
   resolveExecutionWorkspaceConfigFreshness,
@@ -894,11 +895,15 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     boundWorkspace: reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
   }));
   const skipHostProvision = copyOnlyProvisioning || hostProvisionDriver === "sandbox" || hostProvisionDriver === "ssh" || hostProvisionDriver === "plugin";
-  const hostExecutionWorkspaceConfig = controllerOnly ? {} :
-    stripHostWorkspaceProvision({
-      config: (fresh || useIsolatedTaskDirectory) && !remoteAuthority ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } } : mergedConfig,
-      skipHostProvision,
-    });
+  const hostExecutionWorkspaceConfig = resolveHostExecutionWorkspaceConfig({
+    controllerOnly,
+    fresh,
+    useIsolatedTaskDirectory,
+    remoteAuthority,
+    skipHostProvision,
+    mergedConfig,
+    reusableExistingExecutionWorkspace,
+  });
   const executionWorkspaceBase = {
     baseCwd: resolvedWorkspace.cwd,
     source: resolvedWorkspace.source,
