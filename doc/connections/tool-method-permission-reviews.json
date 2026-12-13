@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "bugsnag",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List Bugsnag organizations, projects, collaborators, errors, and releases, inspect error details, update error workflow status or severity, and post error comments via the Bugsnag Data Access API.",
+      "keyPermissions": "Create a Personal Auth Token in Bugsnag under Settings → My account → Personal auth tokens (https://app.bugsnag.com/settings/my-account).",
+      "evidence": [
+        "https://bugsnagapiv2.docs.apiary.io/",
+        "https://api.bugsnag.com"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: connected on local Paperclip with Bugsnag Personal Auth Token; strictly read-only agent run CON-36 called bugsnag_list_organizations (6b1e4647f28dd80015c4f3f6 Paperclip Sandbox), bugsnag_list_projects (6b1e465eb1c03b00155dad19 Paperclip Sandbox node), bugsnag_list_collaborators (1), bugsnag_list_errors (0), and bugsnag_list_releases (0) with zero mutations. Unit-tested (not run live): bugsnag_get_error, write actions (bugsnag_update_error, bugsnag_create_comment), and secret-leak redaction. Not run: reconnect and revocation."
     }
   ]
 }
