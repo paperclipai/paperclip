@@ -77,7 +77,16 @@ describe("Storyblok REST connector", () => {
       }
       if (url === `https://mapi.storyblok.com/v1/spaces/${SPACE_ID}/components` && method === "GET") {
         return jsonResponse({
-          components: [{ id: 251707100685024, name: "feature", is_root: false, is_nestable: true, schema: { name: { type: "text" } } }],
+          components: [{
+            id: 251707100685024,
+            name: "feature",
+            is_root: false,
+            is_nestable: true,
+            schema: {
+              name: { type: "text", required: true, pos: 0 },
+              variant: { type: "option", options: [{ name: "Primary", value: "primary" }] },
+            },
+          }],
         });
       }
       if (url === `https://mapi.storyblok.com/v1/spaces/${SPACE_ID}/assets?page=1&per_page=10` && method === "GET") {
@@ -122,7 +131,19 @@ describe("Storyblok REST connector", () => {
     expect(spaces).toMatchObject({ count: 1, spaces: [expect.objectContaining({ id: SPACE_ID, name: "Paperclip Sandbox" })] });
     expect(stories).toMatchObject({ count: 1, stories: [expect.objectContaining({ id: STORY_ID, slug: "home" })] });
     expect(story).toMatchObject({ id: STORY_ID, content: { component: "page" } });
-    expect(components).toMatchObject({ count: 1, components: [expect.objectContaining({ name: "feature", schemaFields: ["name"] })] });
+    expect(components).toMatchObject({
+      count: 1,
+      components: [
+        expect.objectContaining({
+          name: "feature",
+          schemaFields: ["name", "variant"],
+          schema: {
+            name: { type: "text", required: true, pos: 0 },
+            variant: { type: "option", options: [{ name: "Primary", value: "primary" }] },
+          },
+        }),
+      ],
+    });
     expect(assets).toMatchObject({ count: 1, assets: [expect.objectContaining({ shortFilename: "hero.png" })] });
     expect(created).toMatchObject({ id: 999, slug: "about" });
     expect(updated).toMatchObject({ id: 999, name: "About Us", published: true });

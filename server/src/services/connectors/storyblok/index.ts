@@ -118,18 +118,50 @@ function summarizeStory(raw: unknown) {
   };
 }
 
+function summarizeSchemaField(raw: unknown) {
+  const f = record(raw);
+  const out: Record<string, unknown> = {
+    type: typeof f.type === "string" ? f.type : null,
+  };
+  if (typeof f.required === "boolean") out.required = f.required;
+  if (typeof f.pos === "number") out.pos = f.pos;
+  if (typeof f.description === "string") out.description = f.description;
+  if (typeof f.default_value === "string" || typeof f.default_value === "number" || typeof f.default_value === "boolean") {
+    out.defaultValue = f.default_value;
+  }
+  if (Array.isArray(f.options)) {
+    out.options = f.options.slice(0, 50).map((opt) => {
+      const o = record(opt);
+      return {
+        name: typeof o.name === "string" ? o.name : null,
+        value: typeof o.value === "string" ? o.value : null,
+      };
+    });
+  }
+  if (Array.isArray(f.component_whitelist)) {
+    out.componentWhitelist = f.component_whitelist.filter((item): item is string => typeof item === "string").slice(0, 50);
+  }
+  return out;
+}
+
 function summarizeComponent(raw: unknown) {
   const c = record(raw);
+  const rawSchema = c.schema && typeof c.schema === "object" && !Array.isArray(c.schema)
+    ? (c.schema as Record<string, unknown>)
+    : {};
+  const schema: Record<string, unknown> = {};
+  const keys = Object.keys(rawSchema);
+  for (const key of keys) {
+    schema[key] = summarizeSchemaField(rawSchema[key]);
+  }
   return {
     id: typeof c.id === "number" ? c.id : null,
     name: typeof c.name === "string" ? c.name : null,
     displayName: typeof c.display_name === "string" ? c.display_name : null,
     isRoot: typeof c.is_root === "boolean" ? c.is_root : null,
     isNestable: typeof c.is_nestable === "boolean" ? c.is_nestable : null,
-    schemaFields:
-      c.schema && typeof c.schema === "object" && !Array.isArray(c.schema)
-        ? Object.keys(c.schema as Record<string, unknown>)
-        : [],
+    schemaFields: keys,
+    schema,
   };
 }
 
