@@ -204,7 +204,7 @@ test("the merge-queue build has no publishing credentials or AWS release fleet a
     "the record is written only after the probe passes");
   for (const jobName of ["macos_runner_runtime", "runner_image", "build"]) {
     const jobBlock = workflow.split(`\n  ${jobName}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
-    assert.match(jobBlock, /vars\.CORE_RELEASE_AWS_ENABLED != 'true'/, `${jobName} skips hosted builds when AWS release builders are active`);
+    assert.doesNotMatch(jobBlock, /CORE_RELEASE_AWS_ENABLED/, `${jobName} runs on merge_group even when AWS release builders are active`);
   }
 });
 
@@ -217,7 +217,7 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   assert.match(step("Find the merge-queue build of this commit"),
     /if: github.repository == 'paperclipai\/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs\/heads\/master'/);
   assert.match(step("Find the merge-queue build of this commit"),
-    /MERGE_GROUP_FIND_WAIT_MS: \$\{\{ vars\.CORE_RELEASE_AWS_ENABLED == 'true' && '0' \|\| '180000' \}\}/);
+    /MERGE_GROUP_FIND_WAIT_MS: \$\{\{ vars\.CORE_RELEASE_AWS_ENABLED == 'true' && '90000' \|\| '180000' \}\}/);
   assert.equal(resolveFindWaitMs({}), 180_000);
   assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "0" }), 0);
   assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "45000" }), 45_000);
@@ -242,7 +242,15 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   assert.match(promote, /GITHUB_OUTPUT='' node "\$trusted" verify/);
   assert.ok(promote.indexOf("command -v skopeo") < promote.indexOf('"$trusted" verify'),
     "a runner without skopeo reports that promotion is unavailable before it tries");
-  for (const name of ["Set up Docker Buildx", "Compute schema migration labels", "Docker meta", "Build and push by digest"]) {
+  for (const name of [
+    "Download the native macOS SSH runtime",
+    "Compute build version",
+    "Compute tool cache epoch",
+    "Set up Docker Buildx",
+    "Compute schema migration labels",
+    "Docker meta",
+    "Build and push by digest",
+  ]) {
     assert.match(step(name), /if: steps.promote.outputs.digest == ''/, `${name} runs whenever nothing was promoted`);
     assert.ok(order(name) > order("Promote the merge-queue image"));
   }

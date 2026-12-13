@@ -84,6 +84,56 @@ POST /api/companies/{companyId}/archive
 
 Archives a company. Archived companies are hidden from default listings.
 
+## Company Emergency STOP
+
+```
+POST /api/companies/{companyId}/emergency-stop
+{
+  "reason": "Operator pilot cutover verification"
+}
+```
+
+Requires a non-viewer board user with company access (`403` for viewers). Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
+
+## Company Emergency Resume
+
+```
+POST /api/companies/{companyId}/emergency-resume
+{
+  "reason": "Verification complete"
+}
+```
+
+Requires a non-viewer board user with company access (`403` for viewers). Resumes a company that is paused specifically with `pauseReason: "emergency_stop"`, clearing `pauseReason`, `pausedAt`, `stopReason`, and `stoppedAt`, and re-enabling run dispatch. Returns `422` if the company is archived or paused for another reason (such as a budget hard stop).
+
+## Get Company Stop-Verification Status
+
+```
+GET /api/companies/{companyId}/stop-status
+```
+
+Requires a board user with company access. Returns live database, controller lease, browser session, and provider sandbox counts so operators can verify that zero work remains running:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `companyId` | string | Company UUID |
+| `companyStatus` | string | `active`, `paused`, or `archived` |
+| `emergencyStopped` | boolean | `true` when `status === "paused"` and `pauseReason === "emergency_stop"` |
+| `pauseReason` | string \| null | Current pause reason |
+| `stopReason` | string \| null | Operator-supplied Emergency STOP audit reason |
+| `stoppedAt` | string \| null | ISO timestamp when Emergency STOP was persisted |
+| `admissionBlocked` | boolean | `true` when the company is not `active` |
+| `queuedRuns` | number | Count of `queued` heartbeat runs |
+| `scheduledRetryRuns` | number | Count of `scheduled_retry` heartbeat runs |
+| `activeRuns` | number | Count of `running` heartbeat runs |
+| `activeBrowserSessions` | number | Count of non-terminal `browser_use_sessions` (including `stopping`) |
+| `activeControllerLeases` | number | Count of unexpired non-terminal native runner controller leases |
+| `liveProviderSandboxes` | number | Count of active, retained, pending-cleanup, or failed-cleanup environment leases |
+| `terminationReceipts` | number | Count of released/destroyed environment leases with termination receipts |
+| `unconfirmedLeases` | array | Details for leases still awaiting confirmed teardown or with failed cleanup |
+| `verifiedStopped` | boolean | `true` only when admission is blocked and every active run, retry, browser session, controller lease, and unconfirmed sandbox count is zero |
+| `checkedAt` | string | ISO timestamp when the proof snapshot was read |
+
 ## Get Agent Trace Export Status
 
 ```
@@ -109,6 +159,10 @@ Returns whether agent trace export is set up for the company. Every member of th
 | `name` | string | Company name |
 | `description` | string | Company description |
 | `status` | string | `active`, `paused`, `archived` |
+| `pauseReason` | string \| null | Pause reason (`manual`, `budget`, `emergency_stop`, etc.) |
+| `stopReason` | string \| null | Optional Emergency STOP audit reason |
+| `stoppedAt` | string \| null | ISO timestamp when Emergency STOP was triggered |
+| `aiBillingPolicy` | string | `allow_paid` (default) or `subscription_only` |
 | `logoAssetId` | string | Optional asset id for the stored logo image |
 | `logoUrl` | string | Optional Paperclip asset content path for the stored logo image |
 | `budgetMonthlyCents` | number | Monthly budget limit |

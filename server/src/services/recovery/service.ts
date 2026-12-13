@@ -28,7 +28,7 @@ import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
-import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
   describeClaudeCodeVersionFailure,
@@ -628,7 +628,8 @@ function assignedWorkSweepOwnsFailedRun(
     && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
-      contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson }));
+      contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson,
+      resultJson: latestRun.resultJson }));
 }
 
 function isTerminalIssueRun(latestRun: LatestIssueRun) {
@@ -849,7 +850,7 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
-  if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
+  if (isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)
       || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
     return {
       kind: "non_retryable",
@@ -4583,6 +4584,8 @@ export function recoveryService(
           contextSnapshot: (input.latestRun?.contextSnapshot ?? null) as Record<string, unknown> | null,
           runnerProfileJson: input.latestRun?.runnerProfileJson,
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
+          providerFailure: parseObject(input.latestRun?.resultJson).providerFailure,
+          configurationIncomplete: parseObject(input.latestRun?.resultJson).configurationIncomplete,
         }),
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner
@@ -6804,13 +6807,14 @@ export function recoveryService(
             actorType: "system",
             actorId: "issue_graph_liveness_backstop",
             agentId,
-            runId: opts?.runId ?? null,
+            runId: wake.id,
             action: "issue.blockers_resolved_wake_emitted",
             entityType: "issue",
             entityId: candidate.id,
             details: {
               source,
               wakeupRunId: wake.id,
+              ...(opts?.runId ? { triggerRunId: opts.runId } : {}),
               idempotencyKey,
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,

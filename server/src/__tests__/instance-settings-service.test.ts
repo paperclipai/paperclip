@@ -160,6 +160,7 @@ describe("instance settings service", () => {
       enableSummaries: false,
       enableStatusCards: false,
       enableResponsibilities: false,
+      enableRecords: false,
       enableDecisions: false,
       enableFastResponses: false,
       enableGoalsSidebarLink: true,
@@ -325,6 +326,20 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(undefined).enableBetaSkills).toBe(false);
     expect(normalizeExperimentalSettings({}).enableBetaSkills).toBe(false);
     expect(normalizeExperimentalSettings({ enableBetaSkills: true }).enableBetaSkills).toBe(true);
+  });
+
+  it("defaults enableRecords to false and round-trips experimental patches", () => {
+    expect(normalizeExperimentalSettings(undefined).enableRecords).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableRecords).toBe(false);
+    expect(INSTANCE_FEATURE_CATALOG.enableRecords).toMatchObject({
+      title: "Record Databases",
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    const enabled = applyExperimentalSettingsPatch({}, { enableRecords: true });
+    expect(enabled.enableRecords).toBe(true);
+    expect(applyExperimentalSettingsPatch(enabled, { enableRecords: false }).enableRecords).toBe(false);
   });
 
   it("sets worktree run execution activation fields on a false to true transition", () => {

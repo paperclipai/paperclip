@@ -984,5 +984,210 @@ export const runnerApiReference: Record<string, { section: string; description?:
         }
       }
     ]
+  },
+  "GET /api/companies/{}/record-databases": {
+    "section": "Record Databases",
+    "description": "List readable record databases and derived folder trees (`?prefix=aeo/` filters to a folder subtree; `?includeArchived=true` includes archived databases)"
+  },
+  "POST /api/companies/{}/record-databases": {
+    "section": "Record Databases",
+    "description": "Create a record database at `path` (lazily establishing folder prefixes, initial `columns`, optional `naturalKeyColumns`, `instructions`, `accessMode`, and default Table/Board views)",
+    "examples": [
+      {
+        "body": {
+          "path": "aeo/search-queries",
+          "name": "Search Queries",
+          "useTitleInNaturalKey": true,
+          "instructions": "Deduplicate queries by normalized lowercase phrase and update volume monthly.",
+          "columns": [
+            {
+              "key": "volume",
+              "name": "Monthly Volume",
+              "kind": "number",
+              "config": {
+                "format": "integer"
+              }
+            },
+            {
+              "key": "status",
+              "name": "Status",
+              "kind": "status",
+              "config": {
+                "options": [
+                  {
+                    "key": "candidate",
+                    "label": "Candidate",
+                    "group": "not_started"
+                  },
+                  {
+                    "key": "tracking",
+                    "label": "Tracking",
+                    "group": "active"
+                  },
+                  {
+                    "key": "won",
+                    "label": "Won",
+                    "group": "done"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/record-databases/folders/rename": {
+    "section": "Record Databases",
+    "description": "Atomically move/rename all databases under `{ fromPrefix, toPrefix }` without changing database UUIDs"
+  },
+  "GET /api/companies/{}/record-databases/{}": {
+    "section": "Record Databases",
+    "description": "Inspect a record database's columns, views, permissions summary, and `derivedJsonSchema`"
+  },
+  "PATCH /api/companies/{}/record-databases/{}": {
+    "section": "Record Databases",
+    "description": "Update database metadata, move `path`, change `naturalKeyColumns` or `instructions`, or archive/unarchive"
+  },
+  "POST /api/companies/{}/record-databases/{}/columns": {
+    "section": "Record Databases",
+    "description": "Add a typed column; `kind: \"relation\"` with `relationTargetDatabase` automatically creates the paired reverse column on the target database"
+  },
+  "PATCH /api/companies/{}/record-databases/{}/columns/{}": {
+    "section": "Record Databases",
+    "description": "Rename column `key`/`name`, update options/config, reorder, or soft-archive/restore without rewriting existing rows"
+  },
+  "GET /api/companies/{}/record-databases/{}/views": {
+    "section": "Record Databases",
+    "description": "List saved Table and Board views for a database"
+  },
+  "POST /api/companies/{}/record-databases/{}/views": {
+    "section": "Record Databases",
+    "description": "Create a saved Table or Board view (`layout`: `\"table\"` or `\"board\"`, `groupByColumn`, `filters`, `sorts`, `settings`)"
+  },
+  "PATCH /api/companies/{}/record-databases/{}/views/{}": {
+    "section": "Record Databases",
+    "description": "Update a saved view's layout, filters, sorts, visible columns, or card preview settings"
+  },
+  "DELETE /api/companies/{}/record-databases/{}/views/{}": {
+    "section": "Record Databases",
+    "description": "Delete a non-last saved view"
+  },
+  "GET /api/companies/{}/record-databases/{}/permissions": {
+    "section": "Record Databases",
+    "description": "Read database `accessMode` (`company_open` vs `restricted`) and per-principal user/agent/role grants"
+  },
+  "PUT /api/companies/{}/record-databases/{}/permissions": {
+    "section": "Record Databases",
+    "description": "Update `accessMode` and replace explicit per-principal grants (`canRead`, `canCreate`, `canUpdate`, `canDelete`, `canManageSchema`)"
+  },
+  "GET /api/companies/{}/record-databases/{}/records": {
+    "section": "Record Databases",
+    "description": "List records with simple filters (`?q=`, `?status=`, `?includeBody=true`, `?limit=50`, `?cursor=`)"
+  },
+  "POST /api/companies/{}/record-databases/{}/records/query": {
+    "section": "Record Databases",
+    "description": "Structured server-side filter, multi-column sort, search, and cursor-paginated record query",
+    "examples": [
+      {
+        "body": {
+          "filters": [
+            {
+              "field": "status",
+              "operator": "eq",
+              "value": "tracking"
+            },
+            {
+              "field": "volume",
+              "operator": "gte",
+              "value": 1000
+            }
+          ],
+          "sorts": [
+            {
+              "field": "volume",
+              "direction": "desc"
+            }
+          ],
+          "limit": 50
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/record-databases/{}/records": {
+    "section": "Record Databases",
+    "description": "Create a record (`title`, `properties` keyed by column key or UUID, optional `recordKey`, `body`, `externalRef`, `issueIds`)"
+  },
+  "POST /api/companies/{}/record-databases/{}/records/upsert": {
+    "section": "Record Databases",
+    "description": "Idempotently create or merge a record matched by `id`, `recordKey`, `externalRef`, or database natural key (`201` created, `200` updated)",
+    "examples": [
+      {
+        "body": {
+          "recordKey": "open-source-agent-orchestration",
+          "title": "open source AI agent orchestration",
+          "properties": {
+            "volume": 2400,
+            "status": "tracking"
+          },
+          "body": "## SERP Notes\n\nHigh commercial and developer-tool intent.",
+          "issueIds": [
+            "PAP-142"
+          ]
+        }
+      }
+    ]
+  },
+  "GET /api/companies/{}/record-databases/{}/records/{}": {
+    "section": "Record Databases",
+    "description": "Get full record detail by `recordKey` or record UUID within `:dbRef`"
+  },
+  "GET /api/companies/{}/records/{}": {
+    "section": "Record Databases",
+    "description": "Get full record detail (properties, Markdown `body` + document revision metadata, hydrated relations, attachments, linked tasks)"
+  },
+  "PATCH /api/companies/{}/records/{}": {
+    "section": "Record Databases",
+    "description": "Partial update of `title`, `properties`, `recordKey`, `body`, or `archived` with optional `expectedGeneration` CAS"
+  },
+  "PUT /api/companies/{}/records/{}/document": {
+    "section": "Record Databases",
+    "description": "Create or update the record's revisioned Markdown page body (`{ body, expectedGeneration? }`)",
+    "examples": [
+      {
+        "body": {
+          "body": "# Updated Brief\n\nLatest benchmark findings and citations.",
+          "expectedGeneration": 2
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/records/{}/relations": {
+    "section": "Record Databases",
+    "description": "Add bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`)"
+  },
+  "DELETE /api/companies/{}/records/{}/relations": {
+    "section": "Record Databases",
+    "description": "Remove bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`)"
+  },
+  "POST /api/companies/{}/records/{}/issues": {
+    "section": "Record Databases",
+    "description": "Link a Paperclip task (`{ issueId, relationship?: \"related\" or \"work\" or \"origin\" or \"output\", note? }`)"
+  },
+  "DELETE /api/companies/{}/records/{}/issues/{}": {
+    "section": "Record Databases",
+    "description": "Unlink a Paperclip task from a record"
+  },
+  "POST /api/companies/{}/records/{}/attachments": {
+    "section": "Record Databases",
+    "description": "Multipart upload (`file`, optional `column` for a `files` property or omit for inline Markdown page attachment, optional `expectedGeneration`)"
+  },
+  "DELETE /api/companies/{}/records/{}/attachments/{}": {
+    "section": "Record Databases",
+    "description": "Remove an uploaded asset attachment (`?column=` optional, `?expectedGeneration=` optional)"
+  },
+  "GET /api/issues/{}/records": {
+    "section": "Record Databases",
+    "description": "List readable records linked to a task (accepts task UUID or identifier like `PAP-142`)"
   }
 };

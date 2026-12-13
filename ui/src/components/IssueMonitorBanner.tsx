@@ -168,6 +168,16 @@ export function buildMonitorSurfaceCopy(
       pullRequestReview: true,
     };
   }
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "provider_limit_wait") {
+    return {
+      bannerTitle: "Provider usage limit",
+      stripTitle: "Provider usage limit",
+      bannerMeta: [`Usage recheck ${eta} · ${absolute} (your time)`, "Work resumes when provider usage resets or the agent uses a different account."],
+      stripMeta: [`Usage recheck ${eta} · ${absolute}`],
+      stripHint: "Sending a reply checks usage again now. The agent starts as soon as usage is available.",
+      tone: "info",
+    };
+  }
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "ai_connection_pool_wait") {
     return {
       bannerTitle: "Pool exhausted",

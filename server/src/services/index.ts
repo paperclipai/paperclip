@@ -224,3 +224,11 @@ export {
 } from "./remote-agent-profiles.js";
 
 export { decisionModelService, defineDecisionFeature } from "./decision-models.js";
+export {
+  recordsService,
+  RecordGenerationConflictError,
+  RecordPropertiesValidationError,
+  resolveRecordServiceActor,
+  evaluateEffectivePermissions,
+  type RecordServiceActor,
+} from "./records.js";

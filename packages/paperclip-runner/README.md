@@ -777,6 +777,15 @@ pnpm --filter @paperclipai/paperclip-runner demo:standalone
 
 ```
 
+The normal `test:rust` command covers the complete Rust workspace in two package
+partitions. Other crates keep the default test parallelism; `paperclip-runner-core`
+runs with the standard Rust harness `--test-threads=1`. Its process-lineage tests
+inspect the process-global same-user orphan census, while other core fixtures
+deliberately create orphaned children. Running those fixtures concurrently would
+make an unrelated orphan correctly prevent a clean-lineage proof. Every existing
+test and ignored-test policy stays in place; this does not relax orphan ownership
+or change reaper deadlines. Both partitions use the same release target cache.
+
 Live console provider-backed routes are loopback-only and reject wildcard/LAN
 binds. Browser mutations require same-origin Fetch Metadata, matching Origin,
 and JSON content; see the protocol-server tutorial for direct `curl` examples.
@@ -1202,7 +1211,10 @@ session name so an existing user MCP server named `paperclip` remains available.
 
 Prepare authentication, skills, and external MCP servers on the execution machine
 before launching. Runner does not install skills, copy or remove credentials, or
-rewrite user configuration in this mode. Providers can still refresh credentials
+rewrite user configuration in this mode. ACPX preconfigured and prepared Claude
+launches preserve `USER` and `LOGNAME` (falling back to the execution account's
+OS username) for host credential stores such as macOS Keychain, and forward
+`CLAUDE_CONFIG_DIR` only when explicitly configured. Providers can still refresh credentials
 and update their own metadata. Runner still supplies the requested
 model, task instructions, and its internal task/completion tools. Claude session
 loads and resumes receive the same native session options as session creation,

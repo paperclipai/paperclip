@@ -114,6 +114,21 @@
       ]
     },
     {
+      "id": "records",
+      "description": "Discover, create, evolve, query, idempotently upsert, link, and attach media to company Record Databases through the live company/run authority, enforcing per-database access modes and attributing activity to the run.",
+      "operationIds": [
+        "list_record_databases",
+        "get_record_database",
+        "create_record_database",
+        "update_record_database",
+        "query_records",
+        "get_record",
+        "upsert_record",
+        "update_record",
+        "attach_record_file"
+      ]
+    },
+    {
       "id": "workspace_runtime",
       "description": "Inspect and select task workspaces, prepare repositories, and control workspace runtime services.",
       "operationIds": [
@@ -296,7 +311,11 @@
         "list_project_repositories",
         "list_responsibilities",
         "get_responsibility",
-        "find_responsibilities_for"
+        "find_responsibilities_for",
+        "list_record_databases",
+        "get_record_database",
+        "query_records",
+        "get_record"
       ],
       "controlPlaneOperationIds": [],
       "realSurface": "company issue search, agent/project/goal list/get routes, and responsibility list/detail/lookup routes",
@@ -533,7 +552,12 @@
         "update_responsibility",
         "delete_responsibility",
         "file_under_responsibility",
-        "remove_from_responsibility"
+        "remove_from_responsibility",
+        "create_record_database",
+        "update_record_database",
+        "upsert_record",
+        "update_record",
+        "attach_record_file"
       ],
       "controlPlaneOperationIds": [
         "append_audit_record"
