@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "loops",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Verify Loops API key/team, list mailing lists, list contact properties, list transactional email templates, look up contacts, create or update contacts, and send Loops events via the Loops REST API v1.",
+      "keyPermissions": "Create a Loops API key in Settings → API (https://app.loops.so/settings?page=api). The API key grants workspace-level access to contacts, mailing lists, transactional templates, and events; Paperclip cannot narrow or expand its provider permissions.",
+      "evidence": [
+        "https://loops.so/docs/api-reference/intro",
+        "https://app.loops.so/api/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted Loops API key against `https://app.loops.so/api/v1`, discovered 8 reviewed REST actions (5 read, 3 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only, privacy-safe Paperclip Runner agent task (`CON-29`) calling only metadata endpoints (`loops_test_api_key`, `loops_list_mailing_lists`, `loops_list_contact_properties`, `loops_list_transactional_emails`) — returning team `Paperclip Labs`, 1 mailing list (`Beta access`), 44 contact properties, and 0 transactional emails with zero contact lookups or mutations. (contact lookup and write actions covered by unit tests rather than mutating the production workspace)"
     }
   ]
 }
