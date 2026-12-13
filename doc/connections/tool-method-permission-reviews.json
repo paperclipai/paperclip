@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "emailoctopus",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List EmailOctopus subscriber lists, contacts, tags, and campaigns, inspect individual lists and contacts, and create or update contacts via the EmailOctopus REST API v2.",
+      "keyPermissions": "Create an API key in EmailOctopus under Integrations & API → API keys.",
+      "evidence": [
+        "https://emailoctopus.com/api-documentation/v2",
+        "https://api.emailoctopus.com"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live on 2026-12-13 via vaulted EmailOctopus API key (CON-42): connected in Paperclip UI (8 actions available: 6 read + 2 write, all Allowed, Track D emailoctopus-default-v1 enabled) and executed all 6 read tools (emailoctopus_list_lists, emailoctopus_get_list, emailoctopus_list_contacts, emailoctopus_get_contact, emailoctopus_list_tags, emailoctopus_list_campaigns) via Paperclip Runner returning live list Audience (b7cecd38-f6f7-11f1-97f0-3bce22146ea3), contact paperclip-test@paperclip.ing (f0d1bc62-f6f7-11f1-8a12-6b81a65201a5), 0 tags, and 0 campaigns with zero mutations. Write tools (emailoctopus_create_contact, emailoctopus_update_contact) verified via unit tests only (not run live). Not run: reconnect and revocation."
     }
   ]
 }
