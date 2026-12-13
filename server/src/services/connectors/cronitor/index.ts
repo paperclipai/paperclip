@@ -356,7 +356,12 @@ export function cronitorClient(
     const outgoingHeaders = new Headers(init.headers);
     outgoingHeaders.set("Authorization", `Basic ${basicToken}`);
     outgoingHeaders.set("Accept", "application/json");
-    return request(url, { ...init, headers: outgoingHeaders });
+    const parsedUrl = new URL(url);
+    const wireMethod =
+      init.method === "POST" && /\/monitors\/[^/]+\/pause\/\d+$/.test(parsedUrl.pathname)
+        ? "GET"
+        : init.method;
+    return request(url, { ...init, method: wireMethod, headers: outgoingHeaders });
   };
 
   const transport = createGovernedRestTransport({
@@ -680,7 +685,7 @@ export function cronitorClient(
           return runWrite(async () => {
             await transport.send({
               path: `/monitors/${encodeURIComponent(input.monitorKey)}/pause/${input.hours}`,
-              method: "GET",
+              method: "POST",
             });
             return redactAndSanitize({
               monitorKey: input.monitorKey,

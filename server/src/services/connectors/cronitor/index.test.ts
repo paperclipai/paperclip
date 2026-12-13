@@ -315,6 +315,8 @@ describe("cronitor reviewed REST connector", () => {
       hours: 12,
     })) as Record<string, unknown>;
     expect(pauseResult).toEqual({ monitorKey: "nightly-backup", hours: 12, paused: true });
+    const pauseCall = calls.find((c) => c.url.endsWith("/pause/12"));
+    expect(pauseCall?.method).toBe("GET");
 
     const deleteResult = (await client.invoke("cronitor_delete_monitor", {
       monitorKey: "nightly-backup",
@@ -463,6 +465,29 @@ describe("cronitor reviewed REST connector", () => {
       inFlightClient.invoke("cronitor_delete_monitor", { monitorKey: "job-1" }),
     ).rejects.toMatchObject({
       status: 504,
+      details: { code: "cronitor_outcome_unknown" },
+    });
+
+    for (const status of [408, 500]) {
+      const pauseErrClient = cronitorClient({ Authorization: `Bearer ${SECRET_KEY}` }, async (_url, init) => {
+        expect(init.method).toBe("GET");
+        return jsonResponse({ detail: "upstream failure" }, status);
+      });
+      await expect(
+        pauseErrClient.invoke("cronitor_pause_monitor", { monitorKey: "job-1", hours: 6 }),
+      ).rejects.toMatchObject({
+        status: 502,
+        details: { code: "cronitor_outcome_unknown" },
+      });
+    }
+
+    const pauseNetErrClient = cronitorClient({ Authorization: `Bearer ${SECRET_KEY}` }, async () => {
+      throw new TypeError("socket closed");
+    });
+    await expect(
+      pauseNetErrClient.invoke("cronitor_pause_monitor", { monitorKey: "job-1", hours: 6 }),
+    ).rejects.toMatchObject({
+      status: 502,
       details: { code: "cronitor_outcome_unknown" },
     });
 
