@@ -19,7 +19,7 @@
     "id": "gauge-default-v1",
     "version": 1,
     "summary": "Guide agents on inspecting Gauge AI visibility categories, topics, prompts, and handling writes safely.",
-    "text": "Use Gauge to measure AI search visibility, research topics and keywords, inspect AI bot traffic, and manage content workflows.\n\n- Start with read tools (`list_categories`, `list_competitors`, `get_usage_limits`, `get_category_overview`, `list_topics`, `get_prompts`) to gather exact category IDs (`cat_...`) and current visibility metrics.\n- Prefer read-only analytics and reporting queries unless the user explicitly asks to mutate prompts, topics, memory files, skills, or launch Gauge Agents runs.\n- If a write or run-launch call fails or times out, inspect the affected resource (`list_topics`, `get_prompts`, `agents_list_runs`) before retrying to avoid duplicate edits or runs."
+    "text": "Use Gauge to measure AI search visibility, research topics and keywords, inspect AI bot traffic, and manage content workflows.\n\n- Start with read tools (`list_categories`, `list_competitors`, `get_usage_limits`, `get_category_overview`, `list_topics`, `get_prompts`) and reuse category IDs verbatim as returned by `list_categories` (do not assume a string prefix).\n- Prefer read-only analytics and reporting queries unless the user explicitly asks to mutate prompts, topics, memory files, skills, or launch Gauge Agents runs.\n- If a write or run-launch call fails or times out, inspect the affected resource (`list_topics`, `get_prompts`, `agents_list_runs`) before retrying to avoid duplicate edits or runs."
   },
   "reviewedTools": {
     "reviewedAt": "2026-12-12",
