@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
+  bundleKimiProvisioner,
+  bundlePiProvisioner,
   bundleVerifiedProviderEntrypoints,
   verifiedProviderEntrypoints,
 } from "./build-verified-provider-entrypoints.mjs";
@@ -68,6 +71,41 @@ test("written provider entrypoints satisfy qualified launch permissions", async 
       const mode = (await stat(output)).mode;
       assert.equal(mode & 0o022, 0, entrypoint.name);
       assert.notEqual(mode & 0o100, 0, entrypoint.name);
+    }
+  }
+});
+
+test("overlapping builds into one output tree all succeed and leave only complete files", async (t) => {
+  const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-concurrent-entrypoints-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [piBundle, kimiBundle] = await Promise.all([
+    bundlePiProvisioner({ write: false }),
+    bundleKimiProvisioner({ write: false }),
+  ]);
+  for (let round = 0; round < 4; round += 1) {
+    const cli = join(root, `round-${round}`);
+    const builds = await Promise.allSettled(Array.from({ length: 6 }, () => Promise.all([
+      bundlePiProvisioner({ outputRoot: cli }),
+      bundleKimiProvisioner({ outputRoot: cli }),
+    ])));
+    assert.deepEqual(builds.filter(({ status }) => status === "rejected").map(({ reason }) => String(reason)), []);
+    assert.deepEqual((await readdir(cli, { recursive: true })).filter((name) => name.endsWith(".tmp")), []);
+    assert.deepEqual(await readFile(join(cli, "provision-pi.cjs")), Buffer.from(piBundle.outputFiles[0].contents));
+    assert.deepEqual(await readFile(join(cli, "provision-kimi.cjs")), Buffer.from(kimiBundle.outputFiles[0].contents));
+    for (const [source, destination] of [
+      ["scripts/pi-distribution/package.json", "pi-provision-inputs/package.json"],
+      ["scripts/pi-distribution/package-lock.json", "pi-provision-inputs/package-lock.json"],
+      ["../../patches/pi-acp@0.0.33.patch", "pi-provision-inputs/pi-acp.patch"],
+      ["src/drivers/acpx/pi-acp-runtime.ts", "pi-provision-inputs/pi-acp-runtime.ts"],
+      ["src/drivers/acpx/pi-runtime-extension.ts", "pi-provision-inputs/pi-runtime-extension.ts"],
+      ["scripts/kimi-distribution/package.json", "kimi-provision-inputs/package.json"],
+      ["scripts/kimi-distribution/package-lock.json", "kimi-provision-inputs/package-lock.json"],
+    ]) {
+      assert.deepEqual(await readFile(join(cli, destination)), await readFile(resolve(packageRoot, source)), destination);
+      if (process.platform !== "win32") {
+        assert.equal((await stat(join(cli, destination))).mode, (await stat(resolve(packageRoot, source))).mode, destination);
+      }
     }
   }
 });
