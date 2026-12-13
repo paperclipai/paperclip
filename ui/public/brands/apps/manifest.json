@@ -547,6 +547,12 @@
       "localAsset": "/brands/apps/ticktick.svg"
     },
     {
+      "slug": "tinyurl",
+      "provider": "TinyURL",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tinyurl.png"
+    },
+    {
       "slug": "todoist",
       "provider": "Todoist",
       "catalogVisible": true,
