@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "world-bank",
+      "method": "world-bank-public",
+      "auth": "none",
+      "policy": "public-unauthenticated",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only World Bank Open Data Indicators v2 queries for countries, macroeconomic indicators, and historical country-indicator time series.",
+      "evidence": [
+        "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+        "https://api.worldbank.org/v2/country/US?format=json"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live in local Paperclip test-drive on 2026-12-13 (CON-64): connected World Bank public REST API (No sign-in) via GET /v2/country/US probe, confirmed Reads 4 Allowed, and invoked world_bank_get_country (US/USA), world_bank_list_countries (NAC, total 3), world_bank_list_indicators (NY.GDP.MKTP.CD), and world_bank_get_indicator_data (US 2025 GDP US$30,769,700,000,000, lastUpdated 2026-11-11) via Paperclip Runner."
     }
   ]
 }
