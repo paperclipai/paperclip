@@ -55,7 +55,7 @@ export const muxOperations = [
   operation(
     "list_uploads",
     "List Mux direct uploads",
-    "List direct upload URLs and upload statuses in the Mux environment.",
+    "List direct upload metadata and statuses in the Mux environment (signed upload URLs are omitted for safety).",
     "read",
     z.object({
       limit: z.number().int().min(1).max(100).optional().describe("Items per page (default 25, max 100)."),
