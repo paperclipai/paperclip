@@ -20773,6 +20773,65 @@ describe("runnerd provider runtime wiring", () => {
     expect(execute.mock.calls.some(([request]) => (request.args[1] ?? "").includes('kill -"$6"'))).toBe(false);
   });
 
+  it("refuses archival if controller detach starts while stopRemoteRunnerForReplacement is waiting", async () => {
+    const current = scopedNativeExecution("replacement-restart-detach-mid-stop");
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "admitted-codex", environmentLeaseId: "admitted-lease",
+      turnId: `turn_attachment_${randomUUID()}`, itemId: `item_attachment_${randomUUID()}` };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+    let runnerStopped = false;
+    let markStopPaused = () => {};
+    const stopPaused = new Promise<void>(resolve => { markStopPaused = resolve; });
+    let releaseStop = () => {};
+    const stopReleased = new Promise<void>(resolve => { releaseStop = resolve; });
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (request.args[2] === "paperclip-runner-recovery-check" && script.includes('kill -"$6"')) {
+        runnerStopped = true;
+        markStopPaused();
+        await stopReleased;
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      }
+      if (request.args[2] === "paperclip-runner-recovery-check") {
+        return { exitCode: runnerStopped ? 45 : 0, timedOut: false, stderr: "", stdout: "" };
+      }
+      return { exitCode: 0, timedOut: false, stderr: "",
+        stdout: request.args[0] === "--build-metadata" ? JSON.stringify({
+          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+          packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+          durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+          providerPacks: [],
+        }) : script.includes("base64") ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "suspended" })).toString("base64")
+          : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "" };
+    });
+    const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+    const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity,
+      detachControllerForRestart: async () => undefined }));
+    state.createBackend.mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "initial" }) } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
+      runnerIngressAuthorized: true,
+      controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace",
+        environmentId: "environment", leaseId: identity.environmentLeaseId, providerKey: "daytona", runner: { execute },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never,
+      restartRecovery: { kind: "reattach_remote_runner", runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" } },
+    });
+    execute.mockClear();
+    const replacementPromise = backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never);
+    await stopPaused;
+    await expect(detachNativeSessionsForRestart([current.binding.runId])).resolves.toMatchObject({
+      inactiveRunIds: [current.binding.runId],
+    });
+    releaseStop();
+    await expect(replacementPromise).rejects.toBeInstanceOf(NativeControllerDetachedForRestartError);
+    expect(execute.mock.calls.some(([request]) => (request.args[1] ?? "").includes(".continuity-break-"))).toBe(false);
+  });
+
   it("refuses a remote replacement and keeps the saved state when the adopted runner's stop is unproven", async () => {
     const provider = "codex" as "codex" | "acpx";
     const base = scopedNativeExecution(`replacement-unproven-stop`);

@@ -7482,7 +7482,7 @@ describe("executeNativeSession recovery", () => {
         controlPlane: port,
         runnerInstanceId: "runner-recovery",
         controlPlaneInstanceId: "control-recovery",
-        startup: { signal: abortController.signal },
+        startup: { deadlineAtMs: Date.now() + 60_000, signal: abortController.signal },
       }),
     ).rejects.toBe(transientCause);
     expect(openReplacementSession).not.toHaveBeenCalled();

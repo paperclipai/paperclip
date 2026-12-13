@@ -20409,6 +20409,9 @@ async function createRunnerdBackendWithinSessionClaim(
           throw new Error(`native_runner_replacement_${verifiedStagedStop}`);
         }
       }
+      if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
+        throw new NativeControllerDetachedForRestartError();
+      }
       await measureNativeRunnerSpan(
         input.trace,
         "provider.session.archive_before_replacement",
