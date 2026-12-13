@@ -3293,6 +3293,25 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "honeycomb",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Query traces, datasets, columns, SLOs, triggers, boards, and manage Honeycomb resources under the authorized user's role.",
+      "evidence": [
+        "https://mcp.honeycomb.io/.well-known/oauth-protected-resource/mcp",
+        "https://ui.honeycomb.io/.well-known/oauth-authorization-server",
+        "https://docs.honeycomb.io/troubleshoot/product-lifecycle/mcp/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     }
   ]
 }
