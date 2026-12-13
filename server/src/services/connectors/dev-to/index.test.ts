@@ -239,5 +239,59 @@ describe("DEV.to REST connector", () => {
       details: { code: "dev_to_deadline_exceeded" },
     });
     expect(stalledCancelled).toBe(true);
+
+    // Caller AbortSignal aborts mid-stream before deadline after partial JSON chunk was buffered
+    let abortCancelled = false;
+    const callerAbort = new AbortController();
+    let emitCount = 0;
+    const partialStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitCount === 0) {
+          emitCount += 1;
+          controller.enqueue(new TextEncoder().encode("[]"));
+          return;
+        }
+        setTimeout(() => callerAbort.abort(), 15);
+        return new Promise(() => {});
+      },
+      cancel() {
+        abortCancelled = true;
+      },
+    });
+    const abortedClient = devToClient(
+      {},
+      async () => new Response(partialStream, { status: 200 }),
+      callerAbort.signal,
+      Date.now() + 10_000,
+    );
+    await expect(abortedClient.invoke("dev_to_list_tags", {})).rejects.toMatchObject({
+      status: 504,
+      details: { code: "dev_to_deadline_exceeded" },
+    });
+    expect(abortCancelled).toBe(true);
+
+    // Streaming body without content-length exceeding 4 MiB triggers dev_to_output_limit and cancels stream
+    let oversizedCancelled = false;
+    let chunkIndex = 0;
+    const oneMiB = new Uint8Array(1024 * 1024);
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunkIndex < 10) {
+          chunkIndex += 1;
+          controller.enqueue(oneMiB);
+        } else {
+          controller.close();
+        }
+      },
+      cancel() {
+        oversizedCancelled = true;
+      },
+    });
+    const overStreamClient = devToClient({}, async () => new Response(oversizedStream, { status: 200 }));
+    await expect(overStreamClient.invoke("dev_to_list_tags", {})).rejects.toMatchObject({
+      status: 502,
+      details: { code: "dev_to_output_limit" },
+    });
+    expect(oversizedCancelled).toBe(true);
   });
 });

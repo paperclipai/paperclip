@@ -98,6 +98,9 @@ export function devToClient(
           throw deadlineError;
         }
         const { done, value } = await reader.read();
+        if (bodySignal.aborted || signal.aborted || Date.now() >= deadlineAt) {
+          throw deadlineError;
+        }
         if (done) break;
         if (!value) continue;
         total += value.byteLength;
