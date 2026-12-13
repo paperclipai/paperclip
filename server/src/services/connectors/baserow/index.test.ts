@@ -155,7 +155,7 @@ describe("Baserow REST connector", () => {
       page: 2,
       size: 5,
       search: "Alpha",
-      orderBy: "-Name",
+      orderBy: "-Due date (UTC),客户",
     });
 
     expect(await client.invoke("baserow_get_row", { tableId: 42, rowId: 7 })).toEqual({
@@ -186,7 +186,7 @@ describe("Baserow REST connector", () => {
       `GET ${BASEROW_API_URL}/api/database/tokens/check/`,
       `GET ${BASEROW_API_URL}/api/database/fields/table/42/`,
       `GET ${BASEROW_API_URL}/api/database/rows/table/42/?user_field_names=true&page=1&size=20`,
-      `GET ${BASEROW_API_URL}/api/database/rows/table/42/?user_field_names=true&page=2&size=5&search=Alpha&order_by=-Name`,
+      `GET ${BASEROW_API_URL}/api/database/rows/table/42/?user_field_names=true&page=2&size=5&search=Alpha&order_by=-Due+date+%28UTC%29%2C%E5%AE%A2%E6%88%B7`,
       `GET ${BASEROW_API_URL}/api/database/rows/table/42/7/?user_field_names=true`,
       `POST ${BASEROW_API_URL}/api/database/rows/table/42/?user_field_names=true`,
       `PATCH ${BASEROW_API_URL}/api/database/rows/table/42/7/?user_field_names=true`,
@@ -208,7 +208,8 @@ describe("Baserow REST connector", () => {
       ["baserow_list_fields", { tableId: 42, extra: true }],
       ["baserow_list_rows", { tableId: -1 }],
       ["baserow_list_rows", { tableId: 42, size: 201 }],
-      ["baserow_list_rows", { tableId: 42, orderBy: "Name;DROP" }],
+      ["baserow_list_rows", { tableId: 42, orderBy: "Name, -" }],
+      ["baserow_list_rows", { tableId: 42, orderBy: "Name\nInjected" }],
       ["baserow_list_rows", { tableId: 42, extra: "nope" }],
       ["baserow_get_row", { tableId: 42, rowId: 0 }],
       ["baserow_get_row", { tableId: 42, rowId: 1, extra: true }],

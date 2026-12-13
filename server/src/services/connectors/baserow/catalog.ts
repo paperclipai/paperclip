@@ -5,9 +5,13 @@ export const BASEROW_API_URL = "https://api.baserow.io";
 export const BASEROW_METHOD = "database-token";
 
 const positiveId = z.number().int().min(1).max(2_147_483_647);
-const orderBySchema = z.string().trim().min(1).max(200).regex(
-  /^[+-]?[A-Za-z0-9_ .:-]+(?:,[+-]?[A-Za-z0-9_ .:-]+)*$/,
-  "orderBy must be a comma-separated list of field names optionally prefixed with + or -.",
+const orderBySchema = z.string().trim().min(1).max(200).refine(
+  (value) => !/[\r\n]/.test(value) && value.split(",").every((segment) => {
+    const trimmed = segment.trim();
+    const field = /^[+-]/.test(trimmed) ? trimmed.slice(1).trim() : trimmed;
+    return field.length > 0;
+  }),
+  "orderBy must be a comma-separated list of non-empty field names optionally prefixed with + or -.",
 );
 const fieldValueSchema = z.union([
   z.string().max(10_000),
