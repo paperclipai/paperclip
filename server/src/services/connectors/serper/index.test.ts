@@ -131,7 +131,16 @@ describe("Serper Track B REST connector", () => {
     const oversized = serperClient(AUTH_HEADERS, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 1024), { status: 200, headers: { "Content-Type": "application/json" } }),
     );
-    await expect(oversized.invoke("serper_search", { q: "big" })).rejects.toMatchObject({ status: 502 });
+    await expect(oversized.invoke("serper_search", { q: "big" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "serper_output_limit" },
+    });
+
+    const errorOnly = serperClient(AUTH_HEADERS, async () => jsonResponse({ message: "Unavailable" }, 200));
+    await expect(errorOnly.invoke("serper_search", { q: "bad-payload" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "serper_invalid_response" },
+    });
 
     const controller = new AbortController();
     const aborting = serperClient(
@@ -143,6 +152,9 @@ describe("Serper Track B REST connector", () => {
         }),
       controller.signal,
     );
-    await expect(aborting.invoke("serper_search", { q: "slow" })).rejects.toMatchObject({ status: 504 });
+    await expect(aborting.invoke("serper_search", { q: "slow" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "serper_deadline_exceeded" },
+    });
   });
 });

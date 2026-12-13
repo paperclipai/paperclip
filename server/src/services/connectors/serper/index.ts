@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { HttpError } from "../../../errors.js";
 import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-transport.js";
 import { SERPER_API_URL, serperOperations } from "./catalog.js";
@@ -17,18 +18,31 @@ const listOf = (value: unknown, fields: string[]): Array<Record<string, unknown>
 const compactBody = (args: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined));
 
+const WIRE_POST_ID_HEADER = "x-paperclip-wire-post-id";
+
 export function serperClient(
   headers: Record<string, string>,
   request: SerperRequest,
   signal: AbortSignal = AbortSignal.timeout(30_000),
   deadlineAt: number = Date.now() + 30_000,
 ) {
+  const pendingPostBodies = new Map<string, string>();
+
   const wireRequest: SerperRequest = (url, init) => {
     const nextHeaders = new Headers(init.headers);
     const auth = nextHeaders.get("authorization");
     if (auth?.startsWith("Bearer ")) {
       nextHeaders.delete("authorization");
       nextHeaders.set("X-API-KEY", auth.slice(7));
+    }
+    const postId = nextHeaders.get(WIRE_POST_ID_HEADER);
+    if (postId) {
+      nextHeaders.delete(WIRE_POST_ID_HEADER);
+      const rawBody = pendingPostBodies.get(postId);
+      if (rawBody !== undefined) {
+        nextHeaders.set("Content-Type", "application/json");
+        return request(url, { ...init, method: "POST", headers: nextHeaders, body: rawBody });
+      }
     }
     return request(url, { ...init, headers: nextHeaders });
   };
@@ -84,13 +98,33 @@ export function serperClient(
     return sanitize(pick(account, ["balance", "rateLimit"]));
   }
 
-  async function searchPost(path: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const response = await transport.send({ path, method: "POST", jsonBody: compactBody(args) });
-    const body = record(response.body);
-    if (Object.keys(body).length === 0) {
-      throw failure(502, "serper_invalid_response", "Serper returned an empty search response.");
+  async function searchPost(
+    path: string,
+    args: Record<string, unknown>,
+    expectedKey: "organic" | "news" | "images" | "places" | "shopping",
+  ): Promise<Record<string, unknown>> {
+    const rawBody = JSON.stringify(compactBody(args));
+    if (Buffer.byteLength(rawBody, "utf8") > MAX_BYTES) {
+      throw failure(413, "serper_input_limit", "The Serper request exceeds 4 MiB.");
     }
-    return body;
+    const postId = randomUUID();
+    pendingPostBodies.set(postId, rawBody);
+    try {
+      const response = await transport.send({
+        path,
+        method: "GET",
+        headers: { [WIRE_POST_ID_HEADER]: postId },
+      });
+      const body = record(response.body);
+      const hasSearchParams = Boolean(body.searchParameters && typeof body.searchParameters === "object" && !Array.isArray(body.searchParameters));
+      const hasValidResults = body[expectedKey] === undefined ? hasSearchParams : Array.isArray(body[expectedKey]);
+      if (!hasValidResults || (!hasSearchParams && !Array.isArray(body[expectedKey]))) {
+        throw failure(502, "serper_invalid_response", "Serper returned an unexpected search payload.");
+      }
+      return body;
+    } finally {
+      pendingPostBodies.delete(postId);
+    }
   }
 
   async function invoke(name: string, parameters: unknown): Promise<unknown> {
@@ -105,7 +139,7 @@ export function serperClient(
       case "serper_get_account":
         return probe();
       case "serper_search": {
-        const body = await searchPost("/search", args);
+        const body = await searchPost("/search", args, "organic");
         result = {
           searchParameters: pick(body.searchParameters, ["q", "gl", "hl", "location", "num", "page", "tbs", "type", "engine"]),
           credits: typeof body.credits === "number" ? body.credits : undefined,
@@ -118,7 +152,7 @@ export function serperClient(
         break;
       }
       case "serper_news": {
-        const body = await searchPost("/news", args);
+        const body = await searchPost("/news", args, "news");
         result = {
           searchParameters: pick(body.searchParameters, ["q", "gl", "hl", "location", "num", "page", "tbs", "type", "engine"]),
           credits: typeof body.credits === "number" ? body.credits : undefined,
@@ -127,7 +161,7 @@ export function serperClient(
         break;
       }
       case "serper_images": {
-        const body = await searchPost("/images", args);
+        const body = await searchPost("/images", args, "images");
         result = {
           searchParameters: pick(body.searchParameters, ["q", "gl", "hl", "location", "num", "page", "tbs", "type", "engine"]),
           credits: typeof body.credits === "number" ? body.credits : undefined,
@@ -136,7 +170,7 @@ export function serperClient(
         break;
       }
       case "serper_places": {
-        const body = await searchPost("/places", args);
+        const body = await searchPost("/places", args, "places");
         result = {
           searchParameters: pick(body.searchParameters, ["q", "gl", "hl", "location", "num", "page", "type", "engine"]),
           credits: typeof body.credits === "number" ? body.credits : undefined,
@@ -145,7 +179,7 @@ export function serperClient(
         break;
       }
       case "serper_scholar": {
-        const body = await searchPost("/scholar", args);
+        const body = await searchPost("/scholar", args, "organic");
         result = {
           searchParameters: pick(body.searchParameters, ["q", "gl", "hl", "num", "page", "type", "engine"]),
           credits: typeof body.credits === "number" ? body.credits : undefined,
@@ -154,7 +188,7 @@ export function serperClient(
         break;
       }
       case "serper_shopping": {
-        const body = await searchPost("/shopping", args);
+        const body = await searchPost("/shopping", args, "shopping");
         result = {
           searchParameters: pick(body.searchParameters, ["q", "gl", "hl", "location", "num", "page", "type", "engine"]),
           credits: typeof body.credits === "number" ? body.credits : undefined,
