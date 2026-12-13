@@ -1,9 +1,51 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
 export const MICROLINK_API_URL = "https://api.microlink.io";
 export const MICROLINK_PUBLIC_METHOD = "rest-public";
 export const MICROLINK_API_KEY_METHOD = "rest-api-key";
+
+function isPrivateOrReservedIpv4(host: string): boolean {
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateOrReservedIpv6(rawHost: string): boolean {
+  const host = rawHost.toLowerCase();
+  if (host === "::" || host === "::1") return true;
+  if (host.startsWith("::ffff:")) {
+    const mapped = host.slice(7);
+    if (isIP(mapped) === 4) return isPrivateOrReservedIpv4(mapped);
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      return isPrivateOrReservedIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    return true;
+  }
+  const firstSegment = host.split(":")[0] ?? "";
+  const firstVal = firstSegment ? parseInt(firstSegment, 16) : 0;
+  if (Number.isNaN(firstVal)) return true;
+  if ((firstVal & 0xfe00) === 0xfc00) return true;
+  if ((firstVal & 0xffc0) === 0xfe80) return true;
+  if ((firstVal & 0xff00) === 0xff00) return true;
+  if (host.startsWith("2001:db8:") || host.startsWith("2001:0db8:")) return true;
+  return false;
+}
 
 function isSafePublicHttpUrl(value: string): boolean {
   let parsed: URL;
@@ -14,8 +56,11 @@ function isSafePublicHttpUrl(value: string): boolean {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
   if (parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false;
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) return !isPrivateOrReservedIpv4(host);
+  if (ipVersion === 6) return !isPrivateOrReservedIpv6(host);
   return true;
 }
 
