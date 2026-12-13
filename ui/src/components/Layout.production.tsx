@@ -72,6 +72,7 @@ import {
   resolveRouteSidebarSlot,
   usePluginSlots,
 } from "../plugins/slots";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -522,7 +523,7 @@ export function Layout() {
             <SidebarShell
               open={sidebarOpen}
               resizable
-              storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : undefined}
+              storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : undefined}
             >
               {designSandbox ? <DesignSandboxSidebar /> : <>
                 <div className="flex flex-1 min-h-0">

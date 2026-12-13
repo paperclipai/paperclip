@@ -15,13 +15,13 @@ describe("instance settings service", () => {
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
     const saved = JSON.parse(JSON.stringify(enabled));
     expect(normalizeExperimentalSettings(saved).enableLegacyComposerSubmit).toBe(true);
-    expect(applyExperimentalSettingsPatch(saved, { enableCases: true }).enableLegacyComposerSubmit).toBe(true);
+    expect(applyExperimentalSettingsPatch(saved, { enableDecisions: true }).enableLegacyComposerSubmit).toBe(true);
     expect(applyExperimentalSettingsPatch(saved, { enableLegacyComposerSubmit: false }).enableLegacyComposerSubmit).toBe(false);
   });
   it("keeps Agent Chat on for new and existing people, ignoring stored and managed off values", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableAgentChat).toBe(true);
     expect(INSTANCE_FEATURE_CATALOG.enableAgentChat).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
-    for (const stored of [undefined, null, {}, { enableAgentChat: false }, { enableAgentChat: false, enableCases: "invalid" }]) {
+    for (const stored of [undefined, null, {}, { enableAgentChat: false }, { enableAgentChat: false, enableDecisions: "invalid" }]) {
       expect(normalizeExperimentalSettings(stored).enableAgentChat).toBe(true);
     }
     expect(applyExperimentalSettingsPatch({}, { enableAgentChat: false }).enableAgentChat).toBe(true);
@@ -42,7 +42,7 @@ describe("instance settings service", () => {
     }
     const disabled = applyExperimentalSettingsPatch({}, { remoteWorkspaceStorageEnabled: false });
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(disabled))).remoteWorkspaceStorageEnabled).toBe(false);
-    expect(normalizeExperimentalSettings({ remoteWorkspaceStorageEnabled: false, enableCases: "invalid" }).remoteWorkspaceStorageEnabled).toBe(false);
+    expect(normalizeExperimentalSettings({ remoteWorkspaceStorageEnabled: false, enableDecisions: "invalid" }).remoteWorkspaceStorageEnabled).toBe(false);
     expect(applyExperimentalSettingsPatch(disabled, { enableStatusCards: true }).remoteWorkspaceStorageEnabled).toBe(false);
     expect(applyExperimentalSettingsPatch(disabled, { remoteWorkspaceStorageEnabled: true }).remoteWorkspaceStorageEnabled).toBe(true);
   });
@@ -67,7 +67,7 @@ describe("instance settings service", () => {
   it("keeps Notebook off for legacy or invalid settings and round-trips explicit operator choices", () => {
     for (const stored of [undefined, null, {}, { enableApps: true },
       { enablePaperclipNotebook: "true" }, { enablePaperclipNotebook: 1 },
-      { enablePaperclipNotebook: true, enableCases: "invalid" }]) {
+      { enablePaperclipNotebook: true, enableDecisions: "invalid" }]) {
       expect(normalizeExperimentalSettings(stored).enablePaperclipNotebook).toBe(false);
     }
     const enabled = applyExperimentalSettingsPatch({}, { enablePaperclipNotebook: true });
@@ -121,6 +121,7 @@ describe("instance settings service", () => {
       enableWorkspaceDirtyQuarantineRepair: false,
       enableNewestFirstIssueThread: true,
       enablePipelines: true,
+      enableCases: true,
     })).toEqual({
       enableEnvironments: true,
       enableNativeRunner: false,
@@ -151,7 +152,6 @@ describe("instance settings service", () => {
       enableLegacyComposerSubmit: false,
       enableExternalObjects: false,
       enableSmokeLab: false,
-      enableCases: false,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
@@ -160,6 +160,7 @@ describe("instance settings service", () => {
       enableSummaries: false,
       enableStatusCards: false,
       enableResponsibilities: false,
+      enableRecords: false,
       enableDecisions: false,
       enableFastResponses: false,
       enableGoalsSidebarLink: true,
@@ -193,7 +194,7 @@ describe("instance settings service", () => {
   it("keeps Apps on for empty, legacy, and explicitly disabled stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableApps).toBe(true);
     expect(normalizeExperimentalSettings({}).enableApps).toBe(true);
-    expect(normalizeExperimentalSettings({ enableCases: true }).enableApps).toBe(true);
+    expect(normalizeExperimentalSettings({ enableDecisions: true }).enableApps).toBe(true);
     expect(normalizeExperimentalSettings({ enableApps: false }).enableApps).toBe(true);
   });
 
@@ -325,6 +326,20 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(undefined).enableBetaSkills).toBe(false);
     expect(normalizeExperimentalSettings({}).enableBetaSkills).toBe(false);
     expect(normalizeExperimentalSettings({ enableBetaSkills: true }).enableBetaSkills).toBe(true);
+  });
+
+  it("defaults enableRecords to false and round-trips experimental patches", () => {
+    expect(normalizeExperimentalSettings(undefined).enableRecords).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableRecords).toBe(false);
+    expect(INSTANCE_FEATURE_CATALOG.enableRecords).toMatchObject({
+      title: "Record Databases",
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    const enabled = applyExperimentalSettingsPatch({}, { enableRecords: true });
+    expect(enabled.enableRecords).toBe(true);
+    expect(applyExperimentalSettingsPatch(enabled, { enableRecords: false }).enableRecords).toBe(false);
   });
 
   it("sets worktree run execution activation fields on a false to true transition", () => {

@@ -12,6 +12,7 @@ import { GitHubAgentTrustWarning } from "@/components/GitHubAgentTrustWarning";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
 import { SlackIdentityStep } from "./SlackIdentityStep";
+import { TelegramSetup } from "./telegram/TelegramSetup";
 import { PhotonConnectStep } from "./PhotonConnectStep";
 import { EmailEndpointSetup } from "./EmailEndpointSetup";
 import {
@@ -117,6 +118,7 @@ export function isChatEndpointRepairing(
 export function ChatEndpointSetup() {
   const [params] = useSearchParams();
   if (params.get("provider") === "github") return <GitHubChatSetup />;
+  if (params.get("provider") === "telegram") return <TelegramSetup />;
   return params.get("provider") === "agentmail" ? <EmailEndpointSetup /> : <ChatSdkEndpointSetup />;
 }
 

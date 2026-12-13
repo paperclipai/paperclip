@@ -67,7 +67,7 @@ export const aiConnectionBindingSchema = z.discriminatedUnion("mode", [
     .strict(),
 ]);
 export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
-export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional() }).strict();
+export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional() }).strict();
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
 /**
@@ -219,6 +219,7 @@ export interface AiManagedConnectionSummary {
   status: "connected" | "needs_attention" | "expired" | "revoked";
   unavailableReason?: string;
   usageProbeSupported?: boolean;
+  usePaidCredits?: boolean;
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {
@@ -237,6 +238,13 @@ export interface AiConnectionList {
   canManageConnections: boolean;
   connections: AiManagedConnectionSummary[];
 }
+export const updateAiConnectionSettingsSchema = z
+  .object({
+    usePaidCredits: z.boolean(),
+  })
+  .strict();
+export type UpdateAiConnectionSettings = z.infer<typeof updateAiConnectionSettingsSchema>;
+
 export const createAiConnectionSchema = z
   .object({
     ...requirement,

@@ -19,6 +19,8 @@ import {
   companyPortabilityImportSchema,
   companyPortabilityPreviewSchema,
   createCompanySchema,
+  emergencyResumeCompanySchema,
+  emergencyStopCompanySchema,
   feedbackTargetTypeSchema,
   feedbackTraceStatusSchema,
   feedbackVoteValueSchema,
@@ -50,6 +52,11 @@ import {
   writeImportTransferPart,
 } from "../services/company-import-transfers.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
+import {
+  emergencyResumeCompany,
+  emergencyStopCompany,
+  getCompanyStopStatus,
+} from "../services/company-emergency-stop.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 import { resolvePortableExportAgentSelection } from "../services/company-portability-agent-selection.js";
 import {
@@ -1180,7 +1187,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       // like the hire routes: the CEO role does not override a denial.
       ...(req.actor.type === "agent" ? { assertCanCreateAgents: async () => {
         const decision = await access.decide({ actor: req.actor, action: "agents:create", resource: { type: "company", companyId } });
-        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a board user can import them instead.`, authorizationDeniedDetails(decision));
+        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a user can import them instead.`, authorizationDeniedDetails(decision));
       } } : {}),
     });
     try {
@@ -1391,11 +1398,56 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     res.json(company);
   });
 
+  router.get("/:companyId/stop-status", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const status = await getCompanyStopStatus(db, companyId);
+    res.json(status);
+  });
+
+  router.post("/:companyId/emergency-stop", validate(emergencyStopCompanySchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const isViewer = req.actor.memberships?.some(
+      (member) => member.companyId === companyId && member.status === "active" && member.membershipRole === "viewer",
+    );
+    if (isViewer) {
+      throw forbidden("Viewers cannot trigger company Emergency STOP");
+    }
+    const heartbeat = heartbeatService(db);
+    const status = await emergencyStopCompany(
+      db,
+      companyId,
+      { reason: req.body.reason ?? null, actor: getActorInfo(req) },
+      { cancelRun: heartbeat.cancelRun },
+    );
+    res.json(status);
+  });
+
+  router.post("/:companyId/emergency-resume", validate(emergencyResumeCompanySchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const isViewer = req.actor.memberships?.some(
+      (member) => member.companyId === companyId && member.status === "active" && member.membershipRole === "viewer",
+    );
+    if (isViewer) {
+      throw forbidden("Viewers cannot resume a stopped company");
+    }
+    const status = await emergencyResumeCompany(db, companyId, {
+      reason: req.body.reason ?? null,
+      actor: getActorInfo(req),
+    });
+    res.json(status);
+  });
+
   router.delete("/:companyId", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    const company = await svc.remove(companyId);
+    const company = await svc.remove(companyId, req.actor.type === "board" ? req.actor.userId : undefined);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;

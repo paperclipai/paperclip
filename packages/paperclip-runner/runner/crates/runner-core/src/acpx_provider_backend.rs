@@ -3709,12 +3709,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn temporary_directory(label: &str) -> PathBuf {
+        static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!(
-            "paperclip-acpx-backend-{label}-{}-{nonce}",
+            "paperclip-acpx-backend-{label}-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&directory).unwrap();

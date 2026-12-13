@@ -284,7 +284,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ? {
             type: "board",
             userId: "local-board",
-            userName: "Local Board",
+            userName: "Local user",
             userEmail: null,
             isInstanceAdmin: true,
             source: "local_implicit",
@@ -734,18 +734,18 @@ async function resolveCloudTenantActorOnce(
       }));
 
     await measureCloudBootstrapPhase("owner.company_setup", async () => {
-      await insertCloudTenantCompany(db, { companyId, companyName, now });
+      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, now }));
       if (paperclipCompanyName) {
-        await repairCloudTenantCompanyName(db, {
+        await measureCloudBootstrapPhase("owner.company_name_repair", () => repairCloudTenantCompanyName(db, {
           companyId,
           paperclipCompanyId,
           paperclipCompanyName,
           now,
-        });
+        }));
       }
       // Derive any legacy prefix from the repaired name, preserving the helper's
       // exact legacy-marker guards and the operator's own edits.
-      await repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now });
+      await measureCloudBootstrapPhase("owner.company_defaults_repair", () => repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now }));
     });
 
     effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", () => db.transaction(async tx => {
@@ -1068,7 +1068,7 @@ const LEGACY_PROVISIONED_DESCRIPTION_PREFIX = "Provisioned by Paperclip Cloud fo
  *
  * Those companies carry an opaque hash prefix and a placeholder description
  * that the operator never chose. Re-derive the prefix from the company's
- * current name, re-key the stored issue and case identifiers onto it, and drop
+ * current name, re-key the stored issue identifiers onto it, and drop
  * the placeholder. Both guards stop matching once the repair lands, so a later
  * pass is a no-op.
  */
@@ -1146,7 +1146,6 @@ async function repairCloudTenantCompanyProvisionDefaults(
           issuePrefix: candidate,
           descriptionCleared: legacyDescription !== null,
           issuesRekeyed: rekeyed.issues,
-          casesRekeyed: rekeyed.cases,
         },
       });
     });

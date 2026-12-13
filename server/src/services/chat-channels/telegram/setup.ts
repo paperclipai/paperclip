@@ -1,9 +1,12 @@
 import { createTelegramMaintenance } from "./maintenance.js";
-import type { EndpointRow, RuntimeContext } from "../runtime-types.js";
+import { TELEGRAM_ALLOWED_UPDATES } from "./polling.js";
+import type { EndpointRow, InternalSetupState, RuntimeContext } from "../runtime-types.js";
 
 import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
+import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { chatEndpoints } from "@paperclipai/db";
 
 import type {
   ConfigureChatEndpointInput,
@@ -14,6 +17,36 @@ import {
 } from "../../../errors.js";
 
 import type { EndpointRecord } from "../runtime-types.js";
+
+export function isLocalLoopbackOrigin(baseUrl: string | null): boolean {
+  if (!baseUrl) return false;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "0.0.0.0"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTelegramTransportMode(
+  webhookPublicBaseUrl: string | null,
+  isSupportedWebhookBaseUrl: (baseUrl: string | null) => boolean,
+): "webhook" | "long_polling" | "unsupported_webhook_url" {
+  if (!webhookPublicBaseUrl || isLocalLoopbackOrigin(webhookPublicBaseUrl)) {
+    return "long_polling";
+  }
+  return isSupportedWebhookBaseUrl(webhookPublicBaseUrl)
+    ? "webhook"
+    : "unsupported_webhook_url";
+}
 
 type TelegramSetupOptions = {
   fetchImpl: typeof globalThis.fetch;
@@ -26,6 +59,36 @@ type TelegramSetupOptions = {
 };
 export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
   const { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance } = options;
+
+  async function recordTelegramTransportVerified(
+    endpoint: EndpointRow,
+    transport: "webhook" | "long_polling",
+    credentialLease: CredentialMutationLeaseGuard,
+  ) {
+    const verifiedAt = new Date();
+    await db.transaction(async (tx) => {
+      await credentialLease.assertOwned(tx);
+      const current = await tx
+        .select({ setup: chatEndpoints.setup })
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, endpoint.id))
+        .for("update")
+        .then((rows) => rows[0] ?? null);
+      if (!current) return;
+      await tx
+        .update(chatEndpoints)
+        .set({
+          setup: {
+            ...current.setup,
+            webhookVerifiedAt: verifiedAt.toISOString(),
+            telegramTransport: transport,
+          } as InternalSetupState,
+          updatedAt: verifiedAt,
+        })
+        .where(eq(chatEndpoints.id, endpoint.id));
+      await credentialLease.assertOwned(tx);
+    });
+  }
 
   async function registerTelegramWebhook(endpoint: EndpointRow, input: ConfigureChatEndpointInput, credentials: Record<string, string>, credentialLease: CredentialMutationLeaseGuard, next: EndpointRecord) {
         const webhookUrl = `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${endpoint.publicId}/telegram`;
@@ -53,14 +116,7 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
             body: JSON.stringify({
               url: webhookUrl,
               secret_token: credentials.webhookSecret,
-              allowed_updates: [
-                "message",
-                "edited_message",
-                "callback_query",
-                "stopped_message_generation",
-                "message_reaction",
-                "my_chat_member",
-              ],
+              allowed_updates: [...TELEGRAM_ALLOWED_UPDATES],
               // A first-time connection may inherit stale updates from a bot
               // that was used before Paperclip owned it. Reconnect is
               // different: Telegram may be holding legitimate updates while
@@ -89,6 +145,11 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
             runtimeContextForRecord(next),
             credentialLease,
           );
+          await recordTelegramTransportVerified(
+            next.endpoint,
+            "webhook",
+            credentialLease,
+          );
         }
         // Command discovery is optional for ingress, but its provider mutation
         // is still a durable, auditable action. A transient or rate-limited
@@ -106,7 +167,55 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
           );
       }
 
-  return { registerTelegramWebhook };
+  async function configureTelegramPolling(
+    endpoint: EndpointRow,
+    input: ConfigureChatEndpointInput,
+    credentials: Record<string, string>,
+    credentialLease: CredentialMutationLeaseGuard,
+    next: EndpointRecord,
+  ) {
+    await credentialLease.assertOwned();
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${encodeURIComponent(credentials.botToken)}/deleteWebhook`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          drop_pending_updates: input.action === "configure",
+        }),
+      },
+    );
+    const result = (await response.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: unknown;
+    };
+    if (!response.ok || !result.ok) {
+      throw unprocessable(
+        `Telegram could not prepare long-polling mode: ${result.description ?? response.status}`,
+      );
+    }
+    await credentialLease.assertOwned();
+    await recordTelegramTransportVerified(
+      next.endpoint,
+      "long_polling",
+      credentialLease,
+    );
+    const commandAction = await stageTelegramMaintenance(
+      endpoint,
+      "register_commands",
+    );
+    if (commandAction) {
+      await processTelegramMaintenance(
+        commandAction.id,
+        false,
+        credentialLease,
+      );
+    }
+  }
+
+  return { registerTelegramWebhook, configureTelegramPolling };
 }
 
 const TELEGRAM_WEBHOOK_PORTS = new Set(["", "80", "88", "443", "8443"]);

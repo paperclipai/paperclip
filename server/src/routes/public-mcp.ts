@@ -1,4 +1,5 @@
 import {cloudEventAuthoritySchema} from "../services/public-mcp/cloud-event-authority.js";
+import { HttpError } from "../errors.js";
 import { verifyMcpDeviceMintContext } from "../services/public-mcp/device-mint-authority.js";
 import { mcpDiscoveryDocuments } from "../services/public-mcp/discovery.js";
 import express, { Router, type ErrorRequestHandler, type RequestHandler } from "express";
@@ -89,7 +90,17 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
   }
   router.use(oauthPath, authRateLimit(), express.urlencoded({ extended: false, limit: "16kb" }));
   router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
-  router.post(oauthPath + "/device_authorization", async (req, res) => res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown",verifyMcpDeviceMintContext(req,oauth.config.resource))));
+  router.post(oauthPath + "/device_authorization", async (req, res) => {
+    try {
+      const mint = verifyMcpDeviceMintContext(req, oauth.config.resource, req.body);
+      res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown", mint));
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 401) {
+        throw new McpOAuthError("access_denied", "Cloud device authorization failed.", 401);
+      }
+      throw error;
+    }
+  });
   router.get(oauthPath + "/authorize", async (req, res) => res.redirect(303, await oauth.authorize(req.query, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/token", async (req, res) => res.json(await oauth.token(req.body ?? {})));
   router.post(oauthPath + "/revoke", async (req, res) => {

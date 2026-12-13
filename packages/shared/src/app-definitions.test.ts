@@ -18,6 +18,7 @@ import {
   getAppStoreDefinition,
   getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
+  isRetiredReconnectableConnectionMethod,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
 } from "./app-definitions.js";
@@ -258,6 +259,24 @@ describe("AppDefinition catalog", () => {
     expect(getAvailableConnectionMethod(anthropic, "api-key")).toBeNull();
   });
 
+  it("offers the hosted 21st MCP with the documented custom API-key header", () => {
+    const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "21st-dev")!;
+    expect(app).toBeDefined();
+    expect(app.categories).toEqual(["developer"]);
+    expect(app.branding.logoUrl).toBe("/brands/apps/21st-dev.svg");
+    expect(app.methods).toHaveLength(1);
+    const connectionMethod = app.methods[0];
+    expect(connectionMethod.transport).toBe("mcp_remote");
+    expect(connectionMethod.auth).toBe("api_key");
+    expect(connectionMethod.defaults?.serverUrl).toBe("https://21st.dev/api/mcp");
+    expect(connectionMethod.keyPlacement).toEqual({ location: "header", name: "x-api-key", prefix: "" });
+    expect(connectionMethod.consoleLinks?.keys).toBe("https://21st.dev/mcp");
+    expect(connectionMethod.credentialFields?.[0]).toMatchObject({ key: "authorization", type: "password", secret: true, required: true });
+    expect(connectionMethod.credentialFields?.[0].helperMd).toContain("get_usage.aiGenerationEnabled");
+    expect(connectionMethod.guidanceMd).toContain("retired Magic");
+    expect(connectionMethod.warnings?.join(" ")).toContain("credits");
+  });
+
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
@@ -299,7 +318,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(67);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(68);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -506,15 +525,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slackbot")?.guidanceMd).toContain("reactions");
     expect(channel("slackbot")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 72 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(71);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(72);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 71);
+    ).toHaveProperty("size", 72);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -958,7 +977,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(98);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(102);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1594,6 +1613,7 @@ describe("AppDefinition catalog", () => {
       "shopify:storefront-mcp:storeDomain",
       "shopify:ucp-commerce:storeDomain",
       "supabase:management-api:projectRef",
+      "trello:rest-api-key:consumerKey",
       "vercel:rest-api-key:teamId",
     ]);
   });
@@ -1847,7 +1867,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     });
   });
 
-  it("registers Buffer with OAuth + API key methods, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
+  it("registers Buffer with API-key-only method, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
     const buffer = getConnectableAppDefinition("buffer");
     expect(buffer).toBeDefined();
     expect(buffer!.name).toBe("Buffer");
@@ -1855,8 +1875,8 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       logoUrl: "/brands/apps/buffer.svg",
       darkLogoUrl: "/brands/apps/buffer-dark.svg",
     });
-    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
     expect(buffer!.docsUrl).toBe("https://developers.buffer.com/guides/integrations/mcp.html");
+    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
     expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "buffer")).toBe(true);
     expect(buffer!.agentInstructions).toMatchObject({
       id: "buffer-default-v1",
@@ -1903,81 +1923,10 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     );
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
-    // Buffer's managed Cloud OAuth profile (buffer.mcp) is preferred when
-    // advertised by Paperclip Cloud; when unavailable, mcp-api-key comes next
-    // so hosted deployments avoid Buffer's DCR redirect-URI allowlist.
     expect(buffer!.methods.map((method) => method.key)).toEqual([
-      "managed",
       "mcp-api-key",
-      "mcp-oauth",
     ]);
-    expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("managed");
-    expect(
-      getRecommendedConnectionMethod(
-        buffer!.methods.filter((method) => method.key !== "managed"),
-      )?.key,
-    ).toBe("mcp-api-key");
-
-    const managed = buffer!.methods.find((method) => method.key === "managed");
-    expect(managed).toMatchObject({
-      transport: "mcp_remote",
-      auth: "oauth",
-      ownershipModes: ["platform_shared"],
-      oauthStrategy: "paperclip_cloud_connector",
-      connectorProfile: "buffer.mcp",
-      capabilityProfile: {
-        key: "write",
-        label: "Read, draft, and schedule",
-      },
-      defaults: {
-        serverUrl: "https://mcp.buffer.com/mcp",
-        scopesHint: [
-          "account:read",
-          "posts:read",
-          "posts:write",
-          "ideas:read",
-          "ideas:write",
-          "offline_access",
-        ],
-      },
-      riskTier: "S4",
-    });
-    expect(managed!.defaults?.scopesHint).not.toContain("insights:read");
-    expect(recommendedDefaultsForApp(buffer!, "managed")).toEqual({
-      access: "all_agents",
-      askFirstRiskLevels: [],
-    });
-
-    const oauth = buffer!.methods.find((method) => method.key === "mcp-oauth");
-    expect(oauth).toMatchObject({
-      transport: "mcp_remote",
-      auth: "oauth",
-      ownershipModes: ["dcr"],
-      capabilityProfile: {
-        key: "write",
-        label: "Read, draft, and schedule",
-      },
-      defaults: {
-        serverUrl: "https://mcp.buffer.com/mcp",
-        scopesHint: [
-          "account:read",
-          "posts:read",
-          "posts:write",
-          "ideas:read",
-          "ideas:write",
-          "insights:read",
-          "offline_access",
-        ],
-        oauthAuthorizationParams: { prompt: "consent" },
-      },
-      riskTier: "S4",
-    });
-    expect(oauth!.defaults?.scopesHint).not.toContain("account:write");
-    expect(oauth!.defaults?.scopesHint).not.toContain("channels:write");
-    expect(recommendedDefaultsForApp(buffer!, "mcp-oauth")).toEqual({
-      access: "all_agents",
-      askFirstRiskLevels: [],
-    });
+    expect(getRecommendedConnectionMethod(buffer!.methods)?.key).toBe("mcp-api-key");
 
     const apiKey = buffer!.methods.find((method) => method.key === "mcp-api-key");
     expect(apiKey).toMatchObject({
@@ -2003,6 +1952,9 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: [],
     });
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-oauth")).toBe(true);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "managed")).toBe(false);
+    expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-api-key")).toBe(false);
   });
 
   it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
@@ -2010,8 +1962,8 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     const github = getConnectableAppDefinition("github")!;
     const asana = getConnectableAppDefinition("asana")!;
 
-    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "managed"))).toBe(true);
-    expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(github.methods.find((m) => m.key === "managed"))).toBe(true);
+    expect(connectionMethodUsesManagedConnector(asana.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
 
     expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
@@ -2037,6 +1989,30 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       }),
     ).toBeNull();
   });
+});
+
+it("exposes Trello in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "trello");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/trello.svg");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Customer.io in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "customer-io");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/customer-io.svg");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Figma in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "figma");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/figma.svg");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
 describe("Remembrance remote MCP connector", () => {

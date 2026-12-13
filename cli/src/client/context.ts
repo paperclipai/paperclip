@@ -17,6 +17,12 @@ export interface ClientContextProfile {
   tokenCreatedAt?: string;
 }
 
+export function parseCliPersona(value: string): "board" | "agent" {
+  if (value === "user" || value === "board") return "board";
+  if (value === "agent") return "agent";
+  throw new Error("Invalid --persona value. Use user or agent.");
+}
+
 export interface ClientContext {
   version: 2;
   currentProfile: string;
