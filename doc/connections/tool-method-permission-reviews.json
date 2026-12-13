@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "liveblocks",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Liveblocks realtime rooms, active users, and comment threads, and create or update rooms via the reviewed REST adapter.",
+      "evidence": [
+        "https://liveblocks.io/docs/api-reference/rest-api-endpoints"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bearer secret key against `https://api.liveblocks.io/v2`, probed `GET /v2/rooms?limit=1`, verified all 6 tools (4 read, 2 write) defaulted to Allowed, and executed a strictly read-only Paperclip agent task invoking `liveblocks_list_rooms`, `liveblocks_get_room`, `liveblocks_list_threads`, and `liveblocks_list_active_users` on `paperclip-sandbox-room`. (write mutations, reconnect, and token revocation not exercised live in automated run; write paths covered by unit tests)",
+      "keyPermissions": "Copy your project secret key (`sk_dev_...` or `sk_prod_...`) from Liveblocks Dashboard -> API keys."
     }
   ]
 }
