@@ -2492,8 +2492,8 @@
         "https://you.com/docs/build-with-agents/mcp-server",
         "https://api.you.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against `https://api.you.com/mcp`, discovered all 5 read-only MCP tools (`you-balance`, `you-contents`, `you-discover`, `you-extract`, `you-search`) defaulted to Allowed, and executed a real Paperclip agent task (CON-25) calling `you-balance` (10,000 cents / $100.00 USD) and `you-search` (\"Model Context Protocol\", 3 live results from Anthropic, IBM, JetBrains).",
       "keyPermissions": "None: search, contents and research tools (usage may be billed). A read-only key is sufficient."
     },
     {

@@ -2053,3 +2053,33 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("exposes You.com with reviewed read-only tools, Track D instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "youcom");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/youcom.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/youcom-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("youcom-default-v1");
+  expect(app!.methods.find((m) => m.key === "mcp-oauth")).toMatchObject({
+    oauthClientRegistration: "dcr",
+    quarantineNewEntries: true,
+  });
+  expect(app!.methods.find((m) => m.key === "mcp-api-key")).toMatchObject({
+    quarantineNewEntries: true,
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "you-balance",
+      "you-contents",
+      "you-discover",
+      "you-extract",
+      "you-search",
+    ]),
+  );
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
