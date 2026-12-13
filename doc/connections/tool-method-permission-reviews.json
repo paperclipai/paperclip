@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "onesignal",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect OneSignal app metadata, notifications, audience segments, templates, and outcome metrics, and create or cancel notifications via the OneSignal REST API.",
+      "keyPermissions": "Create or copy an App REST API key and App ID in OneSignal under Settings → Keys & IDs.",
+      "evidence": [
+        "https://documentation.onesignal.com/reference/rest-api-overview",
+        "https://api.onesignal.com"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live on 2026-12-13 via vaulted OneSignal REST API key and required App ID (CON-43): connected in Paperclip UI (8 actions available: 6 read + 2 write, all Allowed) and executed 5 read tools (onesignal_get_app, onesignal_list_segments, onesignal_list_notifications, onesignal_list_templates, onesignal_get_outcomes) via Paperclip Runner returning live app Paperclip Sandbox (f1c3bd29-6280-4aea-9515-1b1cfb72d317, 0 players), 4 active segments (Total Users, Active Users, Inactive Users, Engaged Users), 0 notifications, 0 templates, and outcome os__click.count=0 with zero mutations. Write tools (onesignal_create_notification, onesignal_cancel_notification) and onesignal_get_notification verified via unit tests only (not run live). Not run: reconnect and revocation."
     }
   ]
 }

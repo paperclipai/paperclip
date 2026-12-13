@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "onesignal",
+      "provider": "OneSignal",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/onesignal.png",
+      "darkAsset": "/brands/apps/onesignal-dark.png"
     }
   ]
 }
