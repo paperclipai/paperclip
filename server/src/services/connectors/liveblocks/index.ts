@@ -36,6 +36,44 @@ function expectObjectList(value: unknown, label: string): Record<string, unknown
   return value.map((item) => expectObject(item, `${label} item`));
 }
 
+function extractCommentBodyText(body: unknown): string | null {
+  if (typeof body === "string") return body.slice(0, 2000);
+  if (!body || typeof body !== "object") return null;
+  const parts: string[] = [];
+  const walk = (node: unknown) => {
+    if (parts.join(" ").length >= 2000) return;
+    if (typeof node === "string") {
+      parts.push(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node && typeof node === "object") {
+      const obj = node as Record<string, unknown>;
+      if (typeof obj.text === "string") parts.push(obj.text);
+      if (Array.isArray(obj.children)) walk(obj.children);
+      if (Array.isArray(obj.content)) walk(obj.content);
+    }
+  };
+  walk(body);
+  const text = parts.join("").trim();
+  return text ? text.slice(0, 2000) : null;
+}
+
+function projectComment(raw: unknown) {
+  const c = expectObject(raw, "comment");
+  return {
+    id: typeof c.id === "string" ? c.id : null,
+    userId: typeof c.userId === "string" ? c.userId : null,
+    createdAt: typeof c.createdAt === "string" ? c.createdAt : null,
+    editedAt: typeof c.editedAt === "string" ? c.editedAt : null,
+    deletedAt: typeof c.deletedAt === "string" ? c.deletedAt : null,
+    body: extractCommentBodyText(c.body),
+  };
+}
+
 function projectRoom(raw: Record<string, unknown>) {
   if (typeof raw.id !== "string" || !raw.id.trim()) {
     throw failure(502, "liveblocks_invalid_response", "Liveblocks room payload is missing id.");
@@ -226,14 +264,19 @@ export function liveblocksClient(
             path: `/rooms/${encodeURIComponent(input.roomId)}/threads`,
           });
           const obj = expectObject(transport.sanitize(res.body), "threads");
-          const threads = expectObjectList(obj.data, "threads").map((t) => ({
-            id: typeof t.id === "string" ? t.id : null,
-            roomId: typeof t.roomId === "string" ? t.roomId : input.roomId,
-            createdAt: typeof t.createdAt === "string" ? t.createdAt : null,
-            resolved: Boolean(t.resolved),
-            commentsCount: Array.isArray(t.comments) ? t.comments.length : 0,
-            metadata: record(t.metadata),
-          }));
+          const threads = expectObjectList(obj.data, "threads").map((t) => {
+            const rawComments = Array.isArray(t.comments) ? t.comments : [];
+            const comments = rawComments.slice(0, 50).map(projectComment);
+            return {
+              id: typeof t.id === "string" ? t.id : null,
+              roomId: typeof t.roomId === "string" ? t.roomId : input.roomId,
+              createdAt: typeof t.createdAt === "string" ? t.createdAt : null,
+              resolved: Boolean(t.resolved),
+              commentsCount: rawComments.length,
+              comments,
+              metadata: record(t.metadata),
+            };
+          });
           return { roomId: input.roomId, threads, count: threads.length };
         }
 

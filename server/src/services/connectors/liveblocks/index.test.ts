@@ -90,7 +90,23 @@ describe("Liveblocks Track B REST connector", () => {
       }
       if (parsed.pathname === "/v2/rooms/paperclip-sandbox-room/threads") {
         return jsonResponse({
-          data: [{ id: "th_1", roomId: "paperclip-sandbox-room", createdAt: "2026-12-13T15:15:00Z", resolved: false, comments: [{}] }],
+          data: [{
+            id: "th_1",
+            roomId: "paperclip-sandbox-room",
+            createdAt: "2026-12-13T15:15:00Z",
+            resolved: false,
+            comments: [{
+              id: "cm_1",
+              userId: "user_1",
+              createdAt: "2026-12-13T15:15:00Z",
+              editedAt: null,
+              deletedAt: null,
+              body: {
+                version: 1,
+                content: [{ type: "paragraph", children: [{ text: `Looks great ${SECRET_KEY}` }] }],
+              },
+            }],
+          }],
         });
       }
       if (parsed.pathname === "/v2/rooms/paperclip-sandbox-room/active_users") {
@@ -115,8 +131,16 @@ describe("Liveblocks Track B REST connector", () => {
     const room = await client.invoke("liveblocks_get_room", { roomId: "paperclip-sandbox-room" }) as { id: string };
     expect(room.id).toBe("paperclip-sandbox-room");
 
-    const threads = await client.invoke("liveblocks_list_threads", { roomId: "paperclip-sandbox-room" }) as { count: number };
+    const threads = await client.invoke("liveblocks_list_threads", { roomId: "paperclip-sandbox-room" }) as {
+      count: number;
+      threads: Array<{ commentsCount: number; comments: Array<{ id: string; userId: string; body: string }> }>;
+    };
     expect(threads.count).toBe(1);
+    expect(threads.threads[0]?.commentsCount).toBe(1);
+    expect(threads.threads[0]?.comments[0]?.id).toBe("cm_1");
+    expect(threads.threads[0]?.comments[0]?.userId).toBe("user_1");
+    expect(threads.threads[0]?.comments[0]?.body).toContain("Looks great");
+    expect(threads.threads[0]?.comments[0]?.body).not.toContain(SECRET_KEY);
 
     const active = await client.invoke("liveblocks_list_active_users", { roomId: "paperclip-sandbox-room" }) as { count: number };
     expect(active.count).toBe(1);
