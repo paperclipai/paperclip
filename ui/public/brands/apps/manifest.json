@@ -364,6 +364,12 @@
       "darkAsset": "/brands/apps/make-dark.svg"
     },
     {
+      "slug": "mux",
+      "provider": "Mux",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mux.png"
+    },
+    {
       "slug": "manufact",
       "provider": "Manufact",
       "catalogVisible": false,

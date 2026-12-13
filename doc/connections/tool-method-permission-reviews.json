@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "mux",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List and inspect Mux Video assets, live streams, and direct uploads, read Mux Data analytics filters and playback errors, and create new video assets or live streams via the reviewed REST adapter.",
+      "evidence": [
+        "https://www.mux.com/docs/api-reference",
+        "https://www.mux.com/docs/core/make-api-requests"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via Access Token ID + vaulted Secret Key (HTTP Basic auth) against https://api.mux.com, verified 8 tools (6 read, 2 write) all defaulted to Allowed with Track D mux-default-v1 enabled, and ran a strictly read-only Paperclip agent task invoking mux_list_assets, mux_list_live_streams, mux_list_uploads, mux_list_data_filters, and mux_list_data_errors against live Mux environment data. Not run: reconnect and revocation flows; write actions (mux_create_asset, mux_create_live_stream) verified in unit tests only.",
+      "keyPermissions": "Create an environment-scoped Access Token in Mux Settings -> Access Tokens with Mux Video and Mux Data permissions."
     }
   ]
 }
