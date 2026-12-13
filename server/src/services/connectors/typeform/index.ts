@@ -192,10 +192,18 @@ export function typeformClient(
         const form = record(await send(`/forms/${id}`));
         result = {
           ...summarizeForm(form),
+          settings: form.settings ?? null,
           fields: Array.isArray(form.fields)
             ? form.fields.map((field) => {
                 const f = record(field);
-                return { id: f.id, ref: f.ref, title: f.title, type: f.type };
+                return {
+                  id: f.id,
+                  ref: f.ref,
+                  title: f.title,
+                  type: f.type,
+                  properties: f.properties ?? null,
+                  validations: f.validations ?? null,
+                };
               })
             : [],
         };
@@ -252,6 +260,9 @@ export function typeformClient(
             const built: Record<string, unknown> = { title: f.title, type: f.type };
             if (f.ref) built.ref = f.ref;
             if (typeof f.required === "boolean") built.validations = { required: f.required };
+            if (Array.isArray(f.choices) && f.choices.length > 0) {
+              built.properties = { choices: f.choices.map((label) => ({ label: String(label) })) };
+            }
             return built;
           });
         }

@@ -60,7 +60,24 @@ describe("Typeform REST connector", () => {
       if (url.includes("/webhooks")) return jsonResponse({ items: [{ id: "wh1", form_id: "f1", tag: "hook", url: "https://example.com/hook", enabled: true }] });
       if (init.method === "PATCH") return new Response(null, { status: 204 });
       if (url.endsWith("/forms") && init.method === "POST") return jsonResponse({ id: "f2", title: "Survey", type: "form" });
-      if (url.endsWith("/forms/f1")) return jsonResponse({ id: "f1", title: "Demo Form", type: "quiz", fields: [{ id: "q1", ref: "r1", title: "Name?", type: "short_text" }] });
+      if (url.endsWith("/forms/f1")) {
+        return jsonResponse({
+          id: "f1",
+          title: "Demo Form",
+          type: "quiz",
+          settings: { is_public: true, language: "en", show_progress_bar: true },
+          fields: [
+            {
+              id: "q1",
+              ref: "r1",
+              title: "Pick one?",
+              type: "multiple_choice",
+              properties: { choices: [{ label: "Yes" }, { label: "No" }] },
+              validations: { required: true },
+            },
+          ],
+        });
+      }
       return jsonResponse({ total_items: 1, page_count: 1, items: [{ id: "f1", title: "Demo Form", type: "quiz" }] });
     });
 
@@ -76,7 +93,10 @@ describe("Typeform REST connector", () => {
       title: "Survey",
       type: "form",
       workspaceId: "s2qBKr",
-      fields: [{ title: "Your email?", type: "email", ref: "email_q", required: true }],
+      fields: [
+        { title: "Your email?", type: "email", ref: "email_q", required: true },
+        { title: "Favorite plan?", type: "multiple_choice", choices: ["Starter", "Pro"] },
+      ],
     });
     const renamed = await client.invoke("typeform_update_form_title", { formId: "f1", title: "Renamed Form" });
     const createdWs = await client.invoke("typeform_create_workspace", { name: "New WS" });
@@ -84,7 +104,19 @@ describe("Typeform REST connector", () => {
     expect(account).toMatchObject({ userId: "u1", email: "d@e.com", alias: "Dotta" });
     expect(workspaces).toMatchObject({ totalItems: 1, workspaces: [expect.objectContaining({ id: "s2qBKr", name: "My workspace", formCount: 1 })] });
     expect(forms).toMatchObject({ totalItems: 1, forms: [expect.objectContaining({ id: "f1", title: "Demo Form" })] });
-    expect(form).toMatchObject({ id: "f1", title: "Demo Form", fields: [expect.objectContaining({ id: "q1", type: "short_text" })] });
+    expect(form).toMatchObject({
+      id: "f1",
+      title: "Demo Form",
+      settings: { is_public: true, language: "en", show_progress_bar: true },
+      fields: [
+        expect.objectContaining({
+          id: "q1",
+          type: "multiple_choice",
+          properties: { choices: [{ label: "Yes" }, { label: "No" }] },
+          validations: { required: true },
+        }),
+      ],
+    });
     expect(responses).toMatchObject({ totalItems: 1, responses: [expect.objectContaining({ responseId: "r1", token: "t1" })] });
     expect(webhooks).toMatchObject({ webhooks: [expect.objectContaining({ id: "wh1", tag: "hook", enabled: true })] });
     expect(createdForm).toMatchObject({ id: "f2", title: "Survey", type: "form" });
@@ -105,7 +137,10 @@ describe("Typeform REST connector", () => {
           title: "Survey",
           type: "form",
           workspace: { href: "https://api.typeform.com/workspaces/s2qBKr" },
-          fields: [{ title: "Your email?", type: "email", ref: "email_q", validations: { required: true } }],
+          fields: [
+            { title: "Your email?", type: "email", ref: "email_q", validations: { required: true } },
+            { title: "Favorite plan?", type: "multiple_choice", properties: { choices: [{ label: "Starter" }, { label: "Pro" }] } },
+          ],
         },
       },
       {
@@ -121,6 +156,12 @@ describe("Typeform REST connector", () => {
     const okClient = typeformClient({ Authorization: `Bearer ${token}` }, vi.fn(async () => jsonResponse({ items: [] })));
     await expect(okClient.invoke("typeform_get_form", { formId: "../secret" })).rejects.toMatchObject({ status: 422 });
     await expect(okClient.invoke("typeform_get_form", { formId: "f1", extra: true })).rejects.toMatchObject({ status: 422 });
+    await expect(
+      okClient.invoke("typeform_create_form", {
+        title: "Bad MC",
+        fields: [{ title: "Missing choices", type: "multiple_choice" }],
+      }),
+    ).rejects.toMatchObject({ status: 422 });
     await expect(okClient.invoke("typeform_unknown", {})).rejects.toMatchObject({ status: 404 });
 
     const badListClient = typeformClient({ Authorization: `Bearer ${token}` }, vi.fn(async () => jsonResponse({ items: "not-an-array" })));

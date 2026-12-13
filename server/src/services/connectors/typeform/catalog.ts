@@ -35,8 +35,17 @@ const formField = z
       .describe("Typeform field type."),
     ref: safeId.optional().describe("Optional stable field reference."),
     required: z.boolean().optional().describe("Whether an answer is required."),
+    choices: z
+      .array(z.string().min(1).max(255))
+      .min(1)
+      .max(50)
+      .optional()
+      .describe("Choice labels (required when type is multiple_choice)."),
   })
-  .strict();
+  .strict()
+  .refine((field) => field.type !== "multiple_choice" || (Array.isArray(field.choices) && field.choices.length > 0), {
+    message: "multiple_choice fields require at least one choice.",
+  });
 
 function operation(
   name: string,
