@@ -1878,23 +1878,31 @@ export async function claimNativeRestartRecoveries(input: {
         (hasCheckpoint ? admissionCheckpointOnly && providerEvents.length === 0 : !hasProviderEvidence) &&
         (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt || await carriesInheritedRunnerIdentity(tx, row.run)) &&
         !(await hasNativeExecutionStartEvidence(tx, row.run));
+      const unlaunchedContinuedSession = row.coordinator.attempt === 0
+        && unclaimedContinuedSessionCandidate
+        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
       const remoteRunnerNeverLaunched = !unclaimedBootstrap && remoteWorkspace?.state === "prepared" && !pluginTask
         && !durableAuthority && stagedAttachment === null
         && row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION
-        && row.coordinator.attempt >= 1 && row.coordinator.controllerGeneration >= 1
+        && row.coordinator.controllerGeneration >= 1
         && Boolean(row.coordinator.controllerBootId && row.coordinator.controllerPid && row.coordinator.controllerProcessStartedAt)
-        // Either the executor still held the claim, or it settled a same-run
-        // bootstrap retry itself (for example after a shutdown closed its local
-        // runtime listener) and released the lease. That retry already proved
-        // no provider session, event or checkpoint; the checks below re-prove it.
+        // Either the executor still held the claim (including a prior
+        // unclaimed bootstrap claim at attempt 0 before execution ran), or the
+        // executor settled a same-run bootstrap retry itself (for example after
+        // a shutdown closed its local runtime listener) and released the lease.
+        // That retry already proved no provider session, event or checkpoint;
+        // the checks below re-prove it.
         && (row.coordinator.phase === "observed" ? Boolean(row.coordinator.leaseOwner)
-          : row.coordinator.phase === "retryable_failure" && row.run.status === "failed"
+          : row.coordinator.attempt >= 1 && row.coordinator.phase === "retryable_failure" && row.run.status === "failed"
             && row.coordinator.failureDetail?.recoveryMode === "bootstrap_retry" && !row.coordinator.leaseOwner)
         && !row.coordinator.failureDetail?.successorRunId
-        && !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt
-        && (!row.run.sessionIdBefore || continuedSessionOnly) && !row.run.sessionIdAfter
+        && ((row.coordinator.attempt === 0 && inheritedRunnerIdentity)
+          || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt))
+        && (!row.run.sessionIdBefore || (row.coordinator.attempt === 0 ? unlaunchedContinuedSession : continuedSessionOnly))
+        && !row.run.sessionIdAfter
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
-        && (continuedSessionOnly || (!hasCheckpoint && !hasProviderEvidence))
+        && ((row.coordinator.attempt === 0 ? unlaunchedContinuedSession : continuedSessionOnly)
+          || (!hasCheckpoint && !hasProviderEvidence))
         && !(await hasNativeExecutionStartEvidence(tx, row.run));
       // A settled retry starts new work, so it needs the same current
       // admission as the resumption reconciler: task pause, agent status,
@@ -2074,12 +2082,15 @@ export async function claimNativeRestartRecoveries(input: {
         }
       }
 
+      const exhaustedUnstartedBootstrap = row.coordinator.attempt === 0
+        && row.coordinator.controllerGeneration >= NATIVE_PROGRESS_CREDIT_GENERATION_LIMIT
+        && restartCredit.noProgressRestarts >= NATIVE_NO_PROGRESS_RESTART_LIMIT;
       const hold = admission.exhausted;
       const preserveExecutionBinding = hold !== null;
-      const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || interruptionExpired ? null : classification.claimKind;
+      const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || exhaustedUnstartedBootstrap || interruptionExpired ? null : classification.claimKind;
       const reason = hold?.reason ?? (ownershipChanged
         ? "task_ownership_or_status_changed"
-        : exhaustedRemoteRetry ? "execution_recovery_budget_exhausted"
+        : (exhaustedRemoteRetry || exhaustedUnstartedBootstrap) ? "execution_recovery_budget_exhausted"
           : interruptionExpired ? "native_interruption_deadline_exceeded" : classification.reason);
       // No person is asked to inspect or reconcile: unless the cause is the
       // person's, the fresh-continuation fallback continues the task.
