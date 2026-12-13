@@ -144,6 +144,12 @@
       "localAsset": "/brands/apps/coda.svg"
     },
     {
+      "slug": "coinmarketcap",
+      "provider": "CoinMarketCap",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/coinmarketcap.png"
+    },
+    {
       "slug": "composio",
       "provider": "Composio",
       "catalogVisible": true,

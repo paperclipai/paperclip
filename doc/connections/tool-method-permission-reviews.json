@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "coinmarketcap",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only cryptocurrency market data: API key credit usage, latest listings, latest quotes, static coin metadata, ID map, global market metrics, and price conversions (7 read tools) via the reviewed CoinMarketCap Pro REST API v1 adapter.",
+      "evidence": [
+        "https://coinmarketcap.com/api/documentation/v1/",
+        "https://pro-api.coinmarketcap.com/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted CoinMarketCap Pro API key (`X-CMC_PRO_API_KEY`) against `https://pro-api.coinmarketcap.com/v1`, registered 7 read-only reviewed REST actions all defaulted to Allowed, and executed a real Paperclip Runner agent task returning live key quota, BTC/ETH quotes, and global crypto market metrics.",
+      "keyPermissions": "Copy your CoinMarketCap Pro API key from https://pro.coinmarketcap.com/account. All connector actions are strictly read-only."
     }
   ]
 }
