@@ -88,10 +88,10 @@ describe("Kit REST connector", () => {
         body: typeof init.body === "string" ? JSON.parse(init.body) : null,
       });
       if (url.endsWith("/account")) return jsonResponse({ user: { id: 1 }, account: { id: 3049762, name: "Paperclip Sandbox" } });
+      if (url.endsWith("/tags/10/subscribers/4436129107") && init.method === "POST") return jsonResponse({ subscriber: { id: 4436129107 } });
       if (url.endsWith("/subscribers/4436129107")) return jsonResponse({ subscriber: { id: 4436129107, state: "active" } });
       if (url.includes("/subscribers") && init.method === "POST") return jsonResponse({ subscriber: { id: 4436129108, state: "active" } }, 201);
       if (url.includes("/subscribers")) return jsonResponse({ subscribers: [{ id: 4436129107 }], pagination: {} });
-      if (url.endsWith("/tags/10/subscribers/4436129107")) return jsonResponse({ subscriber: { id: 4436129107 } });
       if (url.includes("/tags") && init.method === "POST") return jsonResponse({ tag: { id: 10, name: "vip" } }, 201);
       if (url.includes("/tags")) return jsonResponse({ tags: [{ id: 10, name: "vip" }], pagination: {} });
       if (url.includes("/forms")) return jsonResponse({ forms: [{ id: 10325870, name: "Newsletter site" }], pagination: {} });
