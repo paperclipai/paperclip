@@ -6071,6 +6071,64 @@ describe("remote provider checkpoint restores", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("streams large SSH runner files via streamFileToSsh while keeping small files on runner.execute", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-ssh-stream-file-"));
+    const largeSource = join(root, "paperclip-runnerd");
+    const smallSource = join(root, "auth.json");
+    const sshSpec = {
+      host: "remote-host.example",
+      port: 22,
+      username: "runner",
+      remoteWorkspacePath: "/Users/runner/workspace",
+      privateKey: null,
+      knownHosts: null,
+      strictHostKeyChecking: true,
+    };
+    const execute = vi.fn().mockResolvedValue({ exitCode: 0, timedOut: false, stdout: "", stderr: "" });
+    const streamSpy = vi.spyOn(adapterSsh, "streamFileToSsh").mockResolvedValue(undefined);
+    try {
+      await writeFile(largeSource, Buffer.alloc(1024 * 1024, 0x61));
+      await writeFile(smallSource, '{"ok":true}');
+      await stageRemoteRunnerFile({
+        target: { kind: "remote", transport: "ssh", remoteCwd: "/Users/runner/workspace", spec: sshSpec } as never,
+        runner: { execute } as never,
+        sourcePath: largeSource,
+        targetPath: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
+        mode: 0o700,
+      });
+      expect(streamSpy).toHaveBeenCalledWith(expect.objectContaining({
+        spec: sshSpec,
+        sourcePath: largeSource,
+        targetPath: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
+        mode: 0o700,
+        timeoutMs: 300_000,
+      }));
+      expect(execute).not.toHaveBeenCalled();
+
+      await stageRemoteRunnerFile({
+        target: { kind: "remote", transport: "ssh", remoteCwd: "/Users/runner/workspace", spec: sshSpec } as never,
+        runner: { execute } as never,
+        sourcePath: smallSource,
+        targetPath: "/Users/runner/workspace/codex-home/auth.json",
+        mode: 0o600,
+      });
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(1);
+
+      streamSpy.mockRejectedValueOnce(new Error("gzip: No space left on device"));
+      await expect(stageRemoteRunnerFile({
+        target: { kind: "remote", transport: "ssh", remoteCwd: "/Users/runner/workspace", spec: sshSpec } as never,
+        runner: { execute } as never,
+        sourcePath: largeSource,
+        targetPath: "/Users/runner/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
+        mode: 0o700,
+      })).rejects.toThrow("runner_remote_staging_failed");
+    } finally {
+      streamSpy.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("stages and verifies read-only context with non-contiguous archive entries", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-readonly-restore-"));
     const sourcePath = join(root, "source");
