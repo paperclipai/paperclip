@@ -253,13 +253,21 @@ export function novuClient(
             query: { page: input.page ?? 0, limit: input.limit ?? 20 },
           });
           const obj = expectObject(clean(res.body), "workflows");
-          const workflows = expectObjectList(obj.data, "workflows").map((w) => ({
-            id: typeof w._id === "string" ? w._id : (typeof w.id === "string" ? w.id : null),
-            name: typeof w.name === "string" ? w.name : null,
-            active: typeof w.active === "boolean" ? w.active : null,
-            draft: typeof w.draft === "boolean" ? w.draft : null,
-            triggers: Array.isArray(w.triggers) ? w.triggers : [],
-          }));
+          const workflows = expectObjectList(obj.data, "workflows").map((w) => {
+            const id = typeof w._id === "string" && w._id.trim()
+              ? w._id
+              : (typeof w.id === "string" && w.id.trim() ? w.id : null);
+            if (!id) {
+              throw failure(502, "novu_invalid_response", "Novu workflow item is missing id.");
+            }
+            return {
+              id,
+              name: typeof w.name === "string" ? w.name : null,
+              active: typeof w.active === "boolean" ? w.active : null,
+              draft: typeof w.draft === "boolean" ? w.draft : null,
+              triggers: Array.isArray(w.triggers) ? w.triggers : [],
+            };
+          });
           return {
             page: typeof obj.page === "number" ? obj.page : (input.page ?? 0),
             totalCount: typeof obj.totalCount === "number" ? obj.totalCount : workflows.length,
@@ -275,11 +283,16 @@ export function novuClient(
             query: { page: input.page ?? 0, pageSize: input.pageSize ?? 20 },
           });
           const obj = expectObject(clean(res.body), "topics");
-          const topics = expectObjectList(obj.data, "topics").map((t) => ({
-            key: typeof t.key === "string" ? t.key : null,
-            name: typeof t.name === "string" ? t.name : null,
-            subscribersCount: Array.isArray(t.subscribers) ? t.subscribers.length : 0,
-          }));
+          const topics = expectObjectList(obj.data, "topics").map((t) => {
+            if (typeof t.key !== "string" || !t.key.trim()) {
+              throw failure(502, "novu_invalid_response", "Novu topic item is missing key.");
+            }
+            return {
+              key: t.key,
+              name: typeof t.name === "string" ? t.name : null,
+              subscribersCount: Array.isArray(t.subscribers) ? t.subscribers.length : 0,
+            };
+          });
           return {
             page: typeof obj.page === "number" ? obj.page : (input.page ?? 0),
             totalCount: typeof obj.totalCount === "number" ? obj.totalCount : topics.length,
@@ -305,12 +318,20 @@ export function novuClient(
             }),
           });
           const obj = expectObject(clean(res.body), "notifications");
-          const notifications = expectObjectList(obj.data, "notifications").map((n) => ({
-            id: typeof n._id === "string" ? n._id : null,
-            transactionId: typeof n.transactionId === "string" ? n.transactionId : null,
-            channels: Array.isArray(n.channels) ? n.channels : [],
-            createdAt: typeof n.createdAt === "string" ? n.createdAt : null,
-          }));
+          const notifications = expectObjectList(obj.data, "notifications").map((n) => {
+            const id = typeof n._id === "string" && n._id.trim()
+              ? n._id
+              : (typeof n.id === "string" && n.id.trim() ? n.id : null);
+            if (!id) {
+              throw failure(502, "novu_invalid_response", "Novu notification item is missing _id.");
+            }
+            return {
+              id,
+              transactionId: typeof n.transactionId === "string" ? n.transactionId : null,
+              channels: Array.isArray(n.channels) ? n.channels : [],
+              createdAt: typeof n.createdAt === "string" ? n.createdAt : null,
+            };
+          });
           return {
             page: typeof obj.page === "number" ? obj.page : (input.page ?? 0),
             hasMore: typeof obj.hasMore === "boolean" ? obj.hasMore : false,

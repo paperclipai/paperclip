@@ -183,6 +183,14 @@ describe("Novu Track B REST connector", () => {
       details: { code: "novu_invalid_response" },
     });
 
+    const emptyItemClient = novuClient(HEADERS, async () => jsonResponse({ data: [{}] }));
+    for (const tool of ["novu_list_workflows", "novu_list_topics", "novu_list_notifications"] as const) {
+      await expect(emptyItemClient.invoke(tool, {})).rejects.toMatchObject({
+        status: 502,
+        details: { code: "novu_invalid_response" },
+      });
+    }
+
     const emptyClient = novuClient(HEADERS, async () => jsonResponse({ data: {} }));
     await expect(emptyClient.invoke("novu_get_subscriber", { subscriberId: "sub_1" })).rejects.toMatchObject({
       status: 502,
