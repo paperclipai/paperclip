@@ -201,6 +201,12 @@
       "localAsset": "/brands/apps/gauge.png"
     },
     {
+      "slug": "giphy",
+      "provider": "GIPHY",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/giphy.png"
+    },
+    {
       "slug": "github",
       "provider": "GitHub",
       "catalogVisible": true,

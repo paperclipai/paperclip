@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { GIPHY_TOOLS, isGiphyConnection, isCurrentGiphyCatalogEntry, giphyClient, giphyRisk } from "./giphy/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "giphy", name: "GIPHY",
+    matches: isGiphyConnection, tools: GIPHY_TOOLS,
+    risk: giphyRisk, isCurrent: isCurrentGiphyCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      giphyClient(headers, request, signal, deadlineAt),
   },
 ];
 
