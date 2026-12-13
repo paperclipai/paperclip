@@ -2057,11 +2057,11 @@ it("exposes Axiom in the app store with OAuth DCR, light/dark branding, 48 revie
   expect(app!.methods[0]).toMatchObject({
     key: "mcp-oauth",
     auth: "oauth",
+    oauthClientRegistration: "dcr",
     transport: "mcp_remote",
     ownershipModes: ["dcr"],
     defaults: {
       serverUrl: "https://mcp.axiom.co/mcp",
-      oauthClientRegistration: "dcr",
       scopesHint: ["openid", "profile", "email", "offline_access"],
     },
   });

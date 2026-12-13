@@ -22,13 +22,13 @@
       "key": "mcp-oauth",
       "transport": "mcp_remote",
       "auth": "oauth",
+      "oauthClientRegistration": "dcr",
       "ownershipModes": [
         "dcr"
       ],
       "whenToUse": "Sign in to Axiom in your browser for hosted MCP access to datasets, APL queries, monitors, and dashboards.",
       "defaults": {
         "serverUrl": "https://mcp.axiom.co/mcp",
-        "oauthClientRegistration": "dcr",
         "scopesHint": [
           "openid",
           "profile",
