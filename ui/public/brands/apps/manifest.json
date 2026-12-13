@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "oh-dear",
+      "provider": "Oh Dear",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/oh-dear.png"
     }
   ]
 }

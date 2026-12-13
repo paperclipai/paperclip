@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "oh-dear",
+      "method": "oh-dear-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Oh Dear monitors, uptime/downtime, broken links, SSL certificate health, and status pages (read), and trigger check runs or snooze check alerts (write) via Oh Dear REST API using Bearer auth.",
+      "evidence": [
+        "https://ohdear.app/docs/integrations/the-oh-dear-api",
+        "https://ohdear.app/api/me"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Oh Dear API token (Bearer auth against https://ohdear.app/api) in Chrome, verified 9 actions enabled (7 read, 2 write, all defaulting to Allowed), and ran read-only Paperclip Runner task CON-58 across 6 read tools (oh_dear_list_monitors, oh_dear_get_monitor, oh_dear_get_uptime, oh_dear_get_certificate_health, oh_dear_list_broken_links, oh_dear_list_status_pages). oh_dear_get_downtime and write tools (oh_dear_request_check_run, oh_dear_snooze_check) are unit-tested only; reconnect and token revocation not run.",
+      "keyPermissions": "Create an API token in Oh Dear -> User -> API Tokens. Paperclip stores it in its encrypted vault."
     }
   ]
 }
