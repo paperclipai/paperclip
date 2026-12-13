@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import fs from "node:fs";
 import { lstat, open, readdir, readlink, stat } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -12,7 +12,7 @@ import { join } from "node:path";
 /** `sha256:<hex>` of a file, streamed. */
 export async function sha256FileStreamed(path: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path, { signal })) hash.update(chunk as Buffer);
+  for await (const chunk of fs.createReadStream(path, { signal })) hash.update(chunk as Buffer);
   return `sha256:${hash.digest("hex")}`;
 }
 

@@ -400,7 +400,9 @@ import {
 import {
   SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
   discoverCachedSshRunner,
+  installCachedSshProviderPack,
   installCachedSshRunner,
+  isSshCachedProviderPackPath,
   normalizeSha256Hex,
   populateCachedSshProviderPack,
   populateCachedSshRunner,
@@ -15810,6 +15812,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
     return result.stdout.split(/\r?\n/).map(parseRemoteExecutableCandidate)
       .filter((candidate): candidate is string => candidate !== null);
   };
+  let rejectedSshCachedPack = false;
   const packSource = await prepareVerifiedRemoteProviderPack({
     trace: input.trace,
     verifyStaged: () => measureNativeRunnerSpan(
@@ -15821,41 +15824,67 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       onRejected,
       candidates: preinstalledProviderPackRoots = await measureNativeRunnerSpan(input.trace, "provider_pack.discover", discoverPreinstalledProviderPack),
       verifyAndLink: async (preinstalledProviderPack) => {
-        const preinstalledManifest = await measureNativeRunnerSpan(
-          input.trace,
-          "provider_pack.verify_preinstalled",
-          () => verifyRemoteProviderPack(preinstalledProviderPack, true),
-        );
-        const escapedSource = preinstalledProviderPack.replaceAll(
-          "'",
-          "'\\''",
-        );
-        const escapedTarget = stagedRemoteProviderPackRoot.replaceAll(
-          "'",
-          "'\\''",
-        );
-        const escapedParent = posix
-          .dirname(stagedRemoteProviderPackRoot)
-          .replaceAll("'", "'\\''");
-        const linked = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () => remoteCommandRunner.execute({
-          command: "sh",
-          args: [
-            "-c",
-            `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
-          ],
-          cwd: remoteTarget.remoteCwd,
-          bypassSession: true,
-          timeoutMs: 10_000,
-        }));
-        if (linked.exitCode !== 0 || linked.timedOut) {
-          throw providerPackIncompatible("link_failed", "preinstalled provider pack could not be linked");
+        const isSshCached = remoteTarget.transport === "ssh" && isSshCachedProviderPackPath(preinstalledProviderPack, expectedProviderPackManifest.digest);
+        try {
+          const preinstalledManifest = await measureNativeRunnerSpan(
+            input.trace,
+            "provider_pack.verify_preinstalled",
+            () => verifyRemoteProviderPack(preinstalledProviderPack, true),
+          );
+          if (isSshCached) {
+            const installed = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () =>
+              installCachedSshProviderPack({
+                runner: remoteCommandRunner,
+                cwd: remoteTarget.remoteCwd,
+                cachedPackDir: preinstalledProviderPack,
+                targetPath: stagedRemoteProviderPackRoot,
+              }),
+            );
+            if (!installed) {
+              throw providerPackIncompatible("link_failed", "cached SSH provider pack could not be installed");
+            }
+            activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
+            selectedProviderPackManifest = preinstalledManifest;
+            await input.onLog?.(
+              "stderr",
+              "[paperclip-runner] reusing cached provider pack from the SSH host\n",
+            );
+            return;
+          }
+          const escapedSource = preinstalledProviderPack.replaceAll(
+            "'",
+            "'\\''",
+          );
+          const escapedTarget = stagedRemoteProviderPackRoot.replaceAll(
+            "'",
+            "'\\''",
+          );
+          const escapedParent = posix
+            .dirname(stagedRemoteProviderPackRoot)
+            .replaceAll("'", "'\\''");
+          const linked = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () => remoteCommandRunner.execute({
+            command: "sh",
+            args: [
+              "-c",
+              `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
+            ],
+            cwd: remoteTarget.remoteCwd,
+            bypassSession: true,
+            timeoutMs: 10_000,
+          }));
+          if (linked.exitCode !== 0 || linked.timedOut) {
+            throw providerPackIncompatible("link_failed", "preinstalled provider pack could not be linked");
+          }
+          activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
+          selectedProviderPackManifest = preinstalledManifest;
+          await input.onLog?.(
+            "stderr",
+            "[paperclip-runner] using manifest-matched preinstalled provider pack\n",
+          );
+        } catch (error) {
+          if (isSshCached) rejectedSshCachedPack = true;
+          throw error;
         }
-        activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
-        selectedProviderPackManifest = preinstalledManifest;
-        await input.onLog?.(
-          "stderr",
-          "[paperclip-runner] using manifest-matched preinstalled provider pack\n",
-        );
       },
     }),
     stageAndVerify: async () => {
@@ -15920,6 +15949,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
           cwd: remoteTarget.remoteCwd,
           sourcePackDir: stagedRemoteProviderPackRoot,
           digest: expectedProviderPackManifest.digest,
+          replaceExisting: rejectedSshCachedPack,
         });
       }
       activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;

@@ -82,19 +82,40 @@ export const SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT = [
 
 const SSH_PROVIDER_PACK_CACHE_FINALIZE_NODE_SCRIPT = [
   'const fs=require("node:fs"),path=require("node:path");',
-  'const [cacheRoot,tmpDir,digest,maxKeepRaw,minAgeRaw]=process.argv.slice(1);',
+  'const [cacheRoot,tmpDir,digest,maxKeepRaw,minAgeRaw,replaceRaw]=process.argv.slice(1);',
   'if(!/^[0-9a-f]{64}$/.test(digest))process.exit(1);',
   'const dest=path.posix.join(cacheRoot,digest);',
-  'try{fs.renameSync(tmpDir,dest);}catch(e){try{fs.rmSync(tmpDir,{recursive:true,force:true});}catch{}if(e.code!=="EEXIST"&&e.code!=="ENOTEMPTY")process.exit(1);}',
+  'const replace=replaceRaw==="1";',
+  'let stale=null;',
+  'if(replace){try{const st=fs.lstatSync(dest);if(st.isSymbolicLink())process.exit(1);stale=path.posix.join(cacheRoot,".stale."+digest+"."+process.pid);fs.renameSync(dest,stale);}catch(e){if(e.code!=="ENOENT")process.exit(1);}}',
+  'try{fs.renameSync(tmpDir,dest);}catch(e){try{fs.rmSync(tmpDir,{recursive:true,force:true});}catch{}if(stale){try{fs.renameSync(stale,dest);}catch{}}if(e.code!=="EEXIST"&&e.code!=="ENOTEMPTY")process.exit(1);}',
+  'if(stale){try{fs.rmSync(stale,{recursive:true,force:true});}catch{}}',
   'const now=new Date();try{fs.utimesSync(dest,now,now);}catch{}',
   'const maxKeep=Number(maxKeepRaw),minAge=Number(minAgeRaw);',
   'const entries=fs.readdirSync(cacheRoot).filter(n=>/^[0-9a-f]{64}$/.test(n)).map(n=>{const full=path.posix.join(cacheRoot,n);try{const st=fs.lstatSync(full);return st.isDirectory()&&!st.isSymbolicLink()?{name:n,full,mtimeMs:st.mtimeMs}:null;}catch{return null;}}).filter(Boolean).sort((a,b)=>b.mtimeMs-a.mtimeMs);',
   'for(const item of entries.slice(maxKeep)){if(item.name===digest)continue;if(Date.now()-item.mtimeMs<minAge)continue;try{fs.rmSync(item.full,{recursive:true,force:true});}catch{}}',
 ].join("");
 
+export const SSH_PROVIDER_PACK_CACHE_INSTALL_SCRIPT = [
+  "set -eu",
+  "src=$1; dst=$2",
+  'case "$src" in /*) ;; *) exit 1 ;; esac',
+  'case "$dst" in /*) ;; *) exit 1 ;; esac',
+  'test ! -L "$src" && test -d "$src" && test -f "$src/provider-pack.json" || exit 1',
+  "umask 077",
+  'mkdir -p "$(dirname "$dst")"',
+  'tmp="${dst}.tmp.$$"',
+  'trap \'rm -rf "$tmp"\' EXIT HUP INT TERM',
+  'cp -cRp "$src" "$tmp" 2>/dev/null || { rm -rf "$tmp"; cp -Rp "$src" "$tmp"; }',
+  'chmod 700 "$tmp"',
+  'rm -rf "$dst"',
+  'mv "$tmp" "$dst"',
+  "trap - EXIT HUP INT TERM",
+].join("; ");
+
 export const SSH_PROVIDER_PACK_CACHE_POPULATE_SCRIPT = [
   "set -eu",
-  "src=$1; digest=$2; max_keep=$3; min_age=$4",
+  "src=$1; digest=$2; max_keep=$3; min_age=$4; replace=${5:-0}",
   'case "$src" in /*) ;; *) exit 1 ;; esac',
   'case "$digest" in *[!0-9a-f]*) exit 1 ;; esac',
   'test "${#digest}" -eq 64 || exit 1',
@@ -106,14 +127,20 @@ export const SSH_PROVIDER_PACK_CACHE_POPULATE_SCRIPT = [
   'for d in "$p1" "$p2" "$p3"; do test ! -L "$d" || exit 1; if test -e "$d"; then test -d "$d" || exit 1; else mkdir -m 0700 "$d"; fi; done',
   'dest="$p3/$digest"',
   'test ! -L "$dest" || exit 1',
-  'if test -d "$dest" && test -f "$dest/provider-pack.json"; then touch "$dest" 2>/dev/null || true; exit 0; fi',
+  'if test "$replace" != "1" && test -d "$dest" && test -f "$dest/provider-pack.json"; then touch "$dest" 2>/dev/null || true; exit 0; fi',
   'tmp="$p3/.tmp.$digest.$$"',
   'trap \'rm -rf "$tmp"\' EXIT HUP INT TERM',
   'cp -cRp "$src" "$tmp" 2>/dev/null || { rm -rf "$tmp"; cp -Rp "$src" "$tmp"; }',
   'chmod 700 "$tmp"',
-  `node -e '${SSH_PROVIDER_PACK_CACHE_FINALIZE_NODE_SCRIPT}' "$p3" "$tmp" "$digest" "$max_keep" "$min_age"`,
+  `node -e '${SSH_PROVIDER_PACK_CACHE_FINALIZE_NODE_SCRIPT}' "$p3" "$tmp" "$digest" "$max_keep" "$min_age" "$replace"`,
   "trap - EXIT HUP INT TERM",
 ].join("; ");
+
+export function isSshCachedProviderPackPath(candidatePath: string, digest: string): boolean {
+  const digestHex = normalizeSha256Hex(digest);
+  if (!digestHex) return false;
+  return candidatePath.endsWith(`/.local/share/paperclip-runner/cache/provider-pack/${digestHex}`);
+}
 
 export async function discoverCachedSshRunner(input: {
   runner: CommandManagedRuntimeRunner;
@@ -185,11 +212,34 @@ export async function populateCachedSshRunner(input: {
   }
 }
 
+export async function installCachedSshProviderPack(input: {
+  runner: CommandManagedRuntimeRunner;
+  cwd: string;
+  cachedPackDir: string;
+  targetPath: string;
+}): Promise<boolean> {
+  const result = await input.runner.execute({
+    command: "sh",
+    args: [
+      "-c",
+      SSH_PROVIDER_PACK_CACHE_INSTALL_SCRIPT,
+      "paperclip-ssh-provider-pack-cache-install",
+      input.cachedPackDir,
+      input.targetPath,
+    ],
+    cwd: input.cwd,
+    bypassSession: true,
+    timeoutMs: 30_000,
+  });
+  return result.exitCode === 0 && !result.timedOut;
+}
+
 export async function populateCachedSshProviderPack(input: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   sourcePackDir: string;
   digest: string;
+  replaceExisting?: boolean;
   maxEntries?: number;
   minAgeMs?: number;
 }): Promise<void> {
@@ -206,6 +256,7 @@ export async function populateCachedSshProviderPack(input: {
         digestHex,
         String(input.maxEntries ?? SSH_PROVIDER_PACK_CACHE_MAX_ENTRIES),
         String(input.minAgeMs ?? SSH_CACHE_PRUNE_MIN_AGE_MS),
+        input.replaceExisting ? "1" : "0",
       ],
       cwd: input.cwd,
       bypassSession: true,

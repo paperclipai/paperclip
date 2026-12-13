@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import {
 import {
   SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
   discoverCachedSshRunner,
+  installCachedSshProviderPack,
   installCachedSshRunner,
   normalizeSha256Hex,
   populateCachedSshProviderPack,
@@ -28,7 +30,7 @@ function createLocalHomeRunner(homeDir: string): CommandManagedRuntimeRunner {
       const child = spawn(request.command, request.args ?? [], {
         cwd: request.cwd,
         env: { ...process.env, HOME: homeDir, ...(request.env ?? {}) },
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: [request.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
       });
       let stdout = "";
       let stderr = "";
@@ -39,9 +41,12 @@ function createLocalHomeRunner(homeDir: string): CommandManagedRuntimeRunner {
             child.kill("SIGKILL");
           }, request.timeoutMs)
         : null;
-      child.stdout.on("data", (chunk) => { stdout += String(chunk); });
-      child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-      child.stdin.end(request.stdin ?? "");
+      child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
+      child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+      if (child.stdin) {
+        child.stdin.on("error", () => undefined);
+        child.stdin.end(request.stdin);
+      }
       child.on("close", (code, signal) => {
         if (timer) clearTimeout(timer);
         resolve({
@@ -64,36 +69,52 @@ function sha256Hex(content: string | Buffer): string {
 }
 
 describe("cachedDirectoryTreeSha256", () => {
-  it("reuses the cached tree digest until an entry changes and clears with clearCachedFileSha256", async () => {
+  it("reuses the cached tree digest without re-reading unchanged files and clears with clearCachedFileSha256", async () => {
     clearCachedFileSha256();
     const root = await mkdtemp(join(tmpdir(), "paperclip-tree-cache-"));
+    const readSpy = vi.spyOn(fs, "createReadStream");
     try {
       await mkdir(join(root, "nested"), { recursive: true });
       await writeFile(join(root, "a.txt"), "alpha");
       await writeFile(join(root, "nested", "b.txt"), "beta");
       const unsupported = (rel: string) => new Error(`unsupported ${rel}`);
       const expectedFirst = await sha256DirectoryTreeStreamed(root, unsupported);
+      readSpy.mockClear();
+
       const first = await cachedDirectoryTreeSha256(root, unsupported);
-      const second = await cachedDirectoryTreeSha256(root, unsupported);
       expect(first).toBe(expectedFirst);
+      expect(readSpy).toHaveBeenCalledTimes(2);
+
+      const second = await cachedDirectoryTreeSha256(root, unsupported);
       expect(second).toBe(first);
+      expect(readSpy).toHaveBeenCalledTimes(2);
 
       await writeFile(join(root, "nested", "b.txt"), "beta-updated");
-      const expectedUpdated = await sha256DirectoryTreeStreamed(root, unsupported);
       const updated = await cachedDirectoryTreeSha256(root, unsupported);
-      expect(updated).toBe(expectedUpdated);
+      expect(readSpy).toHaveBeenCalledTimes(4);
       expect(updated).not.toBe(first);
+      expect(updated).toBe(await sha256DirectoryTreeStreamed(root, unsupported));
 
+      readSpy.mockClear();
       await writeFile(join(root, "c.txt"), "gamma");
       const added = await cachedDirectoryTreeSha256(root, unsupported);
-      expect(added).toBe(await sha256DirectoryTreeStreamed(root, unsupported));
+      expect(readSpy).toHaveBeenCalledTimes(3);
       expect(added).not.toBe(updated);
+      expect(added).toBe(await sha256DirectoryTreeStreamed(root, unsupported));
 
+      readSpy.mockClear();
       const fileDigest = await cachedFileSha256(join(root, "a.txt"));
       expect(fileDigest).toBe(`sha256:${sha256Hex("alpha")}`);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(await cachedFileSha256(join(root, "a.txt"))).toBe(fileDigest);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
       clearCachedFileSha256();
+      readSpy.mockClear();
       expect(await cachedDirectoryTreeSha256(root, unsupported)).toBe(added);
+      expect(readSpy).toHaveBeenCalledTimes(3);
     } finally {
+      readSpy.mockRestore();
       clearCachedFileSha256();
       await rm(root, { recursive: true, force: true });
     }
@@ -230,6 +251,33 @@ describe("SSH artifact host cache", () => {
       expect(discovered.exitCode).toBe(0);
       expect(discovered.stdout.trim().split(/\r?\n/)[0]).toBe(entry1);
 
+      const ws2PackTarget = join(root, "ws2", ".paperclip-runtime", "paperclip-runner", "provider-pack");
+      expect(
+        await installCachedSshProviderPack({
+          runner,
+          cwd: ws1,
+          cachedPackDir: entry1,
+          targetPath: ws2PackTarget,
+        }),
+      ).toBe(true);
+      const ws2PackStat = await lstat(ws2PackTarget);
+      expect(ws2PackStat.isDirectory()).toBe(true);
+      expect(ws2PackStat.isSymbolicLink()).toBe(false);
+      expect(await readFile(join(ws2PackTarget, "dist", "index.js"), "utf8")).toBe("console.log('ok');\n");
+
+      await writeFile(join(entry1, "dist", "index.js"), "corrupted();\n");
+      await populateCachedSshProviderPack({
+        runner,
+        cwd: ws1,
+        sourcePackDir: packSrc,
+        digest: digest1,
+        replaceExisting: true,
+        maxEntries: 2,
+        minAgeMs: 0,
+      });
+      expect(await readFile(join(entry1, "dist", "index.js"), "utf8")).toBe("console.log('ok');\n");
+      expect((await readdir(cacheRoot)).filter((name) => name.startsWith(".stale.") || name.startsWith(".tmp."))).toEqual([]);
+
       const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
       await utimes(entry1, oldTime, oldTime);
 
@@ -255,6 +303,7 @@ describe("SSH artifact host cache", () => {
       await expect(access(entry1)).rejects.toThrow();
       const remaining = (await readdir(cacheRoot)).sort();
       expect(remaining).toEqual([digest2, digest3].sort());
+      expect(await readFile(join(ws2PackTarget, "dist", "index.js"), "utf8")).toBe("console.log('ok');\n");
 
       const symlinkedEntry = join(cacheRoot, sha256Hex("pack-symlink"));
       await symlink(packSrc, symlinkedEntry);
