@@ -254,6 +254,10 @@ export function issueUrl(issue: { id: string; identifier?: string | null }): str
   return `/issues/${issue.identifier ?? issue.id}`;
 }
 
+export function issueOriginRoutineId(issue: { originKind?: string | null; originId?: string | null } | undefined): string | null {
+  return issue?.originKind === "routine_execution" ? issue.originId || null : null;
+}
+
 /** Build an agent route URL using the short URL key when available. */
 const RESERVED_AGENT_ROUTE_SEGMENTS = new Set<string>(["new", "groups", ...AGENT_FILTER_TABS]);
 

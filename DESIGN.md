@@ -34,6 +34,7 @@ Existing tiers already in index.css (~80+ tokens) — extraction maps to these o
 6. **Machine values look machine-made.** IDs, costs, token counts, timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
 7. **Words are part of the system.** One name per concept across the entire UI — the canonical term is *task* (never *issue* or *ticket* in copy, labels, or empty states). Buttons name the action ("Approve hire," not "Submit"). Errors say what happened and what to do. Empty states say what to do first. **Note:** enforcing the task rename is a visible change and is explicitly OUT of the zero-visual-change extraction run; it happens in its own follow-up run.
 8. **Agent-modifiable by design.** The system must be changeable via instructions: single token source, lint rules that enforce it, and this document kept current. A correct change should be expressible as "edit tokens + run checks," not "visit 40 files."
+9. **Use links for destinations and buttons for actions.** When a control takes someone to a URL, render an anchor with a real `href`, even if it looks like a button. Use the app’s `Link` for internal routes and `<a href="…">` for external URLs. Preserve browser actions such as copying the link and opening it in a new tab. When a control performs an action without a navigation destination, such as saving a form or copying a code, render a `<button>`.
 
 ## Form and wizard footers
 
@@ -124,10 +125,14 @@ historical preparation sentence as a fallback. Authored progress text stays visi
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**
 reference. Cards have 20px padding, 12px spacing, a 16px medium ask, an inset
 context panel, and 32px actions, expressed through the existing tokens. The
-header puts the imperative at the left and the requester, time, and menu at the
-right. Prefix another assignee's name before the imperative; omit the viewer's
-own name. Keep the task status icon and link at the footer's left and the primary
-action at its far right. Keep 20px above, below, and to the right of the primary
+header groups the action and requester on the left, and the recipient, time, and
+menu on the right. Use the same header type style for the recipient: “For you,”
+“For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
+Keep the task status icon and link at the footer's left and the primary action at
+its far right. Keep 20px above, below, and to the right of the primary
 action, including on cards with nested forms. Decisions stay neutral; problem
 context uses the shared error icon and semantic destructive color. Opening an
 artifact highlights its

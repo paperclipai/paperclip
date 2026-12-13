@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,13 +14,14 @@ vi.mock("node:child_process", async (importOriginal) => {
       return actual.execFile("sh", ["-c", args.at(-1)!], options, callback);
     }),
     spawn: vi.fn((file: string, args: string[], options: Parameters<typeof actual.spawn>[2]) => {
+      if (file === "tar") return actual.spawn(file, args, options);
       if (file !== "ssh") throw new Error(`Unexpected subprocess ${file}`);
       return actual.spawn("sh", ["-c", args.at(-1)!], options);
     }),
   };
 });
 
-import { createSshCommandManagedRuntimeRunner, runSshCommand } from "./ssh.js";
+import { createSshCommandManagedRuntimeRunner, runSshCommand, streamDirectoryToSsh } from "./ssh.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -141,5 +142,59 @@ describe("SSH command-managed argv", () => {
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("two words\n");
+  });
+
+  it("streams a directory tree over SSH with permissions, exclusions, and symlink refusal", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "ssh-dir-stream-"));
+    roots.push(workspace);
+    const sourceDir = path.join(workspace, "source");
+    const targetDir = path.join(workspace, "quote's target", "provider-pack");
+    await mkdir(path.join(sourceDir, "nested"), { recursive: true });
+    await writeFile(path.join(sourceDir, "nested", "manifest.json"), '{"ok":true}', { mode: 0o644 });
+    await writeFile(path.join(sourceDir, "skip.txt"), "excluded");
+    const spec = {
+      host: "fixture.invalid", username: "fixture", port: 22,
+      remoteWorkspacePath: workspace, privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+    };
+
+    await streamDirectoryToSsh({
+      spec,
+      sourceDir,
+      targetDir,
+      mode: 0o700,
+      excludeArgs: ["--exclude=./skip.txt"],
+    });
+    expect(await readFile(path.join(targetDir, "nested", "manifest.json"), "utf8")).toBe('{"ok":true}');
+    expect((await lstat(targetDir)).mode & 0o777).toBe(0o700);
+    await expect(lstat(path.join(targetDir, "skip.txt"))).rejects.toThrow();
+
+    const outside = path.join(workspace, "outside");
+    await mkdir(outside);
+    const linkedTarget = path.join(workspace, "linked-target");
+    await symlink(outside, linkedTarget);
+    await expect(streamDirectoryToSsh({
+      spec,
+      sourceDir,
+      targetDir: linkedTarget,
+      mode: 0o700,
+    })).rejects.toThrow();
+
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled-upload"));
+    await expect(streamDirectoryToSsh({
+      spec,
+      sourceDir,
+      targetDir,
+      mode: 0o700,
+      signal: aborted.signal,
+    })).rejects.toThrow("cancelled-upload");
+
+    await expect(streamDirectoryToSsh({
+      spec,
+      sourceDir,
+      targetDir,
+      mode: 0o700,
+      excludeArgs: ["--checkpoint-action=exec=id"],
+    })).rejects.toThrow("Invalid SSH directory exclusion argument");
   });
 });

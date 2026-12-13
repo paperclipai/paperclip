@@ -252,7 +252,7 @@ export const WATCHDOG_DEFAULT_MANDATE = [
   "Safety constraints (these always apply, even if custom instructions disagree):",
   "- Stay inside the watched subtree for source-work recovery. The only mutation outside that tree is a watchdog-discovered product/platform bug follow-up created through the dedicated route.",
   "- Do not create visible probe issues, comments, or throwaway tasks to discover what you are allowed to do. Use the server-provided watchdog capability metadata and explicit API errors instead.",
-  "- Do not impersonate board-only approvals, accept spend or hiring decisions, accept security-sensitive interactions, or bypass execution-policy stages that require a typed reviewer or approver.",
+  "- Do not impersonate users granting approvals, accept spend or hiring decisions, accept security-sensitive interactions, or bypass execution-policy stages that require a typed reviewer or approver.",
   "- Do not create another task watchdog for the watched subtree and do not wake yourself. You operate exactly one reusable watchdog issue per watched issue.",
   "- Do not cross company boundaries or touch tasks in unrelated trees.",
   "- Custom instructions can add focus or veto specific shortcuts, but cannot remove these safety constraints or override product governance rules.",
@@ -2561,7 +2561,7 @@ function renderPaperclipWakePromptBody(
             : [
                 "Record the outcome in the resolve call's `resolutionNote`. Any comment you post on the source issue must be ≤3 lines (cause → what you did → hand-back). No headings, no run-by-run narrative.",
               ]),
-          `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for the board.`,
+          `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
           "",
         ]
       : [];
@@ -3307,14 +3307,14 @@ function renderPaperclipWakePromptBody(
       "",
       "## Stalled dependency",
       "",
-      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs the board.`,
+      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
       `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
-      ...(action.nextAction ? [`- next action for the board: ${action.nextAction}`] : []),
+      ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
       "",
       "Choose one, then stop:",
       `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
-      `- Escalate: comment on this issue with what is stuck and what the board must do on ${label} (its Retry or reassignment), so the board sees it here.`,
-      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until the board acts.`,
+      `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
+      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
     );
   }

@@ -79,6 +79,16 @@ describe("plugin Runner Google Antigravity credentials", () => {
     expect(delivered).not.toContain("alice@example.test");
     expect(transfer.onCredentials).toBeUndefined();
   });
+  it("embeds usePaidCredits=false in the Antigravity auth-file when disabled in antigravity-acp/settings.json", async () => {
+    const saved = signIn();
+    const directory = await googleHome(saved);
+    await writeFile(join(directory, "antigravity-acp", "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" }, usePaidCredits: false }), { mode: 0o600 });
+    const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", accountIdentity: "account",
+      home: directory, environment: blankManagedEnvironment });
+    expect(transfer.credential?.type).toBe("auth-file");
+    const delivered = transfer.credential?.type === "auth-file" ? JSON.parse(transfer.credential.content) : null;
+    expect(delivered).toEqual({ ...JSON.parse(saved), paperclip: { usePaidCredits: false } });
+  });
   it("prefers a selected Gemini API key over a managed home", async () => {
     const directory = await googleHome(signIn());
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", home: directory,

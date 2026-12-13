@@ -1,3 +1,4 @@
+import { userDisplayName } from "./user-display-name.js";
 import { and, eq, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
@@ -894,7 +895,7 @@ export async function listIssueReviewAttentionMap(
       agentRows.map((agent) => [agent.id, agent.name]),
     );
     const userNameById = new Map(
-      userRows.map((user) => [user.id, user.name]),
+      userRows.map((user) => [user.id, userDisplayName(user.id, user.name)]),
     );
     const interactionKindById = new Map(
       interactionRows.map((row) => [row.id, row.kind]),
@@ -946,9 +947,11 @@ export async function listIssueReviewAttentionMap(
               : path.kind === "interaction" && interactionResponderAgentId
                 ? (agentNameById.get(interactionResponderAgentId) ??
                   interactionResponderAgentId)
-                : path.kind === "interaction" || path.kind === "approval"
-                  ? "Board"
-                  : null,
+                : path.kind === "approval"
+                  ? "Eligible approver"
+                  : path.kind === "interaction"
+                    ? "Eligible responder"
+                    : null,
           since: path.since
             ? (path.since instanceof Date
                 ? path.since

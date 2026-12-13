@@ -260,6 +260,7 @@ describe("server telemetry sender selection", () => {
       agent_id: "agent-1",
       task_id: "task-raw-id",
       stack_id: "stack-123",
+      stack_url: "https://acme.paperclip.app",
       environment: "staging",
       deployment_source: "cloud",
       $groups: { workspace: "stack-123" },
@@ -278,6 +279,7 @@ describe("server telemetry sender selection", () => {
       deployment_source: "cloud",
       version: serverVersion,
       stack_id: "stack-123",
+      stack_url: "https://acme.paperclip.app",
       install_hash: installHash,
       attributed_via: "none",
       environment: "staging",
@@ -304,6 +306,7 @@ describe("server telemetry sender selection", () => {
           $group_set: {
             stack_slug: "acme",
             primary_host: "acme.paperclip.app",
+            stack_url: "https://acme.paperclip.app",
             environment: "staging",
             cloud_trial_inference_enabled: false,
             cloud_trial_inference_cohort: "control",
@@ -555,6 +558,52 @@ describe("server telemetry sender selection", () => {
         company_id: "company-bg", user_id: "user-creator", attributed_via: "task_creator" });
       expect(message.properties, event).not.toHaveProperty("$process_person_profile");
     }
+  });
+
+  it("Cloud: failed agent.task_run carries stack_url, raw task_id, and run_id while self-hosted omits them", async () => {
+    const RUN_ID = "5e51a0de-e718-4d57-9ad8-cb01887b075c";
+    const posthog = fakePostHog();
+    const cloudClient = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person, runId: RUN_ID }, () => {
+      trackAgentTaskRun(cloudClient, {
+        agentId: "agent-1",
+        state: "failed",
+        taskId: TASK_ID,
+        failureCause: "platform_error",
+      });
+    });
+    await shutdownTelemetry();
+
+    const failedRun = posthog.captured.find((captured) => captured.event === "agent.task_run")!;
+    expect(failedRun.properties).toMatchObject({
+      state: "failed",
+      failure_cause: "platform_error",
+      stack_id: "stack-123",
+      stack_url: "https://acme.paperclip.app",
+      task_id: TASK_ID,
+      run_id: RUN_ID,
+      company_id: "company-bg",
+      user_id: "user-creator",
+    });
+
+    resetTelemetryForTests();
+    const ossClient = initTelemetry({ enabled: true }, { env: {} })!;
+    withTelemetryActor({ companyId: "company-bg", person, runId: RUN_ID }, () => {
+      trackAgentTaskRun(ossClient, {
+        agentId: "agent-1",
+        state: "failed",
+        taskId: TASK_ID,
+        failureCause: "platform_error",
+      });
+    });
+    await shutdownTelemetry();
+
+    const ossBody = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
+    expect(ossBody).not.toContain(RUN_ID);
+    expect(ossBody).not.toContain("run_id");
+    expect(ossBody).not.toContain("stack_url");
+    expect(ossBody).not.toContain(TASK_ID);
   });
 
   it("Cloud: events outside a task scope carry no task_id", async () => {

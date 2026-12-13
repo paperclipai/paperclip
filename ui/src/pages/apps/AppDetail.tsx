@@ -69,7 +69,7 @@ import { useCompanyAdminAccess } from "../agent-groups/agent-group-identity";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
-import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
+import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
 import { actionPermissionMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
@@ -382,7 +382,14 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     () => installStateFrom(installsQuery.data?.installs ?? connection?.installs),
     [connection?.installs, installsQuery.data?.installs],
   );
-  const savedAccess = useMemo(() => accessFrom(connection?.connectionPurpose === "ai" ? undefined : profile, install), [connection?.connectionPurpose, profile, install]);
+  const savedAccess = useMemo(
+    () => accessFrom(
+      connection?.connectionPurpose === "ai" ? undefined : profile,
+      install,
+      { requiresInstall: connectionRequiresInstall(connection, install) },
+    ),
+    [connection, profile, install],
+  );
   const enabledIds = permissionDraft?.enabled ?? savedEnabledIds;
   const askFirstIds = permissionDraft?.askFirst ?? savedAskFirstIds;
   const access = permissionDraft?.access ?? savedAccess;

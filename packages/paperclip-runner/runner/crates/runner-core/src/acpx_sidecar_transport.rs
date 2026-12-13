@@ -395,11 +395,13 @@ impl AcpxSidecarTransport {
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
+                "USER",
+                "LOGNAME",
             ]);
         }
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
-            keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+            keys.extend_from_slice(&["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "USER", "LOGNAME"]);
         }
         if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
             let conflicting: &[&str] = match agent {
@@ -500,6 +502,30 @@ impl AcpxSidecarTransport {
 
     pub(crate) fn buffered_events(&self) -> impl ExactSizeIterator<Item = &AcpxSidecarEvent> {
         self.buffered_events.iter().map(|(event, _)| event)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_events_for_test(&mut self, count: usize) -> Result<(), LocalRunnerError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.buffered_events.len() < count {
+            let line = self
+                .receive_stdout_line(
+                    deadline.saturating_duration_since(Instant::now()),
+                    "test event readiness",
+                )?
+                .ok_or_else(|| {
+                    LocalRunnerError::invalid("test sidecar frames were not received")
+                })?;
+            match parse_frame(&line)? {
+                ParsedFrame::Event(event) => self.buffer_event(event, line.len())?,
+                ParsedFrame::Response(_) => {
+                    return Err(LocalRunnerError::invalid(
+                        "test sidecar responded before its first request",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn request(

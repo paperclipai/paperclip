@@ -200,7 +200,7 @@ program
 
 program
   .command("allowed-hostname")
-  .description("Allow a hostname for authenticated/private mode access")
+  .description("Allow a hostname to reach a private Paperclip instance")
   .argument("<host>", "Hostname to allow (for example dotta-macbook-pro)")
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)

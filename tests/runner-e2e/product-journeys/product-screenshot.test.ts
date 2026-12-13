@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Page } from "@playwright/test";
+import { errors, type Page } from "@playwright/test";
 import { captureProductScreenshot } from "./product-screenshot.js";
 
 const origin = "https://qa.example.test";
@@ -60,6 +60,18 @@ describe("product screenshot boundary", () => {
       expect((call?.[0] as { timeout: number }).timeout).toBeGreaterThan(0);
       expect((call?.[0] as { timeout: number }).timeout).toBeLessThanOrEqual(50);
     }
+  });
+  it("reports a capture timeout without exposing browser details", async () => {
+    const f = fixture();
+    f.screenshot.mockRejectedValueOnce(new errors.TimeoutError("browser details"));
+    await expect(captureProductScreenshot(f.page, origin, "shot.png"))
+      .rejects.toMatchObject({ outcome: "failed", code: "product_screenshot_timeout", message: "product_screenshot_timeout" });
+  });
+  it("caps capture at five seconds when the campaign has more time", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1000);
+    const f = fixture();
+    await captureProductScreenshot(f.page, origin, "shot.png", 11_000);
+    expect(f.screenshot).toHaveBeenCalledWith({ path: "shot.png", timeout: 5000 });
   });
   it("does not capture after readiness consumes the remaining deadline", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(1000), f = fixture({ afterMount: () => { now.mockReturnValue(1050); } });

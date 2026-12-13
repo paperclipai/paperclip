@@ -131,8 +131,7 @@ export function gradeChatCatalogRuns(input: {
     const followUps = sourceRuns.filter(run => chatCatalogSourceCompletionFollowUp(run, { leadId: input.leadId, source, runs }));
     const answers = sourceRuns.filter(run => !followUps.includes(run));
     const activeFollowUp = followUps.some(run => ["queued", "running"].includes(run.status));
-    const handbacks = runs.filter(run => taskId(run) !== source?.id && run.agentId === input.leadId && run.contextSnapshot?.wakeReason === "case_handoff");
-    const workers = runs.filter(run => taskId(run) !== source?.id && !handbacks.includes(run));
+    const workers = runs.filter(run => taskId(run) !== source?.id);
     const cancelled = runs.filter(run => run.status === "cancelled");
     const declared = permitsReassignment(c);
     let expected: ReturnType<NonNullable<ChatCatalogCase["expectedCancelledWorkerRun"]>>;
@@ -157,9 +156,8 @@ export function gradeChatCatalogRuns(input: {
       && answers.length > 0 && answers.every(run => run.agentId === input.leadId && run.status === "succeeded")
       && followUps.length <= 1 && followUps.every(run => ["queued", "running", "succeeded"].includes(run.status))
       && workers.every(run => typeof taskId(run) === "string" && run.agentId !== input.leadId)
-      && workers.filter(run => ["queued", "running"].includes(run.status)).length <= c.runPolicy.maximumActiveWorkerRuns
-      && handbacks.length <= (c.runPolicy.maximumLeadCaseHandbackRuns ?? 0) && handbacks.every(run => typeof taskId(run) === "string"),
-      detail: "The CEO source is settled; unfinished worker runs are separately task-bound and bounded, and any CEO run outside the source is a declared case handback. At most one product completion follow-up for that separate work may still be in flight on the source. The case oracle must additionally bind their exact task and assignee." });
+      && workers.filter(run => ["queued", "running"].includes(run.status)).length <= c.runPolicy.maximumActiveWorkerRuns,
+      detail: "The CEO source is settled; unfinished worker runs are separately task-bound and bounded. At most one product completion follow-up for that separate work may still be in flight on the source. The case oracle must additionally bind their exact task and assignee." });
   }
   return { passed: checks.every(check => check.passed), checks };
 }

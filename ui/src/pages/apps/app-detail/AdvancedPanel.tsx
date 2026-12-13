@@ -8,7 +8,7 @@ import type {
   ToolConnection,
   ToolConnectionCredentialPolicy,
 } from "@paperclipai/shared";
-import { connectionCredentialConfigPath, credentialConfigPath, getAvailableConnectionMethod, humanizeConnectionDisplayName, isGoogleWorkspaceConnectionConfig } from "@paperclipai/shared";
+import { connectionCredentialConfigPath, credentialConfigPath, getAvailableConnectionMethod, humanizeConnectionDisplayName, isGoogleWorkspaceConnectionConfig, isRetiredReconnectableConnectionMethod } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { Button } from "@/components/ui/button";
 import {
@@ -112,7 +112,8 @@ function connectionMethodUnavailable(connection: ToolConnection, galleryEntry: A
     && methodKey.length > 0
     && !!galleryEntry
     && Array.isArray(galleryEntry.methods)
-    && !getAvailableConnectionMethod(galleryEntry, methodKey);
+    && !getAvailableConnectionMethod(galleryEntry, methodKey)
+    && !isRetiredReconnectableConnectionMethod(galleryEntry.slug, methodKey);
 }
 
 function KeySection({

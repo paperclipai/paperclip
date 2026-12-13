@@ -658,7 +658,7 @@ fn admit_terminal_tool_authority(
                                 .get("continuation")
                                 .and_then(|continuation| continuation.get("kind"))
                                 .and_then(Value::as_str),
-                            Some("response_wake" | "monitor" | "case_handoff" | "same_agent")
+                            Some("response_wake" | "monitor" | "same_agent")
                         )))
         }
         "paperclip_block" => disposition == "blocked",

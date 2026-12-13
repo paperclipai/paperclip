@@ -190,6 +190,7 @@ export interface NativeRunSpanScope {
 }
 
 type NativeRunTraceSink = (event: AdapterRuntimeEvent) => Promise<void>;
+type NativeRunTraceBatchSink = (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
 
 type SpanHandle = ReturnType<StartupTraceContextHandle["tracer"]["startSpan"]>;
 
@@ -276,6 +277,7 @@ export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
+  onEventBatch?: NativeRunTraceBatchSink;
   traceContext?: StartupTraceContextHandle;
   /** Called once when the trace finishes. */
   onFinish?: () => void;
@@ -418,38 +420,59 @@ export function createNativeRunTrace(input: {
     }
   };
 
-  const emitCompletedSpanEvent = async (
+  const buildCompletedSpanEvent = (
     span: NativeRunHistoricalSpan,
-  ): Promise<void> => {
+  ): AdapterRuntimeEvent => {
     const startedAtMs = finiteMs(span.startedAtMs);
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
     const outcome = span.outcome ?? "ok";
     const attributes = safeAttributes(span.attributes);
+    return {
+      eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
+      stream: "system",
+      level: outcome === "failed" ? "warn" : "info",
+      message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
+      payload: {
+        schema: "paperclip.run-performance-span.v1",
+        traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
+        span: span.name,
+        parentSpan: span.parentName ?? "task.provider_session",
+        startOffsetMs: startedAtMs - traceStartedAtMs,
+        durationMs,
+        outcome,
+        ...attributes,
+        wallStartedAtMs: startedAtMs,
+      },
+    };
+  };
+
+  const emitCompletedSpanEvent = async (
+    span: NativeRunHistoricalSpan,
+  ): Promise<void> => {
     try {
-      await input.onEvent?.({
-        eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
-        stream: "system",
-        level: outcome === "failed" ? "warn" : "info",
-        message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
-        payload: {
-          // Keep the persisted schema identifier stable; traceSchemaVersion
-          // describes the OTel hierarchy independently of the run-log shape.
-          schema: "paperclip.run-performance-span.v1",
-          traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
-          span: span.name,
-          parentSpan: span.parentName ?? "task.provider_session",
-          startOffsetMs: startedAtMs - traceStartedAtMs,
-          durationMs,
-          outcome,
-          ...attributes,
-          // The span's own start time. The row can be written late (deferred
-          // diagnostics), so readers must not infer the start from its write time.
-          wallStartedAtMs: startedAtMs,
-        },
-      });
+      await input.onEvent?.(buildCompletedSpanEvent(span));
     } catch {
-      // A diagnostic sink failure must not fail the task.
+    }
+  };
+
+  const emitCompletedSpanEvents = async (
+    spans: readonly NativeRunHistoricalSpan[],
+  ): Promise<void> => {
+    if (spans.length === 0) return;
+    if (spans.length === 1) {
+      await emitCompletedSpanEvent(spans[0]!);
+      return;
+    }
+    if (input.onEventBatch) {
+      try {
+        await input.onEventBatch(spans.map(buildCompletedSpanEvent));
+      } catch {
+      }
+      return;
+    }
+    for (const span of spans) {
+      await emitCompletedSpanEvent(span);
     }
   };
 
@@ -665,26 +688,60 @@ export function createNativeRunTrace(input: {
     pendingDiagnostics.add(pending);
   };
 
-  // Deferred run-log rows are written one at a time, in the order their spans
-  // ended, so the sink sees the same sequence as the awaited path.
+  const pendingRunLogSpans: NativeRunHistoricalSpan[] = [];
   let runLogRows: Promise<void> = Promise.resolve();
-  const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
-    if (ended) return;
-    const written = runLogRows.then(() => emitCompletedSpanEvent(span));
+  let scheduledRunLogFlush: ReturnType<typeof setImmediate> | null = null;
+  let flushDeferredPromise: Promise<void> | null = null;
+  let resolveFlushDeferred: (() => void) | null = null;
+
+  const drainRunLogSpans = (): void => {
+    if (scheduledRunLogFlush !== null) {
+      clearImmediate(scheduledRunLogFlush);
+      scheduledRunLogFlush = null;
+    }
+    const resolveWaiter = resolveFlushDeferred;
+    flushDeferredPromise = null;
+    resolveFlushDeferred = null;
+    if (pendingRunLogSpans.length === 0) {
+      resolveWaiter?.();
+      return;
+    }
+    const batch = pendingRunLogSpans.splice(0);
+    const written = runLogRows.then(() => emitCompletedSpanEvents(batch));
     runLogRows = written;
     defer(() => written);
+    void written.finally(() => resolveWaiter?.());
+  };
+
+  const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
+    if (ended) return;
+    pendingRunLogSpans.push(span);
+    if (scheduledRunLogFlush === null) {
+      if (!flushDeferredPromise) {
+        flushDeferredPromise = new Promise<void>((resolve) => {
+          resolveFlushDeferred = resolve;
+        });
+        const waiter = flushDeferredPromise;
+        defer(() => waiter);
+      }
+      scheduledRunLogFlush = setImmediate(drainRunLogSpans);
+    }
   };
 
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
     try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
-    // Settled diagnostics can defer more (a budget breach after a deferred
-    // measurement), so drain until none remain. Judge restart recovery after
-    // the first drain, so a deferred provider span is counted, then drain its
-    // breach report.
-    while (pendingDiagnostics.size > 0) await Promise.all([...pendingDiagnostics]);
+    drainRunLogSpans();
+    while (pendingDiagnostics.size > 0) {
+      await Promise.all([...pendingDiagnostics]);
+      drainRunLogSpans();
+    }
     judgeRestartRecovery();
-    while (pendingDiagnostics.size > 0) await Promise.all([...pendingDiagnostics]);
+    drainRunLogSpans();
+    while (pendingDiagnostics.size > 0) {
+      await Promise.all([...pendingDiagnostics]);
+      drainRunLogSpans();
+    }
     if (ended) return;
     ended = true;
     const endedAtMs = Date.now();

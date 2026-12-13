@@ -13,6 +13,7 @@ import {
   agentWakeupRequests,
   agents,
   companies,
+  completionContracts,
   createDb,
   environmentLeases,
   heartbeatRunEvents,
@@ -22,6 +23,7 @@ import {
   issueThreadInteractions,
   issues,
   nativeRunFinalizations,
+  nativeRunResults,
   subscribeDatabaseWork,
 } from "@paperclipai/db";
 import {
@@ -77,7 +79,9 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     // `heartbeat_runs.wakeup_request_id` references `agent_wakeup_requests.id`,
     // so the run row must go first.
     await db.delete(nativeRunFinalizations);
+    await db.delete(nativeRunResults);
     await db.delete(heartbeatRuns);
+    await db.delete(completionContracts);
     await db.delete(agentWakeupRequests);
     await db.delete(issueRecoveryActions);
     await db.delete(issueThreadInteractions);
@@ -1272,6 +1276,92 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       expect(actions[0]).toMatchObject({ cause: "native_continuation_requires_reconciliation" });
     }
   });
+
+  it.each(["retryable_failure", "terminal_failure"] as const)(
+    "preserves task claim when a failed native run already accepted a succeeded result in %s",
+    async (coordinatorPhase) => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const runId = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId } });
+      const contractId = randomUUID();
+      const resultId = randomUUID();
+      await db.insert(completionContracts).values({
+        id: contractId,
+        companyId,
+        issueId,
+        revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1",
+        policyVersion: "fixture",
+        risk: "standard",
+        completionAuthority: "server_arbiter",
+        incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: {},
+        canonicalSha256: "a".repeat(64),
+        createdByActorType: "system",
+        createdByActorId: "test",
+      });
+      await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        completionContractId: contractId,
+        errorCode: "adapter_failed",
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(nativeRunResults).values({
+        id: resultId,
+        companyId,
+        issueId,
+        runId,
+        completionContractId: contractId,
+        serverFingerprint: resultId,
+        schemaStatus: "accepted",
+        resultJson: {
+          result: { reportedWorkDisposition: "yielded" },
+          terminal: {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "completed",
+            runTerminalState: "succeeded",
+            reportedWorkDisposition: "yielded",
+          },
+        },
+        canonicalSha256: "b".repeat(64),
+      });
+      await db.insert(nativeRunFinalizations).values({
+        companyId,
+        issueId,
+        runId,
+        phase: coordinatorPhase,
+        resultId,
+        failureCode: "workspace_finalization_failed",
+      });
+      const [existing] = await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        status: "active",
+        kind: "active_run_watchdog",
+        ownerType: "agent",
+        ownerAgentId: agentId,
+        cause: "workspace_finalization_failed",
+        fingerprint: `workspace-finalize:${runId}`,
+        evidence: { runId },
+        nextAction: "Repair and re-run workspace finalization for the persisted native result.",
+      }).returning();
+
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => undefined as never);
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const [afterAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, existing.id));
+      if (coordinatorPhase === "retryable_failure") {
+        expect(afterIssue.status).toBe("in_progress");
+        expect(afterAction.evidence.nativeFailureBlock).toBeUndefined();
+      } else {
+        expect(afterIssue.status).toBe("blocked");
+        expect(afterAction.evidence).toMatchObject({
+          nativeFailureBlock: { runId, statusVersion: afterIssue.statusVersion },
+        });
+      }
+    },
+  );
 
   it("does not open a reconciliation incident for a native run whose model the provider rejected", async () => {
     const companyId = await seedCompany();

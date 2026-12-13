@@ -237,7 +237,7 @@ function redactedStallContext(stall: StallRow, relation: IssueBlockerStallRelati
     stalledIssueId: stall.issueId, stalledIssueIdentifier: null, stalledIssueTitle: "A task you cannot read",
     stalledIssueStatus: stall.issueStatus, relation,
     recoveryAction: { id: stall.actionId, kind: "", cause: "", status: stall.status, ownerType: stall.ownerType,
-      nextAction: "Ask the board to act on it; its details are not available to you." },
+      nextAction: "Ask a user to act on it; its details are not available to you." },
   };
 }
 

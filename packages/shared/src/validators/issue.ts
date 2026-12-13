@@ -53,6 +53,7 @@ import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
 } from "../headless/labels.js";
+import { resolveLabelColorHex } from "../unified-labels.js";
 import {
   SCHEMA_REF_REGEX,
   normalizeChannelPath,
@@ -1060,14 +1061,45 @@ export type CreateAcceptedPlanDecomposition = z.infer<
   typeof createAcceptedPlanDecompositionSchema
 >;
 
-export const createIssueLabelSchema = z.object({
-  name: z.string().trim().min(1).max(48),
-  color: z
-    .string()
-    .regex(/^#(?:[0-9a-fA-F]{6})$/, "Color must be a 6-digit hex value"),
-});
+export const issueLabelColorSchema = z
+  .string()
+  .trim()
+  .transform((value, ctx) => {
+    const resolved = resolveLabelColorHex(value);
+    if (!resolved) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Color must be a 6-digit hex value or valid swatch id",
+      });
+      return z.NEVER;
+    }
+    return resolved;
+  });
+
+export const createIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    labelKey: writableKvLabelKeySchema.optional(),
+    labelValue: kvLabelValueSchema.nullable().optional(),
+    color: issueLabelColorSchema,
+  })
+  .refine((data) => Boolean(data.name || data.labelKey), {
+    message: "Provide either name or labelKey",
+    path: ["name"],
+  });
 
 export type CreateIssueLabel = z.infer<typeof createIssueLabelSchema>;
+
+export const updateIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    color: issueLabelColorSchema.optional(),
+  })
+  .refine((data) => data.name !== undefined || data.color !== undefined, {
+    message: "Provide name or color to update",
+  });
+
+export type UpdateIssueLabel = z.infer<typeof updateIssueLabelSchema>;
 
 const issueCommentAttachmentIdsSchema = z
   .array(z.string().uuid())
@@ -1573,7 +1605,7 @@ const paperclipQuestionSchema = z
     options: z.array(paperclipQuestionOptionSchema).max(128).optional(),
     customAnswer: z
       .object({
-        enabled: z.literal(true),
+        enabled: z.boolean(),
         label: maxStringLength(z.string(), 1000).optional(),
         placeholder: maxStringLength(z.string(), 1000).optional(),
       })

@@ -538,15 +538,33 @@ export async function listExecutionBlockersForIssues(
   if (!uniqueIds.length) return result;
 
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const loadRestoreHolds = () => {
+  // Fast index probe: both `loadRestoreHolds` and the fallback action queries
+  // carry deep correlated subqueries (~15ms PostgreSQL planning time each).
+  // Checking which requested issues actually have any `issue_recovery_actions`
+  // row first (~0.1ms) lets the common no-recovery-action path skip both.
+  const loadCandidateRecoveryIssueIds = async (): Promise<Set<string>> => {
+    const query = db
+      .select({ sourceIssueId: issueRecoveryActions.sourceIssueId })
+      .from(issueRecoveryActions)
+      .where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        uniqueIds.length === 1
+          ? eq(issueRecoveryActions.sourceIssueId, uniqueIds[0]!)
+          : inArray(issueRecoveryActions.sourceIssueId, uniqueIds),
+      ));
+    const rows = uniqueIds.length === 1 ? await query.limit(1) : await query;
+    return new Set(rows.map((row) => row.sourceIssueId));
+  };
+  const loadRestoreHolds = (targetIds: readonly string[]) => {
+    if (targetIds.length === 0) return Promise.resolve([] as BlockerAction[]);
     const where = and(
       eq(issueRecoveryActions.companyId, companyId),
-      uniqueIds.length === 1
-        ? eq(issueRecoveryActions.sourceIssueId, uniqueIds[0]!)
-        : inArray(issueRecoveryActions.sourceIssueId, uniqueIds),
+      targetIds.length === 1
+        ? eq(issueRecoveryActions.sourceIssueId, targetIds[0]!)
+        : inArray(issueRecoveryActions.sourceIssueId, targetIds),
       restoreHoldCandidateSql(), executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate(),
     );
-    return uniqueIds.length === 1
+    return targetIds.length === 1
       ? db.select().from(issueRecoveryActions).where(where)
         .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1)
       : db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(where)
@@ -580,7 +598,7 @@ export async function listExecutionBlockersForIssues(
   let wakeupRows: Awaited<ReturnType<typeof loadWakeups>>;
 
   if (options?.restoreHoldsOnly) {
-    const restoreHoldRows = await loadRestoreHolds();
+    const restoreHoldRows = await loadRestoreHolds(uniqueIds);
     if (!restoreHoldRows.length) return result;
     restoreHoldByIssue = new Map(restoreHoldRows.map((row) => [row.sourceIssueId, row]));
     const heldIssueIds = restoreHoldRows.map((row) => row.sourceIssueId);
@@ -601,12 +619,15 @@ export async function listExecutionBlockersForIssues(
     runById = new Map(runRows.map((row) => [row.id, row]));
     wakeupRows = fetchedWakeups;
   } else {
-    const [restoreHoldRows, issueRows, ownershipByIssue] = await Promise.all([
-      loadRestoreHolds(),
+    const [candidateRecoveryIssueIds, issueRows, ownershipByIssue] = await Promise.all([
+      loadCandidateRecoveryIssueIds(),
       loadIssues(uniqueIds),
       options?.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, uniqueIds),
     ]);
     for (const row of issueRows) conversationByIssue.set(row.id, row);
+    const restoreHoldRows = candidateRecoveryIssueIds.size > 0
+      ? await loadRestoreHolds([...candidateRecoveryIssueIds])
+      : [];
     restoreHoldByIssue = new Map(restoreHoldRows.map((row) => [row.sourceIssueId, row]));
 
     const resetPairs = uniqueIds.flatMap((id) => {
@@ -615,7 +636,7 @@ export async function listExecutionBlockersForIssues(
     });
     const boundaryPairs = uniqueIds.flatMap((id) => {
       const conv = conversationByIssue.get(id);
-      return !restoreHoldByIssue.has(id) && !ownershipByIssue.has(id) && conv?.conversationAgentId && conv.conversationBoundaryCommentId
+      return !restoreHoldByIssue.has(id) && !ownershipByIssue.has(id) && candidateRecoveryIssueIds.has(id) && conv?.conversationAgentId && conv.conversationBoundaryCommentId
         ? [{ issueId: id, commentId: conv.conversationBoundaryCommentId }] : [];
     });
     const [resetComments, boundaryComments] = await Promise.all([
@@ -640,6 +661,7 @@ export async function listExecutionBlockersForIssues(
       if (ownership) { result.set(id, ownership); continue; }
       const hold = restoreHoldByIssue.get(id);
       if (hold) { actionByIssue.set(id, hold); continue; }
+      if (!candidateRecoveryIssueIds.has(id)) continue;
       const conv = conversationByIssue.get(id);
       const boundaryCreatedAt = conv?.conversationAgentId && conv.conversationBoundaryCommentId ? boundaryByKey.get(`${id}:${conv.conversationBoundaryCommentId}`) : undefined;
       if (boundaryCreatedAt) boundedFallbackEntries.push({ issueId: id, boundaryCreatedAt });

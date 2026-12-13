@@ -130,11 +130,13 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         : run?.status === "running"
           ? "running"
           : "queued";
+  // Report both queued and running reviews as `in_progress` on GitHub so the
+  // check appears in "In progress checks" with a live timer rather than
+  // looking stalled in "Pending checks" alongside unstarted required statuses.
+  // Internal `state` still distinguishes `"queued"` from `"running"`.
   const status =
-    state === "running"
+    state === "running" || state === "queued"
       ? "in_progress"
-      : state === "queued"
-        ? "queued"
-        : "completed";
+      : "completed";
   return { disposition: "publish" as const, source, review, run, terminal, state, status };
 }

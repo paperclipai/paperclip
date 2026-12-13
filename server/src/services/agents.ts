@@ -28,7 +28,8 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     normalizeAgentRows,
     listCompanyAgentRows,
     hydrateAgentSpend,
-    getById
+    getById,
+    getIdentityById,
   } = agentRecordQueries(db);
   const updateAgent = (...args: Parameters<ReturnType<typeof createAgentLifecycle>["updateConfiguration"]>) =>
     createAgentLifecycle(db, budgetHooks).updateConfiguration(...args);
@@ -43,12 +44,13 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     },
 
     getById,
+    getIdentityById,
 
     updatePermissions: async (id: string, permissions: Record<string, unknown> & { canCreateAgents: boolean }, options?: { actorAgentId?: string | null }) => {
       const existing = await getById(id);
       if (!existing) return null;
       if (existing.status === "pending_approval") {
-        throw conflict("Pending approval agent permissions cannot be changed before board approval", {
+        throw conflict("Pending approval agent permissions cannot be changed before approval", {
           code: "pending_approval_agent_config_frozen",
           agentId: id,
           fields: ["permissions"],
@@ -60,7 +62,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           operation: "configure", targetAgentId: id, lock: "update" });
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
         if (!current) return null;
-        if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before board approval");
+        if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
         await notifyAttentionRetentionWork(tx, { companyId: current.companyId });
         return tx

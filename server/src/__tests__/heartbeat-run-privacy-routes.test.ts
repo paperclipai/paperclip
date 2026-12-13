@@ -289,7 +289,10 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
 
   it.each(["local_file", "s3_segments"])("returns 404 for private %s run content and metadata-only list stubs", async (logStore) => {
     const fixture = await seedFixture();
-    await db.update(heartbeatRuns).set({ logStore }).where(eq(heartbeatRuns.id, fixture.privateRunId));
+    await db.update(heartbeatRuns).set({
+      logStore,
+      contextSnapshot: { issueId: fixture.issueId, title: "Confidential email triage", source: "routine.dispatch" },
+    }).where(eq(heartbeatRuns.id, fixture.privateRunId));
     const app = createApp(fixture.companyId, fixture.otherAgentId);
 
     for (const path of [
@@ -325,6 +328,12 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const summarizedStub = summarizedHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
     expect(summarizedStub).toMatchObject({ redacted: true, durationMs: 60_000, costUsd: 0.42 });
     expect(summarizedStub.usageJson).toMatchObject({ inputTokens: 11, outputTokens: 7 });
+    expect(summarizedStub).not.toHaveProperty("triggeredByRoutine");
+
+    const readableHistory = await request(createApp(fixture.companyId, fixture.grantedAgentId))
+      .get(`/api/companies/${fixture.companyId}/heartbeat-runs?summary=true`).expect(200);
+    const readableRun = readableHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+    expect(readableRun).toMatchObject({ issueId: fixture.issueId, triggeredByRoutine: true });
 
     const live = await request(app).get(`/api/companies/${fixture.companyId}/live-runs`);
     expect(live.status).toBe(200);
