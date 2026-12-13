@@ -1,3 +1,4 @@
+import { projectInheritedExecutionEnv } from "./inherited-env.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { WORKSPACE_STREAM_CHUNK_BYTES } from "./workspace-manifest.js";
 
@@ -33,7 +34,7 @@ export async function runWorkspaceGitProcess(input: WorkspaceGitProcessInput): P
   const child = spawn(input.gitBinary ?? "git", [...(input.gitArgsPrefix ?? []), "-C", input.cwd, ...input.args], {
     // Background scans must not compete with real writers by refreshing the
     // index as a side effect. Mandatory locks for writes remain enforced by Git.
-    cwd: input.cwd, env: { ...(input.env ?? process.env), GIT_OPTIONAL_LOCKS: "0" },
+    cwd: input.cwd, env: { ...(input.env ?? projectInheritedExecutionEnv()), GIT_OPTIONAL_LOCKS: "0" },
     stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
   });
   let error: Error | null = null;

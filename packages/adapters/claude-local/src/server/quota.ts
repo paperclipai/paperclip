@@ -1,3 +1,4 @@
+import { projectInheritedExecutionEnv } from "@paperclipai/adapter-utils/inherited-env";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -138,7 +139,7 @@ interface ClaudeAuthStatus {
 export async function readClaudeAuthStatus(): Promise<ClaudeAuthStatus | null> {
   try {
     const { stdout } = await execFileAsync("claude", ["auth", "status"], {
-      env: process.env,
+      env: { ...projectInheritedExecutionEnv(), ...(process.env.CLAUDE_CONFIG_DIR ? { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR } : {}) },
       timeout: 5_000,
       maxBuffer: 1024 * 1024,
     });

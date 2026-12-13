@@ -1,3 +1,4 @@
+import { projectInheritedExecutionEnv } from "@paperclipai/adapter-utils/inherited-env";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -40,7 +41,7 @@ async function canonicalDirectory(value: string): Promise<string | null> {
 // insteadOf settings (including the managed SSH-to-HTTPS credential rewrite).
 async function readOrigin(cwd: string): Promise<string | null> {
   return exec("git", ["config", "--local", "--null", "--get-all", "remote.origin.url"], {
-    cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
+    cwd, env: { ...projectInheritedExecutionEnv(), GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
   }).then(result => {
     const urls = result.stdout.split("\0");
     if (urls.at(-1) === "") urls.pop();
@@ -52,7 +53,7 @@ async function readOrigin(cwd: string): Promise<string | null> {
 
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {
   const directory = await exec("git", ["rev-parse", "--path-format=absolute", flag], {
-    cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
+    cwd, env: { ...projectInheritedExecutionEnv(), GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
   }).then(result => result.stdout.trim() || null).catch(() => null);
   return directory ? canonicalDirectory(directory) : null;
 }
@@ -76,7 +77,7 @@ async function hasLinkedWorktreeStorage(cwd: string, owner: string): Promise<boo
 
 async function resolveBoundLocalOwner(cwd: string): Promise<string | null> {
   const root = await exec("git", ["rev-parse", "--show-toplevel"], {
-    cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
+    cwd, env: { ...projectInheritedExecutionEnv(), GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
   }).then(result => result.stdout.trim() || null).catch(() => null);
   return root ? canonicalDirectory(root) : null;
 }
