@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "algolia",
+  "name": "Algolia",
+  "description": "Search Algolia indices, inspect records, rules, synonyms, analytics, and manage search configurations from your Paperclip agents.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/algolia.svg",
+    "darkLogoUrl": "/brands/apps/algolia-dark.svg"
+  },
+  "urlPatterns": [
+    "https://dashboard.algolia.com/*",
+    "https://mcp.algolia.com/*"
+  ],
+  "docsUrl": "https://www.algolia.com/doc/guides/algolia-ai/mcp-server",
+  "agentInstructions": {
+    "id": "algolia-default-v1",
+    "version": 1,
+    "summary": "Tell agents how to inspect Algolia applications, indices, records, and settings safely.",
+    "text": "Use Algolia when searching indices, inspecting Algolia applications, index settings, rules, synonyms, or search analytics.\n\n- Start with read-only tools to list applications and indices and inspect index settings or sample records before proposing any changes.\n- Always confirm the exact `applicationId` and `indexName` before updating settings, rules, synonyms, or records.\n- Treat index clearing, index deletion, and bulk record overwrites carefully; verify against non-production indices unless explicitly instructed otherwise."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Connect Algolia",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Sign in with your Algolia account to connect the official Algolia hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.algolia.com/mcp",
+        "scopesHint": [
+          "public"
+        ]
+      },
+      "guidanceMd": "Connect your Algolia account in the browser using OAuth 2.0 DCR against Algolia's official hosted MCP server (`https://mcp.algolia.com/mcp`). Paperclip stores your OAuth tokens in its encrypted vault and lets you manage individual tool permissions.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://www.algolia.com/doc/guides/algolia-ai/mcp-server"
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "algolia_call_read_tool",
+      "algolia_describe_tool",
+      "algolia_discover_tools"
+    ],
+    "write": [],
+    "destructive": []
+  }
+}
