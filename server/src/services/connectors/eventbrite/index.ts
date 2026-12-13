@@ -3,6 +3,7 @@ import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-t
 import {
   EVENTBRITE_API_URL,
   EVENTBRITE_TOOL_BY_NAME,
+  eventbriteNumericId,
   parseEventbriteUtcTimestamp,
 } from "./catalog.js";
 export {
@@ -237,10 +238,10 @@ export function eventbriteClient(
             res.body && typeof res.body === "object" && !Array.isArray(res.body)
               ? (res.body as Record<string, unknown>)
               : null;
-          if (!created || typeof created.id !== "string" || created.id.length === 0) {
+          if (!created || !eventbriteNumericId.safeParse(created.id).success) {
             throw new HttpError(
               502,
-              "Eventbrite create_event succeeded without returning an event id; inspect eventbrite_list_events before retrying.",
+              "Eventbrite create_event succeeded without returning a valid event id; inspect eventbrite_list_events before retrying.",
               { code: "eventbrite_outcome_unknown" },
             );
           }
@@ -251,7 +252,18 @@ export function eventbriteClient(
             path: `/events/${input.eventId}/publish/`,
             method: "POST",
           });
-          return transport.sanitize(assertObject(res.body, "publish_event"));
+          const published =
+            res.body && typeof res.body === "object" && !Array.isArray(res.body)
+              ? (res.body as Record<string, unknown>)
+              : null;
+          if (!published || published.published !== true) {
+            throw new HttpError(
+              502,
+              "Eventbrite publish_event did not confirm published=true; inspect eventbrite_get_event before retrying.",
+              { code: "eventbrite_outcome_unknown" },
+            );
+          }
+          return transport.sanitize(published);
         }
         default:
           throw new HttpError(404, `Unknown Eventbrite tool: ${toolName}`, {

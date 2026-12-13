@@ -4,11 +4,13 @@ import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 export const EVENTBRITE_API_URL = "https://www.eventbriteapi.com/v3";
 export const EVENTBRITE_METHOD = "rest-api-key";
 
-const numericId = z
+export const eventbriteNumericId = z
   .string()
   .min(1)
   .max(32)
   .regex(/^[0-9]+$/, "Identifier must be a numeric Eventbrite ID.");
+
+const numericId = eventbriteNumericId;
 
 const currencyCode = z
   .string()

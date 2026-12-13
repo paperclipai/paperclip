@@ -142,9 +142,10 @@ describe("Eventbrite reviewed REST connector", () => {
     ]);
   });
 
-  it("returns eventbrite_outcome_unknown for non-id 2xx create_event and rejects impossible dates & reversed ranges", async () => {
+  it("returns eventbrite_outcome_unknown for unconfirmed 2xx writes and rejects impossible dates & reversed ranges", async () => {
     for (const resp of [
       () => jsonResponse({ status: "draft" }),
+      () => jsonResponse({ id: "not-numeric" }),
       () => jsonResponse(null),
       () => jsonResponse([]),
       () => new Response("", { status: 200 }),
@@ -159,6 +160,19 @@ describe("Eventbrite reviewed REST connector", () => {
           timezone: "UTC",
           currency: "USD",
         }),
+      ).rejects.toMatchObject({ status: 502, details: { code: "eventbrite_outcome_unknown" } });
+    }
+
+    for (const resp of [
+      () => jsonResponse({}),
+      () => jsonResponse({ published: false }),
+      () => jsonResponse(null),
+      () => jsonResponse([]),
+      () => new Response("", { status: 200 }),
+    ]) {
+      const badPublish = eventbriteClient(headers, async () => resp());
+      await expect(
+        badPublish.invoke("eventbrite_publish_event", { eventId: "999" }),
       ).rejects.toMatchObject({ status: 502, details: { code: "eventbrite_outcome_unknown" } });
     }
 
