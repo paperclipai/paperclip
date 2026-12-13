@@ -3267,6 +3267,26 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "basecamp",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp",
+        "full",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Read and manage Basecamp projects, to-dos, messages, campfires, schedules, and documents via Basecamp's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.basecamp.com/.well-known/oauth-protected-resource",
+        "https://app.basecamp.com/.well-known/oauth-authorization-server",
+        "https://github.com/basecamp/bc3-api"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: live OAuth DCR (POST https://app.basecamp.com/oauth/clients HTTP 201) + consent in Chrome discovered 306 reviewed tools (137 Read, 41 Write, 128 Destructive) all defaulted to Allowed; real Paperclip agent task (CON-8) returned Paperclip Sandbox (2246276), My Project (49888599), and Paperclip Test Item (10601610488)."
     }
   ]
 }

@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2036,26 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Basecamp in the app store with light/dark branding, OAuth DCR, reviewed MCP tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "basecamp");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/basecamp.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/basecamp-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("basecamp-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("get_account");
+  expect(app!.reviewedTools?.write).toContain("create_campfire_line");
+  expect(app!.reviewedTools?.destructive).toContain("archive_project");
+  const oauthMethod = app!.methods.find((method) => method.key === "mcp-oauth");
+  expect(oauthMethod?.transport).toBe("mcp_remote");
+  expect(oauthMethod?.auth).toBe("oauth");
+  expect(oauthMethod?.oauthClientRegistration).toBe("dcr");
+  expect(oauthMethod?.defaults?.serverUrl).toBe("https://mcp.basecamp.com/mcp");
+  expect(oauthMethod?.defaults?.scopesHint).toEqual(["mcp", "full", "offline_access"]);
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });

@@ -837,6 +837,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/attio.svg",
       "darkAsset": "/brands/apps/attio-dark.svg"
+    },
+    {
+      "slug": "basecamp",
+      "provider": "Basecamp",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/basecamp.svg",
+      "darkAsset": "/brands/apps/basecamp-dark.svg"
     }
   ]
 }
