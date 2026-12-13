@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "mailboxlayer",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Verify email address syntax, MX records, SMTP deliverability, disposable/role/free classification, and quality scores via Mailboxlayer REST API (3 read-only tools).",
+      "evidence": [
+        "https://mailboxlayer.com/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via API access key against https://apilayer.net/api, verified 3 read-only tools defaulted to Allowed with Track D guidance active, and executed a live Paperclip Runner agent task verifying email addresses.",
+      "keyPermissions": "Copy the API Access Key from the Mailboxlayer dashboard. Read-only email verification; catch-all detection requires a paid plan."
     }
   ]
 }
