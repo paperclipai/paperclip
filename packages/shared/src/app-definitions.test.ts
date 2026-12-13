@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,30 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Mermaid Chart in the app store with 34 reviewed MCP tools, DCR, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "mermaid-chart");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/mermaid-chart.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]!.oauthClientRegistration).toBe("dcr");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(24);
+  expect(app!.reviewedTools?.write).toHaveLength(10);
+  expect(app!.reviewedTools?.destructive).toEqual([]);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining([
+    "list_mermaid_chart_projects",
+    "list_mermaid_chart_diagrams",
+    "get_mermaid_chart_diagram",
+    "validate_and_render_mermaid_diagram",
+  ]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining([
+    "create_mermaid_chart_diagram",
+    "update_mermaid_chart_diagram",
+    "repair_mermaid_chart_diagram",
+    "chat_with_mermaid_ai",
+  ]));
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
