@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { TWELVE_DATA_CATALOG_TOOLS, isTwelveDataConnection, isCurrentTwelveDataCatalogEntry, twelveDataClient, twelveDataRisk } from "./twelve-data/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "twelve-data", name: "Twelve Data",
+    matches: isTwelveDataConnection, tools: TWELVE_DATA_CATALOG_TOOLS,
+    risk: twelveDataRisk, isCurrent: isCurrentTwelveDataCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      twelveDataClient(headers, request, signal, deadlineAt),
   },
 ];
 
