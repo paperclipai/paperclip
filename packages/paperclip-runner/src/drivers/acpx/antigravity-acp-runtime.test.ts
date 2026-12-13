@@ -82,6 +82,10 @@ rl.on('line', line => {
       write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } });
       return;
     }
+    if (scenario === 'untrusted-certificate') {
+      write({ jsonrpc: '2.0', id, error: { code: -32603, message: 'x509: certificate signed by unknown authority' } });
+      return;
+    }
     write({
       jsonrpc: '2.0', id,
       result: {
@@ -98,6 +102,10 @@ rl.on('line', line => {
   if (method === 'session/resume') {
     if (scenario === 'resume-auth-fail') {
       write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
+    if (scenario === 'resume-untrusted-certificate') {
+      write({ jsonrpc: '2.0', id, error: { code: -32603, message: 'x509: certificate signed by unknown authority' } });
       return;
     }
     if (scenario === 'resume-incompatible') {
@@ -515,6 +523,26 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       .rejects.toMatchObject({ code: "ANTIGRAVITY_AUTH_REQUIRED" });
     const after = JSON.parse(await readFile(join(stateDirectory, "antigravity-session.json"), "utf8"));
     expect(after).toEqual(saved);
+  });
+
+  it("does not report a certificate authority error during session/new as a sign-in failure", async () => {
+    const fresh = await makeFixture("untrusted-certificate");
+    const freshOpen = openAntigravityAcpRuntime(fresh.openOptions(), { awaitProviderOwnership: async () => undefined });
+    await expect(freshOpen).rejects.toThrow("x509: certificate signed by unknown authority");
+    await expect(freshOpen).rejects.not.toBeInstanceOf(AntigravityAcpError);
+  });
+
+  it("does not report a certificate authority error during session/resume as a sign-in failure", async () => {
+    const resumed = await makeFixture("resume-untrusted-certificate");
+    const saved = {
+      sessionId: "sess-untrusted-1",
+      cwd: resumed.openOptions().cwd,
+      model: "gemini-4-argon-medium",
+      readOnly: false,
+    };
+    await writeFile(join(resumed.stateDirectory, "antigravity-session.json"), JSON.stringify(saved));
+    await expect(openAntigravityAcpRuntime(resumed.openOptions({ resumeIdentity: { acpxRecordId: "saved", backendSessionId: saved.sessionId, agentSessionId: saved.sessionId } }), { awaitProviderOwnership: async () => undefined }))
+      .rejects.toBeInstanceOf(AntigravitySavedStateIncompatibleError);
   });
 
   it("propagates retirement failure instead of reporting cancelled when Stop cannot confirm shutdown", async () => {

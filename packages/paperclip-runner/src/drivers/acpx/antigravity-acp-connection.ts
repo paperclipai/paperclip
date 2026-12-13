@@ -14,6 +14,13 @@ export class AntigravityRpcError extends Error {
   }
 }
 
+const AUTH_REQUIRED_MESSAGE = /auth(?!orit)/i;
+
+export function isAntigravityAuthRequired(error: unknown): boolean {
+  return error instanceof AntigravityRpcError
+    && (error.error.code === -32000 || AUTH_REQUIRED_MESSAGE.test(String(error.error.message)));
+}
+
 export interface AntigravityAcpConnectionOptions {
   createProcessLostError: () => Error;
   createTimeoutError: (method: string) => Error;
