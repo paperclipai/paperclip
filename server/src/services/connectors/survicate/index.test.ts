@@ -213,6 +213,22 @@ describe("Survicate REST connector", () => {
     expect(sanitized.hasMore).toBe(false);
     expect(sanitized.nextUrl).toBeUndefined();
 
+    const crossEndpoint = survicateClient(HEADERS, async () =>
+      jsonResponse({
+        data: [{ id: "s1", name: "Survey 1" }],
+        pagination_data: {
+          has_more: true,
+          next_url: `${SURVICATE_API_URL}/surveys/s1/responses?page=2`,
+        },
+      }),
+    );
+    const crossResult = (await crossEndpoint.invoke("survicate_list_surveys", {})) as {
+      hasMore: boolean;
+      nextUrl?: string;
+    };
+    expect(crossResult.hasMore).toBe(false);
+    expect(crossResult.nextUrl).toBeUndefined();
+
     const badList = survicateClient(HEADERS, async () => jsonResponse({ data: "not-array" }));
     await expect(badList.invoke("survicate_list_surveys", {})).rejects.toMatchObject({
       status: 502,

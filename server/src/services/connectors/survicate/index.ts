@@ -33,11 +33,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function sanitizeNextUrl(raw: unknown): string | undefined {
+function sanitizeNextUrl(raw: unknown, expectedPath: string): string | undefined {
   if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
   try {
     const u = new URL(raw, SURVICATE_ORIGIN);
-    if (u.origin !== SURVICATE_ORIGIN || !u.pathname.startsWith("/v2/")) return undefined;
+    if (u.origin !== SURVICATE_ORIGIN || u.pathname !== `/v2${expectedPath}`) return undefined;
     return u.toString();
   } catch {
     return undefined;
@@ -141,7 +141,7 @@ export function survicateClient(
     return transport.sanitize(res.body);
   }
 
-  function expectPaged(body: unknown, label: string) {
+  function expectPaged(body: unknown, label: string, expectedPath: string) {
     const rec = asRecord(body);
     if (!rec || !Array.isArray(rec.data)) {
       throw new HttpError(502, `Survicate returned an unexpected ${label} payload.`, {
@@ -149,7 +149,7 @@ export function survicateClient(
       });
     }
     const page = asRecord(rec.pagination_data);
-    const nextUrl = sanitizeNextUrl(page?.next_url);
+    const nextUrl = sanitizeNextUrl(page?.next_url, expectedPath);
     const hasMore = Boolean(page?.has_more && nextUrl);
     return { items: rec.data, hasMore, ...(nextUrl ? { nextUrl } : {}) };
   }
@@ -157,7 +157,7 @@ export function survicateClient(
   return {
     async probe() {
       const body = await sendSanitized("/surveys", { items_per_page: 1 });
-      const paged = expectPaged(body, "surveys");
+      const paged = expectPaged(body, "surveys", "/surveys");
       return {
         ok: true,
         surveySampleCount: paged.items.length,
@@ -187,7 +187,7 @@ export function survicateClient(
           const body = a.nextUrl
             ? await sendSanitized(a.nextUrl)
             : await sendSanitized("/surveys", { items_per_page: a.itemsPerPage });
-          const paged = expectPaged(body, "surveys");
+          const paged = expectPaged(body, "surveys", "/surveys");
           return {
             count: paged.items.length,
             surveys: paged.items,
@@ -213,7 +213,7 @@ export function survicateClient(
           const body = a.nextUrl
             ? await sendSanitized(a.nextUrl)
             : await sendSanitized(expected, { items_per_page: a.itemsPerPage });
-          const paged = expectPaged(body, "questions");
+          const paged = expectPaged(body, "questions", expected);
           return {
             count: paged.items.length,
             questions: paged.items,
@@ -238,7 +238,7 @@ export function survicateClient(
                 end: a.end,
                 items_per_page: a.itemsPerPage,
               });
-          const paged = expectPaged(body, "responses");
+          const paged = expectPaged(body, "responses", expected);
           return {
             count: paged.items.length,
             responses: paged.items,
@@ -264,7 +264,7 @@ export function survicateClient(
           const body = a.nextUrl
             ? await sendSanitized(a.nextUrl)
             : await sendSanitized(expected, { items_per_page: a.itemsPerPage });
-          const paged = expectPaged(body, "respondent responses");
+          const paged = expectPaged(body, "respondent responses", expected);
           return {
             count: paged.items.length,
             responses: paged.items,
