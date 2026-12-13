@@ -304,4 +304,74 @@ describe("GoogleOAuthAgentSetup", () => {
     expect(host.querySelector('[data-testid="agent-oauth-client-ready"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="manual-oauth-fields"]')).toBeNull();
   });
+
+  it("retries failed credential reads automatically and offers a manual Try again action", async () => {
+    const entry = getConnectableAppDefinition(GOOGLE_WORKSPACE_CLOSED_BETA_SLUG)!;
+    const method = entry.methods[0]!;
+    const onReceived = vi.fn();
+    let calls = 0;
+    const progress = {
+      id: "prog-retry",
+      companyId: "company-1",
+      purpose: "google_oauth_connection" as const,
+      subjectId: entry.slug,
+      status: "done" as const,
+      items: [{ key: "send-credentials", title: "Send OAuth client to Paperclip", status: "done" as const, detail: null }],
+      summary: "Ready to sign in.",
+      hasOAuthClient: true,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const base = "https://paperclip.example.com/api/agent-setup-progress/prog-retry";
+    const progressClient = {
+      create: async () => ({
+        progress,
+        token: "pcsp_test",
+        urls: { checklist: `${base}/checklist`, item: `${base}/items/{key}`, finish: `${base}/finish`, oauthClient: `${base}/oauth-client` },
+      }),
+      get: async () => progress,
+      getOAuthClient: async () => {
+        calls += 1;
+        if (calls <= 3) throw new Error("transient network error");
+        return { clientId: "recovered-client-id", clientSecret: "recovered-secret" };
+      },
+    };
+
+    document.body.append(host);
+    root = createRoot(host);
+    act(() => {
+      root!.render(
+        withQueryClient(
+          <GoogleOAuthAgentSetup
+            entry={entry}
+            method={method}
+            callbackUrl="https://paperclip.example.com/api/tools/oauth/callback"
+            companyId="company-1"
+            progressAccountId="test-account-retry"
+            progressClient={progressClient}
+            onAgentOAuthClientReceived={onReceived}
+            manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+          />,
+        ),
+      );
+    });
+
+    await vi.waitFor(() => {
+      const retryButton = [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Try again");
+      expect(retryButton).toBeDefined();
+    }, { timeout: 3000 });
+    expect(calls).toBe(3);
+
+    const retryButton = [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Try again")!;
+    act(() => { retryButton.click(); });
+
+    await vi.waitFor(() => {
+      expect(onReceived).toHaveBeenCalledWith({
+        clientId: "recovered-client-id",
+        clientSecret: "recovered-secret",
+      });
+    });
+    expect(host.querySelector('[data-testid="agent-oauth-client-ready"]')).not.toBeNull();
+  });
 });

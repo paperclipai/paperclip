@@ -180,6 +180,7 @@ export function GoogleOAuthAgentSetup({
   const [advancedOpen, setAdvancedOpen] = useState(hasCredentials || Boolean(error));
   const [agentClientReady, setAgentClientReady] = useState(false);
   const [agentClientError, setAgentClientError] = useState<string | null>(null);
+  const [agentClientRetryNonce, setAgentClientRetryNonce] = useState(0);
   const loadedClientRevision = useRef<string | null>(null);
 
   const agentProgress = useAgentSetupProgress({
@@ -214,22 +215,37 @@ export function GoogleOAuthAgentSetup({
     const revisionKey = `${progressId}:${progressUpdatedAt ?? ""}`;
     if (loadedClientRevision.current === revisionKey) return;
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const MAX_AUTO_RETRIES = 2;
     setAgentClientError(null);
-    fetchClient(progressId).then(
-      (result) => {
-        if (cancelled) return;
-        loadedClientRevision.current = revisionKey;
-        setAgentClientReady(true);
-        onAgentOAuthClientReceived?.(result);
-      },
-      () => {
-        if (cancelled) return;
-        setAgentClientError("Paperclip received your agent's OAuth client, but couldn't load it. Open Advanced to paste the Client ID and Client secret.");
-        setAdvancedOpen(true);
-      },
-    );
-    return () => { cancelled = true; };
-  }, [progressId, progressHasOAuthClient, progressUpdatedAt, fetchClient, onAgentOAuthClientReceived]);
+
+    const attemptLoad = (attempt: number) => {
+      fetchClient(progressId).then(
+        (result) => {
+          if (cancelled) return;
+          loadedClientRevision.current = revisionKey;
+          setAgentClientError(null);
+          setAgentClientReady(true);
+          onAgentOAuthClientReceived?.(result);
+        },
+        () => {
+          if (cancelled) return;
+          if (attempt < MAX_AUTO_RETRIES) {
+            retryTimer = setTimeout(() => attemptLoad(attempt + 1), 250 * (attempt + 1));
+            return;
+          }
+          setAgentClientError("Paperclip received your agent's OAuth client, but couldn't load it.");
+          setAdvancedOpen(true);
+        },
+      );
+    };
+
+    attemptLoad(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+    };
+  }, [progressId, progressHasOAuthClient, progressUpdatedAt, fetchClient, onAgentOAuthClientReceived, agentClientRetryNonce]);
 
   const noWorkspaceServicesSelected =
     workspaceServices !== undefined && Object.keys(workspaceServices).length === 0;
@@ -322,7 +338,21 @@ export function GoogleOAuthAgentSetup({
         ) : null}
 
         {agentClientError ? (
-          <InlineBanner tone="warning">{agentClientError}</InlineBanner>
+          <InlineBanner
+            tone="warning"
+            actions={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setAgentClientRetryNonce((count) => count + 1)}
+              >
+                Try again
+              </Button>
+            }
+          >
+            {agentClientError} Try again, or paste the Client ID and Client secret under Advanced.
+          </InlineBanner>
         ) : null}
       </div>
 
