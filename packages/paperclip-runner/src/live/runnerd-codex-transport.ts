@@ -4883,7 +4883,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // and proves any identity restored after PRP event compaction before the
       // checkpoint-backed thread is exposed to the driver.
       const restoreRuntimeRequests = this.#recoveryTurnBindingPending
-        && this.options.adoptExistingRunner !== undefined && this.options.provider === "acpx";
+        && this.options.adoptExistingRunner !== undefined && this.options.provider === "acpx"
+        && this.#releaseEpisode === null;
       const snapshot = await this.#commandResult("session.snapshot", restoreRuntimeRequests
         ? { includePendingRuntimeRequests: true } : {});
       this.#confirmCheckpointProviderIdentity(
