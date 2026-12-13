@@ -2070,7 +2070,8 @@ it("exposes AfterShip in the app store with Allowed read/write defaults", () => 
   expect(app!.methods[0]?.transport).toBe("rest_api");
   expect(app!.methods[0]?.auth).toBe("api_key");
   expect(app!.reviewedTools?.read).toHaveLength(3);
-  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.destructive).toEqual(["aftership_delete_tracking"]);
   expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.agentInstructions?.id).toBe("aftership-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });

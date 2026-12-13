@@ -47,7 +47,11 @@ describe("aftership REST connector", () => {
       "aftership_get_tracking",
     ];
     for (const tool of AFTERSHIP_TOOLS) {
-      const expectedRisk = readTools.includes(tool.name) ? "read" : "write";
+      const expectedRisk = readTools.includes(tool.name)
+        ? "read"
+        : tool.name === "aftership_delete_tracking"
+          ? "destructive"
+          : "write";
       expect(aftershipRisk(tool.name)).toBe(expectedRisk);
       expect(
         isCurrentAfterShipCatalogEntry({
@@ -58,6 +62,25 @@ describe("aftership REST connector", () => {
         }),
       ).toBe(true);
     }
+    const deleteTool = AFTERSHIP_TOOLS.find((t) => t.name === "aftership_delete_tracking")!;
+    expect(deleteTool.annotations.destructiveHint).toBe(true);
+    expect(aftershipRisk("aftership_delete_tracking")).toBe("destructive");
+    expect(
+      isCurrentAfterShipCatalogEntry({
+        toolName: "aftership_delete_tracking",
+        versionHash: descriptorHash(deleteTool, "destructive"),
+        schemaHash: stableHash(deleteTool.inputSchema),
+        riskLevel: "destructive",
+      }),
+    ).toBe(true);
+    expect(
+      isCurrentAfterShipCatalogEntry({
+        toolName: "aftership_delete_tracking",
+        versionHash: descriptorHash(deleteTool, "write"),
+        schemaHash: stableHash(deleteTool.inputSchema),
+        riskLevel: "write",
+      }),
+    ).toBe(false);
     expect(
       isCurrentAfterShipCatalogEntry({
         toolName: "aftership_list_couriers",

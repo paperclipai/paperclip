@@ -112,7 +112,7 @@ export const aftershipOperations = [
     "delete_tracking",
     "Delete AfterShip tracking",
     "Permanently delete a shipment tracking from AfterShip by tracking ID.",
-    "write",
+    "destructive",
     z.object({
       id: trackingIdSchema.describe("AfterShip tracking ID to delete."),
     }).strict(),

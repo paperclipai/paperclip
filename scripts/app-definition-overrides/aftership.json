@@ -29,10 +29,11 @@
     ],
     "write": [
       "aftership_create_tracking",
-      "aftership_update_tracking",
-      "aftership_delete_tracking"
+      "aftership_update_tracking"
     ],
-    "destructive": []
+    "destructive": [
+      "aftership_delete_tracking"
+    ]
   },
   "agentInstructions": {
     "id": "aftership-default-v1",
