@@ -16792,6 +16792,111 @@ describe("native session bounded recovery", () => {
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
   });
 
+  it("settles an acknowledged GitHub supersession Stop with no turn result as a cancellation", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      Object.assign(stop, {
+        cancellation: {
+          reason: "Superseded by a newer GitHub review push.",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          recordedAt: new Date().toISOString(),
+        },
+        startupCancellation: {
+          reason: "Superseded by a newer GitHub review push.",
+          errorCode: "github_review_superseded",
+          recordedAt: new Date().toISOString(),
+        },
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1",
+          ...execution.binding,
+          scope: "run",
+          reasonCode: "cancellation_run_only",
+          dispatched: true,
+          dispatchState: "acknowledged",
+          intentAuditId: "intent",
+          acknowledgementAuditId: "ack",
+        },
+      });
+      throw new Error("native_finalization_missing: session returned no semantic result");
+    });
+    state.upsertRecoveryAction.mockClear();
+    await expect(executePaperclipNativeSession({
+      db: leaseDb(execution, {}, stop, updates), execution, runnerInstanceId: "github-supersession-stop",
+    })).rejects.toThrow("native_cancellation_pending_recovery");
+    expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+    expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+  });
+
+  it("settles an already-cancelled run with an acknowledged native Stop receipt and no turn result as a cancellation", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    let flippedToCancelled = false;
+    const baseDb = leaseDb(execution, {}, stop, updates);
+    const db = {
+      ...baseDb,
+      select: ((...args: Parameters<typeof baseDb.select>) => {
+        const q = baseDb.select(...args) as unknown as {
+          from: (table: unknown) => Promise<unknown[]> & {
+            then: (onFulfilled?: (rows: unknown[]) => unknown, onRejected?: (err: unknown) => unknown) => unknown;
+          };
+        };
+        if (!flippedToCancelled) return q;
+        const originalFrom = q.from;
+        q.from = (table: unknown) => {
+          const query = originalFrom(table);
+          if (table !== heartbeatRuns) return query;
+          const originalThen = query.then.bind(query);
+          query.then = ((onFulfilled?: (rows: unknown[]) => unknown, onRejected?: (err: unknown) => unknown) =>
+            originalThen(
+              (rows: unknown[]) =>
+                onFulfilled
+                  ? onFulfilled(rows.map(row => (row && typeof row === "object" ? { ...row, status: "cancelled" } : row)))
+                  : rows,
+              onRejected,
+            )) as typeof query.then;
+          return query;
+        };
+        return q;
+      }) as unknown as typeof baseDb.select,
+    } as unknown as Db;
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      flippedToCancelled = true;
+      Object.assign(stop, {
+        cancellation: {
+          reason: "Superseded by a newer execution",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          recordedAt: new Date().toISOString(),
+        },
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1",
+          ...execution.binding,
+          scope: "run",
+          reasonCode: "cancellation_run_only",
+          dispatched: true,
+          dispatchState: "acknowledged",
+          intentAuditId: "intent",
+          acknowledgementAuditId: "ack",
+        },
+      });
+      throw new Error("native_finalization_missing: session returned no semantic result");
+    });
+    state.upsertRecoveryAction.mockClear();
+    await expect(executePaperclipNativeSession({
+      db,
+      execution,
+      runnerInstanceId: "already-cancelled-stop",
+    })).rejects.toThrow("native_cancellation_pending_recovery");
+    expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+    expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+  });
+
   it("still retries a missing result after a system Stop that is neither a pause nor a termination", async () => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const stop: Record<string, unknown> = {};
