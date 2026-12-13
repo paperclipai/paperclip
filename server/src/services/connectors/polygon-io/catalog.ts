@@ -9,9 +9,24 @@ const tickerSchema = z
   .regex(/^[A-Za-z0-9:._-]{1,32}$/)
   .describe("Ticker symbol (for example AAPL, MSFT, X:BTCUSD, C:EURUSD).");
 
+function isCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() + 1 === month &&
+    date.getUTCDate() === day
+  );
+}
+
 const isoDateSchema = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine(isCalendarDate, { message: "Date must be a valid calendar date in YYYY-MM-DD format." })
   .describe("ISO date in YYYY-MM-DD format.");
 
 function operation(
@@ -63,7 +78,12 @@ export const polygonIoOperations = [
       adjusted: z.boolean().optional().describe("Whether results are adjusted for splits."),
       sort: z.enum(["asc", "desc"]).optional().describe("Sort order of bars."),
       limit: z.number().int().min(1).max(5000).optional().describe("Maximum bars to return (1-5000)."),
-    }).strict(),
+    })
+      .strict()
+      .refine((value) => value.from <= value.to, {
+        message: "from date must be on or before to date.",
+        path: ["to"],
+      }),
   ),
   operation(
     "list_tickers",

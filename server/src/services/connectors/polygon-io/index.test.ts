@@ -239,10 +239,14 @@ describe("Polygon.io reviewed REST connector", () => {
       ["polygon_io_get_previous_close", { ticker: "AAPL", extra: 1 }],
       ["polygon_io_get_aggregates", { ticker: "AAPL", multiplier: 0, timespan: "day", from: "2026-12-01", to: "2026-12-10" }],
       ["polygon_io_get_aggregates", { ticker: "AAPL", multiplier: 1, timespan: "day", from: "bad-date", to: "2026-12-10" }],
+      ["polygon_io_get_aggregates", { ticker: "AAPL", multiplier: 1, timespan: "day", from: "2026-02-30", to: "2026-03-01" }],
+      ["polygon_io_get_aggregates", { ticker: "AAPL", multiplier: 1, timespan: "day", from: "2026-13-45", to: "2026-12-10" }],
+      ["polygon_io_get_aggregates", { ticker: "AAPL", multiplier: 1, timespan: "day", from: "2026-12-15", to: "2026-12-01" }],
       ["polygon_io_get_aggregates", { ticker: "AAPL", multiplier: 1, timespan: "day", from: "2026-12-01", to: "2026-12-10", extra: 1 }],
       ["polygon_io_list_tickers", { market: "bonds" }],
       ["polygon_io_list_tickers", { extra: 1 }],
       ["polygon_io_get_ticker_details", { ticker: "AAPL", date: "12/10/2026" }],
+      ["polygon_io_get_ticker_details", { ticker: "AAPL", date: "2026-02-30" }],
       ["polygon_io_get_ticker_details", { ticker: "AAPL", extra: 1 }],
       ["polygon_io_list_news", { limit: 500 }],
       ["polygon_io_list_news", { extra: 1 }],
@@ -254,6 +258,18 @@ describe("Polygon.io reviewed REST connector", () => {
       });
     }
     expect(upstreamCalls).toBe(0);
+
+    for (const badBody of [{}, null]) {
+      const malformedClient = polygonIoClient(AUTH_HEADERS, async () => jsonResponse(badBody));
+      await expect(malformedClient.probe()).rejects.toMatchObject({
+        status: 502,
+        details: { code: "polygon_io_invalid_response" },
+      });
+      await expect(malformedClient.invoke("polygon_io_get_market_status", {})).rejects.toMatchObject({
+        status: 502,
+        details: { code: "polygon_io_invalid_response" },
+      });
+    }
   });
 
   it("maps HTTP 401/403, 404, 429, and 5xx provider failures without leaking the API key", async () => {

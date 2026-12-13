@@ -147,14 +147,19 @@ export function polygonIoClient(
     return response.body;
   }
 
-  const probe = async () => {
-    const raw = record(await send("/v1/marketstatus/now"));
-    if (typeof raw.market !== "string" && typeof raw.exchanges !== "object") {
+  function parseMarketStatus(body: unknown): Record<string, unknown> {
+    const raw = record(body);
+    if (typeof raw.market !== "string" || raw.market.trim().length === 0) {
       throw failure(502, "polygon_io_invalid_response", "Polygon.io did not return a valid market status payload.");
     }
+    return raw;
+  }
+
+  const probe = async () => {
+    const raw = parseMarketStatus(await send("/v1/marketstatus/now"));
     return transport.sanitize({
       ok: true,
-      market: raw.market ?? null,
+      market: raw.market,
       exchanges: record(raw.exchanges),
     });
   };
@@ -169,7 +174,7 @@ export function polygonIoClient(
     const args = parsed.data as Record<string, unknown>;
 
     if (name === "polygon_io_get_market_status") {
-      const raw = record(await send("/v1/marketstatus/now"));
+      const raw = parseMarketStatus(await send("/v1/marketstatus/now"));
       return transport.sanitize({
         market: raw.market,
         serverTime: raw.serverTime,
