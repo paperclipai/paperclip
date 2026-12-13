@@ -217,15 +217,34 @@ export function positionstackClient(
         throw failure(429, "positionstack_rate_limited", "Positionstack rate limited this probe. Wait before retrying.");
       }
 
-      let rawText: string;
-      try {
-        rawText = await transport.withinDeadline(() => response.text());
-      } catch (err) {
-        if (err instanceof HttpError) throw err;
-        throw failure(502, "positionstack_outcome_unknown", "Positionstack's response was interrupted.");
-      }
-      if (Buffer.byteLength(rawText, "utf8") > MAX_BYTES) {
+      const contentLength = Number(response.headers.get("content-length"));
+      if (Number.isFinite(contentLength) && contentLength > MAX_BYTES) {
+        await response.body?.cancel().catch(() => {});
         throw failure(502, "positionstack_output_limit", "Positionstack's response exceeded 4 MiB.");
+      }
+
+      let rawText = "";
+      if (response.body) {
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        try {
+          for (;;) {
+            const part = await transport.withinDeadline(() => reader.read());
+            if (part.done) break;
+            length += part.value.byteLength;
+            if (length > MAX_BYTES) {
+              throw failure(502, "positionstack_output_limit", "Positionstack's response exceeded 4 MiB.");
+            }
+            chunks.push(part.value);
+          }
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          throw failure(502, "positionstack_outcome_unknown", "Positionstack's response was interrupted.");
+        } finally {
+          void reader.cancel().catch(() => {});
+        }
+        rawText = length ? Buffer.concat(chunks).toString("utf8") : "";
       }
 
       let parsed: unknown;

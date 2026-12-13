@@ -171,6 +171,7 @@ describe("Positionstack REST connector", () => {
         headers: { "content-type": "application/json" },
       }),
     );
+    await expect(hugeClient.probe()).rejects.toMatchObject({ status: 502 });
     await expect(hugeClient.invoke("positionstack_forward_geocode", { query: "Paris" })).rejects.toMatchObject({
       status: 502,
     });
