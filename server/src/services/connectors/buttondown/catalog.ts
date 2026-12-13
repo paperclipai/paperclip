@@ -5,7 +5,7 @@ export const BUTTONDOWN_API_URL = "https://api.buttondown.com/v1";
 export const BUTTONDOWN_METHOD = "rest-api-key";
 
 const resourceId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).describe("Buttondown resource identifier.");
-const pageParam = z.number().int().min(1).max(10_000).optional().describe("1-based page number.");
+const pageParam = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional().describe("1-based page number.");
 
 function operation(
   name: string,

@@ -75,7 +75,7 @@ describe("Buttondown reviewed REST connector", () => {
       if (url === "https://api.buttondown.com/v1/newsletters") {
         return jsonResponse({
           count: 1,
-          next: "https://api.buttondown.com/v1/newsletters?page=2",
+          next: "https://api.buttondown.com/v1/newsletters?page=10001",
           results: [
             {
               id: "news_123",
@@ -87,6 +87,9 @@ describe("Buttondown reviewed REST connector", () => {
             },
           ],
         });
+      }
+      if (url === "https://api.buttondown.com/v1/newsletters?page=10001") {
+        return jsonResponse({ count: 1, next: null, results: [] });
       }
       throw new Error(`Unexpected URL: ${url}`);
     });
@@ -107,9 +110,18 @@ describe("Buttondown reviewed REST connector", () => {
     };
     expect(listResult.count).toBe(1);
     expect(listResult.hasMore).toBe(true);
-    expect(listResult.nextPage).toBe(2);
+    expect(listResult.nextPage).toBe(10001);
     expect(listResult.newsletters[0]?.api_key).toBeUndefined();
     expect(JSON.stringify(listResult)).not.toContain(SECRET_TOKEN);
+
+    const pageResult = await client.invoke("buttondown_list_newsletters", { page: listResult.nextPage }) as {
+      hasMore: boolean;
+      nextPage: number | null;
+      newsletters: Array<Record<string, unknown>>;
+    };
+    expect(pageResult.hasMore).toBe(false);
+    expect(pageResult.nextPage).toBeNull();
+    expect(pageResult.newsletters).toEqual([]);
   });
 
   it("handles read endpoints, suppresses cross-endpoint next URLs, and guards non-array results", async () => {
