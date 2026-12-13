@@ -1192,7 +1192,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (!qualified) {
           await observabilityProfile.cleanup();
           observabilityProfile = null;
-          await onLog("stderr", "[paperclip] Company observability was not applied: this Codex executable is not the qualified 0.170.0 release.\n");
+          await onLog("stderr", "[paperclip] Company observability was not applied: this Codex executable is not the qualified 0.177.4 release.\n");
         }
       }
       const loggedEnv = buildInvocationEnvForLogs(env, {
