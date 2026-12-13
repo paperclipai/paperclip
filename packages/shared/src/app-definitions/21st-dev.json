@@ -8,7 +8,8 @@
   ],
   "featured": false,
   "branding": {
-    "logoUrl": "/brands/apps/21st-dev.svg"
+    "logoUrl": "/brands/apps/21st-dev.svg",
+    "darkLogoUrl": "/brands/apps/21st-dev-dark.svg"
   },
   "urlPatterns": [
     "https://21st.dev/*"
@@ -53,5 +54,25 @@
         "Component retrieval depends on your account's access. Hosted generation requires AI access and credits; check get_usage.aiGenerationEnabled before generating. Refresh tools or reconnect after enabling AI access."
       ]
     }
-  ]
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "check",
+      "find",
+      "show"
+    ],
+    "write": [
+      "create",
+      "more"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "21st-dev-default-v1",
+    "version": 1,
+    "text": "Use 21st Dev to discover React/shadcn UI components, themes, templates, and landing page sections, review UI code, and optionally generate components with 21st AI:\n- Start with read-only tools (`find`, `show`, `check`) before calling credit-consuming or mutating tools (`create`, `more`).\n- Before invoking `create`, call `more({ tool: \"get_usage\" })` to verify `aiGenerationEnabled` and remaining AI credits; do not retry `create` when AI generation is disabled.\n- If a `create` or `more` write call fails or times out, inspect existing usage/projects or bookmarks via `more` before retrying to avoid duplicate generations or library changes."
+  }
 }

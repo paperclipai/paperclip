@@ -6,6 +6,7 @@
       "provider": "21st Dev",
       "catalogVisible": true,
       "localAsset": "/brands/apps/21st-dev.svg",
+      "darkAsset": "/brands/apps/21st-dev-dark.svg",
       "aliases": [
         "21st",
         "21st.dev",

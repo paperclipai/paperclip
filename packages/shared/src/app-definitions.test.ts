@@ -264,6 +264,7 @@ describe("AppDefinition catalog", () => {
     expect(app).toBeDefined();
     expect(app.categories).toEqual(["developer"]);
     expect(app.branding.logoUrl).toBe("/brands/apps/21st-dev.svg");
+    expect(app.branding.darkLogoUrl).toBe("/brands/apps/21st-dev-dark.svg");
     expect(app.methods).toHaveLength(1);
     const connectionMethod = app.methods[0];
     expect(connectionMethod.transport).toBe("mcp_remote");
@@ -275,6 +276,14 @@ describe("AppDefinition catalog", () => {
     expect(connectionMethod.credentialFields?.[0].helperMd).toContain("get_usage.aiGenerationEnabled");
     expect(connectionMethod.guidanceMd).toContain("retired Magic");
     expect(connectionMethod.warnings?.join(" ")).toContain("credits");
+    expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(app.reviewedTools?.unlisted).toBe("write");
+    expect(app.reviewedTools?.read).toEqual(["check", "find", "show"]);
+    expect(app.reviewedTools?.write).toEqual(["create", "more"]);
+    expect(app.reviewedTools?.destructive).toEqual([]);
+    expect(app.agentInstructions?.id).toBe("21st-dev-default-v1");
+    expect(app.agentInstructions?.version).toBe(1);
+    expect(recommendedDefaultsForApp(app)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
   });
 
   it("validates all Wave 1 definitions", () =>
