@@ -127,7 +127,7 @@
     "packages/shared/src/app-definitions/figma.json": "80a591a337c2cc83d2f2f60b80c1dc2bc14b171b",
     "packages/shared/src/app-definitions/firecrawl.json": "09f884d3dee406aa7f805b03553b770acf859d8b",
     "packages/shared/src/app-definitions/fireflies.json": "2c4605a6044ccdd4e6cd66d2763f80a2fc5c88c0",
-    "packages/shared/src/app-definitions/gauge.json": "47a8ea06af541ffcf6c74e3e4e02e8cc2dc98e28",
+    "packages/shared/src/app-definitions/gauge.json": "7181b21afb282dbc226d582f4c2db1f79589e042",
     "packages/shared/src/app-definitions/github-code-review-bot.json": "c5897ebcbbbf4f0c2d243574748d4e682f14e57e",
     "packages/shared/src/app-definitions/github-copilot.json": "c98ddd4f362dafe803b991c186f524a3c39e47d1",
     "packages/shared/src/app-definitions/github.json": "18b30f1ba83712780889d9063608bee93848d98e",
