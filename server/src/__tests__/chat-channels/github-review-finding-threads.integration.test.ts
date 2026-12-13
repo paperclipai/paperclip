@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
@@ -22,7 +22,6 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
-import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "../../services/native-runtime/current-wake-comments.js";
 import { nativeCompletionFeedback } from "../../services/native-runtime/native-completion-feedback.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
@@ -290,14 +289,6 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
             commentIds: [wake.wakeCommentId], latestCommentId: wake.wakeCommentId, commentWindow: { requestedCount: 1 },
           } } }).returning();
       await db.update(issues).set({ status: "in_progress", executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
-      // Inline-only assessments update an existing working reply. Drain that
-      // delivery explicitly so it does not depend on background-worker timing.
-      const responses = githubResponseCommentService(db, f.providerFetch);
-      const workingReply = await vi.waitFor(async () => {
-        const receipt = await responses.tryAcknowledge(delivery.id);
-        expect(receipt).toMatchObject({ id: expect.any(String), url: expect.any(String) });
-        return receipt!;
-      }, { timeout: 10_000 });
       const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId: run.id };
       const binding = await resolveCurrentWakeCommentsBinding(db, session);
       let cursor: string | null = null;
@@ -331,6 +322,14 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
       }
       const review = githubChatReviewService(db, f.providerFetch);
       expect(await review.execute(replySession, "read_pull_request", { section: "metadata" })).toMatchObject({ pull: { merged } });
+      // Inline-only assessments edit an existing working reply. Publish one
+      // through the progress tool so the test does not depend on auto-acknowledgement.
+      const progress = "Checking the follow-up.";
+      await expect(review.execute(replySession, "update_comment", {
+        body: progress, idempotencyKey: "working-reply",
+      })).resolves.toMatchObject({ status: "processed" });
+      const [workingReply] = f.responseWrites.filter(write => write.body.startsWith(progress));
+      expect(workingReply).toBeDefined();
       const finish = (summary: string) => nativeCompletionFeedback(db, replySession.runId, {
         schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary,
         completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
@@ -359,7 +358,8 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
           await expect(finish("Published the assessment.")).rejects.toThrow(/reconcile.*original idempotency key/i);
           failOriginalReply = false;
           const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
-            eq(chatActions.kind, "github_review_publication")));
+            eq(chatActions.kind, "github_review_publication"),
+            sql`${chatActions.payload}->>'operation' = 'assessment'`));
           await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } })
             .where(eq(chatActions.id, action.id));
           await expect(submit()).resolves.toMatchObject({ status: "processed" });
