@@ -1,7 +1,6 @@
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
-  agents,
   agentWakeupRequests,
   connectionIntentDeliveries,
   heartbeatRuns,
@@ -47,18 +46,28 @@ export function boundedJsonString(value: SQL, limit: number) {
  * liveness states that consult it (skipping TOAST reads for healthy succeeded,
  * running, and queued runs).
  */
+const INTERRUPTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export type LoadLatestInterruptionRunsOptions = {
+  terminalIssueIds?: ReadonlySet<string>;
+};
+
 export async function loadLatestInterruptionRuns(
   db: Db,
   companyId: string,
   ids: readonly string[],
+  options?: LoadLatestInterruptionRunsOptions,
 ) {
   const uniqueIds = [...new Set(ids)];
   if (!uniqueIds.length) return [];
 
-  const requested = sql`unnest(${sql.param(uniqueIds)}::text[]) as requested_interruption_issues(requested_issue_id)`;
+  const uuidTexts = uniqueIds.map((id) => (INTERRUPTION_UUID_RE.test(id) ? id : ""));
+  const activeFlags = uniqueIds.map((id) => (options?.terminalIssueIds?.has(id) ? "0" : "1"));
+
+  const requested = sql`unnest(${sql.param(uniqueIds)}::text[], ${sql.param(uuidTexts)}::text[], ${sql.param(activeFlags)}::text[]) as requested_interruption_issues(requested_issue_id, requested_uuid_text, is_active_flag)`;
   const requestedIssueId = sql<string>`"requested_interruption_issues"."requested_issue_id"`;
-  const requestedUuid = sql<string>`case when ${requestedIssueId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    then ${requestedIssueId}::uuid else null end`;
+  const requestedUuid = sql<string | null>`nullif("requested_interruption_issues"."requested_uuid_text", '')::uuid`;
+  const requestedIsActive = sql<boolean>`"requested_interruption_issues"."is_active_flag" = '1'`;
 
   const reqIssue = alias(issues, "req_interruption_issue");
   const ownerRun = alias(heartbeatRuns, "owner_interruption_run");
@@ -76,7 +85,7 @@ export async function loadLatestInterruptionRuns(
   );
 
   const nativeCandidate = db
-    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
+    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status })
     .from(heartbeatRuns)
     .where(and(
       sql`${ownerRun.id} is null`,
@@ -90,7 +99,7 @@ export async function loadLatestInterruptionRuns(
     .as("native_interruption_run");
 
   const firstClassCandidate = db
-    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
+    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status })
     .from(heartbeatRuns)
     .where(and(
       sql`${ownerRun.id} is null`,
@@ -110,7 +119,7 @@ export async function loadLatestInterruptionRuns(
   const bestPriorCreatedAt = sql`coalesce(${firstClassCandidate.createdAt}, ${nativeCandidate.createdAt})`;
 
   const legacyCandidate = db
-    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
+    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status })
     .from(heartbeatRuns)
     .where(and(
       sql`${ownerRun.id} is null`,
@@ -127,8 +136,10 @@ export async function loadLatestInterruptionRuns(
     .as("legacy_interruption_run");
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
+  const selectedRunStatus = sql<string>`coalesce(${ownerRun.status}, ${legacyCandidate.status}, ${firstClassCandidate.status}, ${nativeCandidate.status})`;
+  const activeSelectedRunId = sql<string | null>`case when ${requestedIsActive} then ${selectedRunId} else null end`;
 
-  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked')`;
+  const needsResultJson = sql`(${heartbeatRuns.id} is not null and (${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked'))`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
@@ -161,18 +172,17 @@ export async function loadLatestInterruptionRuns(
   return db
     .select({
       issueId: requestedIssueId,
-      id: heartbeatRuns.id,
-      status: heartbeatRuns.status,
+      id: selectedRunId,
+      status: selectedRunStatus,
       createdAt: heartbeatRuns.createdAt,
       finishedAt: heartbeatRuns.finishedAt,
       agentId: heartbeatRuns.agentId,
       companyId: heartbeatRuns.companyId,
       nativeIssueId: heartbeatRuns.nativeIssueId,
-      runtimeMode: heartbeatRuns.runtimeMode,
+      runtimeMode: sql<string | undefined>`${heartbeatRuns.runtimeMode}`.mapWith((value) => (value == null ? undefined : String(value))),
       startedAt: heartbeatRuns.startedAt,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
-      agentAdapter: agents.adapterType,
       error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
         or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
@@ -223,11 +233,11 @@ export async function loadLatestInterruptionRuns(
       // shows its predecessor's reason, so redaction must use that run's registry.
       providerFailureRunId: sql<string>`case when ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         and ${rjCol("providerFailure")} is null
-        then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
+        then ${heartbeatRuns.retryOfRunId} else ${selectedRunId} end`,
       // The run whose resultJson supplied setupCommandFailure (a scheduled retry shows its predecessor's).
       setupFailureRunId: sql<string>`case when ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         and ${rjCol("setupCommandFailure")} is null
-        then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
+        then ${heartbeatRuns.retryOfRunId} else ${selectedRunId} end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
         'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
@@ -276,11 +286,19 @@ export async function loadLatestInterruptionRuns(
     .leftJoinLateral(nativeCandidate, sql`true`)
     .leftJoinLateral(firstClassCandidate, sql`true`)
     .leftJoinLateral(legacyCandidate, sql`true`)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, selectedRunId)))
-    .leftJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
+    .leftJoin(
+      heartbeatRuns,
+      and(
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.id, activeSelectedRunId),
+      ),
+    )
     .leftJoin(
       nrf,
       and(
+        sql`${heartbeatRuns.id} is not null`,
+        sql`${heartbeatRuns.runtimeMode} = 'native'`,
+        sql`${heartbeatRuns.status} not in ('running', 'queued')`,
         eq(nrf.companyId, heartbeatRuns.companyId),
         eq(nrf.runId, heartbeatRuns.id),
       ),
@@ -288,6 +306,7 @@ export async function loadLatestInterruptionRuns(
     .leftJoin(
       predecessorRun,
       and(
+        sql`${heartbeatRuns.id} is not null`,
         sql`${heartbeatRuns.status} = 'scheduled_retry'`,
         sql`${heartbeatRuns.retryOfRunId} is not null`,
         eq(predecessorRun.companyId, heartbeatRuns.companyId),
@@ -296,6 +315,7 @@ export async function loadLatestInterruptionRuns(
     )
     .leftJoin(sql`lateral ${rjTable}`, sql`true`)
     .leftJoin(sql`lateral ${predRjTable}`, sql`true`)
+    .where(sql`${selectedRunId} is not null`)
     .orderBy(requestedIssueId);
 }
 
@@ -549,9 +569,12 @@ export function deriveRecoveryActionViews(params: {
       .map((row) => `${row.sourceIssueId}:${row.runId}`),
   );
 
-  // Match the exact cheap preconditions of `runsAwaitingSystemContinuation` +
-  // `heldExecutionWhere()` so we only pay a Wave 3 DB round-trip when a run can
-  // genuinely qualify as awaiting automatic continuation.
+  const recoveryRowsByIssue = new Map<string, BatchedRecoveryActionRow[]>();
+  for (const row of recoveryRows) {
+    const list = recoveryRowsByIssue.get(row.sourceIssueId);
+    if (list) list.push(row);
+    else recoveryRowsByIssue.set(row.sourceIssueId, [row]);
+  }
   const continuationCandidateRuns = unfinishedRuns.filter((run) =>
     run.finishedAt !== null
     && run.assigneeAgentId !== null
@@ -559,9 +582,8 @@ export function deriveRecoveryActionViews(params: {
     && !approvalsSet.has(run.issueId)
     && !questionsSet.has(run.issueId)
     && retryWaitSourceRunByIssue.get(run.issueId) !== run.id
-    && recoveryRows.some((row) =>
-      row.sourceIssueId === run.issueId
-      && (row.runId ?? row.sourceRunId) === run.id
+    && (recoveryRowsByIssue.get(run.issueId) ?? []).some((row) =>
+      (row.runId ?? row.sourceRunId) === run.id
       && RECONCILIATION_CAUSE_SET.has(row.cause)
       && row.ownerUserId === null
       && !row.hasExecutionReconciliation
