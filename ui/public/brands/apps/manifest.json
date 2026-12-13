@@ -843,6 +843,13 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "cal-com",
+      "provider": "Cal.com",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/cal-com.svg",
+      "darkAsset": "/brands/apps/cal-com-dark.svg"
     }
   ]
 }

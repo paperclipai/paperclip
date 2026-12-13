@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "cal-com",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "Cal.com's OAuth authorization server metadata omits scopes_supported and grants access according to the signed-in user's Cal.com account permissions on the consent screen.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read and manage Cal.com event types, availability schedules, slots, and bookings via Cal.com's hosted MCP server.",
+      "evidence": [
+        "https://mcp.cal.com/.well-known/oauth-authorization-server",
+        "https://cal.com/docs/developing/guides/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     }
   ]
 }
