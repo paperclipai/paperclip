@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "shodan",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Inspect Shodan API plan/credits (shodan_get_api_info), resolve DNS and reverse-DNS (shodan_dns_resolve, shodan_dns_reverse), list crawled ports and protocols (shodan_list_ports, shodan_list_protocols), and look up host intelligence (shodan_get_host) via the Shodan REST API.",
+      "evidence": [
+        "https://developer.shodan.io/api",
+        "https://api.shodan.io/api-info"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `key` query param with `Authorization` stripped against `https://api.shodan.io`), verified all 6 read-only tools default to Allowed, and executed live Paperclip Runner task CON-59 across 4 free-tier tools (`shodan_get_api_info`: `plan: oss`, `0` credits; `shodan_dns_resolve` `google.com`: `142.250.217.14`; `shodan_list_ports`: `3,846` total ports; `shodan_list_protocols` `http`: `6` matches). (`shodan_dns_reverse`, `shodan_get_host`, reconnect, and revocation not exercised live on free `oss` plan; unit tests cover all 6 tools, 401/403/429 mapping, malformed payloads, and raw+encoded key redaction)",
+      "keyPermissions": "Copy your Shodan API Key from https://account.shodan.io/."
     }
   ]
 }
