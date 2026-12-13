@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "browserless",
+      "provider": "Browserless",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/browserless.png"
     }
   ]
 }

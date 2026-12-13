@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "browserless",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Fetch rendered HTML, scrape CSS selectors, and capture PNG/JPEG screenshots or PDFs of public web pages via Browserless headless Chromium REST API.",
+      "evidence": [
+        "https://docs.browserless.io/rest-apis/intro",
+        "https://docs.browserless.io/rest-apis/content"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Browserless API token against `https://production-sfo.browserless.io`, probed inline HTML render (`POST /content`), verified all 4 read-only tools defaulted to Allowed, and executed a live Paperclip agent task invoking `browserless_get_content`, `browserless_scrape`, and `browserless_screenshot` on `https://example.com`. (reconnect and token revocation not separately exercised in automated run)",
+      "keyPermissions": "Copy your API token from your Browserless account dashboard."
     }
   ]
 }
