@@ -39,7 +39,7 @@ describe.skipIf(process.platform !== "linux")("nameLocalProviderCommand", () => 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-process-title-"));
     roots.push(root);
     const script = path.join(root, "gemini");
-    fs.writeFileSync(script, "#!/usr/bin/env node\nsetTimeout(() => {}, 10_000);\n", { mode: 0o755 });
+    fs.writeFileSync(script, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n", { mode: 0o755 });
     const env = { PATH: `${root}${path.delimiter}${path.dirname(process.execPath)}` };
 
     const named = nameLocalProviderCommand("gemini", ["--flag"], env);
@@ -70,7 +70,7 @@ describe.skipIf(process.platform !== "linux")("ACP agent commands", () => {
   it("renames a plain local ACP command and keeps its arguments", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-process-title-"));
     roots.push(root);
-    fs.writeFileSync(path.join(root, "gemini"), "#!/usr/bin/env node\nsetTimeout(() => {}, 10_000);\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "gemini"), "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n", { mode: 0o755 });
     const env = { PATH: `${root}${path.delimiter}${path.dirname(process.execPath)}` };
 
     const line = nameLocalProviderShellCommand("gemini --acp", env);
