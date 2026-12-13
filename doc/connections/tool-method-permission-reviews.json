@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "bunny-net",
+      "method": "bunny-net-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Bunny.net pull zones, storage zones (omitting FTP/SFTP passwords), DNS zones, and regions (read), and purge pull zone caches or specific URLs (write) via Bunny.net REST API using the AccessKey header.",
+      "evidence": [
+        "https://docs.bunny.net/reference/bunnynet-api-overview",
+        "https://api.bunny.net/pullzone"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bunny.net API key (AccessKey header against https://api.bunny.net) in Chrome, verified 7 actions enabled (5 read, 2 write, all defaulting to Allowed), and ran read-only Paperclip Runner task CON-59 across all 5 read tools (bunny_net_list_storage_zones, bunny_net_get_storage_zone on 2129793 confirming Password/ReadOnlyPassword omitted, bunny_net_list_pull_zones, bunny_net_list_dns_zones, bunny_net_list_regions returning 121 regions). Write cache-purge tools (bunny_net_purge_pull_zone_cache, bunny_net_purge_url) are unit-tested only; reconnect and key revocation not run.",
+      "keyPermissions": "Create a scoped API key in Bunny.net Account -> API. Paperclip stores it in its encrypted vault and sends it via the AccessKey header."
     }
   ]
 }
