@@ -193,7 +193,11 @@ function parseApiInfoResponse(body: unknown): Record<string, unknown> {
   return record;
 }
 
-function parseDnsMapResponse(body: unknown, kind: string): Record<string, unknown> {
+function parseDnsMapResponse(
+  body: unknown,
+  kind: "dns_resolve" | "dns_reverse",
+  scrub: (value: string) => string,
+): Record<string, unknown> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new HttpError(502, `Shodan returned an invalid ${kind} response.`, {
       code: "shodan_invalid_response",
@@ -201,14 +205,31 @@ function parseDnsMapResponse(body: unknown, kind: string): Record<string, unknow
   }
   const record = body as Record<string, unknown>;
   if (typeof record.error === "string") {
-    throw new HttpError(403, `Shodan ${kind} error: ${record.error}`, {
+    throw new HttpError(403, `Shodan ${kind} error: ${scrub(record.error)}`, {
       code: "shodan_forbidden",
     });
   }
-  if (Object.keys(record).length === 0) {
+  const entries = Object.entries(record);
+  if (entries.length === 0) {
     throw new HttpError(502, `Shodan returned an empty ${kind} response.`, {
       code: "shodan_invalid_response",
     });
+  }
+  for (const [, value] of entries) {
+    if (kind === "dns_resolve") {
+      if (value !== null && typeof value !== "string") {
+        throw new HttpError(502, "Shodan returned a malformed dns_resolve value.", {
+          code: "shodan_invalid_response",
+        });
+      }
+    } else if (
+      value !== null &&
+      (!Array.isArray(value) || value.some(item => typeof item !== "string"))
+    ) {
+      throw new HttpError(502, "Shodan returned a malformed dns_reverse value.", {
+        code: "shodan_invalid_response",
+      });
+    }
   }
   return record;
 }
@@ -359,7 +380,7 @@ export function shodanClient(
           method: "GET",
           query: { hostnames: hostnames.join(",") },
         });
-        const resolved = parseDnsMapResponse(body, "dns_resolve");
+        const resolved = parseDnsMapResponse(body, "dns_resolve", msg => sanitize(msg));
         return sanitize({ count: Object.keys(resolved).length, resolved });
       }
 
@@ -376,7 +397,7 @@ export function shodanClient(
           method: "GET",
           query: { ips: ips.join(",") },
         });
-        const hostnames = parseDnsMapResponse(body, "dns_reverse");
+        const hostnames = parseDnsMapResponse(body, "dns_reverse", msg => sanitize(msg));
         return sanitize({ count: Object.keys(hostnames).length, hostnames });
       }
 

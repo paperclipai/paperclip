@@ -209,6 +209,54 @@ describe("shodan connector", () => {
       details: { code: "shodan_forbidden" },
     });
 
+    const rateLimited = shodanClient({ Authorization: "Bearer ok" }, async () =>
+      jsonResponse({ error: "Rate limit exceeded" }, 429),
+    );
+    await expect(rateLimited.invoke("shodan_get_api_info", {})).rejects.toMatchObject({
+      status: 429,
+      details: { code: "shodan_rate_limited" },
+    });
+
+    const leakSecret = "sh_err+key/99=z";
+    const encodedLeakSecret = encodeURIComponent(leakSecret);
+    const dnsErrorClient = shodanClient({ Authorization: `Bearer ${leakSecret}` }, async () =>
+      jsonResponse({ error: `Denied for key ${leakSecret} and ${encodedLeakSecret}` }),
+    );
+    let dnsErrorMessage = "";
+    try {
+      await dnsErrorClient.invoke("shodan_dns_resolve", { hostnames: ["google.com"] });
+    } catch (err) {
+      expect(err).toMatchObject({ status: 403, details: { code: "shodan_forbidden" } });
+      dnsErrorMessage = (err as Error).message;
+    }
+    expect(dnsErrorMessage).toContain("[REDACTED]");
+    expect(dnsErrorMessage).not.toContain(leakSecret);
+    expect(dnsErrorMessage).not.toContain(encodedLeakSecret);
+
+    const badResolve = shodanClient({ Authorization: "Bearer ok" }, async () =>
+      jsonResponse({ "google.com": 123 }),
+    );
+    await expect(badResolve.invoke("shodan_dns_resolve", { hostnames: ["google.com"] })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "shodan_invalid_response" },
+    });
+
+    const badReverseNonArray = shodanClient({ Authorization: "Bearer ok" }, async () =>
+      jsonResponse({ "8.8.8.8": "dns.google" }),
+    );
+    await expect(badReverseNonArray.invoke("shodan_dns_reverse", { ips: ["8.8.8.8"] })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "shodan_invalid_response" },
+    });
+
+    const badReverseNonStringItem = shodanClient({ Authorization: "Bearer ok" }, async () =>
+      jsonResponse({ "8.8.8.8": [123] }),
+    );
+    await expect(badReverseNonStringItem.invoke("shodan_dns_reverse", { ips: ["8.8.8.8"] })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "shodan_invalid_response" },
+    });
+
     const badApiInfo = shodanClient({ Authorization: "Bearer ok" }, async () => jsonResponse({}));
     await expect(badApiInfo.probe()).rejects.toMatchObject({
       status: 502,
