@@ -70,16 +70,12 @@ describe("agent invokability", () => {
   });
 
   it("waives only the agent's own error on the person-requested recovery path", () => {
-    // An errored agent under a healthy chain stays reachable for the wake a
-    // person sends to clear the error.
     const healthy = [
       agent({ id: "ceo" }),
       agent({ id: "coder", status: "error", reportsTo: "ceo" }),
     ];
     expect(evaluateErroredAgentRecoveryInvokability(healthy[1], healthy)).toEqual({ invokable: true });
 
-    // Every other block still applies: the waiver does not run work under a
-    // missing or terminated manager, or through a reporting cycle.
     const terminated = [
       agent({ id: "ceo", status: "terminated" }),
       agent({ id: "coder", status: "error", reportsTo: "ceo" }),
@@ -107,7 +103,6 @@ describe("agent invokability", () => {
       invalidOrgChain: true,
     });
 
-    // Non-errored agents get the ordinary evaluation unchanged.
     const paused = [agent({ id: "coder", status: "paused" })];
     expect(evaluateErroredAgentRecoveryInvokability(paused[0], paused)).toMatchObject({
       invokable: false,
@@ -116,12 +111,7 @@ describe("agent invokability", () => {
   });
 
   it("keeps error invokable at the direct execution-start gate only for a person's wake", () => {
-    // The advisory evaluation blocks an errored agent from new automatic work,
-    // but the atomic execution-start gate must still let a person-requested
-    // recovery run promote it to running.
     expect(DIRECT_NON_INVOKABLE_STATUSES.has("error")).toBe(false);
-    // An automatic run admitted before the agent errored must not still
-    // promote it at execution-start — that restarts the failure loop.
     expect(AUTOMATIC_RUN_NON_INVOKABLE_STATUSES.has("error")).toBe(true);
     expect(AUTOMATIC_RUN_NON_INVOKABLE_STATUSES.has("paused")).toBe(true);
   });

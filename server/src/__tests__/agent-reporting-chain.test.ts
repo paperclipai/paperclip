@@ -117,8 +117,6 @@ describeEmbeddedPostgres("agent reporting chain", () => {
     const [coder] = await ctx.db.select().from(agents).where(eq(agents.id, coderId));
     const [healthyCoder] = await ctx.db.select().from(agents).where(eq(agents.id, healthyCoderId));
 
-    // The advisory evaluation reports the agent's own error first; the
-    // recovery evaluation looks past it and finds the broken chain.
     expect(await evaluateAgentInvokabilityFromDb(ctx.db, coder!)).toMatchObject({ invokable: false, reason: "error" });
     expect(await evaluateErroredAgentRecoveryInvokabilityFromDb(ctx.db, coder!)).toMatchObject({
       invokable: false,
@@ -148,19 +146,16 @@ describeEmbeddedPostgres("agent reporting chain", () => {
     const [orphan] = await ctx.db.select().from(agents).where(eq(agents.id, orphanId));
     const [paused] = await ctx.db.select().from(agents).where(eq(agents.id, pausedId));
 
-    // A healthy chain promotes the errored agent to running.
     const promoted = await promoteErroredAgentRecoveryIfInvokable(ctx.db, orphan!);
     expect(promoted.invokability).toEqual({ invokable: true });
     expect(promoted.agent?.status).toBe("running");
     expect((await ctx.db.select().from(agents).where(eq(agents.id, orphanId)))[0]!.status).toBe("running");
 
-    // A chain that went invalid refuses the promote and keeps the error.
     const refused = await promoteErroredAgentRecoveryIfInvokable(ctx.db, coder!);
     expect(refused.agent).toBeNull();
     expect(refused.invokability).toMatchObject({ invokable: false, reason: "manager_terminated" });
     expect((await ctx.db.select().from(agents).where(eq(agents.id, coderId)))[0]!.status).toBe("error");
 
-    // An agent that left error for another blocked status is refused too.
     const pausedOutcome = await promoteErroredAgentRecoveryIfInvokable(ctx.db, paused!);
     expect(pausedOutcome.agent).toBeNull();
     expect(pausedOutcome.invokability).toMatchObject({ invokable: false, reason: "paused" });

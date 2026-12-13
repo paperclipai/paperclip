@@ -40,15 +40,6 @@ export const DIRECT_NON_INVOKABLE_STATUSES = new Set<AgentStatus>([
   "pending_approval",
 ]);
 
-/**
- * Statuses the atomic execution-start gate refuses for a run that is not a
- * person-requested recovery. Adds `error` to the always-blocked set: an
- * automatic run admitted before the agent errored must not still promote it
- * to `running`, or the errored agent keeps starting provider work — the
- * repeated-failure loop the lifecycle change is meant to stop.
- * Person-requested recovery wakes are the documented way an errored agent
- * runs again, so they keep the narrower `DIRECT_NON_INVOKABLE_STATUSES` gate.
- */
 export const AUTOMATIC_RUN_NON_INVOKABLE_STATUSES = new Set<AgentStatus>([
   ...DIRECT_NON_INVOKABLE_STATUSES,
   "error",
@@ -140,12 +131,6 @@ export async function evaluateAgentInvokabilityFromDb(
   return evaluateAgentInvokability(agent, await readAgentReportingChain(db, agent));
 }
 
-/**
- * Invokability for the person-requested recovery path on an errored agent.
- * The waiver lifts only the agent's own `error` status: a missing agent or a
- * reporting chain that went invalid while the run sat queued still blocks
- * dispatch, because the chain carries current execution authority.
- */
 export function evaluateErroredAgentRecoveryInvokability(
   agent: AgentOrgRow | null | undefined,
   companyAgents: AgentOrgRow[],
@@ -163,19 +148,10 @@ export async function evaluateErroredAgentRecoveryInvokabilityFromDb(
 }
 
 export type ErroredAgentRecoveryPromotion = {
-  /** The promoted agent row, or null when the start is refused. */
   agent: typeof agents.$inferSelect | null;
   invokability: AgentInvokability;
 };
 
-/**
- * Promote an agent to `running` for a person-requested recovery run, proving
- * the reporting chain and writing the status inside one transaction. The
- * agent row locks first so its own `reportsTo` cannot move under us, then the
- * chain ancestors lock in id order: a concurrent manager terminate or pause
- * either commits before these reads or waits for the promote — it cannot land
- * between the check and the write the way a read-then-update pair can.
- */
 export async function promoteErroredAgentRecoveryIfInvokable(
   db: Db,
   agent: AgentOrgRow,

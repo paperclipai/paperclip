@@ -1723,12 +1723,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Keep accepted work in the durable queue until setup completes.
     if (isAgentAwaitingSetup(agent)) return null;
     if (!invokability || !invokability.invokable) {
-      // A person-requested recovery wake still runs on an errored agent:
-      // retry and connection recovery are how the error clears. Automatic
-      // starts and merely user-authored wakes stay refused, which is what
-      // stops a stuck agent looping on new runs. The waiver lifts only the
-      // agent's own error status; a reporting chain that went invalid while
-      // the run sat queued still stops dispatch.
       const recoveryWake = invokability?.reason === "error" && run.wakeupRequestId
         ? (await db.select({ actor: agentWakeupRequests.requestedByActorType, reason: agentWakeupRequests.reason,
             payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
@@ -3725,11 +3719,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (companyAgentsResult.status === "rejected") throw companyAgentsResult.reason;
       const companyAgents = companyAgentsResult.value;
       const invokability = evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents);
-      // An errored agent still claims the runs a person asked for as
-      // recovery (retry, connection repair, resume); automatic queued work
-      // and merely user-authored wakes stay parked. The waiver lifts only
-      // the agent's own error status, so a reporting chain that went invalid
-      // while runs sat queued keeps every run parked.
       const personRecoveryClaimsOnly = !invokability.invokable && invokability.reason === "error"
         && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable;
       if (!invokability.invokable && !personRecoveryClaimsOnly) {
@@ -4719,16 +4708,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : conflict(budgetBlock.reason, details);
     }
 
-    // Keep the wake context embedded in the request payload in step with the
-    // enriched snapshot so the stored request row carries the same recovery
-    // markers the claim and execution-start gates classify from later.
     payload = { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } };
-    // A person-requested recovery wake still reaches an errored agent: retry
-    // and connection recovery are how the error clears. A wake that is merely
-    // user-authored (a comment, annotation reaction, assignment) carries no
-    // recovery marker and stays refused like automatic work, which is what
-    // stops a stuck agent looping on new runs. The waiver lifts only the
-    // agent's own error status; an invalid reporting chain still refuses it.
     if (!invokability.invokable && !(invokability.reason === "error"
       && isPersonRecoveryWakeup({ requestedByActorType: opts.requestedByActorType, reason, payload })
       && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable)) {
@@ -4738,9 +4718,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
-      // A refused user wake also records the skip: the person's content is
-      // already persisted, and the receipt marks that no run was started for
-      // it while the agent's error stood.
       if (opts.requestedByActorType !== "user" || executionWaitRequestId || invokability.reason === "error") {
         const wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,

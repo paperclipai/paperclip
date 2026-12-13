@@ -1283,9 +1283,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   it("does not re-block a restored task while a person-requested recovery run is in flight", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
-    // The person repaired the AI connection and the blocked task was restored
-    // to in_progress; the agent still reports `error` until the resumed run
-    // proves the repair out.
     await db.update(agents).set({ status: "error" }).where(eq(agents.id, coderId));
     await db.insert(heartbeatRuns).values({
       id: randomUUID(),
@@ -1333,8 +1330,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .toBe("in_progress");
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
 
-    // Once that run settles the sweep owns the escalation again: the same
-    // stranded state re-blocks the task on the next pass.
     await db.update(heartbeatRuns)
       .set({ status: "failed", errorCode: "adapter_failed", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, resumeRunId));

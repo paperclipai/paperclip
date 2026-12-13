@@ -64,13 +64,7 @@ export type InvokableAgentSnapshot = {
   name: string | null;
   invokable: boolean;
   paused?: boolean;
-  /** True when the agent is non-invokable for the `error` reason specifically. */
   errored?: boolean;
-  /**
-   * True when an errored agent still passes the recovery evaluation (its own
-   * `error` status waived, reporting chain proven) — the same condition the
-   * queued-run claim gate uses for person-requested recovery work.
-   */
   errorRecoveryInvokable?: boolean;
 };
 

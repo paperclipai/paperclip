@@ -1423,10 +1423,6 @@ export function recoveryService(
     return (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0;
   }
 
-  // Whether the issue has an in-flight run the agent can still claim while it
-  // is not invokable: the queued-run claim admits only person-requested
-  // recovery wakes in that state, so those are the runs that can move the
-  // issue forward without the sweep's escalation.
   async function hasInFlightPersonRecoveryRun(companyId: string, issueId: string) {
     const rows = await db
       .select({
@@ -5571,12 +5567,6 @@ export function recoveryService(
         continue;
       }
       if (issue.status !== "in_review" && !agentInvokable) {
-        // A non-invokable agent can still execute person-requested recovery
-        // work: the claim admits person-recovery wakes (for example the
-        // resumed run queued when a task blocked on an AI-connection repair is
-        // restored). While such a run is in flight it owns the issue's next
-        // transition; blocking here would cancel it at the execution gate. If
-        // it settles badly, a later pass escalates on the terminal run.
         if (await hasInFlightPersonRecoveryRun(issue.companyId, issue.id)) {
           result.skipped += 1;
           continue;

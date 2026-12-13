@@ -3972,11 +3972,6 @@ export function heartbeatService(
         const startedAt = run.startedAt ?? new Date();
         // Pause Durability: flip to "running" ONLY if the agent is still invokable.
         // Atomic conditional UPDATE is the sole gate (no read-then-write); 0 rows => abort.
-        // An errored agent blocks the start unless this run is a
-        // person-requested recovery wake — retry and connection repair are how
-        // the error clears. Any other run admitted before the error projection
-        // landed stops here, so automatic work and merely user-authored wakes
-        // cannot slip the advisory check and start on an errored agent.
         const personRequestedRecovery = run.wakeupRequestId
           ? isPersonRecoveryWakeup(await db
               .select({
@@ -3988,13 +3983,6 @@ export function heartbeatService(
               .where(eq(agentWakeupRequests.id, run.wakeupRequestId))
               .then((rows) => rows[0] ?? {}))
           : false;
-        // The claim gate proved the reporting chain for a person-requested
-        // recovery; this last gate proves it and promotes under the same row
-        // locks, so a manager termination cannot land between the chain check
-        // and the promote and leave the start on stale authority. The chain
-        // carries current execution authority and can break while the run
-        // waits, and this waiver is the only thing that would still promote
-        // an errored agent.
         const recoveryPromotion = personRequestedRecovery
           ? await timePreparation("execution_start", () =>
               promoteErroredAgentRecoveryIfInvokable(db, agent))

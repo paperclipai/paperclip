@@ -972,6 +972,33 @@ describePostgres("assigned-work invariant sweep", () => {
     }
   }, 60_000);
 
+  it("names a person's recovery action as the wait owner for an errored agent, not agent_paused", async () => {
+    const f = await seedCompany();
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, f.agentId));
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: wakeQueue().enqueueWakeup });
+
+    const noAction = await f.issue();
+    await f.run(noAction, { status: "failed", errorCode: "process_lost", finishedAt: new Date(Date.now() - 2 * HOUR) });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: noAction }))
+      .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "agent_paused" } });
+
+    const credentialWait = await f.issue();
+    const credRun = await f.run(credentialWait, { status: "failed", errorCode: "configuration_incomplete", finishedAt: new Date(Date.now() - 2 * HOUR) });
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: credentialWait,
+      kind: "active_run_watchdog", cause: "configuration_incomplete", fingerprint: `configuration-incomplete:${credRun.id}`,
+      status: "active", ownerType: "user", evidence: { runId: credRun.id }, nextAction: "Reconnect the agent's AI connection." });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: credentialWait }))
+      .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "credential" } });
+
+    const otherCause = await f.issue();
+    const otherRun = await f.run(otherCause, { status: "failed", errorCode: "process_lost", finishedAt: new Date(Date.now() - 2 * HOUR) });
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: otherCause,
+      kind: "active_run_watchdog", cause: "process_lost", fingerprint: `process-lost:${otherRun.id}`,
+      status: "active", ownerType: "agent", evidence: { runId: otherRun.id }, nextAction: "Retry the run." });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: otherCause }))
+      .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "agent_paused" } });
+  }, 60_000);
+
   it("leaves a task whose run ended seconds ago, and asks to look again after the grace", async () => {
     const f = await seedCompany();
     const issueId = await f.issue();

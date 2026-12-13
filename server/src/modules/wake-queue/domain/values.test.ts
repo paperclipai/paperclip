@@ -34,8 +34,6 @@ describe("isPersonRecoveryWakeup", () => {
   });
 
   it("refuses wakes that are only user-authored work", () => {
-    // An issue comment is the case the waiver was too broad for: authored by
-    // a person, but carrying no person-initiated recovery signal.
     expect(
       isPersonRecoveryWakeup({
         requestedByActorType: "user",
@@ -65,8 +63,6 @@ describe("isPersonRecoveryWakeup", () => {
   });
 
   it("refuses a Slack board comment even though it carries resume markers", () => {
-    // The board path marks every message resumeIntent to reopen the issue, so
-    // an ordinary Slack reply is continuation work, not a recovery request.
     const payload = {
       issueId: "issue-1",
       commentId: "comment-1",
