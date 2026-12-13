@@ -78,6 +78,7 @@ export const SANDBOX_PROVIDERS = [
   "packages/plugins/sandbox-providers/kubernetes",
   "packages/plugins/sandbox-providers/modal",
   "packages/plugins/sandbox-providers/novita",
+  "packages/plugins/sandbox-providers/sandboxplease",
 ];
 
 // Providers that commit their own pnpm-lock.yaml. The release build and the Daytona

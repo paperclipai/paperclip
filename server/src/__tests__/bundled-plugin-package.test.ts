@@ -16,8 +16,9 @@ import exe_dev from "../../../packages/plugins/sandbox-providers/exe-dev/src/man
 import kubernetes from "../../../packages/plugins/sandbox-providers/kubernetes/src/manifest.js";
 import modal from "../../../packages/plugins/sandbox-providers/modal/src/manifest.js";
 import novita from "../../../packages/plugins/sandbox-providers/novita/src/manifest.js";
+import sandboxplease from "../../../packages/plugins/sandbox-providers/sandboxplease/src/manifest.js";
 
-const manifests = { boxd, createos, cloudflare, daytona, e2b, "exe-dev": exe_dev, kubernetes, modal, novita };
+const manifests = { boxd, createos, cloudflare, daytona, e2b, "exe-dev": exe_dev, kubernetes, modal, novita, sandboxplease };
 const roots: string[] = [];
 function fixture() { const result = bundledImageFixture(); roots.push(result.root); return result; }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });

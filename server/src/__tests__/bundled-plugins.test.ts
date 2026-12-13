@@ -73,6 +73,18 @@ describe("resolveBundledPluginInstalls", () => {
     }]);
     expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("boxd");
   });
+  it("resolves the optional SandboxPlease sandbox provider without making it a self-hosted default", () => {
+    expect(resolveBundledPluginInstalls(["sandboxplease"], {
+      catalogRoot: CATALOG_ROOT,
+      env: {},
+      enforceCatalogRoot: true,
+    })).toEqual([{
+      key: "sandboxplease",
+      pluginKey: "paperclip.sandboxplease-sandbox-provider",
+      localPath: path.join(CATALOG_ROOT, "sandbox-providers/sandboxplease"),
+    }]);
+    expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("sandboxplease");
+  });
   it("resolves known keys to paths inside the catalog root", () => {
     const resolved = resolveBundledPluginInstalls(["kubernetes", "daytona"], {
       catalogRoot: CATALOG_ROOT,

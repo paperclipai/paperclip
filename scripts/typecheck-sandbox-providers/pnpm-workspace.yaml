@@ -20,3 +20,4 @@ packages:
   - ../../packages/plugins/sandbox-providers/kubernetes
   - ../../packages/plugins/sandbox-providers/modal
   - ../../packages/plugins/sandbox-providers/novita
+  - ../../packages/plugins/sandbox-providers/sandboxplease
