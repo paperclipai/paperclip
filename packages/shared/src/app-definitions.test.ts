@@ -2067,6 +2067,7 @@ it("exposes Folk in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/folk.png");
   expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/folk-dark.png");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.methods.length).toBe(1);
   expect(app!.methods[0]).toMatchObject({
     key: "rest-api-key",

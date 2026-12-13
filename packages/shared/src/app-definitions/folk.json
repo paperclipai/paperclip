@@ -20,6 +20,10 @@
     "https://api.folk.app/*"
   ],
   "docsUrl": "https://developer.folk.app/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true
+  },
   "agentInstructions": {
     "id": "folk-default-v1",
     "version": 1,
@@ -41,9 +45,6 @@
       },
       "guidanceMd": "Create an API key in [Folk Settings -> API keys](https://app.folk.app/apps/settings/api-keys). Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Bearer <key>`.",
       "riskTier": "S3",
-      "reviewedTools": {
-        "quarantineNewEntries": true
-      },
       "credentialFields": [
         {
           "key": "authorization",
