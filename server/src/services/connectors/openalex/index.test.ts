@@ -168,7 +168,6 @@ describe("OpenAlex Track B REST connector", () => {
     expect(works.hasMore).toBe(true);
     expect(works.nextPage).toBe(2);
 
-    // Boundary check: page 200 (10,000 cap) must set hasMore: false, nextPage: null
     const page200 = await client.invoke("openalex_search_works", {
       search: "llm agents",
       page: 200,
@@ -198,6 +197,15 @@ describe("OpenAlex Track B REST connector", () => {
       nextPage: null,
     });
 
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET ${OPENALEX_DEFAULT_URL}/works?per-page=1`,
+      `GET ${OPENALEX_DEFAULT_URL}/works?search=llm+agents&filter=publication_year%3A2025%2Cis_oa%3Atrue&sort=cited_by_count%3Adesc&page=1&per-page=1`,
+      `GET ${OPENALEX_DEFAULT_URL}/works?search=llm+agents&page=200&per-page=50`,
+      `GET ${OPENALEX_DEFAULT_URL}/works/W4407759090`,
+      `GET ${OPENALEX_DEFAULT_URL}/authors?search=Geoffrey+Hinton&page=1&per-page=10`,
+      `GET ${OPENALEX_DEFAULT_URL}/institutions?search=Stanford&filter=country_code%3AUS&page=1&per-page=10`,
+      `GET ${OPENALEX_DEFAULT_URL}/topics?search=machine+learning&page=1&per-page=10`,
+    ]);
     for (const c of calls) {
       expect(c.auth).toBeNull();
       expect(c.ua).toContain("PaperclipConnector");
@@ -228,11 +236,9 @@ describe("OpenAlex Track B REST connector", () => {
     }
     expect(calls).toBe(0);
 
-    // Invalid {} payloads -> 502 openalex_invalid_response
     await expect(guardClient.probe()).rejects.toMatchObject({ status: 502, details: { code: "openalex_invalid_response" } });
     await expect(guardClient.invoke("openalex_get_work", { workId: "W1" })).rejects.toMatchObject({ status: 502, details: { code: "openalex_invalid_response" } });
 
-    // HTTP 404 & 429
     const notFoundClient = openalexClient({}, async () => jsonResponse({ error: "not found" }, 404));
     await expect(notFoundClient.invoke("openalex_get_work", { workId: "W999" })).rejects.toMatchObject({
       status: 404,
@@ -245,7 +251,6 @@ describe("OpenAlex Track B REST connector", () => {
       details: { code: "openalex_rate_limited" },
     });
 
-    // 4 MiB cap
     const hugeClient = openalexClient({}, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 128), {
         status: 200,

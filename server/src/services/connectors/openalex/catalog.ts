@@ -37,7 +37,7 @@ export const openalexOperations = [
   operation(
     "get_work",
     "Get scholarly work details",
-    "Retrieve full metadata for a single OpenAlex work by its OpenAlex ID (e.g. W4407759090).",
+    "Retrieve a metadata summary for a single OpenAlex work by its OpenAlex ID (e.g. W4407759090), including up to ten authors.",
     z.object({
       workId: workIdSchema.describe("OpenAlex work ID (e.g. W4407759090)."),
     }).strict(),
