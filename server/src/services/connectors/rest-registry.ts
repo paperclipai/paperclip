@@ -4,6 +4,7 @@ import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubsp
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
+import { PRINTIFY_TOOLS, isPrintifyConnection, isCurrentPrintifyCatalogEntry, printifyClient, printifyRisk } from "./printify/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
 
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "printify", name: "Printify",
+    matches: isPrintifyConnection, tools: PRINTIFY_TOOLS,
+    risk: printifyRisk, isCurrent: isCurrentPrintifyCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      printifyClient(headers, request, signal, deadlineAt),
   },
 ];
 

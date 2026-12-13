@@ -440,6 +440,12 @@
       "localAsset": "/brands/apps/postman.svg"
     },
     {
+      "slug": "printify",
+      "provider": "Printify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/printify.png"
+    },
+    {
       "slug": "razorpay",
       "provider": "Razorpay",
       "catalogVisible": false,

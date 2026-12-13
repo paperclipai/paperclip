@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "slug": "printify",
+  "name": "Printify",
+  "description": "Inspect Printify shops, products, orders, print providers, and catalog blueprints, and create or publish print-on-demand products via the Printify REST API.",
+  "categories": [
+    "commerce"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/printify.png"
+  },
+  "urlPatterns": [
+    "https://printify.com/*",
+    "https://api.printify.com/*"
+  ],
+  "docsUrl": "https://developers.printify.com/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Printify",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Printify account using a Printify Personal Access Token.",
+      "defaults": {
+        "serverUrl": "https://api.printify.com/v1"
+      },
+      "guidanceMd": "Open Printify, navigate to Account -> Connections -> Generate Personal Access Token, select the scopes your agents need, and copy the token. Paperclip stores the token in its encrypted vault and authenticates requests with `Authorization: Bearer <token>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Printify Personal Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Printify Personal Access Token",
+          "secret": true,
+          "helperMd": "Generate a Personal Access Token in Printify under Account -> Connections. The token stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://printify.com/app/account/api",
+        "docs": "https://developers.printify.com/"
+      }
+    }
+  ]
+}
