@@ -152,10 +152,21 @@ describe("ChartMogul REST connector", () => {
       dataSources: [{ name: "Main DS" }],
     });
 
-    expect(await client.invoke("chartmogul_list_customers", { perPage: 10, cursor: "cur_1" })).toMatchObject({
+    const firstPage = await client.invoke("chartmogul_list_customers", {
+      dataSourceUuid: "ds_11111111-1111-1111-1111-111111111111",
+      status: "Active",
+      perPage: 10,
+      cursor: "cur_1",
+    }) as { customers: unknown[]; hasMore: boolean; cursor: string | null };
+    expect(firstPage).toMatchObject({
       customers: [{ name: "Acme Corp" }],
       hasMore: true,
       cursor: "cur_next_123",
+    });
+
+    await client.invoke("chartmogul_list_customers", {
+      cursor: firstPage.cursor!,
+      perPage: 10,
     });
 
     expect(await client.invoke("chartmogul_get_customer", { uuid: sampleCustomer.uuid })).toMatchObject({
@@ -163,11 +174,19 @@ describe("ChartMogul REST connector", () => {
       mrr: 50000,
     });
 
-    expect(await client.invoke("chartmogul_search_customers", { email: "billing@acme.test" })).toMatchObject({
+    expect(await client.invoke("chartmogul_search_customers", {
+      email: "billing@acme.test",
+      cursor: "cur_search_1",
+      perPage: 25,
+    })).toMatchObject({
       customers: [{ email: "billing@acme.test" }],
     });
 
-    expect(await client.invoke("chartmogul_list_plans", { perPage: 5 })).toMatchObject({
+    expect(await client.invoke("chartmogul_list_plans", {
+      dataSourceUuid: "ds_11111111-1111-1111-1111-111111111111",
+      cursor: "cur_plans_1",
+      perPage: 5,
+    })).toMatchObject({
       plans: [{ name: "Pro Monthly" }],
     });
 
@@ -192,12 +211,21 @@ describe("ChartMogul REST connector", () => {
       tags: ["vip"],
     })).toEqual({ uuid: sampleCustomer.uuid, tags: ["enterprise", "vip"] });
 
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(10);
     for (const call of calls) {
       expect(call.auth).toBe(expectedBasic);
     }
-    expect(calls[6].url).toBe("https://api.chartmogul.com/v1/metrics/all?start-date=2026-11-01&end-date=2026-12-13&interval=month");
-    expect(calls[7]).toMatchObject({
+    expect(calls[2].url).toBe(
+      "https://api.chartmogul.com/v1/customers?data_source_uuid=ds_11111111-1111-1111-1111-111111111111&status=Active&cursor=cur_1&per_page=10",
+    );
+    expect(calls[3].url).toBe("https://api.chartmogul.com/v1/customers?cursor=cur_next_123&per_page=10");
+    expect(calls[4].url).toBe(`https://api.chartmogul.com/v1/customers/${sampleCustomer.uuid}`);
+    expect(calls[5].url).toBe("https://api.chartmogul.com/v1/customers/search?email=billing%40acme.test&cursor=cur_search_1&per_page=25");
+    expect(calls[6].url).toBe(
+      "https://api.chartmogul.com/v1/plans?data_source_uuid=ds_11111111-1111-1111-1111-111111111111&cursor=cur_plans_1&per_page=5",
+    );
+    expect(calls[7].url).toBe("https://api.chartmogul.com/v1/metrics/all?start-date=2026-11-01&end-date=2026-12-13&interval=month");
+    expect(calls[8]).toMatchObject({
       url: "https://api.chartmogul.com/v1/customers",
       method: "POST",
       body: {
@@ -208,7 +236,7 @@ describe("ChartMogul REST connector", () => {
         country: "US",
       },
     });
-    expect(calls[8]).toMatchObject({
+    expect(calls[9]).toMatchObject({
       url: `https://api.chartmogul.com/v1/customers/${sampleCustomer.uuid}/attributes/tags`,
       method: "POST",
       body: { tags: ["vip"] },
