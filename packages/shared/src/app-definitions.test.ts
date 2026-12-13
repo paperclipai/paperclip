@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2035,5 +2035,31 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Clay in the app store with DCR MCP OAuth, reviewed tools, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "clay");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/clay.png");
+  expect(app!.redirectConstraints).toBe("https-or-loopback-http");
+  expect(app!.agentInstructions?.id).toBe("clay-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("get-current-workspace");
+  expect(app!.reviewedTools?.write).toContain("run_subroutine");
+  expect(getAppDefinitionForUrl("https://api.clay.com/v3/mcp")?.slug).toBe("clay");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.clay.com/v3/mcp",
+      scopesHint: ["mcp"],
+    },
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

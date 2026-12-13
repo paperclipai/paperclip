@@ -3267,6 +3267,24 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "clay",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and enrich people and companies, inspect and query workspace tables, run authorized Clay subroutines and workflows, and check workspace credit balances through Clay's official hosted MCP server.",
+      "evidence": [
+        "https://university.clay.com/docs/connect-to-clay-mcp",
+        "https://api.clay.com/.well-known/oauth-protected-resource/v3/mcp",
+        "https://api.clay.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://api.clay.com/v3/mcp` (`POST https://api.clay.com/oauth/register` HTTP 201), discovered 19 MCP tools (14 read, 5 write) all defaulted to Allowed, and executed a real Paperclip agent task (CON-1) invoking `get-current-workspace` (Dotta's Workspace, ID 1523149) and `list_subroutines` (31 live subroutines)."
     }
   ]
 }

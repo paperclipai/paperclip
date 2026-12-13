@@ -118,6 +118,12 @@
       "localAsset": "/brands/apps/circleback.png"
     },
     {
+      "slug": "clay",
+      "provider": "Clay",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/clay.png"
+    },
+    {
       "slug": "clickhouse",
       "provider": "ClickHouse",
       "catalogVisible": true,
