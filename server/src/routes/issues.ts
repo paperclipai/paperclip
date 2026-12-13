@@ -7564,11 +7564,41 @@ export function issueRoutes(
     return false;
   }
 
+  async function isTaskWatchdogStrandedRecoveryOwner(
+    issue: { companyId: string },
+    activeRecoveryAction: NonNullable<
+      Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>
+    >,
+  ) {
+    // Board/system recoveries stay board-gated. Only agent-owned recoveries
+    // whose owner cannot run are eligible for the stranded-watchdog exception.
+    if (
+      activeRecoveryAction.ownerType !== "agent" ||
+      !activeRecoveryAction.ownerAgentId
+    ) {
+      return false;
+    }
+    const owner = await agentsSvc.getById(activeRecoveryAction.ownerAgentId);
+    if (!owner || owner.companyId !== issue.companyId) return true;
+    return (
+      owner.status === "paused" ||
+      owner.status === "terminated" ||
+      owner.status === "pending_approval" ||
+      owner.status === "error"
+    );
+  }
+
   async function requireTaskWatchdogRecoveryAuthority(
     req: Request,
     issue: { id: string; companyId: string },
+    activeRecoveryAction: NonNullable<
+      Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>
+    >,
   ) {
     if (req.actor.type !== "agent") return false;
+    if (!(await isTaskWatchdogStrandedRecoveryOwner(issue, activeRecoveryAction))) {
+      return false;
+    }
     const watchdogScope = await resolveTaskWatchdogMutationScope(db, req.actor);
     if (watchdogScope.kind !== "watchdog") return false;
     const scopeResult = await taskWatchdogScopeAllowsIssueMutation(
@@ -7632,7 +7662,9 @@ export function issueRoutes(
     ) {
       return true;
     }
-    if (await requireTaskWatchdogRecoveryAuthority(req, issue)) return true;
+    if (await requireTaskWatchdogRecoveryAuthority(req, issue, activeRecoveryAction)) {
+      return true;
+    }
 
     throw forbidden("Agent cannot resolve another owner's recovery action", {
       issueId: issue.id,
@@ -7670,6 +7702,9 @@ export function issueRoutes(
       executionRunId?: string | null;
       executionState?: unknown;
     },
+    activeRecoveryAction?: Awaited<
+      ReturnType<typeof recoveryActionsSvc.getActiveForIssue>
+    >,
   ) {
     if (req.actor.type !== "agent") return;
     const actorAgentId = req.actor.agentId;
@@ -7686,7 +7721,18 @@ export function issueRoutes(
         issue.assigneeAgentId,
       )),
     );
-    const hasWatchdogGrant = await requireTaskWatchdogRecoveryAuthority(req, issue);
+    const recoveryForWatchdogGrant =
+      activeRecoveryAction === undefined
+        ? await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)
+        : activeRecoveryAction;
+    const hasWatchdogGrant = Boolean(
+      recoveryForWatchdogGrant &&
+        (await requireTaskWatchdogRecoveryAuthority(
+          req,
+          issue,
+          recoveryForWatchdogGrant,
+        )),
+    );
     if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant && !hasWatchdogGrant) {
       throw forbidden(
         "Recovery ownership does not authorize this source issue mutation",
@@ -7712,7 +7758,8 @@ export function issueRoutes(
     const conflictingRunId = [issue.checkoutRunId, issue.executionRunId].find(
       (runId) => runId && runId !== actorRunId,
     );
-    if (conflictingRunId && !hasPolicyGrant && !hasWatchdogGrant) {
+    // Watchdog stranded-recovery grants do not bypass an active run lock.
+    if (conflictingRunId && !hasPolicyGrant) {
       throw conflict(
         "Source issue mutation is locked by another active checkout or run",
         {
@@ -11017,6 +11064,19 @@ export function issueRoutes(
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitIssueActions: IssuePostCommitAction[] = [];
+      const resolveWatchdogScope =
+        req.actor.type === "agent"
+          ? await resolveTaskWatchdogMutationScope(db, req.actor)
+          : { kind: "none" as const };
+      const resolveWatchdogActivityDetails =
+        resolveWatchdogScope.kind === "watchdog"
+          ? {
+              taskWatchdogId: resolveWatchdogScope.watchdogId,
+              watchedIssueId: resolveWatchdogScope.watchedIssueId,
+              watchdogIssueId: resolveWatchdogScope.watchdogIssueId,
+              stopFingerprint: resolveWatchdogScope.stopFingerprint,
+            }
+          : null;
       const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
           .select()
@@ -11412,7 +11472,11 @@ export function issueRoutes(
               recoveryAction: activeRecoveryAction,
             });
           } else {
-            await requireRecoverySourceMutationAuthority(req, lockedIssue);
+            await requireRecoverySourceMutationAuthority(
+              req,
+              lockedIssue,
+              activeRecoveryAction,
+            );
           }
 
           if (workspaceRetry?.selection) {
@@ -11576,6 +11640,7 @@ export function issueRoutes(
             status: result.issue.status,
             source: "recovery_action_resolution",
             recoveryActionId: result.recoveryAction.id,
+            ...(resolveWatchdogActivityDetails ?? {}),
             _previous: {
               status: existing.status,
             },
@@ -11601,6 +11666,7 @@ export function issueRoutes(
           sourceIssueStatus: sourceIssueStatus ?? null,
           resolutionNote: result.recoveryAction.resolutionNote,
           ...(workspaceBaseRef ? { workspaceBaseRef } : {}),
+          ...(resolveWatchdogActivityDetails ?? {}),
         },
       });
 
@@ -15962,7 +16028,11 @@ export function issueRoutes(
               typeof updateFields.status === "string" &&
               updateFields.status !== existing.status));
         if (recoveryRestrictedSourceMutationRequested) {
-          await requireRecoverySourceMutationAuthority(req, existing);
+          await requireRecoverySourceMutationAuthority(
+            req,
+            existing,
+            activeRecoveryActionBeforeUpdate,
+          );
         }
       }
       if (
