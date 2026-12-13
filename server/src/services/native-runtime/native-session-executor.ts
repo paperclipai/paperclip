@@ -147,7 +147,9 @@ import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
-  runnerdStateHasNoProviderTurn, runnerdStateIsOpenedSessionBeforeTurn, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
+  runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
+  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap,
+  type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
@@ -6986,6 +6988,7 @@ async function migrateRunnerdStateRoot(input: {
           claim: input.restartRecovery, target: input.runnerExecutionTarget, identity,
           runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
           providerAttempt: input.restartRecovery.providerAttempt,
+          controlPlaneRoot: scoped,
         });
       } catch (error) {
         throw withRemoteRunnerTurnProof(error, scoped);
@@ -7788,7 +7791,7 @@ async function stopRemoteRunnerForReplacement(input: {
 export function withRemoteRunnerTurnProof(error: unknown, root: string): unknown {
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (diagnostic?.stage !== "process_verification" || diagnostic.reason !== "process_not_running" ||
-      !runnerdStateProvesNoRemoteProviderTurn(root)) return error;
+      !runnerdStateProvesNoRemoteTurnCommand(root)) return error;
   return attachRemoteRunnerRecoveryDiagnostic(error, { ...diagnostic, providerTurnIssued: false });
 }
 
@@ -7799,6 +7802,40 @@ export function runnerdStateProvesNoRemoteProviderTurn(root: string): boolean {
   } catch {
     return false;
   }
+}
+
+function runnerdStateProvesNoRemoteTurnCommand(root: string): boolean {
+  try {
+    return runnerdStateHasNoTurnCommand(readRunnerdControlPlaneState(root));
+  } catch {
+    return false;
+  }
+}
+
+function runnerdStateProvesUnconnectedAuthority(
+  root: string,
+  expected: UnconnectedAuthorityIdentity,
+): boolean {
+  try {
+    return runnerdStateIsUnconnectedAuthority(readRunnerdControlPlaneState(root), expected);
+  } catch {
+    return false;
+  }
+}
+
+function unconnectedAuthorityIdentity(
+  identity: Record<string, unknown>,
+  runId: string,
+  normalizedSessionId: string,
+): UnconnectedAuthorityIdentity {
+  return {
+    runId,
+    normalizedSessionId,
+    runnerInstanceId: String(identity.runnerInstanceId ?? ""),
+    environmentLeaseId: String(identity.environmentLeaseId ?? ""),
+    turnId: String(identity.turnId ?? ""),
+    itemId: String(identity.itemId ?? ""),
+  };
 }
 
 function runnerdStateProvesUnconnectedBootstrap(root: string): boolean {
@@ -16664,7 +16701,8 @@ async function observeUnansweredRunnerProgress(input: {
 export async function verifyRemoteRunnerOrSettledExit(
   input: Parameters<typeof verifyRemoteRunnerReattachment>[0] & { providerAttempt: number;
     claim: { exitedBeforeSessionOpen?: true; replaceUnansweredRunner?: true };
-    unansweredRunnerProgress?: UnansweredRunnerProgressProbe; admittedAttemptLimit?: number },
+    unansweredRunnerProgress?: UnansweredRunnerProgressProbe; admittedAttemptLimit?: number;
+    controlPlaneRoot?: string },
 ): Promise<Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>> | undefined> {
   const recoveryDeadline = Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY,
     Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS);
@@ -16683,11 +16721,29 @@ export async function verifyRemoteRunnerOrSettledExit(
     const attemptLimit = Math.max(input.admittedAttemptLimit ?? 0, freshBootstrap && input.claim.replaceUnansweredRunner === true
       ? NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT + 1 : NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT);
     if (input.providerAttempt > attemptLimit) throw error;
+    const unconnectedAuthority = diagnostic !== null
+      && ((diagnostic.stage === "runner_state" && diagnostic.reason === "state_read_failed")
+        || (diagnostic.stage === "identity_marker" && diagnostic.reason === "marker_missing"))
+      && target?.kind === "remote" && target.transport === "sandbox" && Boolean(target.runner)
+      && target.sandboxLeaseAcquisition?.outcome !== "replacement"
+      && input.claim.remote.kind !== "plugin_task"
+      && input.claim.remote.providerLeaseId === target.sandboxLeaseAcquisition?.providerLeaseId
+      && input.claim.remote.remoteCwd === target.remoteCwd
+      && input.controlPlaneRoot !== undefined
+      && runnerdStateProvesUnconnectedAuthority(
+        input.controlPlaneRoot,
+        unconnectedAuthorityIdentity(input.identity, input.runId, input.normalizedSessionId),
+      );
+    if (unconnectedAuthority) return undefined;
+    const noTurnCommand = input.controlPlaneRoot !== undefined
+      && runnerdStateProvesNoRemoteTurnCommand(input.controlPlaneRoot);
     const policy: SettledRemoteRunnerExitPolicy = freshBootstrap
       ? "fresh_bootstrap"
       : exitedBeforeSessionOpen
         ? "fresh_start"
-        : "suspended";
+        : noTurnCommand
+          ? "settled_pre_turn"
+          : "suspended";
     await authorizeSettledRemoteRunnerExit({
       error,
       target,
@@ -18811,9 +18867,19 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const retainsFreshBootstrapRunnerState = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !durableIdentity) return false;
+    if (runnerdStateProvesUnconnectedAuthority(
+      root,
+      unconnectedAuthorityIdentity(durableIdentity, input.execution.binding.runId, nativeSessionKey(input.execution)),
+    )) {
+      return true;
+    }
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });
+    if (!REMOTE_RUNNER_IDENTITY_FIELDS.every(field => runnerState[field] === durableIdentity[field])) {
+      return false;
+    }
     return runnerStateRequestsFreshBootstrap(runnerState)
-      && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => runnerState[field] === durableIdentity[field]);
+      || (runnerdStateProvesNoRemoteTurnCommand(root)
+        && runnerStateMatchesSettledExitPolicy(runnerState, "settled_pre_turn"));
   };
 
   const claimUntouchedRemoteSession = async (): Promise<boolean> => {
@@ -19791,10 +19857,13 @@ async function createRunnerdBackendWithinSessionClaim(
           runId: input.execution.binding.runId,
           normalizedSessionId: nativeSessionKey(input.execution),
           providerAttempt: input.restartRecovery.providerAttempt,
+          controlPlaneRoot: root,
           unansweredRunnerProgress: {
             controllerAckedSourceSeq: readRunnerdControllerAckedSourceSeq(root),
             onReplace: () => { replacesUnansweredLiveRunner = true; },
           },
+        }).catch(error => {
+          throw withRemoteRunnerTurnProof(error, root);
         })
       : target.kind === "local" && localRecoveryProcess
         ? {
@@ -20341,6 +20410,9 @@ async function createRunnerdBackendWithinSessionClaim(
       } catch (error) { cursorCloudRuntime?.unregister(); throw error; }
     },
     openReplacementSession: async (sessionInput, previous) => {
+      if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
+        throw new NativeControllerDetachedForRestartError();
+      }
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
@@ -20358,6 +20430,9 @@ async function createRunnerdBackendWithinSessionClaim(
         if (verifiedStagedStop === "stop_failed" || verifiedStagedStop === "stop_unproven") {
           throw new Error(`native_runner_replacement_${verifiedStagedStop}`);
         }
+      }
+      if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
+        throw new NativeControllerDetachedForRestartError();
       }
       await measureNativeRunnerSpan(
         input.trace,
