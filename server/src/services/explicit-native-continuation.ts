@@ -38,6 +38,8 @@ import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { readObject } from "../lib/objects.js";
+import { readWakeChatConversationId } from "../modules/run-dispatch/index.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
@@ -91,6 +93,22 @@ export function isUserCommentContinuationReason(reason: string | null | undefine
 function processStopped(pid: number): boolean {
   try { process.kill(pid, 0); return false; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
+// GitHub supersession stops the stale review after it has a separate queued wake.
+// That authorized wake can predate the system cancellation.
+async function isSavedGitHubReviewReplacement(
+  db: Db, run: Run, issueId: string, commentId: string | null, savedGitHubConversationId: string | null,
+): Promise<boolean> {
+  if (!commentId || !savedGitHubConversationId || run.runtimeMode !== "native" ||
+      run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  if (!cancellation?.expected || cancellation.source !== "control_plane" ||
+      cancellation.initiator.type !== "system") return false;
+  if (run.contextSnapshot?.source !== "chat:github" ||
+      readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) return false;
+  const undelivered = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId, [commentId]);
+  return undelivered.length > 0;
 }
 
 function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL }) {
@@ -201,7 +219,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.queuedCommentRequestId && !queuedRequest) return null;
   const chatRequest = input.durableChatRequest;
   let savedChatRequestId: string | undefined;
-  let savedGitHubConversationId: string | undefined;
+  let savedGitHubConversationId: string | null = null;
   if (chatRequest) {
     assertDurableChatWakeupRequest(chatRequest, { companyId, issueId, agentId, commentId,
       requestedByActorType: input.actorType ?? undefined, requestedByActorId: actorId });
@@ -214,9 +232,8 @@ export async function admitExplicitNativeContinuation(input: {
     if (!receipt || !commentId || !queuedCommentIdsFromWakePayload(receipt.payload).includes(commentId)) return null;
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
-    const context = receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
-    if (context?.source === "chat:github" && typeof context.chatConversationId === "string")
-      savedGitHubConversationId = context.chatConversationId;
+    const context = readObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+    if (context?.source === "chat:github") savedGitHubConversationId = readWakeChatConversationId(context);
   }
   let partiallyDeliveredQueue = false;
   if (queuedRequest) {
@@ -354,16 +371,9 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt) {
-      // GitHub supersession stops the old review only after it has an independent
-      // queued wake. That authorized wake can predate the system cancellation.
-      const cancellation = readRunCancellation(run.resultJson);
-      const queuedReplacement = commentId && savedGitHubConversationId &&
-        run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
-        cancellation?.expected && cancellation.source === "control_plane" && cancellation.initiator.type === "system" &&
-        run.contextSnapshot?.source === "chat:github" && run.contextSnapshot.chatConversationId === savedGitHubConversationId &&
-        (await undeliveredLegacyUserCommentIds(db, companyId, issueId, agentId, [commentId])).length > 0;
-      if (!queuedReplacement) return blocked("message_predates_stop",
+    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+        !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
+      return blocked("message_predates_stop",
         "This message arrived before the previous run stopped. Send a new message to continue.");
     }
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)

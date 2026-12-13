@@ -3213,10 +3213,11 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     ));
     expect(action).toMatchObject({ status: "active", cause: "native_workspace_sync_out_retry_exhausted" });
   });
-  it.each(["replacement", "operator_stop", "already_received", "other_conversation"])(
+  it.each(["replacement", "operator_stop", "already_received", "other_conversation", "blank_conversation"])(
     "orders a deferred GitHub review wake across a stopped run (%s)", async scenario => {
       const f = await seed();
-      const queueId = randomUUID(), conversationId = randomUUID();
+      const queueId = randomUUID();
+      const conversationId = scenario === "blank_conversation" ? " " : randomUUID();
       const requestedAt = new Date("2026-09-11T09:45:00Z");
       await db.update(issueComments).set({ createdAt: requestedAt }).where(eq(issueComments.id, f.commentId));
       const operator = scenario === "operator_stop";
