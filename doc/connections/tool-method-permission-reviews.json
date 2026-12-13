@@ -3311,6 +3311,41 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "apollo",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read_user_profile",
+        "app_scopes",
+        "mcp_scope"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and enrich Apollo.io contacts, accounts, sequences, and outreach data via Apollo hosted MCP.",
+      "evidence": [
+        "https://mcp.apollo.io/mcp",
+        "https://docs.apollo.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "apollo",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and enrich Apollo.io contacts and accounts via Apollo hosted MCP using an Apollo API key.",
+      "evidence": [
+        "https://mcp.apollo.io/mcp",
+        "https://docs.apollo.io/docs/create-api-key"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
     }
   ]
 }
