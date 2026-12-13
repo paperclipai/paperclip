@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(109);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2060,4 +2060,20 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Open PageRank in the app store with Allowed read defaults, reviewedTools, and agentInstructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "open-pagerank");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/open-pagerank.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["api-key"]);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools).toMatchObject({
+    read: ["opr_get_domain_rank", "opr_bulk_domain_ranks"],
+    write: [],
+    destructive: [],
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.agentInstructions?.id).toBe("open-pagerank-default-v1");
 });

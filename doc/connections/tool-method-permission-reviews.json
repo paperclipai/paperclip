@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "open-pagerank",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Look up single-domain (opr_get_domain_rank) and bulk-domain (opr_bulk_domain_ranks, up to 100 domains) Open PageRank scores, global ranks, referring domains, and optional monthly history via POST /v1/domains/bulk.",
+      "evidence": [
+        "https://openpagerank.keywordseverywhere.com/",
+        "https://openpagerank.keywordseverywhere.com/v1/domains/bulk"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against `https://openpagerank.keywordseverywhere.com/v1`, verified both read-only tools default to Allowed, and executed live Paperclip Runner task CON-54 invoking both tools (`opr_get_domain_rank` for `example.com`: `as_of: 2026-11-01`, `open_page_rank: 9.11`, `rank: 192`, `referring_domains: 59494`; `opr_bulk_domain_ranks` for `example.com` + `github.com`: `count: 2`, `github.com` `9.54` rank `18`). (reconnect/revocation not separately exercised live; unit tests cover 401/429/500/502, read-only POST error semantics, and raw+encoded secret redaction)",
+      "keyPermissions": "Copy your Open PageRank v1 API key from https://keywordseverywhere.com/account/openpagerank (allowlist server IP if required)."
     }
   ]
 }
