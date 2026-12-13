@@ -338,7 +338,6 @@
   "agentInstructions": {
     "id": "instantly-default-v1",
     "version": 1,
-    "defaultEnabled": true,
     "text": "When working with Instantly:\n- Inspect workspace details, accounts, campaigns, and lead lists before creating or modifying outreach resources.\n- Never launch, activate, or send campaigns, broadcasts, or replies unless the user explicitly asks to send outreach.\n- Check existing lead lists and pagination cursors before importing or adding leads to avoid duplicates."
   },
   "methods": [
