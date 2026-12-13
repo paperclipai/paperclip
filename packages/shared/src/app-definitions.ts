@@ -59,6 +59,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "dropbox",
   "attio",
   "canva",
+  "clerk",
   "otter-ai",
 ]);
 

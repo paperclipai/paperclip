@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "clerk",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Clerk instance metadata, domains, user counts, users, invitations, and organizations (7 read tools) and create email invitations (1 write tool) via the reviewed Clerk Backend REST API v1 adapter.",
+      "evidence": [
+        "https://clerk.com/docs/reference/backend-api",
+        "https://api.clerk.com/v1"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live with a vaulted Clerk Backend Secret Key against `https://api.clerk.com/v1`, registered 8 reviewed REST actions (7 read, 1 write) all defaulted to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live instance metadata, domains, user count, and invitations. (write mutations not exercised in automated run)",
+      "keyPermissions": "Copy a Clerk Backend Secret Key (`sk_test_...` for development or `sk_live_...` for production) from Dashboard -> Configure -> API Keys. The key scopes all API requests to that single Clerk instance."
     }
   ]
 }

@@ -1,5 +1,6 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import { CLERK_TOOLS, isClerkConnection, isCurrentClerkCatalogEntry, clerkClient, clerkRisk } from "./clerk/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "clerk", name: "Clerk",
+    matches: isClerkConnection, tools: CLERK_TOOLS,
+    risk: clerkRisk, isCurrent: isCurrentClerkCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      clerkClient(headers, request, signal, deadlineAt),
   },
 ];
 
