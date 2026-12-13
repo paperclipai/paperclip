@@ -7,7 +7,8 @@ import { releaseProviderRecoveryTransfers, stageProviderFreshWorkspace } from ".
 import { agentHarnessName, readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 import { canReadStoppedPluginTaskCredential, settlePluginTaskCredentialHandoff } from "./plugin-task-credential-writeback.js";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
@@ -292,12 +293,46 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   let stoppedSourceCheckpoint = false;
   if (runner && resumeFrom) {
     const inspectCheckpoint = operation.kind === "read_state";
-    const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
+    const candidates = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, lease.provider!),
       eq(environmentLeases.providerLeaseId, resumeFrom),
       inspectCheckpoint ? undefined : sql`${environmentLeases.metadata}->>'runnerTaskSessionRetained' = 'true'`,
       checkpointIdentity ? eq(environmentLeases.heartbeatRunId, checkpointIdentity.runId) : undefined,
-    )).limit(2);
+    ));
+    let sources = candidates;
+    if (!checkpointIdentity && candidates.length > 1) {
+      // Narrow reusable-lease replacements on one physical task without changing single-row
+      // refusal semantics: drop leases whose own run never owned runnerTaskIdentity, then pick
+      // the latest retained owner along a verified predecessor/successor chain.
+      const owned = candidates.filter(row => {
+        const meta = row.metadata as Record<string, unknown> | null;
+        const identity = meta?.runnerTaskIdentity as Record<string, unknown> | undefined;
+        return row.id !== lease.id && meta?.portableTaskSuccessor === undefined &&
+          identity?.runnerId === runner.runnerId && identity?.leaseId === runner.leaseId &&
+          identity?.sessionId === runner.sessionId && typeof row.runId === "string" &&
+          identity?.runId === row.runId;
+      });
+      if (owned.length === 1) {
+        sources = owned;
+      } else if (owned.length > 1) {
+        const history = await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.provider, lease.provider!),
+          eq(environmentLeases.providerLeaseId, resumeFrom),
+        ));
+        const tips = history.filter(row => !Object.hasOwn(row.metadata ?? {}, "reusableLeaseSuccessor"));
+        const predecessors = tips.length === 1
+          ? retiredReusableLeasePredecessors(tips[0]!, history.filter(row => row.id !== tips[0]!.id))
+          : null;
+        if (predecessors) {
+          const byId = new Map(owned.map(row => [row.id, row]));
+          const latest = [tips[0]!, ...predecessors].map(row => byId.get(row.id)).find(Boolean);
+          sources = latest ? [latest] : owned;
+        } else {
+          sources = owned;
+        }
+      }
+    }
     const priorRunId = sources.length === 1 ? sources[0]!.runId : null;
     const sourceIdentity = sources.length === 1 ? sources[0]!.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined : undefined;
     if (activeProbe || !priorRunId || (checkpointIdentity && (checkpointIdentity.runId !== priorRunId
@@ -511,6 +546,17 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
             runnerTaskSessionRetained:state.sessionStateAvailable === true})}::jsonb`,
         }).where(and(eq(environmentLeases.id, metadata.runnerTaskPreviousLeaseId), eq(environmentLeases.companyId, input.companyId)));
+        if (typeof savedIdentity?.runId === "string") await db.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
+            runnerTaskSessionRetained:state.sessionStateAvailable === true})}::jsonb`,
+        }).where(and(
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.provider, lease.provider!),
+          eq(environmentLeases.providerLeaseId, taskId),
+          eq(environmentLeases.heartbeatRunId, savedIdentity.runId),
+          ne(environmentLeases.id, lease.id),
+          sql`${environmentLeases.metadata}->'runnerTaskIdentity'->>'runId' = ${savedIdentity.runId}`,
+        ));
         const replacementDriverKey = metadata.driverKey;
         const creationWorker = context && driver.creationOperationVersion === 1
           ? workers.getWorker(plugin.id) : undefined;
