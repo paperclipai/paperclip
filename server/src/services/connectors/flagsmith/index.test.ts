@@ -78,18 +78,24 @@ describe("Flagsmith REST connector", () => {
         body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
       });
 
-      if (url === "https://api.flagsmith.com/api/v1/organisations/" && method === "GET") {
+      if (
+        (url === "https://api.flagsmith.com/api/v1/organisations/" ||
+          url === "https://api.flagsmith.com/api/v1/organisations/?page=2&page_size=10") &&
+        method === "GET"
+      ) {
         return jsonResponse({
-          count: 1,
+          count: 15,
+          next: url.includes("page=2") ? null : "https://api.flagsmith.com/api/v1/organisations/?page=2",
           results: [{ id: ORG_ID, uuid: "org-uuid", name: "Paperclip", role: "ADMIN", subscription: { plan: "free", max_api_calls: 50000 } }],
         });
       }
       if (url === `https://api.flagsmith.com/api/v1/projects/?organisation=${ORG_ID}` && method === "GET") {
         return jsonResponse([{ id: PROJ_ID, uuid: "proj-uuid", name: "My first project", organisation: ORG_ID }]);
       }
-      if (url === `https://api.flagsmith.com/api/v1/environments/?project=${PROJ_ID}` && method === "GET") {
+      if (url === `https://api.flagsmith.com/api/v1/environments/?project=${PROJ_ID}&page=1&page_size=10` && method === "GET") {
         return jsonResponse({
-          count: 1,
+          count: 12,
+          next: `https://api.flagsmith.com/api/v1/environments/?project=${PROJ_ID}&page=2&page_size=10`,
           results: [{ id: 125675, uuid: "env-uuid", name: "Development", api_key: ENV_KEY, project: PROJ_ID }],
         });
       }
@@ -123,9 +129,9 @@ describe("Flagsmith REST connector", () => {
     const client = flagsmithClient({ Authorization: "Bearer flagsmith_secret_999" }, request);
     await expect(client.probe()).resolves.toEqual({ connected: true, organisationCount: 1 });
 
-    const orgs = await client.invoke("flagsmith_list_organisations", {});
+    const orgs = await client.invoke("flagsmith_list_organisations", { page: 2, pageSize: 10 });
     const projects = await client.invoke("flagsmith_list_projects", { organisationId: ORG_ID });
-    const envs = await client.invoke("flagsmith_list_environments", { projectId: PROJ_ID });
+    const envs = await client.invoke("flagsmith_list_environments", { projectId: PROJ_ID, page: 1, pageSize: 10 });
     const features = await client.invoke("flagsmith_list_features", { projectId: PROJ_ID, search: "demo", pageSize: 10 });
     const states = await client.invoke("flagsmith_list_feature_states", { environmentKey: ENV_KEY, featureId: FEAT_ID, pageSize: 10 });
     const segments = await client.invoke("flagsmith_list_segments", { projectId: PROJ_ID, pageSize: 10 });
@@ -144,9 +150,9 @@ describe("Flagsmith REST connector", () => {
       featureStateValue: "variant",
     });
 
-    expect(orgs).toMatchObject({ count: 1, organisations: [expect.objectContaining({ id: ORG_ID, name: "Paperclip", plan: "free" })] });
+    expect(orgs).toMatchObject({ page: 2, pageSize: 10, hasNext: false, count: 15, organisations: [expect.objectContaining({ id: ORG_ID, name: "Paperclip", plan: "free" })] });
     expect(projects).toMatchObject({ count: 1, projects: [expect.objectContaining({ id: PROJ_ID, name: "My first project" })] });
-    expect(envs).toMatchObject({ count: 1, environments: [expect.objectContaining({ name: "Development", environmentKey: ENV_KEY })] });
+    expect(envs).toMatchObject({ page: 1, pageSize: 10, hasNext: true, count: 12, environments: [expect.objectContaining({ name: "Development", environmentKey: ENV_KEY })] });
     expect(JSON.stringify(features)).not.toContain("flagsmith_secret_999");
     expect(states).toMatchObject({ count: 1, featureStates: [expect.objectContaining({ id: STATE_ID, enabled: false })] });
     expect(segments).toMatchObject({ count: 1, segments: [expect.objectContaining({ name: "Beta Users" })] });

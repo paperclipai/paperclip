@@ -27,7 +27,10 @@ export const FLAGSMITH_TOOLS: readonly FlagsmithToolDefinition[] = [
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      properties: {},
+      properties: {
+        page: { type: "integer", minimum: 1, maximum: 1000, description: "Page number (default 1)." },
+        pageSize: { type: "integer", minimum: 1, maximum: 100, description: "Items per page (default 25, max 100)." },
+      },
     },
   },
   {
@@ -54,6 +57,8 @@ export const FLAGSMITH_TOOLS: readonly FlagsmithToolDefinition[] = [
       required: ["projectId"],
       properties: {
         projectId: { ...POSITIVE_INT, description: "Flagsmith project ID." },
+        page: { type: "integer", minimum: 1, maximum: 1000, description: "Page number (default 1)." },
+        pageSize: { type: "integer", minimum: 1, maximum: 100, description: "Items per page (default 25, max 100)." },
       },
     },
   },

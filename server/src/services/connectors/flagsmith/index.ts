@@ -266,13 +266,22 @@ export function flagsmithClient(
 
     switch (name) {
       case "flagsmith_list_organisations": {
-        assertPlainObject(parameters, []);
-        const res = await transport.send({ path: "/organisations/", method: "GET" });
+        const args = assertPlainObject(parameters, ["page", "pageSize"]);
+        const page = optionalInt(args.page, "page", 1, 1000) ?? 1;
+        const pageSize = optionalInt(args.pageSize, "pageSize", 1, 100) ?? 25;
+        const res = await transport.send({
+          path: "/organisations/",
+          method: "GET",
+          query: { page, page_size: pageSize },
+        });
         const body = record(res.body);
         if (!Array.isArray(body.results)) {
           throw failure(502, "flagsmith_invalid_response", "Invalid Flagsmith organisations list.");
         }
         result = {
+          page,
+          pageSize,
+          hasNext: typeof body.next === "string" && body.next.length > 0,
           count: typeof body.count === "number" ? body.count : body.results.length,
           organisations: body.results.map(summarizeOrg),
         };
@@ -298,18 +307,23 @@ export function flagsmithClient(
       }
 
       case "flagsmith_list_environments": {
-        const args = assertPlainObject(parameters, ["projectId"]);
+        const args = assertPlainObject(parameters, ["projectId", "page", "pageSize"]);
         const projectId = requirePositiveInt(args.projectId, "projectId");
+        const page = optionalInt(args.page, "page", 1, 1000) ?? 1;
+        const pageSize = optionalInt(args.pageSize, "pageSize", 1, 100) ?? 25;
         const res = await transport.send({
           path: "/environments/",
           method: "GET",
-          query: { project: projectId },
+          query: { project: projectId, page, page_size: pageSize },
         });
         const body = record(res.body);
         if (!Array.isArray(body.results)) {
           throw failure(502, "flagsmith_invalid_response", "Invalid Flagsmith environments list.");
         }
         result = {
+          page,
+          pageSize,
+          hasNext: typeof body.next === "string" && body.next.length > 0,
           count: typeof body.count === "number" ? body.count : body.results.length,
           environments: body.results.map(summarizeEnvironment),
         };
