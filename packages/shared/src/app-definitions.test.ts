@@ -852,6 +852,41 @@ describe("AppDefinition catalog", () => {
       serverUrl: "https://mcp.notion.com/mcp",
       scopesHint: ["default"],
     });
+    expect(recommendedDefaultsForApp(notion!, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+    expect(notion?.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(notion?.reviewedTools?.unlisted).toBe("write");
+    expect(notion?.reviewedTools?.read).toEqual(
+      expect.arrayContaining([
+        "notion-get-self",
+        "notion-search",
+        "notion-fetch",
+        "notion-query-data-sources",
+        "notion-get-users",
+      ]),
+    );
+    expect(notion?.reviewedTools?.write).toEqual(
+      expect.arrayContaining([
+        "notion-create-pages",
+        "notion-update-page",
+        "notion-create-database",
+        "notion-create-comment",
+      ]),
+    );
+    expect(notion?.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining([
+        "notion-delete-pages",
+        "notion-delete-databases",
+        "notion-delete-comment",
+        "notion-calendar-cancel-events",
+      ]),
+    );
+    expect(notion?.agentInstructions).toMatchObject({
+      id: "notion-default-v1",
+      version: 1,
+    });
   });
   it("preserves required Linear OAuth scopes", () =>
     expect(

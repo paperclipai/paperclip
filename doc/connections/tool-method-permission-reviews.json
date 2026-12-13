@@ -1728,8 +1728,8 @@
         "https://developers.notion.com/guides/mcp/build-mcp-client",
         "https://mcp.notion.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (DCR OAuth against https://mcp.notion.com/mcp discovered 65 tools; live Paperclip Runner read-only verification via notion-get-self and notion-search)"
     },
     {
       "app": "oauth-generic",
