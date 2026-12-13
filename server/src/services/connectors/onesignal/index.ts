@@ -236,7 +236,7 @@ export function onesignalClient(
     }
   }
 
-  const sanitize = (value: unknown) => sanitizeFullToken(transport.sanitize(value));
+  const sanitize = (value: unknown) => transport.sanitize(sanitizeFullToken(value));
 
   return {
     async probe() {

@@ -165,11 +165,13 @@ describe("onesignal REST connector", () => {
     const probe = (await client.probe()) as Record<string, unknown>;
     expect(probe.ok).toBe(true);
     expect(JSON.stringify(probe)).not.toContain(TEST_SECRET);
+    expect(JSON.stringify(probe)).not.toContain(TEST_SECRET.slice(0, 3));
 
     const app = (await client.invoke("onesignal_get_app", {})) as Record<string, unknown>;
     expect(app.id).toBe(TEST_APP_ID);
     expect(app.players).toBe(42);
     expect(JSON.stringify(app)).not.toContain(TEST_SECRET);
+    expect(JSON.stringify(app)).not.toContain(TEST_SECRET.slice(0, 3));
     expect(JSON.stringify(app)).not.toContain("SHOULD_NOT_BE_EXPOSED");
     expect(JSON.stringify(app)).not.toContain("PRIVATE_CERT");
 
