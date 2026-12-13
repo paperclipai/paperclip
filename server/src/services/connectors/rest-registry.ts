@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { BITBUCKET_TOOLS, isBitbucketConnection, isCurrentBitbucketCatalogEntry, bitbucketClient, bitbucketRisk } from "./bitbucket/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "bitbucket", name: "Bitbucket",
+    matches: isBitbucketConnection, tools: BITBUCKET_TOOLS,
+    risk: bitbucketRisk, isCurrent: isCurrentBitbucketCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      bitbucketClient(headers, request, settings(connection).workspaceSlug, signal, deadlineAt),
   },
 ];
 

@@ -80,6 +80,12 @@
       "localAsset": "/brands/apps/beehiiv.png"
     },
     {
+      "slug": "bitbucket",
+      "provider": "Bitbucket",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/bitbucket.svg"
+    },
+    {
       "slug": "bitly",
       "provider": "Bitly",
       "catalogVisible": true,
