@@ -17,6 +17,7 @@ import { SlackConnectingCard, slackConnectingLabel } from "./SlackConnectingCard
 import { sanitizedSetupErrorMessage } from "../chat-setup-error";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { createUuid } from "../../../../lib/uuid";
 
 export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSaved, onBusy, onSaveExit, autoStart = false, reconnect = false }: ComponentProps<typeof OwnSlackAppSetup> & { agent?: AvatarAgent | null; autoStart?: boolean; reconnect?: boolean }) {
   const client = useQueryClient();
@@ -28,7 +29,7 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
   const [authorizationRequested, setAuthorizationRequested] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const inFlight = useRef(false);
-  const requestId = useRef(crypto.randomUUID());
+  const requestId = useRef(createUuid());
   const registration = endpoint.setup?.slackRegistration;
   const started = Boolean(registration);
   const workspaces = choices.data?.workspaces ?? [];
@@ -102,7 +103,7 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
       await authorize(); return;
     }
     if (!started) await saveDetails();
-    if (confirmed || registration?.status === "failed") requestId.current = crypto.randomUUID();
+    if (confirmed || registration?.status === "failed") requestId.current = createUuid();
     const input = { requestId: requestId.current, grantId, ...(reconnect ? { reconnect: true } : {}), ...(confirmed ? { confirmedNoAppCreated: true } : {}) };
     setConfirmed(false);
     const result = await chatEndpointsApi.provisionManagedSlack(endpoint.id, input);
