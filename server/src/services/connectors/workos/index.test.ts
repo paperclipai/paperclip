@@ -42,10 +42,11 @@ describe("WorkOS REST connector", () => {
   });
 
   it("invokes all 9 tools with exact URLs, HTTP methods, decoded JSON request bodies, and summaries", async () => {
-    const seen: Array<{ url: string; method: string; body: unknown }> = [];
+    const seen: Array<{ url: string; method: string; body: unknown; auth: string | null }> = [];
     const request = vi.fn(async (url: string, init: RequestInit) => {
+      const headers = new Headers(init.headers);
       const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-      seen.push({ url, method: init.method ?? "GET", body });
+      seen.push({ url, method: init.method ?? "GET", body, auth: headers.get("Authorization") });
 
       if (url.startsWith("https://api.workos.com/organizations?") && init.method === "GET") {
         return jsonResponse({
@@ -121,7 +122,11 @@ describe("WorkOS REST connector", () => {
     expect(updatedOrg).toMatchObject({ id: "org_1", name: "Renamed Org" });
     expect(invitation).toMatchObject({ id: "inv_1", email: "new@paperclip.ing", state: "pending" });
 
-    expect(seen).toEqual([
+    for (const call of seen) {
+      expect(call.auth).toBe(`Bearer ${token}`);
+    }
+
+    expect(seen.map(({ url, method, body }) => ({ url, method, body }))).toEqual([
       { url: "https://api.workos.com/organizations?limit=1", method: "GET", body: undefined },
       { url: "https://api.workos.com/organizations?limit=10&domains=paperclip.ing", method: "GET", body: undefined },
       { url: "https://api.workos.com/organizations/org_1", method: "GET", body: undefined },
@@ -159,8 +164,26 @@ describe("WorkOS REST connector", () => {
     expect(p2).toMatchObject({ organizations: [expect.objectContaining({ id: "org_2" })], listMetadata: { after: null } });
 
     await expect(pagedClient.invoke("workos_get_organization", { organizationId: "../bad" })).rejects.toMatchObject({ status: 422 });
+    await expect(pagedClient.invoke("workos_get_organization", { organizationId: "org_1", extra: true })).rejects.toMatchObject({ status: 422 });
+    await expect(pagedClient.invoke("workos_get_user", { userId: "../bad" })).rejects.toMatchObject({ status: 422 });
+    await expect(pagedClient.invoke("workos_list_organizations", { limit: 0 })).rejects.toMatchObject({ status: 422 });
+    await expect(pagedClient.invoke("workos_list_users", { email: "not-an-email" })).rejects.toMatchObject({ status: 422 });
+    await expect(pagedClient.invoke("workos_send_invitation", { email: "bad-email" })).rejects.toMatchObject({ status: 422 });
+    await expect(pagedClient.invoke("workos_create_organization", { name: "", unknownKey: 1 })).rejects.toMatchObject({ status: 422 });
     await expect(pagedClient.invoke("workos_update_organization", { organizationId: "org_1" })).rejects.toMatchObject({ status: 422 });
     await expect(pagedClient.invoke("workos_unknown", {})).rejects.toMatchObject({ status: 404 });
+
+    const abortController = new AbortController();
+    abortController.abort();
+    const abortedClient = workosClient(
+      { Authorization: `Bearer ${token}` },
+      vi.fn(async () => jsonResponse({ data: [] })),
+      abortController.signal,
+    );
+    await expect(abortedClient.invoke("workos_list_organizations", {})).rejects.toMatchObject({
+      status: 504,
+      details: { code: "workos_deadline_exceeded" },
+    });
 
     const badListClient = workosClient({ Authorization: `Bearer ${token}` }, vi.fn(async () => jsonResponse({ data: "oops" })));
     await expect(badListClient.invoke("workos_list_organizations", {})).rejects.toMatchObject({ status: 502 });
