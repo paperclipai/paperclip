@@ -216,7 +216,12 @@ function redactSecrets(value: unknown, secrets: ReadonlyArray<string>): unknown 
     if (node && typeof node === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        out[scrub(k)] = walk(v);
+        Object.defineProperty(out, scrub(k), {
+          value: walk(v),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     }

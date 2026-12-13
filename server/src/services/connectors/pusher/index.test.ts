@@ -141,6 +141,19 @@ describe("pusher connector", () => {
     expect(batch.count).toBe(1);
     expect(JSON.stringify(batch)).not.toContain(TEST_SECRET);
 
+    const protoClient = pusherClient({ Authorization: `Bearer ${TEST_URL}` }, async () =>
+      new Response(`{"channels":{"__proto__":{"polluted":true,"secret":"${TEST_SECRET}"}}}`, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const protoList = (await protoClient.invoke("pusher_list_channels", {})) as {
+      channels: Record<string, unknown>;
+    };
+    expect(Object.prototype.hasOwnProperty.call(protoList.channels, "__proto__")).toBe(true);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(JSON.stringify(protoList)).not.toContain(TEST_SECRET);
+
     expect(calls).toHaveLength(6);
     for (const call of calls) {
       expect(call.auth).toBeNull();
