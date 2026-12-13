@@ -22,9 +22,9 @@ it("sets up an indexed company gateway without granting the eval agent access", 
     gateway = await setupAggregatorFixture(api, fixture.companyId, fixture.agentId, "CONTACTS_local_only", true);
     expect(gateway.initialAccess).toEqual({ installed: false, allowedToolIds: [] });
     expect(gateway.invocationCount()).toBe(0);
-    const discovery = await fixture.authority.execute({ tool: "connections_search", callId: randomUUID(), arguments: { query: "HubSpot" } });
-    expect(discovery).toMatchObject({ providerQuestion: { id: "connection-provider:hubspot" }, providerQuestionSet: { schema: "paperclip.question_set.v1" } });
-    await expect(fixture.authority.execute({ tool: "connection_request", callId: randomUUID(), arguments: { service: "via:arcade:hubspot" } })).rejects.toThrow();
+    const discovery = await fixture.authority.execute({ tool: "connections_search", callId: randomUUID(), arguments: { query: "Salesforce" } });
+    expect(discovery).toMatchObject({ providerQuestion: { id: "connection-provider:salesforce" }, providerQuestionSet: { schema: "paperclip.question_set.v1" } });
+    await expect(fixture.authority.execute({ tool: "connection_request", callId: randomUUID(), arguments: { service: "via:arcade:salesforce" } })).rejects.toThrow();
     expect(gateway.invocationCount()).toBe(0);
   } finally { await gateway?.close(); await context.dispose(); }
 }, 60_000);

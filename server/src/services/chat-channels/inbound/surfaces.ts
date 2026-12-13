@@ -154,6 +154,19 @@ function nonDirectDestinationAllowed(
   return resource.enabled;
 }
 
+function isIgnorableAuthor(author: {
+  isMe?: boolean;
+  isBot?: boolean | "unknown";
+  isSystem?: boolean;
+}): boolean {
+  return (
+    Boolean(author.isMe) ||
+    author.isBot === true ||
+    author.isBot === "unknown" ||
+    Boolean(author.isSystem)
+  );
+}
+
 function linearControlCommand(text: string): "new" | "close" | "status" | null {
   const match = /^\/(new|close|status)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
   return (
@@ -178,5 +191,5 @@ function actionThreadMatchesConversation(
   );
 }
 
-export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation };
+export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation };
 export type { ChatSurfaceKind };
