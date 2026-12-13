@@ -148,7 +148,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
 
   afterAll(async () => {
     await tempDb?.cleanup();
-  });
+  }, 60_000);
 
   async function seedConversation(visibility: "company" | "private") {
     const companyId = randomUUID();

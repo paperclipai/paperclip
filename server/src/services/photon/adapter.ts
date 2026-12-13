@@ -619,10 +619,18 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     const renderedKey = `rendered-text:${publicationId}`;
     let text = extracted.text;
     if (extracted.formatMarkdown) {
-      const existingRendered = await this.state.read<{ schema: 1; text: string }>(
-        renderedKey,
-      );
+      const sourceDigest = createHash("sha256")
+        .update(extracted.text)
+        .digest("hex");
+      const existingRendered = await this.state.read<{
+        schema: 1;
+        sourceDigest: string;
+        text: string;
+      }>(renderedKey);
       if (existingRendered) {
+        if (existingRendered.sourceDigest !== sourceDigest) {
+          throw new Error("Photon publication payload changed after preparation");
+        }
         text = existingRendered.text;
       } else {
         const formatted = formatPhotonPlainText(extracted.text);
@@ -648,10 +656,21 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
             }
           }
         }
-        const pinned = await this.state.update<{ schema: 1; text: string }>(
-          renderedKey,
-          (current) => current ?? { schema: 1, text: chosen },
-        );
+        const pinned = await this.state.update<{
+          schema: 1;
+          sourceDigest: string;
+          text: string;
+        }>(renderedKey, (current) => {
+          if (current) {
+            if (current.sourceDigest !== sourceDigest) {
+              throw new Error(
+                "Photon publication payload changed after preparation",
+              );
+            }
+            return current;
+          }
+          return { schema: 1, sourceDigest, text: chosen };
+        });
         text = pinned.text;
       }
     }
