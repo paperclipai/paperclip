@@ -2069,13 +2069,13 @@
         "global"
       ],
       "capability": "write",
-      "supportedActions": "Edit content permitted by project role; global is MCP authorization, not a bypass of project ACLs.",
+      "supportedActions": "Query and manage Sanity projects, datasets, schemas, documents, releases, media libraries, and workflows across 76 reviewed MCP tools (37 read, 25 write, 14 destructive); global is MCP authorization, not a bypass of project ACLs.",
       "evidence": [
         "https://www.sanity.io/docs/ai/mcp-server",
         "https://mcp.sanity.io/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "sanity",

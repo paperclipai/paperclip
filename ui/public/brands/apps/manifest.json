@@ -456,7 +456,7 @@
     {
       "slug": "sanity",
       "provider": "Sanity",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/sanity.svg",
       "darkAsset": "/brands/apps/sanity-dark.svg"
     },
