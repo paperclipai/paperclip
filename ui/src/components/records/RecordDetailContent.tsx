@@ -615,6 +615,7 @@ function clampRecordDrawerWidth(width: number, viewportWidth: number): number {
 }
 
 function readStoredRecordDrawerWidth(): number {
+  if (fallbackDrawerWidth !== null) return fallbackDrawerWidth;
   if (typeof window === "undefined") return DEFAULT_RECORD_DRAWER_WIDTH;
   try {
     const raw = window.localStorage.getItem(RECORD_DRAWER_WIDTH_STORAGE_KEY);
@@ -622,7 +623,7 @@ function readStoredRecordDrawerWidth(): number {
     const parsed = Number(raw);
     return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : DEFAULT_RECORD_DRAWER_WIDTH;
   } catch {
-    return fallbackDrawerWidth ?? DEFAULT_RECORD_DRAWER_WIDTH;
+    return DEFAULT_RECORD_DRAWER_WIDTH;
   }
 }
 
@@ -723,6 +724,7 @@ export function RecordDetailDrawer({
 
   const handleResizePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (dragStateRef.current !== null) return;
     event.preventDefault();
     if (typeof event.currentTarget.setPointerCapture === "function") {
       try {
@@ -835,8 +837,7 @@ export function RecordDetailDrawer({
           aria-valuenow={displayedWidth}
           tabIndex={0}
           data-dragging={dragging ? "" : undefined}
-          className="pane-resize-handle group absolute inset-y-0 z-20 hidden cursor-col-resize touch-none outline-none sm:block"
-          style={{ left: -4, width: 8 }}
+          className="pane-resize-handle group absolute inset-y-0 -left-1 z-20 hidden w-2 cursor-col-resize touch-none outline-none sm:block"
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
           onPointerUp={handleResizePointerUp}

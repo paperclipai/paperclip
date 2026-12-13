@@ -329,15 +329,15 @@ describe("RecordDetailDrawer resizing and persistence", () => {
     expect(window.localStorage.getItem(DEVICE_STORAGE_KEYS.recordDetailDrawerWidth)).toBe("632");
   });
 
-  it("remembers resized width across remounts even when localStorage throws", async () => {
-    const getItemSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("storage blocked");
-    });
+  it("remembers resized width across remounts even when only localStorage.setItem throws", async () => {
+    window.localStorage.setItem(DEVICE_STORAGE_KEYS.recordDetailDrawerWidth, "500");
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("storage blocked");
+      throw new Error("quota exceeded");
     });
 
     await renderDrawer("rec-1");
+    expect(getSheetContent().style.width).toBe("500px");
+
     const handle = getResizeHandle();
     handle.setPointerCapture = vi.fn();
 
@@ -366,16 +366,60 @@ describe("RecordDetailDrawer resizing and persistence", () => {
         }),
       );
     });
-    expect(getSheetContent().style.width).toBe("822px");
+    expect(getSheetContent().style.width).toBe("650px");
 
     await act(async () => {
       root.unmount();
     });
     root = createRoot(container);
     await renderDrawer("rec-1");
-    expect(getSheetContent().style.width).toBe("822px");
+    expect(getSheetContent().style.width).toBe("650px");
 
-    getItemSpy.mockRestore();
+    // Reset in-memory fallback so later tests start clean.
+    await act(async () => {
+      getResizeHandle().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
     setItemSpy.mockRestore();
+  });
+
+  it("ignores overlapping pointerdown events during an active drag so body styles restore cleanly", async () => {
+    document.body.style.userSelect = "text";
+    document.body.style.cursor = "auto";
+
+    await renderDrawer("rec-1");
+    const handle = getResizeHandle();
+    handle.setPointerCapture = vi.fn();
+
+    await act(async () => {
+      handle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 10,
+          button: 0,
+          pointerType: "touch",
+          clientX: 768,
+        }),
+      );
+      // Second overlapping touch while drag is active should be ignored.
+      handle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 11,
+          button: 0,
+          pointerType: "touch",
+          clientX: 700,
+        }),
+      );
+      handle.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 10,
+          clientX: 768,
+        }),
+      );
+    });
+
+    expect(document.body.style.userSelect).toBe("text");
+    expect(document.body.style.cursor).toBe("auto");
   });
 });

@@ -9,6 +9,7 @@ import type {
   RecordOptionTone,
   RecordSelectOption,
   RecordStatusGroup,
+  RecordView,
   RecordViewCardLayout,
   RecordViewCardPreview,
   RecordViewCardSize,
@@ -417,4 +418,65 @@ export function safeExternalHref(raw: string | null | undefined): string | null 
   } catch {
     return null;
   }
+}
+
+export type ResolvedRecordDatabaseView =
+  | { kind: "saved"; view: RecordView; token: string }
+  | { kind: "fallback"; layout: RecordViewLayout; token: RecordViewLayout };
+
+const LAST_RECORD_DATABASE_VIEW_KEY_PREFIX = "paperclip:record-database-view:";
+
+export function readLastRecordDatabaseView(databaseId: string): string | null {
+  if (typeof window === "undefined" || !databaseId) return null;
+  try {
+    const raw = window.localStorage.getItem(`${LAST_RECORD_DATABASE_VIEW_KEY_PREFIX}${databaseId}`);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistLastRecordDatabaseView(databaseId: string, viewToken: string): void {
+  if (typeof window === "undefined" || !databaseId || !viewToken) return;
+  try {
+    window.localStorage.setItem(`${LAST_RECORD_DATABASE_VIEW_KEY_PREFIX}${databaseId}`, viewToken);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function matchRecordDatabaseViewToken(
+  token: string | null | undefined,
+  savedViews: readonly RecordView[],
+): ResolvedRecordDatabaseView | null {
+  const normalized = token?.trim();
+  if (!normalized) return null;
+  const saved = savedViews.find((view) => view.id === normalized);
+  if (saved) {
+    return { kind: "saved", view: saved, token: saved.id };
+  }
+  if (normalized === "table" || normalized === "board") {
+    return { kind: "fallback", layout: normalized, token: normalized };
+  }
+  return null;
+}
+
+export function resolveRecordDatabaseView(options: {
+  urlViewParam: string | null | undefined;
+  storedViewToken: string | null | undefined;
+  savedViews: readonly RecordView[];
+}): ResolvedRecordDatabaseView {
+  const fromUrl = matchRecordDatabaseViewToken(options.urlViewParam, options.savedViews);
+  if (fromUrl) return fromUrl;
+
+  const fromStorage = matchRecordDatabaseViewToken(options.storedViewToken, options.savedViews);
+  if (fromStorage) return fromStorage;
+
+  const defaultView =
+    options.savedViews.find((view) => view.isDefault) ?? options.savedViews[0] ?? null;
+  if (defaultView) {
+    return { kind: "saved", view: defaultView, token: defaultView.id };
+  }
+
+  return { kind: "fallback", layout: "table", token: "table" };
 }
