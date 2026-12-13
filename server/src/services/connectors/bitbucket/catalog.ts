@@ -202,6 +202,6 @@ export function isCurrentBitbucketCatalogEntry(entry: {
 
 export function isBitbucketConnection(connection: { transport: string; config?: Record<string, unknown> }): boolean {
   const source = connection.config?.sourceTemplateKey;
-  const method = connection.config?.methodKey;
+  const method = connection.config?.connectionMethodKey ?? connection.config?.methodKey;
   return connection.transport === "rest_api" && source === "bitbucket" && (method === undefined || method === BITBUCKET_METHOD);
 }

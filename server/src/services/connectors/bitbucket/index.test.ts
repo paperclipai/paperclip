@@ -22,8 +22,20 @@ describe("Bitbucket REST connector", () => {
   const bearerSecret = "ATCTT3x_workspace_token_123456";
 
   it("registers in restConnectorFor and validates risk + catalog currency", () => {
-    const conn = { transport: "rest_api", config: { sourceTemplateKey: "bitbucket", methodKey: "rest-api-key" } };
+    const conn = { transport: "rest_api", config: { sourceTemplateKey: "bitbucket", connectionMethodKey: "rest-api-key" } };
     expect(isBitbucketConnection(conn)).toBe(true);
+    expect(
+      isBitbucketConnection({
+        transport: "rest_api",
+        config: { sourceTemplateKey: "bitbucket", methodKey: "rest-api-key" },
+      }),
+    ).toBe(true);
+    expect(
+      isBitbucketConnection({
+        transport: "rest_api",
+        config: { sourceTemplateKey: "bitbucket", connectionMethodKey: "oauth-mcp" },
+      }),
+    ).toBe(false);
     const registered = restConnectorFor(conn);
     expect(registered?.sourceTemplateKey).toBe("bitbucket");
     expect(BITBUCKET_TOOLS).toHaveLength(10);
@@ -110,14 +122,14 @@ describe("Bitbucket REST connector", () => {
 
     const client = bitbucketClient({ Authorization: `Bearer ${bearerSecret}` }, request, "ws");
 
-    await client.invoke("bitbucket_list_repositories", { pagelen: 10, page: 2, q: "name ~ \"demo\"" });
-    await client.invoke("bitbucket_get_repository", { repoSlug: "demo-repo" });
-    await client.invoke("bitbucket_list_branches", { repoSlug: "demo-repo", pagelen: 5 });
-    await client.invoke("bitbucket_list_commits", { repoSlug: "demo-repo", include: "main", pagelen: 5 });
-    await client.invoke("bitbucket_list_pull_requests", { repoSlug: "demo-repo", state: "MERGED", pagelen: 5 });
-    await client.invoke("bitbucket_get_pull_request", { repoSlug: "demo-repo", pullRequestId: 42 });
-    await client.invoke("bitbucket_list_issues", { repoSlug: "demo-repo", pagelen: 5 });
-    await client.invoke("bitbucket_create_pull_request", {
+    const repos = await client.invoke("bitbucket_list_repositories", { pagelen: 10, page: 2, q: "name ~ \"demo\"" });
+    const repo = await client.invoke("bitbucket_get_repository", { repoSlug: "demo-repo" });
+    const branches = await client.invoke("bitbucket_list_branches", { repoSlug: "demo-repo", pagelen: 5 });
+    const commits = await client.invoke("bitbucket_list_commits", { repoSlug: "demo-repo", include: "main", pagelen: 5 });
+    const prs = await client.invoke("bitbucket_list_pull_requests", { repoSlug: "demo-repo", state: "MERGED", pagelen: 5 });
+    const pr = await client.invoke("bitbucket_get_pull_request", { repoSlug: "demo-repo", pullRequestId: 42 });
+    const issues = await client.invoke("bitbucket_list_issues", { repoSlug: "demo-repo", pagelen: 5 });
+    const createdPr = await client.invoke("bitbucket_create_pull_request", {
       repoSlug: "demo-repo",
       title: "New PR",
       sourceBranch: "feat",
@@ -125,14 +137,25 @@ describe("Bitbucket REST connector", () => {
       description: "Body",
       closeSourceBranch: true,
     });
-    await client.invoke("bitbucket_add_pull_request_comment", { repoSlug: "demo-repo", pullRequestId: 42, content: "LGTM" });
-    await client.invoke("bitbucket_create_issue", {
+    const comment = await client.invoke("bitbucket_add_pull_request_comment", { repoSlug: "demo-repo", pullRequestId: 42, content: "LGTM" });
+    const createdIssue = await client.invoke("bitbucket_create_issue", {
       repoSlug: "demo-repo",
       title: "Bug report",
       content: "Details",
       kind: "bug",
       priority: "critical",
     });
+
+    expect(repos).toMatchObject({ workspace: "ws", hasNext: false, repositories: [expect.objectContaining({ slug: "demo-repo", name: "Demo Repo", fullName: "ws/demo-repo", isPrivate: true })] });
+    expect(repo).toMatchObject({ slug: "demo-repo", name: "Demo Repo", fullName: "ws/demo-repo", mainBranch: "main", url: "https://bitbucket.org/ws/demo-repo" });
+    expect(branches).toMatchObject({ hasNext: false, branches: [expect.objectContaining({ name: "main", commitHash: "abc123", commitMessage: "init" })] });
+    expect(commits).toMatchObject({ hasNext: false, commits: [expect.objectContaining({ hash: "abc123", author: "Dev <d@e.com>", url: "https://bitbucket.org/c/1" })] });
+    expect(prs).toMatchObject({ hasNext: false, pullRequests: [expect.objectContaining({ id: 42, title: "Fix bug", state: "OPEN", sourceBranch: "feat", destinationBranch: "main" })] });
+    expect(pr).toMatchObject({ id: 42, title: "Fix bug", state: "OPEN", description: "desc", author: "Dev", url: "https://bitbucket.org/pr/42" });
+    expect(issues).toMatchObject({ hasNext: false, issues: [expect.objectContaining({ id: 9, title: "Bug report", state: "new", kind: "bug", priority: "critical", content: "Details" })] });
+    expect(createdPr).toMatchObject({ id: 43, title: "New PR", state: "OPEN", sourceBranch: "feat", destinationBranch: "main", url: "https://bitbucket.org/pr/43" });
+    expect(comment).toMatchObject({ id: 77, content: "LGTM", url: "https://bitbucket.org/pr/1#c77" });
+    expect(createdIssue).toMatchObject({ id: 9, title: "Bug report", state: "new", kind: "bug", priority: "critical", content: "Details" });
 
     expect(seen).toEqual([
       { url: "https://api.bitbucket.org/2.0/repositories/ws?pagelen=10&page=2&q=name+%7E+%22demo%22", method: "GET", body: undefined },
@@ -186,6 +209,31 @@ describe("Bitbucket REST connector", () => {
       "ws",
     );
     await expect(hugeClient.invoke("bitbucket_list_repositories", {})).rejects.toThrow(/4 MiB/);
+  });
+
+  it("handles paginated list responses across pages", async () => {
+    const urls: string[] = [];
+    const request = vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.includes("page=2")) {
+        return jsonResponse({ values: [{ slug: "repo-2", name: "Repo 2", full_name: "ws/repo-2", is_private: false }] });
+      }
+      return jsonResponse({
+        values: [{ slug: "repo-1", name: "Repo 1", full_name: "ws/repo-1", is_private: true }],
+        next: "https://api.bitbucket.org/2.0/repositories/ws?pagelen=1&page=2",
+      });
+    });
+    const client = bitbucketClient({ Authorization: `Bearer ${bearerSecret}` }, request, "ws");
+
+    const page1 = await client.invoke("bitbucket_list_repositories", { pagelen: 1, page: 1 });
+    const page2 = await client.invoke("bitbucket_list_repositories", { pagelen: 1, page: 2 });
+
+    expect(page1).toMatchObject({ workspace: "ws", hasNext: true, repositories: [expect.objectContaining({ slug: "repo-1" })] });
+    expect(page2).toMatchObject({ workspace: "ws", hasNext: false, repositories: [expect.objectContaining({ slug: "repo-2" })] });
+    expect(urls).toEqual([
+      "https://api.bitbucket.org/2.0/repositories/ws?pagelen=1&page=1",
+      "https://api.bitbucket.org/2.0/repositories/ws?pagelen=1&page=2",
+    ]);
   });
 
   it("redacts raw token, token segment, and base64 Basic credential from responses", async () => {
