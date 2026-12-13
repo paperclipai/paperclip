@@ -7,6 +7,9 @@ export const COURIER_METHOD = "api-key";
 const safeIdSchema = z.string().trim().min(1).max(200).regex(
   /^[A-Za-z0-9._:@+-]+$/,
   "Identifier must contain only letters, digits, or . _ : @ + - characters.",
+).refine(
+  (value) => value !== "." && value !== "..",
+  "Identifier cannot be '.' or '..'.",
 );
 const cursorSchema = z.string().trim().min(1).max(500);
 const profileValueSchema = z.union([

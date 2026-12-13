@@ -291,7 +291,11 @@ export function courierClient(
         const profile = record(args.profile) ?? {};
         const data = record(await requestJson("POST", `/profiles/${userId}`, undefined, { profile }));
         if (!data || typeof data.status !== "string") {
-          throw failure(502, "courier_invalid_response", "Courier returned an unexpected profile upsert payload.");
+          throw failure(
+            502,
+            "courier_outcome_unknown",
+            "Courier profile update returned an unexpected 2xx payload; inspect the recipient profile before retrying.",
+          );
         }
         return { userId: args.userId, status: data.status };
       }
@@ -306,7 +310,11 @@ export function courierClient(
         if (args.data) message.data = args.data;
         const data = record(await requestJson("POST", "/send", undefined, { message }));
         if (!data || typeof data.requestId !== "string" || !data.requestId.trim()) {
-          throw failure(502, "courier_invalid_response", "Courier returned an unexpected send payload.");
+          throw failure(
+            502,
+            "courier_outcome_unknown",
+            "Courier send request returned an unexpected 2xx payload without requestId; inspect message logs before retrying to avoid duplicate sends.",
+          );
         }
         return { requestId: data.requestId };
       }

@@ -203,8 +203,12 @@ describe("Courier REST connector", () => {
       ["courier_list_messages", { status: "BOGUS" }],
       ["courier_list_messages", { extra: true }],
       ["courier_get_message", { messageId: "../bad" }],
+      ["courier_get_message", { messageId: "." }],
+      ["courier_get_message", { messageId: ".." }],
       ["courier_get_message", { messageId: "msg_1", extra: true }],
       ["courier_get_profile", { userId: "" }],
+      ["courier_get_profile", { userId: "." }],
+      ["courier_get_profile", { userId: ".." }],
       ["courier_get_profile", { userId: "user_1", extra: true }],
       ["courier_list_lists", { extra: true }],
       ["courier_upsert_profile", { userId: "user_1", profile: {} }],
@@ -336,5 +340,27 @@ describe("Courier REST connector", () => {
       details: { code: "courier_outcome_unknown" },
     });
     expect(signalAborted).toBe(true);
+
+    const weirdSend = courierClient({ Authorization: `Bearer ${TEST_KEY}` }, async () =>
+      jsonResponse({ ok: true }, 202),
+    );
+    await expect(weirdSend.invoke("courier_send_message", {
+      to: { user_id: "user_1" },
+      template: "nt_1",
+    })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "courier_outcome_unknown" },
+    });
+
+    const weirdProfile = courierClient({ Authorization: `Bearer ${TEST_KEY}` }, async () =>
+      jsonResponse({ ok: true }, 200),
+    );
+    await expect(weirdProfile.invoke("courier_upsert_profile", {
+      userId: "user_1",
+      profile: { name: "Test" },
+    })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "courier_outcome_unknown" },
+    });
   });
 });
