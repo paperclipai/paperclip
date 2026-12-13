@@ -849,6 +849,13 @@
       "provider": "Otter.ai",
       "catalogVisible": true,
       "localAsset": "/brands/apps/otter-ai.png"
+    },
+    {
+      "slug": "tally",
+      "provider": "Tally",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tally.png",
+      "darkAsset": "/brands/apps/tally-dark.png"
     }
   ]
 }

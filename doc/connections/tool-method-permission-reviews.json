@@ -3311,6 +3311,39 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "tally",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect, create, edit, publish, and delete Tally forms, read submissions and analytics, and manage webhooks via Tally's official hosted MCP server using a vaulted Bearer API key.",
+      "evidence": [
+        "https://api.tally.so/mcp",
+        "https://developers.tally.so"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
+      "keyPermissions": "Create an API key in Tally Settings -> API keys. The key inherits the account's workspace permissions; Paperclip cannot elevate key permissions."
+    },
+    {
+      "app": "tally",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect, create, edit, publish, and delete Tally forms, read submissions and analytics, and manage webhooks via Tally's official hosted MCP server using browser OAuth 2.0 DCR.",
+      "evidence": [
+        "https://api.tally.so/.well-known/oauth-protected-resource/mcp",
+        "https://developers.tally.so"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run"
     }
   ]
 }
