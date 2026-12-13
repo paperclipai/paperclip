@@ -190,6 +190,15 @@ export function assertBoardOrgAccess(req: Request) {
   throw forbidden("Company membership or instance admin access required");
 }
 
+const COMPANY_ADMIN_ROLES = new Set(["owner", "admin"]);
+
+export function isBoardCompanyAdmin(req: Request, companyId: string): boolean {
+  if (req.actor.type !== "board") return false;
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+  const membership = req.actor.memberships?.find((item) => item.companyId === companyId);
+  return membership?.status === "active" && COMPANY_ADMIN_ROLES.has(String(membership.membershipRole));
+}
+
 export function assertBoardOrAgent(req: Request) {
   if (req.actor.type === "agent") {
     return;

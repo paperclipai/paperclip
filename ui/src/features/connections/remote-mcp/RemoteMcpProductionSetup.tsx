@@ -8,6 +8,8 @@ import { askFirstCatalogEntryIdsFor } from "../connection-defaults";
 import { RemoteMcpAccountChoice } from "./RemoteMcpAccountChoice";
 import { readConnectionIntentOAuthOutcome, type ConnectionSetupFlowProps } from "../ConnectionSetupFlow";
 import { agentsApi } from "@/api/agents";
+import { assignConnectionToGroups } from "@/api/agentGroups";
+import { useCompanyAdminAccess } from "@/pages/agent-groups/agent-group-identity";
 import { toolsApi } from "@/api/tools";
 import { resolveAccountUserId } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -26,7 +28,8 @@ function readAccessDraft(key: string): Partial<RemoteMcpSetupState> {
   try {
     const value = JSON.parse(sessionStorage.getItem(key) ?? "null");
     if (!value || !["organization", "user"].includes(value.grantKind) || typeof value.allAgents !== "boolean" || !Array.isArray(value.agentIds)) return {};
-    return { grantKind: value.grantKind, allAgents: value.allAgents, agentIds: value.agentIds.filter((id: unknown) => typeof id === "string") };
+    const groupIds = Array.isArray(value.groupIds) ? value.groupIds.filter((id: unknown) => typeof id === "string") : [];
+    return { grantKind: value.grantKind, allAgents: value.allAgents, agentIds: value.agentIds.filter((id: unknown) => typeof id === "string"), byGroups: value.byGroups === true, groupIds };
   } catch { return {}; }
 }
 
@@ -35,6 +38,7 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
 }: ConnectionSetupFlowProps & { providerId: RemoteMcpProviderId; connection?: ToolConnection }) {
   const provider = remoteMcpProviders[providerId];
   const { selectedCompanyId } = useCompany();
+  const companyAdminAccess = useCompanyAdminAccess(selectedCompanyId);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   let targetToolkit = searchParams.get("targetToolkit");
@@ -97,8 +101,12 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
   }, [installs.data, requestedAgentId, savedAudience]);
   useEffect(() => {
     if (connection) return;
-    try { sessionStorage.setItem(accessDraftKey, JSON.stringify({ grantKind: state.grantKind, allAgents: state.allAgents, agentIds: state.agentIds })); } catch { /* Storage can be disabled. */ }
-  }, [connection, accessDraftKey, state.grantKind, state.allAgents, state.agentIds]);
+    try { sessionStorage.setItem(accessDraftKey, JSON.stringify({ grantKind: state.grantKind, allAgents: state.allAgents, agentIds: state.agentIds, byGroups: state.byGroups, groupIds: state.groupIds })); } catch { /* Storage can be disabled. */ }
+  }, [connection, accessDraftKey, state.grantKind, state.allAgents, state.agentIds, state.byGroups, state.groupIds]);
+  useEffect(() => {
+    if (!companyAdminAccess.loaded || companyAdminAccess.isAdmin || requestedAgentId || state.setupComplete || state.byGroups) return;
+    setState((s) => ({ ...s, byGroups: true, allAgents: false, agentIds: [] }));
+  }, [companyAdminAccess.isAdmin, companyAdminAccess.loaded, requestedAgentId, state.byGroups, state.setupComplete]);
   useEffect(() => {
     if (!interactionId) return;
     let disposed = false;
@@ -238,7 +246,9 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
         try { sessionStorage.setItem(intentDraftKey, result.connectionId); } catch { /* Storage may be disabled. */ }
       }
       // Persist the Access step before leaving for OAuth. Reconnect retains its existing installs.
-      if (!interactionId && !requestedAgentId && (!prior || prior.status === "draft")) {
+      if (!interactionId && !requestedAgentId && (!prior || prior.status === "draft") && state.byGroups) {
+        await assignConnectionToGroups(result.connectionId, state.groupIds ?? []);
+      } else if (!interactionId && !requestedAgentId && (!prior || prior.status === "draft")) {
         await toolsApi.putConnectionInstalls(result.connectionId, state.allAgents
           ? [{ targetType: "company", targetId: selectedCompanyId }]
           : state.agentIds.map((targetId) => ({ targetType: "agent", targetId })));
@@ -282,7 +292,7 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
           // gateway connectors were the one place the armed write gate did not
           // apply. The policy now comes from the same helper as the catalog flow.
           askFirstCatalogEntryIds: askFirstCatalogEntryIdsFor(result, (id) => enabled.has(id)),
-          access: requestedAgentId ? { agentIds: [requestedAgentId] } : state.allAgents ? "all_agents" : { agentIds: state.agentIds },
+          access: requestedAgentId ? { agentIds: companyAdminAccess.isAdmin ? [requestedAgentId] : [] } : state.byGroups ? { agentIds: [] } : state.allAgents ? "all_agents" : { agentIds: state.agentIds },
           ...(requestedAgentId ? { preserveExistingAccess: true } : {}),
         });
       }
@@ -329,5 +339,5 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
     : <p>Loading saved access…</p>}</div>;
   // Header Cancel abandons unsaved input, including invalid URLs. The separate
   // Save & exit action persists a resumable draft through actions.saveExit.
-  return <RemoteMcpConnectionSetup companyId={selectedCompanyId!} onCancel={onCancel ?? (() => navigate("/apps"))} upstreamServiceName={upstreamServiceName} host={host} lockedAgentId={requestedAgentId} authorizationUrl={authorizationUrl.current} provider={provider} connectionId={savedConnection.current?.id ?? ""} fixedGrantKind={savedConnection.current ? savedConnection.current.credentialPolicy === "per_user" ? "user" : "organization" : undefined} state={state} actions={actions} agents={agents.data ?? []} />;
+  return <RemoteMcpConnectionSetup companyId={selectedCompanyId!} onCancel={onCancel ?? (() => navigate("/apps"))} upstreamServiceName={upstreamServiceName} host={host} lockedAgentId={requestedAgentId} authorizationUrl={authorizationUrl.current} provider={provider} connectionId={savedConnection.current?.id ?? ""} fixedGrantKind={savedConnection.current ? savedConnection.current.credentialPolicy === "per_user" ? "user" : "organization" : undefined} state={state} actions={actions} agents={agents.data ?? []} canChooseAgents={companyAdminAccess.isAdmin} />;
 }

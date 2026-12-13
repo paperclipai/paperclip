@@ -69,6 +69,7 @@ const apiPrefixes: Record<string, string> = {
   "task-workspaces.ts": "/api",
   "file-resources.ts": "/api",
   "folders.ts": "/api",
+  "agent-groups.ts": "/api",
   "goals.ts": "/api",
   "health.ts": "/api/health",
   "headless-channels-schemas.ts": "/api",

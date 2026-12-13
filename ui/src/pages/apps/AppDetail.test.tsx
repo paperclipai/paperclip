@@ -28,6 +28,8 @@ vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
 
+vi.mock("./app-detail/AgentGroupsSection", () => ({ AgentGroupsSection: () => null }));
+
 const setBreadcrumbsMock = vi.fn();
 vi.mock("@/context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: setBreadcrumbsMock }),

@@ -6289,6 +6289,26 @@ describeEmbeddedPostgres("tool access service", () => {
     await expect(db.select().from(toolConnections)).resolves.toHaveLength(0);
   });
 
+  it("refuses a member who finalizes sign-in access for every agent", async () => {
+    const company = await createCompany(db);
+    const actor = boardSessionActor(company.id, "member");
+    const service = createTestToolAccessService(db);
+    const personal = await service.connectGalleryApp(
+      company.id,
+      { galleryKey: "notion", grantKind: "user" },
+      { actorType: "user", actorId: actor!.userId! },
+    );
+    const app = createRouteApp(db, actor);
+
+    const res = await request(app)
+      .post(`/api/companies/${company.id}/tools/apps/${personal.connectionId}/finalize-oauth-access`)
+      .send({ grantKind: "user" });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe("Only a company owner or admin can choose specific agents or all agents. Assign this connection to an agent group instead.");
+    await expect(db.select().from(toolConnectionInstalls)).resolves.toHaveLength(0);
+  });
+
   it("requires connection-manager authority to resume an organization credential", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
@@ -14684,6 +14704,48 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
+  it("connects the managed GitHub method as a personal account when the request names no identity", async () => {
+    const company = await createCompany(db);
+    const userId = `github-default-identity-${randomUUID()}`;
+    await grantBoardUser(db, company.id, userId, [], "owner");
+    const service = createTestToolAccessService(db, {
+      paperclipCloudConnector: fakeGitHubConnector(company.id, `user:${userId}`),
+    });
+    const githubDefinition = getConnectableAppDefinition("github")!;
+    const previousOwnershipAvailability = githubDefinition.ownershipAvailability;
+    githubDefinition.ownershipAvailability = { ...previousOwnershipAvailability, platform_shared: true };
+    try {
+      const connected = await service.connectGalleryApp(company.id, {
+        galleryKey: "github", connectionMethodKey: "managed", name: "GitHub",
+      }, { actorType: "user" as const, actorId: userId });
+
+      expect(connected.connection.credentialPolicy).toBe("per_user");
+    } finally {
+      githubDefinition.ownershipAvailability = previousOwnershipAvailability;
+    }
+  });
+
+  it("lets a member connect the managed GitHub method without naming an identity", async () => {
+    const company = await createCompany(db);
+    const actor = boardSessionActor(company.id, "member");
+    const app = createRouteApp(db, actor, undefined, {
+      paperclipCloudConnector: fakeGitHubConnector(company.id, `user:${actor!.userId}`),
+    });
+    const githubDefinition = getConnectableAppDefinition("github")!;
+    const previousOwnershipAvailability = githubDefinition.ownershipAvailability;
+    githubDefinition.ownershipAvailability = { ...previousOwnershipAvailability, platform_shared: true };
+    try {
+      const res = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ galleryKey: "github", connectionMethodKey: "managed", name: "GitHub" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(res.body.connection.credentialPolicy).toBe("per_user");
+    } finally {
+      githubDefinition.ownershipAvailability = previousOwnershipAvailability;
+    }
+  });
+
   it.each(["new", "saved"])("starts Sentry MCP sign-in for a %s connection without a manual OAuth app", async (state) => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
@@ -21854,26 +21916,14 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(adminGrants).toEqual([]);
   });
 
-  it("keeps agent installs self-serve for members with connection access and audits changes", async () => {
+  it("lets only owners and admins choose agent installs and audits their changes", async () => {
     const company = await createCompany(db);
-    const creator = boardSessionActor(
-      company.id,
-      "member",
-      `creator-${randomUUID()}`,
-    );
-    const member = boardSessionActor(
-      company.id,
-      "member",
-      `member-${randomUUID()}`,
-    );
+    const creator = boardSessionActor(company.id, "member", `creator-${randomUUID()}`);
+    const member = boardSessionActor(company.id, "member", `member-${randomUUID()}`);
+    const admin = boardSessionActor(company.id, "admin", `admin-${randomUUID()}`);
     await grantBoardUser(db, company.id, creator.userId!, [], "member");
-    await grantBoardUser(
-      db,
-      company.id,
-      member.userId!,
-      ["agents:configure"],
-      "member",
-    );
+    await grantBoardUser(db, company.id, member.userId!, ["agents:configure"], "member");
+    await grantBoardUser(db, company.id, admin.userId!, ["agents:configure"], "admin");
     const agent = await createAgent(db, company.id);
     const connection = await createTestToolAccessService(db).createConnection(
       company.id,
@@ -21884,13 +21934,18 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
       { actorType: "user", actorId: creator.userId! },
     );
-    const app = createRouteApp(db, member);
 
-    await request(app)
+    await request(createRouteApp(db, member))
+      .put(`/api/tool-connections/${connection.id}/installs`)
+      .send({ installs: [{ targetType: "agent", targetId: agent.id }] })
+      .expect(403);
+
+    const adminApp = createRouteApp(db, admin);
+    await request(adminApp)
       .put(`/api/tool-connections/${connection.id}/installs`)
       .send({ installs: [{ targetType: "agent", targetId: agent.id }] })
       .expect(200);
-    await request(app)
+    await request(adminApp)
       .put(`/api/tool-connections/${connection.id}/installs`)
       .send({ installs: [] })
       .expect(200);
@@ -21900,12 +21955,7 @@ describeEmbeddedPostgres("tool access service", () => {
       .from(toolAccessAuditEvents)
       .where(eq(toolAccessAuditEvents.action, "connection_installs.changed"));
     expect(audits).toHaveLength(2);
-    expect(
-      audits.every(
-        (audit) =>
-          audit.actorType === "user" && audit.actorId === member.userId,
-      ),
-    ).toBe(true);
+    expect(audits.every((audit) => audit.actorType === "user" && audit.actorId === admin.userId)).toBe(true);
   });
 });
 

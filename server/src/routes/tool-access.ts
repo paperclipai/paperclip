@@ -6,9 +6,9 @@ import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
+import { agentGroupConnectionAccess, agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
 import { and, eq, or } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
@@ -72,7 +72,7 @@ import {
 import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
-import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
+import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess, isBoardCompanyAdmin } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
@@ -84,6 +84,7 @@ import { secretService } from "../services/secrets.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
+import { defaultGrantKindForConnect } from "../services/tool-access/connection-methods.js";
 import { mcpAppToolCallSchema } from "@paperclipai/shared";
 import { RailwayError } from "../services/railway.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
@@ -119,9 +120,21 @@ import type { heartbeatService } from "../services/heartbeat.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
   "Only someone who can configure this connection can choose this.";
+const AGENT_PICKER_DENIAL_REASON =
+  "Only a company owner or admin can choose specific agents or all agents. Assign this connection to an agent group instead.";
 const ORGANIZATION_GRANT_DENIAL_REASON =
   "Only a company owner, administrator, or connection manager can share this credential with the organization.";
 type Heartbeat = ReturnType<typeof heartbeatService>;
+
+function applyDefaultConnectGrantKind(req: Request, _res: Response, next: NextFunction) {
+  const body = req.body ?? {};
+  const isFreshConnect = !body.grantKind && !body.resumeConnectionId && !body.reconnectConnectionId;
+  const defaultGrantKind = isFreshConnect && typeof body.galleryKey === "string" && typeof body.connectionMethodKey === "string"
+    ? defaultGrantKindForConnect(body.galleryKey, body.connectionMethodKey)
+    : null;
+  if (defaultGrantKind) req.body = { ...body, grantKind: defaultGrantKind };
+  next();
+}
 
 /** Allowlist (e.g. Google Sheets allowed spreadsheet ids) lives in connection config. */
 function asRecord(value: unknown): Record<string, unknown> {
@@ -787,6 +800,37 @@ function connectorEnrollmentPrincipal(req: Request): string {
     ));
   }
 
+  function assertCanChooseAgents(req: Request, companyId: string) {
+    if (req.actor.type !== "board" || isBoardCompanyAdmin(req, companyId)) return;
+    throw forbidden(AGENT_PICKER_DENIAL_REASON);
+  }
+
+  async function assertFinishKeepsAgentReach(
+    req: Request,
+    connection: { id: string; companyId: string; connectionPurpose: string },
+    input: { access: "all_agents" | { agentIds: string[] }; preserveExistingAccess?: boolean },
+  ) {
+    if (connection.connectionPurpose !== "tool") return;
+    if (req.actor.type !== "board" || isBoardCompanyAdmin(req, connection.companyId)) return;
+    const installs = await db
+      .select({ id: toolConnectionInstalls.id, targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+      .from(toolConnectionInstalls)
+      .where(and(eq(toolConnectionInstalls.companyId, connection.companyId), eq(toolConnectionInstalls.connectionId, connection.id)));
+    const groupInstalls = await db
+      .select({ installId: agentGroupConnectionAccess.installId })
+      .from(agentGroupConnectionAccess)
+      .where(and(eq(agentGroupConnectionAccess.companyId, connection.companyId), eq(agentGroupConnectionAccess.connectionId, connection.id)));
+    const groupInstallIds = new Set(groupInstalls.flatMap((row) => row.installId ? [row.installId] : []));
+    const targetKey = (target: { targetType: string; targetId: string }) => `${target.targetType}:${target.targetId}`;
+    const requestedKeys = new Set(input.access === "all_agents"
+      ? [targetKey({ targetType: "company", targetId: connection.companyId })]
+      : input.access.agentIds.map((agentId) => targetKey({ targetType: "agent", targetId: agentId })));
+    const installedKeys = new Set(installs.map(targetKey));
+    const addsReach = [...requestedKeys].some((key) => !installedKeys.has(key));
+    const removesReach = !input.preserveExistingAccess && installs.some((install) => !groupInstallIds.has(install.id) && !requestedKeys.has(targetKey(install)));
+    if (addsReach || removesReach) assertCanChooseAgents(req, connection.companyId);
+  }
+
   async function describeConnectionCreateCapabilities(
     req: Request,
     companyId: string,
@@ -1070,12 +1114,13 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.type("application/json").json(oauthClientIdMetadataDocument({ clientId, redirectUri }));
   });
 
-  router.post("/companies/:companyId/tools/apps/connect", managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/connect", { personal: true }), validate(connectToolAppSchema), async (req, res) => {
+  router.post("/companies/:companyId/tools/apps/connect", applyDefaultConnectGrantKind, managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/connect", { personal: true }), validate(connectToolAppSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertToolAppMutationAccess(req, companyId);
-    // An omitted grant kind is the backward-compatible organization default.
-    // On resume, the persisted connection identity is authoritative: accepting
-    // a contradictory `grantKind: "user"` here could otherwise let a creator
+    // An omitted grant kind already holds the named method's default; without a
+    // method it stays the backward-compatible organization default. On resume,
+    // the persisted connection identity is authoritative: accepting a
+    // contradictory `grantKind: "user"` here could otherwise let a creator
     // replace the credential behind an existing organization grant.
     const retainedConnectionId = req.body.resumeConnectionId ?? req.body.reconnectConnectionId;
     const resumedConnection = retainedConnectionId
@@ -2012,6 +2057,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       const existing = await svc.getConnection(req.params.connectionId as string, companyId);
       await assertToolConnectionConfigureAccess(req, existing);
+      await assertFinishKeepsAgentReach(req, existing, { access: "all_agents" });
       const result = await svc.finalizeOAuthAccess(companyId, existing.id, req.body, connectionRequestActor(req));
       await logActivity(db, {
         companyId,
@@ -2033,6 +2079,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const companyId = req.params.companyId as string;
     const existing = await svc.getConnection(req.params.connectionId as string, companyId);
     await assertToolConnectionConfigureAccess(req, existing);
+    await assertFinishKeepsAgentReach(req, existing, req.body);
     const result = await svc.finishGalleryAppConnection(companyId, existing.id, req.body, connectionRequestActor(req));
     await logActivity(db, {
       companyId,
@@ -2522,6 +2569,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ...requestedInstalls.filter((install) => !existingKeys.has(`${install.targetType}:${install.targetId}`)),
         ...existingInstalls.filter((install) => !requestedKeys.has(`${install.targetType}:${install.targetId}`)),
       ];
+      if (changedInstalls.length > 0 && connection.connectionPurpose === "tool") {
+        assertCanChooseAgents(req, connection.companyId);
+      }
       if (changedInstalls.some((install) => install.targetType === "company")) {
         await assertToolConnectionConfigureAccess(req, connection);
       }

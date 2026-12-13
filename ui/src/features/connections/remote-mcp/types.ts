@@ -21,6 +21,8 @@ export interface RemoteMcpSetupState {
   identity: string | null;
   allAgents: boolean;
   agentIds: string[];
+  byGroups?: boolean;
+  groupIds?: string[];
   permissions: Record<string, ToolPermission>;
   tools: RemoteMcpTool[];
   notice: string | null;

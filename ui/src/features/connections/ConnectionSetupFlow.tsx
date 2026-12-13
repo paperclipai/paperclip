@@ -1,4 +1,8 @@
 import { connectionIntentsApi } from "@/api/connection-intents";
+import { agentGroupsApi, assignConnectionToGroups } from "@/api/agentGroups";
+import type { AgentGroup } from "@paperclipai/shared";
+import { AgentGroupChecklist } from "@/pages/agent-groups/AgentGroupChecklist";
+import { useCompanyAdminAccess } from "@/pages/agent-groups/agent-group-identity";
 import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
 import {
@@ -22,7 +26,7 @@ import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { connectionInstructionsConfig } from "@paperclipai/shared";
+import { connectionInstructionsConfig, defaultConnectionGrantKind } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
@@ -154,12 +158,19 @@ import { settleEnrollmentWindow } from "./enrollment-window";
 type Step = "gallery" | "key" | "success";
 export type OAuthConnectPhase = "entry" | "starting" | "redirecting" | "error";
 
+export type InstallChoice = "specific" | "all" | "groups";
+
 type EnrollmentAccessState = {
   companyId: string;
   grantKind: ConnectionGrantKind;
-  installChoice: "specific" | "all";
+  installChoice: InstallChoice;
   agentIds: string[];
+  groupIds?: string[];
 };
+
+function uniqueIdList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((id) => typeof id === "string" && id.trim()) && new Set(value).size === value.length;
+}
 
 function enrollmentAccessStorageKey(appKey: string): string {
   return `paperclip.connector-enrollment-access:${appKey}`;
@@ -172,12 +183,12 @@ function validEnrollmentAccessState(value: unknown): value is EnrollmentAccessSt
   if (!(candidate.grantKind === "user" || candidate.grantKind === "agent" || candidate.grantKind === "organization")) {
     return false;
   }
-  if (candidate.installChoice !== "specific" && candidate.installChoice !== "all") return false;
-  if (!Array.isArray(candidate.agentIds) || candidate.agentIds.some((id) => typeof id !== "string" || !id.trim())) {
-    return false;
-  }
+  if (candidate.installChoice !== "specific" && candidate.installChoice !== "all" && candidate.installChoice !== "groups") return false;
+  if (!uniqueIdList(candidate.agentIds)) return false;
   const agentIds = new Set(candidate.agentIds);
-  if (agentIds.size !== candidate.agentIds.length) return false;
+  if (candidate.installChoice === "groups") {
+    return candidate.grantKind !== "agent" && agentIds.size === 0 && uniqueIdList(candidate.groupIds) && candidate.groupIds.length > 0;
+  }
   if (candidate.grantKind === "agent") {
     return candidate.installChoice === "specific" && agentIds.size === 1;
   }
@@ -413,12 +424,19 @@ function defaultGrantKindFor(method: ConnectionMethodDef | null, preferPersonal 
   // be an explicit choice, independent of GitHub repository connections.
   if (method?.ai?.provider === "github") return "user";
   if (preferPersonal && method?.auth !== "none" && (!method?.grantKinds || method.grantKinds.includes("user"))) return "user";
-  if (method?.grantKinds?.length === 1) return method.grantKinds[0]!;
-  if (method?.grantKinds && !method.grantKinds.includes("organization")) return method.grantKinds[0]!;
-  return "organization";
+  return defaultConnectionGrantKind(method?.grantKinds);
 }
 
-function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAgentId?: string): "specific" | "all" {
+function permittedGrantKindFor(
+  method: ConnectionMethodDef | null,
+  grantKind: ConnectionGrantKind,
+  preferPersonal = false,
+): ConnectionGrantKind {
+  if (!method?.grantKinds || method.grantKinds.includes(grantKind)) return grantKind;
+  return defaultGrantKindFor(method, preferPersonal);
+}
+
+function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAgentId?: string): InstallChoice {
   // A dedicated agent identity belongs to exactly one chosen agent.
   return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
 }
@@ -830,9 +848,14 @@ function StandardConnectionSetupFlow({
   const [grantKind, setGrantKind] = useState<ConnectionGrantKind>(
     restoredEnrollmentAccess?.grantKind ?? reconnectGrantKindHint ?? (requestedAgentId ? "user" : "organization"),
   );
-  const [installChoice, setInstallChoice] = useState<"specific" | "all">(
+  const [installChoice, setInstallChoice] = useState<InstallChoice>(
     restoredEnrollmentAccess?.installChoice ?? (requestedAgentId ? "specific" : "all"),
   );
+  const [installGroupIds, setInstallGroupIds] = useState<Set<string>>(
+    () => new Set(restoredEnrollmentAccess?.groupIds ?? []),
+  );
+  const companyAdminAccess = useCompanyAdminAccess(selectedCompanyId);
+  const canChooseAgents = companyAdminAccess.isAdmin;
   const resumingAfterOAuthFailure = Boolean(
     resumeConnectionId
     && (oauthCallbackOutcome === "failed" || oauthCallbackOutcome === "denied"),
@@ -1256,6 +1279,7 @@ function StandardConnectionSetupFlow({
     setConnectResult(null);
     setInstallAgentIds(new Set(requestedAgentId ? [requestedAgentId] : []));
     setInstallChoice(defaultInstallChoiceFor(initialMethod, requestedAgentId));
+    setInstallGroupIds(new Set());
     setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
     setStep("key");
     navigate(
@@ -1366,8 +1390,9 @@ function StandardConnectionSetupFlow({
       grantKind,
       installChoice,
       agentIds: installChoice === "specific" ? [...installAgentIds] : [],
+      ...(installChoice === "groups" ? { groupIds: [...installGroupIds] } : {}),
     });
-  }, [grantKind, installAgentIds, installChoice, requestedAppKey, selectedCompanyId]);
+  }, [grantKind, installAgentIds, installChoice, installGroupIds, requestedAppKey, selectedCompanyId]);
   const openConnectorEnrollment = useCallback((verificationUrl: string) => {
     const target = resolveAuthorizationTarget(verificationUrl);
     if (!target.ok) {
@@ -1599,6 +1624,12 @@ function StandardConnectionSetupFlow({
     [entry, visibleGalleryApps, linkUrl],
   );
 
+  const reconnectAiMethod = reconnectConnection?.connectionPurpose === "ai"
+    ? aiConnectionMetadataSchema.safeParse(reconnectConnection.config?.ai).data
+    : undefined;
+  const aiMethod = reconnectAiMethod ?? entry?.methods.find(method => method.key === connectionMethodKey)?.ai
+    ?? (!connectionMethodKey && entry?.methods.every(method => method.ai) ? entry.methods[0]?.ai : undefined);
+  const canChooseConnectionAgents = canChooseAgents || Boolean(aiMethod);
   // Apps with an advanced PAT option still need OAuth progress and recovery
   // screens when their selected method is managed sign-in.
   const entryAutomaticOAuthMethod = selectedSetupMethod && connectionMethodSupportsAutomaticOAuth(selectedSetupMethod)
@@ -1764,7 +1795,11 @@ function StandardConnectionSetupFlow({
   const applyAccessInstalls = async (connectionId: string) => {
     // The task completion endpoint adds the requester atomically with resolution.
     if (connectionIntentId) return;
-    const dedicatedIdentity = (fixedGrantKind ?? grantKind) === "agent";
+    const dedicatedIdentity = effectiveGrantKind === "agent";
+    if (!dedicatedIdentity && installChoice === "groups") {
+      await assignConnectionToGroups(connectionId, installGroupIds);
+      return;
+    }
     const installState = !dedicatedIdentity && installChoice === "all"
       ? { onAll: true, agentIds: new Set<string>() }
       : { onAll: false, agentIds: installAgentIds };
@@ -1772,13 +1807,27 @@ function StandardConnectionSetupFlow({
     await toolsApi.putConnectionInstalls(connectionId, desired);
   };
 
-  const effectiveGrantKind = fixedGrantKind ?? grantKind;
+  const grantKindForMethod = (method: ConnectionMethodDef | null) =>
+    fixedGrantKind ?? permittedGrantKindFor(method, grantKind, Boolean(requestedAgentId));
+  const effectiveGrantKind = grantKindForMethod(selectedSetupMethod);
   const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
+  // With no group picked, a fresh OAuth connection would finish with no saved
+  // access and fall back to the all-agents default.
+  const agentGroupSelectionMissing = installChoice === "groups"
+    && effectiveGrantKind !== "agent"
+    && installGroupIds.size === 0
+    && !connectionIntentId
+    && !resumeConnectionId
+    && !reconnectConnectionId;
   // A dedicated agent identity is never "all agents": keep the picker on so
   // the connect request can name its one agent.
   useEffect(() => {
     if (effectiveGrantKind === "agent" && installChoice !== "specific") setInstallChoice("specific");
   }, [effectiveGrantKind, installChoice]);
+  useEffect(() => {
+    if (!companyAdminAccess.loaded || canChooseConnectionAgents || requestedAgentId || effectiveGrantKind === "agent") return;
+    if (installChoice !== "groups") setInstallChoice("groups");
+  }, [canChooseConnectionAgents, companyAdminAccess.loaded, effectiveGrantKind, installChoice, requestedAgentId]);
   // A connected result (from the link probe or machine sign-in) goes straight to
   // review with every discovered action enabled by default.
   function acceptConnectedResult(result: ConnectToolAppResult) {
@@ -1799,14 +1848,17 @@ function StandardConnectionSetupFlow({
         && installChoice !== "all" && !installAgentIds.has(requiredAgentId)) {
         throw new Error("Include the requesting agent or choose all agents to continue this task.");
       }
+      if (agentGroupSelectionMissing && !customerClientResumeRef.current) {
+        throw new Error("Choose at least one agent group to continue.");
+      }
       const connectEntry = entryOverride ?? entry;
       let result: ConnectToolAppResult;
       if (connectEntry) {
-        const requestedGrantKind = fixedGrantKind ?? grantKind;
         const selectedMethod = availableToolConnectionMethod(
           connectEntry,
           connectionMethodKey || null,
         );
+        const requestedGrantKind = grantKindForMethod(selectedMethod);
         const sheetIds = isGoogleSheetsRobotMethod(connectEntry, selectedMethod)
           ? parseGoogleSheetIds(googleSheetsLinks).ids
           : [];
@@ -2130,6 +2182,7 @@ function StandardConnectionSetupFlow({
         matchingEnrollmentAccess?.agentIds ?? (requestedAgentId ? [requestedAgentId] : []),
       ));
       setInstallChoice(matchingEnrollmentAccess?.installChoice ?? defaultInstallChoiceFor(initialMethod, requestedAgentId));
+      setInstallGroupIds(new Set(matchingEnrollmentAccess?.groupIds ?? []));
       // Route/service selection initializes the wizard once. Later renders must
       // preserve the user's current step in both hosts instead of snapping back
       // to Access after they continue.
@@ -2417,7 +2470,7 @@ function StandardConnectionSetupFlow({
       // apart behind two separate wizard screens.
       const selection: AppAccessSelection = installChoice === "all" && effectiveGrantKind !== "agent"
         ? "all_agents"
-        : { agentIds: Array.from(installAgentIds) };
+        : { agentIds: (installChoice === "groups" && effectiveGrantKind !== "agent") || (connectionIntentId && !canChooseAgents) ? [] : Array.from(installAgentIds) };
       const preservingSavedAccess = Boolean(
         connected.connection.config?.mcpPreserveAccess === true
         || (
@@ -2713,19 +2766,20 @@ function StandardConnectionSetupFlow({
   // agent identity must name exactly one agent before it can connect.
   const preservesAgentAccess = Boolean((automaticOAuthEntry && (resumableOAuthConnection || reconnectConnection)) || reconnectConnection?.connectionPurpose === "ai");
   const dedicatedAgentMissing = effectiveGrantKind === "agent" && !requestedAgentId && !preservesAgentAccess && installAgentIds.size !== 1;
+  const accessSelectionMissing = dedicatedAgentMissing || (agentGroupSelectionMissing && !preservesAgentAccess);
   const renderConnectionDefaults = step === "key" ? (
     (extra?: ReactNode, forceOpen?: boolean) => (
     <>
     <ConnectionAccessDefaults
       key="connection-defaults"
       extra={extra}
-      forceOpen={forceOpen || dedicatedAgentMissing}
+      forceOpen={forceOpen || accessSelectionMissing}
       companyId={selectedCompanyId}
       sentence={connectionDefaultSummarySentence({
         grantKind: effectiveGrantKind,
         authKind: accessStepAuthKind,
         installChoice,
-        installCount: installAgentIds.size,
+        installCount: installChoice === "groups" ? installGroupIds.size : installAgentIds.size,
         lockedAgentId: requestedAgentId ?? null,
         preserveAgentAccess: Boolean(automaticOAuthEntry && (resumableOAuthConnection || reconnectConnection)),
       })}
@@ -2749,6 +2803,9 @@ function StandardConnectionSetupFlow({
       setInstallChoice={setInstallChoice}
       installAgentIds={installAgentIds}
       setInstallAgentIds={setInstallAgentIds}
+      installGroupIds={installGroupIds}
+      setInstallGroupIds={aiMethod ? undefined : setInstallGroupIds}
+      canChooseAgents={canChooseConnectionAgents}
       lockedAgentId={requestedAgentId}
       capabilities={galleryQuery.data?.capabilities}
       githubIdentity={entry?.slug === "github" || entry?.slug === "github-copilot"}
@@ -2933,7 +2990,8 @@ function StandardConnectionSetupFlow({
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
         && !isGoogleWorkspaceUnifiedSlug(entry.slug)
-        && additionalSettingsValid,
+        && additionalSettingsValid
+        && !accessSelectionMissing,
       ),
       begin: () => void beginDirectOAuth(),
     };
@@ -2962,7 +3020,7 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid}
+        settingsValid={additionalSettingsValid && !accessSelectionMissing}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={beginDirectOAuth}
@@ -3050,11 +3108,6 @@ function StandardConnectionSetupFlow({
   const zapierEntry = zapierSource
     ? galleryQuery.data?.apps.find((app) => app.slug === "zapier") ?? null
     : null;
-  const reconnectAiMethod = reconnectConnection?.connectionPurpose === "ai"
-    ? aiConnectionMetadataSchema.safeParse(reconnectConnection.config?.ai).data
-    : undefined;
-  const aiMethod = reconnectAiMethod ?? entry?.methods.find(method => method.key === connectionMethodKey)?.ai
-    ?? (!connectionMethodKey && entry?.methods.every(method => method.ai) ? entry.methods[0]?.ai : undefined);
   const awsRoleStep = awsRoleSetup.renderStep({
     testing: connectMutation.isPending, connect: connectApp,
     selectMethod: (key) => {
@@ -3156,6 +3209,7 @@ function StandardConnectionSetupFlow({
             setGoogleSheetsError(null);
             setInstallAgentIds(new Set(requestedAgentId ? [requestedAgentId] : []));
             setInstallChoice(requestedAgentId ? "specific" : "all");
+            setInstallGroupIds(new Set());
             setGrantKind(reconnectGrantKind ?? (requestedAgentId ? "user" : "organization"));
             setStep("key");
           }}
@@ -3260,7 +3314,7 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
-          settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
+          settingsValid={additionalSettingsValid && !accessSelectionMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
@@ -3444,14 +3498,14 @@ function StandardConnectionSetupFlow({
             grantKind: effectiveGrantKind,
             authKind: accessStepAuthKind,
             installChoice,
-            installCount: installAgentIds.size,
+            installCount: installChoice === "groups" ? installGroupIds.size : installAgentIds.size,
             enabledCount: Object.values(enabled).filter(Boolean).length,
           })}
           statedDefault={connectionDefaultSummarySentence({
             grantKind: effectiveGrantKind,
             authKind: accessStepAuthKind,
             installChoice,
-            installCount: installAgentIds.size,
+            installCount: installChoice === "groups" ? installGroupIds.size : installAgentIds.size,
             lockedAgentId: requestedAgentId ?? null,
           })}
           onChangeDefault={host === "page" && connectResult?.connectionId
@@ -4710,13 +4764,28 @@ function MethodConfigField({
  * so the reader understands the identity and the reach the secret is about to
  * get. Hick's Law: two choices, not a matrix. Both use full-row radio targets.
  */
-export function AccessStep({ companyId, ...props }: Omit<Parameters<typeof AccessStepContent>[0], "agents" | "agentsLoading"> & { companyId: string }) {
+export function AccessStep({ companyId, ...props }: Omit<Parameters<typeof AccessStepContent>[0], "agents" | "agentsLoading" | "groups" | "groupsLoading" | "groupsLoadFailure"> & { companyId: string }) {
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
   });
   const agentsView = useQueryView(agentsQuery);
-  return <AccessStepContent {...props} agents={(agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated")} agentsLoading={agentsQuery.isLoading || agentsView.kind === "reconnecting"} />;
+  const groupsQuery = useQuery({
+    queryKey: queryKeys.agentGroups.list(companyId),
+    queryFn: () => agentGroupsApi.list(companyId),
+    enabled: Boolean(props.setInstallGroupIds),
+  });
+  const groupsView = useQueryView(groupsQuery);
+  return (
+    <AccessStepContent
+      {...props}
+      agents={(agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated")}
+      agentsLoading={agentsQuery.isLoading || agentsView.kind === "reconnecting"}
+      groups={groupsQuery.data ?? []}
+      groupsLoading={groupsQuery.isLoading || groupsView.kind === "reconnecting"}
+      groupsLoadFailure={groupsView.kind === "error" ? { error: groupsQuery.error, retry: groupsView.retry, retrying: groupsView.isFetching } : undefined}
+    />
+  );
 }
 
 /** Shared Gmail access presentation; callers supply agents so review stories stay offline. */
@@ -4731,6 +4800,12 @@ export function AccessStepContent({
   setInstallChoice,
   installAgentIds,
   setInstallAgentIds,
+  groups = [],
+  groupsLoading = false,
+  groupsLoadFailure,
+  installGroupIds,
+  setInstallGroupIds,
+  canChooseAgents = true,
   lockedAgentId,
   capabilities,
   githubIdentity = false,
@@ -4753,10 +4828,18 @@ export function AccessStepContent({
   grantKinds?: ConnectionGrantKind[];
   grantKind: ConnectionGrantKind;
   setGrantKind: (kind: ConnectionGrantKind) => void;
-  installChoice: "specific" | "all";
-  setInstallChoice: (choice: "specific" | "all") => void;
+  installChoice: InstallChoice;
+  setInstallChoice: (choice: InstallChoice) => void;
   installAgentIds: Set<string>;
   setInstallAgentIds: (ids: Set<string>) => void;
+  groups?: Pick<AgentGroup, "id" | "name" | "agentIds">[];
+  groupsLoading?: boolean;
+  groupsLoadFailure?: { error: unknown; retry: () => void; retrying: boolean };
+  /** Offered only when the caller can apply a group choice. */
+  installGroupIds?: Set<string>;
+  setInstallGroupIds?: (ids: Set<string>) => void;
+  /** Specific agents and every agent are for company owners and admins. */
+  canChooseAgents?: boolean;
   /** Task-hosted intents grant reach only to the agent that requested it. */
   lockedAgentId?: string;
   capabilities?: Pick<ToolConnectionCreateCapabilities, "canCreateOrganizationGrant" | "canSetCompanyInstall"> & {
@@ -4793,7 +4876,12 @@ export function AccessStepContent({
   const canCreateOrganizationGrant = capabilities?.canCreateOrganizationGrant ?? true;
   // A dedicated agent identity is an identity even without a credential.
   const needsIdentityChoice = authKind !== "none" || grantKind === "agent";
-  const allowedGrantKinds = grantKinds ?? (["user", "organization"] satisfies ConnectionGrantKind[]);
+  const offeredGrantKinds = grantKinds ?? (["user", "organization"] satisfies ConnectionGrantKind[]);
+  const allowedGrantKinds = canChooseAgents || offeredGrantKinds.every((kind) => kind === "agent")
+    ? offeredGrantKinds
+    : offeredGrantKinds.filter((kind) => kind !== "agent");
+  const offersGroups = Boolean(setInstallGroupIds) && grantKind !== "agent";
+  const choosesGroupsOnly = offersGroups && !canChooseAgents;
   const identityChoiceAllowed = !needsIdentityChoice
     || grantKind === "user"
     || grantKind === "agent"
@@ -4804,6 +4892,10 @@ export function AccessStepContent({
     ? installAgentIds.has(lockedAgentId)
     : grantKind === "agent"
     ? installChoice === "specific" && installAgentIds.size === 1
+    : installChoice === "groups"
+    ? offersGroups && (installGroupIds?.size ?? 0) > 0
+    : !canChooseAgents
+    ? false
     : installChoice === "all"
     ? canSetCompanyInstall
     : installAgentIds.size > 0);
@@ -4942,11 +5034,13 @@ export function AccessStepContent({
             ) : (
               grantKind === "agent" ? (
                 <p className="mt-2 text-sm text-muted-foreground">Choose exactly one agent. This identity cannot be shared with other agents.</p>
+              ) : choosesGroupsOnly ? (
+                <p className="mt-2 text-sm text-muted-foreground">Choose the agent groups that can use this connection. A company owner or admin manages the groups.</p>
               ) : <RadioCardGroup
                 ariaLabel={agentAccessLabel}
-                className="mt-4 sm:grid-cols-2"
+                className={cn("mt-4", offersGroups ? "sm:grid-cols-3" : "sm:grid-cols-2")}
                 value={installChoice}
-                onValueChange={(next) => setInstallChoice(next as "specific" | "all")}
+                onValueChange={(next) => setInstallChoice(next as InstallChoice)}
                 options={[
                   {
                     value: "specific",
@@ -4958,6 +5052,16 @@ export function AccessStepContent({
                       : undefined,
                     icon: <Bot className="h-4 w-4" aria-hidden="true" />,
                   },
+                  ...(offersGroups ? [{
+                    value: "groups",
+                    title: "Agent groups",
+                    description: githubIdentity
+                      ? grantKind === "user"
+                        ? "Agents in the chosen groups may use your GitHub when you’re responsible."
+                        : "Agents in the chosen groups may use the shared account."
+                      : undefined,
+                    icon: <UsersRound className="h-4 w-4" aria-hidden="true" />,
+                  }] : []),
                   {
                     value: "all",
                     title: "Any agent",
@@ -4991,6 +5095,20 @@ export function AccessStepContent({
                   loading={agentsLoading}
                   emptyMessage="You cannot edit any agents yet."
                   showSelectionPreview={false}
+                />
+              </div>
+            ) : null}
+            {!preserveAgentAccess && !lockedAgentId && offersGroups && installChoice === "groups" && setInstallGroupIds ? (
+              <div className="mt-3">
+                <AgentGroupChecklist
+                  groups={groups}
+                  selectedGroupIds={installGroupIds ?? new Set()}
+                  onChange={setInstallGroupIds}
+                  loading={groupsLoading}
+                  loadFailure={groupsLoadFailure}
+                  emptyMessage={canChooseAgents
+                    ? "There are no agent groups yet. Create one on the Agent groups page."
+                    : "There are no agent groups yet. Ask a company owner or admin to create one."}
                 />
               </div>
             ) : null}
@@ -5029,7 +5147,7 @@ export function AccessStepContent({
 export function connectionDefaultSummarySentence(input: {
   grantKind: ConnectionGrantKind;
   authKind: ToolConnectionAuthKind;
-  installChoice: "specific" | "all";
+  installChoice: InstallChoice;
   installCount: number;
   lockedAgentId?: string | null;
   preserveAgentAccess?: boolean;
@@ -5047,6 +5165,10 @@ export function connectionDefaultSummarySentence(input: {
       ? "available to the agent that asked for it"
       : input.grantKind === "agent"
         ? input.installCount === 1 ? "available only to the chosen agent" : "choose the one agent that uses it"
+      : input.installChoice === "groups"
+        ? input.installCount === 0
+          ? "no agent groups selected yet"
+          : `available to ${input.installCount} agent ${input.installCount === 1 ? "group" : "groups"}`
       : input.installChoice === "all"
         ? "available to all agents"
         : input.installCount === 0
@@ -5164,7 +5286,7 @@ function BotGroupIcon() {
 export function accessSummaryLines(input: {
   grantKind: ConnectionGrantKind;
   authKind: ToolConnectionAuthKind;
-  installChoice: "specific" | "all";
+  installChoice: InstallChoice;
   installCount: number;
   enabledCount: number;
 }): Array<{ label: string; value: string }> {
@@ -5175,7 +5297,9 @@ export function accessSummaryLines(input: {
       : input.grantKind === "agent"
         ? "Dedicated agent identity"
       : "Organization identity";
-  const availableTo = input.installChoice === "all"
+  const availableTo = input.installChoice === "groups"
+    ? `${input.installCount} agent ${input.installCount === 1 ? "group" : "groups"}`
+    : input.installChoice === "all"
     ? "Any agent"
     : `${input.installCount} selected ${input.installCount === 1 ? "agent" : "agents"}`;
   return [

@@ -52,6 +52,7 @@ export function PermissionsPanel({
   capabilities,
   permissionChangeWarning,
   actions,
+  canChooseAgents = true,
 }: Pick<
   AppDetailSectionProps,
   | "appName"
@@ -78,6 +79,8 @@ export function PermissionsPanel({
   actions?: ReactNode;
   /** Supplemental agent settings share the existing connection configuration page. */
   afterAgentAccess?: ReactNode;
+  /** Specific agents and every agent are for company owners and admins. */
+  canChooseAgents?: boolean;
 }) {
   const [searchParams] = useSearchParams();
   return (
@@ -87,6 +90,7 @@ export function PermissionsPanel({
         access={access}
         install={install}
         capabilities={capabilities}
+        canChooseAgents={canChooseAgents}
         disabled={pending}
         onSave={onSaveAccess}
       />
@@ -119,6 +123,7 @@ function AgentAccessSection({
   access,
   install,
   capabilities,
+  canChooseAgents,
   disabled,
   onSave,
 }: {
@@ -126,11 +131,13 @@ function AgentAccessSection({
   access: AccessDraft;
   install: InstallState;
   capabilities: ToolConnectionCapabilities | undefined;
+  canChooseAgents: boolean;
   disabled: boolean;
   onSave: (next: AccessDraft) => void;
 }) {
   const liveAgents = useMemo(() => agents.filter((agent) => agent.status !== "terminated"), [agents]);
-  const canManage = capabilities?.canConfigure ?? false;
+  const canManage = (capabilities?.canConfigure ?? false) && canChooseAgents;
+  const choosesGroupsOnly = (capabilities?.canConfigure ?? false) && !canChooseAgents;
   const editableAgentIds = capabilities?.editableAgentIds;
   const selectableAgents = useMemo(() => {
     if (!editableAgentIds) return liveAgents;
@@ -146,6 +153,9 @@ function AgentAccessSection({
         <h2 className="text-sm text-muted-foreground">Which agents can use this connection?</h2>
         {disabled ? <span className="text-xs text-muted-foreground">Saving…</span> : null}
       </div>
+      {choosesGroupsOnly ? (
+        <p className="px-4 text-xs text-muted-foreground">Only a company owner or admin can choose specific agents or any agent. Give agents access with Agent groups.</p>
+      ) : null}
 
       {canManage ? (
         <div className="space-y-3">

@@ -30,6 +30,8 @@ import { PaperclipRunnerToolAuthority } from "../services/native-runtime/papercl
 import type { AuthorizationActor } from "../services/authorization.js";
 import type { ConnectionManagementResource } from "../services/connection-management-policy.js";
 
+const AGENT_PICKER_DENIAL = "Only a company owner or admin can choose specific agents or all agents. Assign this connection to an agent group instead.";
+
 vi.mock("../services/agent-lifecycle-driver.js", () => ({
   createLifecycleDriver: () => ({ requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => "complete" }),
 }));
@@ -214,6 +216,12 @@ describe("connection management with production default agents", () => {
     expect(actual.get("inactive")!.status).toBe(404);
     const installs = [{ targetType: "agent", targetId: candidateIds[0] }, { targetType: "agent", targetId: candidateIds[1] }];
     const beforeRevoke = await request("member", "PUT", { installs });
+    if (connectionPurpose === "tool") {
+      expect(beforeRevoke).toMatchObject({ status: 403, body: { error: AGENT_PICKER_DENIAL } });
+      const unchanged = await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
+      expect(unchanged.map(install => install.targetId)).toEqual([candidateIds[0]]);
+      return;
+    }
     expect(beforeRevoke, JSON.stringify(beforeRevoke)).toMatchObject({ status: 200 });
     await server.db.delete(principalPermissionGrants).where(and(eq(principalPermissionGrants.companyId, f.companyId), eq(principalPermissionGrants.principalId, users.member)));
     expect(await request("member")).toMatchObject({ status: 200, body: { capabilities: { editableAgentIds: [], canManageAgentInstalls: false } } });
@@ -303,6 +311,8 @@ describe("connection management with production default agents", () => {
   it("saves a large connection's agent access without repeating authorization reads for every target and action", async () => {
     const f = await server.fixture({ connectionScenario: "fresh" });
     const userId = f.responsibleUserId!;
+    await server.db.update(companyMemberships).set({ membershipRole: "admin" })
+      .where(and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, userId)));
     const cookie = await server.humanSession(userId);
     await server.db.insert(principalPermissionGrants).values(["tools:manage_connections", "agents:configure"].map(permissionKey => ({
       companyId: f.companyId, principalType: "user" as const, principalId: userId, permissionKey,
@@ -529,7 +539,7 @@ describe("connection management with production default agents", () => {
     } finally { unregisterServerAdapter("codex_local"); }
   });
 
-  it.each(["add", "remove"] as const)("requires a connection creator to edit agent targets when finish will %s installations", async (change) => {
+  it.each(["add", "add while preserving access", "remove"] as const)("keeps a member who created a connection from editing agent targets when finish will %s installations", async (change) => {
     const f = await server.fixture({ connectionScenario: "fresh" });
     const userId = f.responsibleUserId!;
     const cookie = await server.humanSession(userId);
@@ -540,25 +550,17 @@ describe("connection management with production default agents", () => {
     const before = await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
     const finish = async () => fetch(`${server.apiUrl}/api/companies/${f.companyId}/tools/apps/${connection.id}/finish`, {
       method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
-      body: JSON.stringify({ enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: { agentIds: change === "add" ? [f.agentId] : [] } }),
+      body: JSON.stringify({ enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: { agentIds: change === "remove" ? [] : [f.agentId] }, ...(change === "add while preserving access" ? { preserveExistingAccess: true } : {}) }),
     });
     const denied = await finish();
-    expect(await denied.json()).toMatchObject({ error: expect.any(String) });
     expect(denied.status).toBe(403);
-    expect(await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id))).toEqual(before);
-    expect(await server.db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connection.id}`))).toEqual([]);
+    expect(await denied.json()).toEqual({ error: AGENT_PICKER_DENIAL });
     await server.db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user", principalId: userId,
       permissionKey: "agents:configure", scope: { targetAgentIds: [f.agentId] } });
-    const allowed = await finish();
-    expect(allowed.status, JSON.stringify(await allowed.json())).toBe(200);
-    expect(await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id))).toHaveLength(change === "add" ? 1 : 0);
-    const [peer] = await server.db.insert(agents).values({ companyId: f.companyId, name: "Outside edit scope", adapterType: "process" }).returning();
-    const outOfScope = await fetch(`${server.apiUrl}/api/companies/${f.companyId}/tools/apps/${connection.id}/finish`, {
-      method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
-      body: JSON.stringify({ enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: { agentIds: [peer.id] } }),
-    });
-    expect(outOfScope.status).toBe(403);
-    expect(await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id))).toHaveLength(change === "add" ? 1 : 0);
+    const stillDenied = await finish();
+    expect(stillDenied.status).toBe(403);
+    expect(await server.db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id))).toEqual(before);
+    expect(await server.db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connection.id}`))).toEqual([]);
   });
 
   it("checks finish access, all-agent sharing, and retained targets against both management grants", async () => {

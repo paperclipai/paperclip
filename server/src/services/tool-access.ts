@@ -96,7 +96,7 @@ import { validateInstanceConfig } from "./plugin-config-validator.js";
 
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 
-import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { defaultConnectionAgentInstructions, defaultConnectionGrantKind, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
@@ -117,7 +117,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { and, asc, desc, eq, inArray, max, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agentGroupConnectionAccess, agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { AppDefinition, ConnectionGrantKind, CreateToolApplication, CreateToolConnection, ConnectToolApp, ConnectToolAppResult, CreateToolStdioCommandTemplate, FinishToolApp, FinishToolAppResult, CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, DeploymentExposure, DeploymentMode, ImportMcpJson, McpConnectionCredentialRef, McpJsonImportPreview, ToolApplication, ToolCatalogEntry, ToolCatalogRefreshResult, ToolConnection, ToolConnectionInstall, ToolConnectionHealthCheckResult, ToolConnectionAuthKind, ToolConnectionCredentialPolicy, ToolConnectionCredentialSource, ToolConnectionTransport, ToolAppMetadataPreflightResult, ToolExampleInstallResult, ToolExampleSmokeCheck, ToolExampleSmokeResult, ToolExampleSummary, ToolProfileBinding, ToolProfileEntry, ToolPolicyDecision, ToolStdioCommandTemplate, UpdateToolApplication, UpdateToolConnection, VercelConnectCredentialReference } from "@paperclipai/shared";
 import { connectionSourceSlug, isGoogleWorkspaceUnifiedSlug, isPluginAppSlug, parsePluginAppSlug, getAppDefinitionForUrl, getAvailableConnectionMethods, getConnectableAppDefinition, recommendedDefaultsForApp, type ConnectionMethodDef } from "@paperclipai/shared";
 import {
@@ -2127,7 +2127,7 @@ export function toolAccessService(
       }
     }
     const requestedGrantKind =
-      retainedGrantKind ?? input.grantKind ?? (method?.grantKinds?.length === 1 ? method.grantKinds[0]! : "organization");
+      retainedGrantKind ?? input.grantKind ?? defaultConnectionGrantKind(method?.grantKinds);
     if (method?.grantKinds && !method.grantKinds.includes(requestedGrantKind)) {
       throw badRequest(
         `${galleryEntry?.name ?? "This app"} supports only ${method.grantKinds.join(" or ")} credentials`,
@@ -3775,12 +3775,18 @@ export function toolAccessService(
       if (addedEntries.length) await tx.insert(toolProfileEntries).values(addedEntries);
 
       const profileBindings: ToolProfileBinding[] = [];
+      const groupInstalls = await tx.select({ installId: agentGroupConnectionAccess.installId, agentId: agentGroupConnectionAccess.agentId })
+        .from(agentGroupConnectionAccess)
+        .where(and(eq(agentGroupConnectionAccess.companyId, companyId), eq(agentGroupConnectionAccess.connectionId, connection.id)));
+      const groupInstallIds = new Set(groupInstalls.flatMap((row) => row.installId ? [row.installId] : []));
+      const groupInstalledAgentIds = new Set(groupInstalls.flatMap((row) => row.installId ? [row.agentId] : []));
       // Agent access is also the credential admission boundary. Save its
       // installation and permission targets together for every tool connector.
       if (connection.connectionPurpose === "tool") {
         const desired = new Map(bindingInputs.flatMap((binding) => binding.targetType === "company" || binding.targetType === "agent"
           ? [[`${binding.targetType}:${binding.targetId}`, { targetType: binding.targetType, targetId: binding.targetId }] as const] : []));
-        const removed = input.preserveExistingAccess ? [] : existingInstalls.filter((install) => !desired.has(`${install.targetType}:${install.targetId}`));
+        const removed = input.preserveExistingAccess ? [] : existingInstalls.filter((install) => !groupInstallIds.has(install.id)
+          && !desired.has(`${install.targetType}:${install.targetId}`));
         const added = [...desired.values()].filter((binding) => !existingInstalls.some((install) => install.targetType === binding.targetType && install.targetId === binding.targetId));
         if (actor?.managementContext) {
           await assertAgentConnectionInstallAccess(tx as unknown as Db, actor.managementContext.actor, companyId,
@@ -3804,8 +3810,9 @@ export function toolAccessService(
       for (const bindingInput of bindingInputs) {
         const key = `${bindingInput.targetType}:${bindingInput.targetId}`;
         const existing = existingBindingsByTarget.get(key);
-        if (existing && existing.priority === (bindingInput.priority ?? 100)
-          && stableHash(existing.metadata) === stableHash(bindingInput.metadata ?? {})) {
+        const groupBinding = existing?.targetType === "agent" && groupInstalledAgentIds.has(existing.targetId);
+        if (existing && (groupBinding || (existing.priority === (bindingInput.priority ?? 100)
+          && stableHash(existing.metadata) === stableHash(bindingInput.metadata ?? {})))) {
           retainedBindings.set(key, existing);
           continue;
         }
@@ -3820,7 +3827,8 @@ export function toolAccessService(
           createdByUserId: connectionActorUserId(actor),
         });
       }
-      const removedBindings = existingBindings.filter(binding => !retainedBindings.has(`${binding.targetType}:${binding.targetId}`));
+      const removedBindings = existingBindings.filter(binding => !(binding.targetType === "agent" && groupInstalledAgentIds.has(binding.targetId))
+        && !retainedBindings.has(`${binding.targetType}:${binding.targetId}`));
       if (removedBindings.length) await tx.delete(toolProfileBindings).where(and(
         eq(toolProfileBindings.companyId, companyId), inArray(toolProfileBindings.id, removedBindings.map(binding => binding.id)),
       ));

@@ -390,6 +390,7 @@ export {
 } from "./connection-setup-state.js";
 export { APP_DEFINITIONS } from "./app-definitions.generated.js";
 export * from "./google-workspace-connectors.js";
+export * from "./connection-grant-kind.js";
 export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
@@ -1403,6 +1404,9 @@ export type {
   IssueTreePreviewTotals,
   IssueTreePreviewWarning,
   Goal,
+  AgentGroup,
+  AgentGroupConnection,
+  AgentGroupConnectionIdentity,
   Responsibility,
   ResponsibilityLink,
   ResponsibilityOverdueProject,
@@ -2384,6 +2388,15 @@ export {
   updateGoalSchema,
   type CreateGoal,
   type UpdateGoal,
+  AGENT_GROUP_DESCRIPTION_MAX_LENGTH,
+  AGENT_GROUP_MEMBER_LIMIT,
+  AGENT_GROUP_NAME_MAX_LENGTH,
+  createAgentGroupSchema,
+  replaceAgentGroupMembersSchema,
+  updateAgentGroupSchema,
+  type CreateAgentGroup,
+  type ReplaceAgentGroupMembers,
+  type UpdateAgentGroup,
   createResponsibilitySchema,
   proposeResponsibilitySchema,
   updateResponsibilitySchema,
@@ -3273,3 +3286,5 @@ export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
 export * from "./records-schema.js";
+
+export { AGENT_GROUP_CONNECTION_IDENTITIES } from "./types/agent-group.js";
