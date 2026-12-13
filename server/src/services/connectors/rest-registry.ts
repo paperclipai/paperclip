@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { CROWDIN_TOOLS, isCrowdinConnection, isCurrentCrowdinCatalogEntry, crowdinClient, crowdinRisk } from "./crowdin/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "crowdin", name: "Crowdin",
+    matches: isCrowdinConnection, tools: CROWDIN_TOOLS,
+    risk: crowdinRisk, isCurrent: isCurrentCrowdinCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      crowdinClient(headers, request, signal, deadlineAt),
   },
 ];
 

@@ -843,6 +843,12 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "crowdin",
+      "provider": "Crowdin",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/crowdin.png"
     }
   ]
 }

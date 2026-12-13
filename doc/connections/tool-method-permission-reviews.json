@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "crowdin",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Reviewed native REST API v2 adapter covering 10 Crowdin localization tools (7 read: get user, list projects, get project, language progress, list files, list strings, list translations; 3 write: add string, add translation, add comment).",
+      "evidence": [
+        "https://developer.crowdin.com/api/v2/",
+        "https://crowdin.com/settings#api-key"
+      ],
+      "keyPermissions": "Create a Personal Access Token in Crowdin under Account Settings -> API. Access reflects the scopes granted to the token.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Crowdin Personal Access Token against `https://api.crowdin.com/api/v2`, discovered 10 reviewed REST tools (7 read, 3 write) all defaulted to Allowed with Agent instructions ON, and executed a real Paperclip agent task invoking `crowdin_get_user`, `crowdin_list_projects`, and `crowdin_get_language_progress` returning live user `dotta`, project `953743` (`Paperclip Test Project`), and German (`de`) progress."
     }
   ]
 }
