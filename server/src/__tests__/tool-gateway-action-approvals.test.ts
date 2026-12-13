@@ -729,7 +729,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     expect((await call()).result).toBe(invocation.resultSummary?.summary);
   });
 
-  it("keeps the saved result when clearing its pointer fails, so the retry still returns it", async () => {
+  it("keeps the saved result when deleting it fails, so the retry still returns it", async () => {
     const { company, agent, run } = await createRunFixture(db);
     await db.insert(toolPolicies).values(reviewNotePolicyRow(company));
     const gateway = createTestToolGatewayService(db);
@@ -741,18 +741,18 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, actionRequest.invocationId));
     expect(invocation.resultArtifactId).not.toBeNull();
 
-    const failingClear = new Proxy(db, {
+    const failingDelete = new Proxy(db, {
       get(target, prop, receiver) {
         if (prop !== "transaction") return Reflect.get(target, prop, receiver);
         return (fn: (tx: unknown) => Promise<unknown>) => target.transaction((tx) => fn(new Proxy(tx, {
           get(txTarget, txProp, txReceiver) {
-            if (txProp === "update") return () => { throw new Error("pointer clear failed"); };
+            if (txProp === "delete") return () => { throw new Error("artifact delete failed"); };
             return Reflect.get(txTarget, txProp, txReceiver);
           },
         })));
       },
     }) as typeof db;
-    await expect(takeToolInvocationResultArtifact(failingClear, invocation)).rejects.toThrow("pointer clear failed");
+    await expect(takeToolInvocationResultArtifact(failingDelete, invocation)).rejects.toThrow("artifact delete failed");
 
     const retry = await takeToolInvocationResultArtifact(db, invocation);
     expect(retry).toMatchObject({ found: true, value: { data: { noteId } } });

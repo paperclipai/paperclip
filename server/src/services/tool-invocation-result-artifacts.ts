@@ -25,8 +25,15 @@ export async function takeToolInvocationResultArtifact(
 ): Promise<{ found: true; value: unknown } | { found: false }> {
   if (!invocation.resultArtifactId) return { found: false };
   const resultArtifactId = invocation.resultArtifactId;
-  // One transaction: a failed pointer clear rolls the delete back, so a retry still finds the full result.
+  // One transaction: a failed delete rolls the pointer clear back, so a retry still finds the full result.
+  // The invocation row is locked before the artifact, the same order connection content deletion uses.
   const artifact = await db.transaction(async (tx) => {
+    const [claimed] = await tx
+      .update(toolInvocations)
+      .set({ resultArtifactId: null })
+      .where(and(eq(toolInvocations.id, invocation.id), eq(toolInvocations.resultArtifactId, resultArtifactId)))
+      .returning({ id: toolInvocations.id });
+    if (!claimed) return undefined;
     const [deleted] = await tx
       .delete(toolInvocationResultArtifacts)
       .where(and(
@@ -35,10 +42,6 @@ export async function takeToolInvocationResultArtifact(
         eq(toolInvocationResultArtifacts.companyId, invocation.companyId),
       ))
       .returning({ content: toolInvocationResultArtifacts.content });
-    await tx
-      .update(toolInvocations)
-      .set({ resultArtifactId: null })
-      .where(and(eq(toolInvocations.id, invocation.id), eq(toolInvocations.resultArtifactId, resultArtifactId)));
     return deleted;
   });
   if (!artifact) return { found: false };
