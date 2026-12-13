@@ -242,6 +242,54 @@ describe("classifyCodexAuthRefreshFailure", () => {
   });
 });
 
+describe("codex failure classification of quoted command output", () => {
+  const refusal = "This content was flagged for possible cybersecurity risk.";
+  const failedRunQuoting = (quoted: string) =>
+    [
+      JSON.stringify({ type: "thread.started", thread_id: "review-thread" }),
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", aggregated_output: quoted } }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: quoted } }),
+      JSON.stringify({ type: "error", message: refusal }),
+      JSON.stringify({ type: "turn.failed", error: { message: refusal } }),
+    ].join("\n");
+
+  it.each([
+    "Selected model is at capacity. Please try a different model.",
+    "You've hit your usage limit for GPT-5. Switch to another model now, or try again at 11:31 PM.",
+  ])("does not classify a refusal as provider quota when output quotes %s", (quoted) => {
+    const stdout = failedRunQuoting(quoted);
+    const input = { stdout, stderr: "", errorMessage: parseCodexJsonl(stdout).errorMessage };
+
+    expect(isCodexProviderQuotaError(input)).toBe(false);
+    expect(extractCodexRetryNotBefore(input)).toBeNull();
+  });
+
+  it("does not classify a refusal as transient when output quotes a high-demand error", () => {
+    const stdout = failedRunQuoting(
+      "Error running remote compact task: We're currently experiencing high demand, which may cause temporary errors.",
+    );
+
+    expect(isCodexTransientUpstreamError({ stdout, errorMessage: parseCodexJsonl(stdout).errorMessage })).toBe(false);
+  });
+
+  it("still classifies a terminal protocol quota failure", () => {
+    const message = "Selected model is at capacity. Please try a different model.";
+    const stdout = [
+      JSON.stringify({ type: "thread.started", thread_id: "quota-thread" }),
+      JSON.stringify({ type: "error", message }),
+      JSON.stringify({ type: "turn.failed", error: { message } }),
+    ].join("\n");
+
+    expect(isCodexProviderQuotaError({ stdout })).toBe(true);
+  });
+
+  it("still reads plain stdout from a CLI failure before the protocol starts", () => {
+    expect(isCodexProviderQuotaError({ stdout: "Selected model is at capacity. Please try a different model." })).toBe(
+      true,
+    );
+  });
+});
+
 describe("isCodexUnknownSessionError", () => {
   it("detects the current missing-rollout thread error", () => {
     expect(
