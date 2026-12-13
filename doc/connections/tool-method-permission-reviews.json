@@ -3267,6 +3267,40 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "lusha",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Search and enrich B2B contacts and companies, check account usage, inspect buying signals, and manage Lusha prospecting tables and ICP profiles via Lusha hosted MCP (x-api-key).",
+      "evidence": [
+        "https://docs.lusha.com/mcp/overview",
+        "https://mcp.lusha.com/mcp"
+      ],
+      "keyPermissions": "Copy your Lusha API key from Dashboard -> API. Enrichment calls consume account credits based on your Lusha plan.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: live browser connect via x-api-key against https://mcp.lusha.com/mcp discovered 54 reviewed tools (18 Read, 26 Write, 10 Destructive) all defaulted to Allowed; real Paperclip agent task (CON-7) invoked account_usage returning Free plan 40/40 credits and daily/minute rate limits."
+    },
+    {
+      "app": "lusha",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and enrich B2B contacts and companies, check account usage, inspect buying signals, and manage Lusha prospecting tables and ICP profiles via Lusha hosted MCP OAuth DCR.",
+      "evidence": [
+        "https://docs.lusha.com/mcp/overview",
+        "https://mcp.lusha.com/.well-known/oauth-protected-resource",
+        "https://mcp.lusha.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run"
     }
   ]
 }

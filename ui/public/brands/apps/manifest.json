@@ -837,6 +837,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/attio.svg",
       "darkAsset": "/brands/apps/attio-dark.svg"
+    },
+    {
+      "slug": "lusha",
+      "provider": "Lusha",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/lusha.png"
     }
   ]
 }

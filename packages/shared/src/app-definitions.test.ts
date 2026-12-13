@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2036,27 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Lusha in the app store with x-api-key primary, OAuth DCR secondary, reviewed tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lusha");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/lusha.png");
+  expect(app!.agentInstructions?.id).toBe("lusha-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("account_usage");
+  expect(app!.reviewedTools?.write).toContain("contacts_search");
+  expect(app!.reviewedTools?.destructive).toContain("table_delete");
+  expect(app!.methods[0]?.key).toBe("mcp-api-key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({
+    location: "header",
+    name: "x-api-key",
+    prefix: "",
+  });
+  const oauthMethod = app!.methods.find((method) => method.key === "mcp-oauth");
+  expect(oauthMethod?.oauthClientRegistration).toBe("dcr");
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });
