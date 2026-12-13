@@ -234,6 +234,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
     const deliveryAfterId = randomUUID();
     const commentBeforeId = randomUUID();
     const commentAfterId = randomUUID();
+    const commentTaskPageAfterId = randomUUID();
 
     await db.insert(chatDeliveries).values([
       {
@@ -291,6 +292,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
 
     const wakeupBeforeId = randomUUID();
     const wakeupAfterId = randomUUID();
+    const wakeupTaskPageAfterId = randomUUID();
     await db.insert(agentWakeupRequests).values([
       {
         id: wakeupBeforeId,
@@ -312,10 +314,21 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
         payload: { issueId: f.issueId, commentId: commentAfterId },
         createdAt: tAfter,
       },
+      {
+        id: wakeupTaskPageAfterId,
+        companyId: f.companyId,
+        agentId: f.agentId,
+        source: "comment",
+        triggerDetail: "ui",
+        status: "queued",
+        payload: { issueId: f.issueId, commentId: commentTaskPageAfterId },
+        createdAt: tAfter,
+      },
     ]);
 
     const runBeforeId = randomUUID();
     const runAfterId = randomUUID();
+    const runTaskPageAfterId = randomUUID();
     await db.insert(heartbeatRuns).values([
       {
         id: runBeforeId,
@@ -331,6 +344,14 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
         agentId: f.agentId,
         status: "queued",
         contextSnapshot: { issueId: f.issueId, wakeCommentId: commentAfterId },
+        createdAt: tAfter,
+      },
+      {
+        id: runTaskPageAfterId,
+        companyId: f.companyId,
+        agentId: f.agentId,
+        status: "queued",
+        contextSnapshot: { issueId: f.issueId, wakeCommentId: commentTaskPageAfterId },
         createdAt: tAfter,
       },
     ]);
@@ -374,13 +395,17 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
 
     const [wBefore] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupBeforeId));
     const [wAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupAfterId));
+    const [wTaskPageAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupTaskPageAfterId));
     expect(wBefore?.status).toBe("cancelled");
     expect(wAfter?.status).toBe("queued");
+    expect(wTaskPageAfter?.status).toBe("queued");
 
     const [rBefore] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runBeforeId));
     const [rAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runAfterId));
+    const [rTaskPageAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runTaskPageAfterId));
     expect(rBefore?.status).toBe("cancelled");
     expect(rAfter?.status).toBe("queued");
+    expect(rTaskPageAfter?.status).toBe("queued");
   });
 
   it("denies unlinked guests without cancelling active runs", async () => {

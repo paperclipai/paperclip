@@ -30,6 +30,18 @@ function payloadString(payload: unknown, key: string): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function shouldCancelBySourceOrCutoff(
+  commentId: string | null,
+  createdAt: Date,
+  earlierCommentIds: Set<string>,
+  laterCommentIds: Set<string>,
+  cutoff: Date,
+): boolean {
+  if (commentId && earlierCommentIds.has(commentId)) return true;
+  if (commentId && laterCommentIds.has(commentId)) return false;
+  return createdAt.getTime() <= cutoff.getTime();
+}
+
 export async function stopActiveConversationWork(
   db: Db,
   input: {
@@ -128,6 +140,7 @@ export async function stopActiveConversationWork(
         ),
       );
 
+    const earlierCommentIds = new Set<string>();
     const laterCommentIds = new Set<string>();
     const actionIdsToExpire: string[] = [];
     for (const action of inboundActions) {
@@ -138,8 +151,11 @@ export async function stopActiveConversationWork(
         : action.createdAt.getTime() > cutoff.getTime();
       if (isLater) {
         if (commentId) laterCommentIds.add(commentId);
-      } else if (["preparing", "issued", "processing"].includes(action.status)) {
-        actionIdsToExpire.push(action.id);
+      } else {
+        if (commentId) earlierCommentIds.add(commentId);
+        if (["preparing", "issued", "processing"].includes(action.status)) {
+          actionIdsToExpire.push(action.id);
+        }
       }
     }
 
@@ -179,11 +195,15 @@ export async function stopActiveConversationWork(
         ),
       );
     const wakeupIdsToCancel = candidateWakeups
-      .filter((row) => {
-        const commentId = payloadString(row.payload, "commentId");
-        if (commentId) return !laterCommentIds.has(commentId);
-        return laterDeliveryIds.size === 0 || row.createdAt.getTime() <= cutoff.getTime();
-      })
+      .filter((row) =>
+        shouldCancelBySourceOrCutoff(
+          payloadString(row.payload, "commentId"),
+          row.createdAt,
+          earlierCommentIds,
+          laterCommentIds,
+          cutoff,
+        ),
+      )
       .map((row) => row.id);
 
     const cancelledWakeups =
@@ -218,11 +238,15 @@ export async function stopActiveConversationWork(
           inArray(heartbeatRuns.status, ["queued", "running"]),
         ),
       );
-    const activeRuns = candidateRuns.filter((row) => {
-      const wakeCommentId = payloadString(row.contextSnapshot, "wakeCommentId");
-      if (wakeCommentId) return !laterCommentIds.has(wakeCommentId);
-      return laterDeliveryIds.size === 0 || row.createdAt.getTime() <= cutoff.getTime();
-    });
+    const activeRuns = candidateRuns.filter((row) =>
+      shouldCancelBySourceOrCutoff(
+        payloadString(row.contextSnapshot, "wakeCommentId"),
+        row.createdAt,
+        earlierCommentIds,
+        laterCommentIds,
+        cutoff,
+      ),
+    );
 
     return {
       authorized: true as const,
