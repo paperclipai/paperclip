@@ -595,4 +595,90 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       await Promise.resolve(uncheckDelivery).catch(() => undefined);
     }
   });
+
+  it("keeps Submit pending until reconciled when an older out-of-order edit overwrites Telegram and its corrective pass fails", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    const peer = await attachPeerInstance(ctx);
+
+    let releaseFirstEdit!: () => void;
+    let firstEditStarted!: () => void;
+    const firstEditGate = new Promise<void>((resolve) => {
+      releaseFirstEdit = resolve;
+    });
+    const firstEditStartedPromise = new Promise<void>((resolve) => {
+      firstEditStarted = resolve;
+    });
+    let ctxEditCalls = 0;
+    ctx.providerRuntime.editHook = async () => {
+      ctxEditCalls += 1;
+      if (ctxEditCalls === 1) {
+        firstEditStarted();
+        await firstEditGate;
+        return;
+      }
+      throw new Error("Telegram editMessageText timed out");
+    };
+
+    const olderDelivery = ctx.callbacks.onAction!(card.tap("cb-ooo-us-1"));
+    try {
+      await firstEditStartedPromise;
+
+      await peer.callbacks.onAction!(card.tapEu("cb-ooo-eu-1"));
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ US East",
+      );
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ EU West",
+      );
+
+      releaseFirstEdit();
+      await Promise.resolve(olderDelivery).catch(() => undefined);
+      expect(ctxEditCalls).toBe(2);
+      expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ US East",
+      );
+      expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☐ EU West",
+      );
+
+      peer.providerRuntime.editError = new Error(
+        "Telegram editMessageText timed out",
+      );
+      try {
+        const blockedWhileDown = await card.submitOn(
+          peer.callbacks,
+          "cb-ooo-submit-down-1",
+        );
+        expect(blockedWhileDown.status).toBe("pending");
+      } finally {
+        peer.providerRuntime.editError = null;
+      }
+
+      peer.providerRuntime.edits.length = 0;
+      const blockedReconcile = await card.submitOn(
+        peer.callbacks,
+        "cb-ooo-submit-reconcile-1",
+      );
+      expect(blockedReconcile.status).toBe("pending");
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ US East",
+      );
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ EU West",
+      );
+
+      const answered = await card.submitOn(
+        peer.callbacks,
+        "cb-ooo-submit-final-1",
+      );
+      expect(answered.status).toBe("answered");
+      expect(JSON.stringify(answered.result)).toContain('"us"');
+      expect(JSON.stringify(answered.result)).toContain('"eu"');
+    } finally {
+      ctx.providerRuntime.editHook = undefined;
+      releaseFirstEdit();
+      await Promise.resolve(olderDelivery).catch(() => undefined);
+    }
+  });
 });

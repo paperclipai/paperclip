@@ -640,6 +640,151 @@ describe("Telegram card state under overlapping callback delivery", () => {
       expect(renderedCards.at(-1)).toContain("☑ Beta");
     });
 
+    it("keeps Submit pending when an older hung render finishes after a newer edit and the corrective pass fails", async () => {
+      const persistence = createMemoryPersistence();
+      const first = instance(persistence);
+      const second = instance(persistence);
+
+      const v1 = await first.apply("pub-order-fail", "cb-of-1", "tok_a");
+      let releaseV1FirstEdit!: () => void;
+      let v1Started!: () => void;
+      const v1Gate = new Promise<void>((resolve) => {
+        releaseV1FirstEdit = resolve;
+      });
+      const v1StartedPromise = new Promise<void>((resolve) => {
+        v1Started = resolve;
+      });
+      const renderedCards: string[] = [];
+      let v1EditCount = 0;
+      const slowThenFailThread = {
+        id: "telegram:-100123:7",
+        adapter: {
+          async editMessage(
+            _threadId: string,
+            _messageId: string,
+            body: { card: unknown },
+          ) {
+            v1EditCount += 1;
+            if (v1EditCount === 1) {
+              v1Started();
+              await v1Gate;
+              renderedCards.push(JSON.stringify(body.card));
+              return;
+            }
+            throw new Error("Telegram editMessageText timed out");
+          },
+        },
+      } as never;
+
+      const firstRender = first.render("pub-order-fail", v1, slowThenFailThread);
+      await v1StartedPromise;
+
+      const v2 = await second.apply("pub-order-fail", "cb-of-2", "tok_b");
+      await second.render("pub-order-fail", v2, okThread);
+
+      releaseV1FirstEdit();
+      await expect(firstRender).rejects.toThrow("timed out");
+      expect(renderedCards.at(-1)).toContain("☑ Alpha");
+      expect(renderedCards.at(-1)).toContain("☐ Beta");
+
+      expect(
+        await second.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-order-fail",
+          [],
+        ),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: v2.nextState,
+        targetVersion: v2.writtenVersion,
+      });
+
+      await expect(
+        second.render("pub-order-fail", v2, failingThread),
+      ).rejects.toThrow("timed out");
+      expect(
+        await second.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-order-fail",
+          [],
+        ),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: v2.nextState,
+        targetVersion: v2.writtenVersion,
+      });
+
+      await second.render("pub-order-fail", v2, okThread);
+      expect(
+        await second.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-order-fail",
+          [],
+        ),
+      ).toEqual({ status: "ready", selectedActionIds: ["tok_a", "tok_b"] });
+    });
+
+    it("does not let an earlier overlapping edit clear reconcileRequired after a failed corrective pass", async () => {
+      const persistence = createMemoryPersistence();
+      const first = instance(persistence);
+      const second = instance(persistence);
+
+      const v1 = await first.apply("pub-epoch", "cb-ep-1", "tok_a");
+      let releaseV1!: () => void;
+      let v1Started!: () => void;
+      const v1Gate = new Promise<void>((resolve) => {
+        releaseV1 = resolve;
+      });
+      const v1StartedPromise = new Promise<void>((resolve) => {
+        v1Started = resolve;
+      });
+      let v1EditCount = 0;
+      const v1Thread = {
+        id: "telegram:-100123:7",
+        adapter: {
+          async editMessage() {
+            v1EditCount += 1;
+            if (v1EditCount === 1) {
+              v1Started();
+              await v1Gate;
+              return;
+            }
+            throw new Error("Telegram editMessageText timed out");
+          },
+        },
+      } as never;
+
+      const v1Render = first.render("pub-epoch", v1, v1Thread);
+      await v1StartedPromise;
+
+      const v2 = await second.apply("pub-epoch", "cb-ep-2", "tok_b");
+      const v2Edit = gatedThread();
+      const v2Render = second.render("pub-epoch", v2, v2Edit.thread);
+      await v2Edit.started;
+
+      releaseV1();
+      await expect(v1Render).rejects.toThrow("timed out");
+
+      v2Edit.release();
+      await v2Render;
+
+      expect(
+        await second.cardState.loadConfirmedSelection("c1", "e1", "pub-epoch", []),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: v2.nextState,
+        targetVersion: v2.writtenVersion,
+      });
+
+      await second.render("pub-epoch", v2, okThread);
+      expect(
+        await second.cardState.loadConfirmedSelection("c1", "e1", "pub-epoch", []),
+      ).toEqual({ status: "ready", selectedActionIds: ["tok_a", "tok_b"] });
+    });
+
     it("preserves fully rendered legacy cards that lack a selection snapshot while rejecting unrendered legacy callbacks", async () => {
       const persistence = createMemoryPersistence();
       const card = instance(persistence);
