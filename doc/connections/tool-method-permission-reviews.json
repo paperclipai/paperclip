@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "dovetail",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Search and read Dovetail projects, channels, highlights, docs, insights, contacts, and tags, and create or update research artifacts permitted by the Personal API key.",
+      "evidence": [
+        "https://developers.dovetail.com/docs/mcp",
+        "https://dovetail.com/api/mcp"
+      ],
+      "keyPermissions": "Create a Personal API key in Dovetail Settings -> Account -> Personal API keys. Available tools reflect the key owner's workspace permissions.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: live MCP initialize and tools/list at https://dovetail.com/api/mcp returned 73 reviewed tools (51 read, 22 write); live browser Permissions Test dialog (0.4s) and real Paperclip agent task (CON-4) returned Paperclip Test Project (5j2AcQzbguzTO4adEFSuE5)."
     }
   ]
 }

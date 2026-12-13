@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2036,30 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Dovetail in the app store with light/dark branding, reviewed MCP tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "dovetail");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/dovetail.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/dovetail-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("dovetail-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("get_dovetail_projects");
+  expect(app!.reviewedTools?.read).toContain("search_workspace");
+  expect(app!.reviewedTools?.write).toContain("create_doc");
+  const apiKeyMethod = app!.methods.find((m) => m.key === "mcp-api-key");
+  expect(apiKeyMethod).toBeDefined();
+  expect(apiKeyMethod?.transport).toBe("mcp_remote");
+  expect(apiKeyMethod?.auth).toBe("api_key");
+  expect(apiKeyMethod?.defaults?.serverUrl).toBe("https://dovetail.com/api/mcp");
+  expect(apiKeyMethod?.keyPlacement).toEqual({
+    location: "header",
+    name: "Authorization",
+    prefix: "Bearer ",
+  });
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });
