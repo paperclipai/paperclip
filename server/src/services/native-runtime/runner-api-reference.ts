@@ -6,7 +6,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/agents/me/inbox/mine?userId={}": {
     "section": "Agents",
-    "description": "Mine-tab issue list for a specific board user"
+    "description": "Mine-tab issue list for a specific user"
   },
   "GET /api/agents/{}": {
     "section": "Agents",
@@ -79,7 +79,11 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/companies/{}/issues": {
     "section": "Issues (Tasks)",
-    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments)"
+    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?channel=`, `?kvLabel=`, `?q=` (full-text search across title, identifier, description, comments)"
+  },
+  "GET /api/companies/{}/issues/count": {
+    "section": "Issues (Tasks)",
+    "description": "Count blocked issues that need attention. `?attention=blocked` is required; other requests return 400. Accepts issue-list filters such as `?status=`, `?assigneeAgentId=`, `?projectId=`, `?labelId=` and `?q=`, and rejects `?limit=` and `?offset=`. For any other count, page through `GET /api/companies/:companyId/issues` with `?limit=` (default 500, maximum 1000) and increasing `?offset=` until a page is empty, and count every returned issue"
   },
   "GET /api/issues/{}": {
     "section": "Issues (Tasks)",
@@ -87,7 +91,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/issues/{}/heartbeat-context": {
     "section": "Issues (Tasks)",
-    "description": "Compact issue context including `currentExecutionWorkspace` when one is linked"
+    "description": "Compact context for heartbeat: issue state, ancestor summaries, comment cursor, and `currentExecutionWorkspace` when one is linked"
   },
   "GET /api/issues/{}/diagnostics/blockers": {
     "section": "Issues (Tasks)",
@@ -419,7 +423,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/issues/{}/interactions/{}/withdraw": {
     "section": "Issues (Tasks)",
-    "description": "Withdraw any pending interaction; optional `{ \"reason\": string }`; creator agent, current assignee agent, or board user"
+    "description": "Withdraw any pending interaction; optional `{ \"reason\": string }`; creator agent, current assignee agent, or user"
   },
   "GET /api/issues/{}/documents": {
     "section": "Issues (Tasks)",
@@ -439,7 +443,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "DELETE /api/issues/{}/documents/{}": {
     "section": "Issues (Tasks)",
-    "description": "Delete document (board-only)"
+    "description": "Delete document (user-only)"
   },
   "GET /api/issues/{}/approvals": {
     "section": "Issues (Tasks)",
@@ -589,7 +593,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/companies/{}/openclaw/invite-prompt": {
     "section": "Companies, Projects, Goals",
-    "description": "Generate OpenClaw invite prompt (CEO/board only)",
+    "description": "Generate OpenClaw invite prompt (CEO or user only)",
     "examples": [
       {
         "body": {
@@ -842,7 +846,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/approvals/{}/request-revision": {
     "section": "Approvals, Costs, Activity, Dashboard",
-    "description": "Board asks for revision"
+    "description": "A user requests a revision"
   },
   "POST /api/approvals/{}/resubmit": {
     "section": "Approvals, Costs, Activity, Dashboard",
@@ -886,7 +890,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secret-proposals": {
     "section": "Secrets",
-    "description": "Propose a secret or agent binding for board approval"
+    "description": "Propose a secret or agent binding for approval"
   },
   "GET /api/agents/me/secret-proposals": {
     "section": "Secrets",
@@ -903,5 +907,287 @@ export const runnerApiReference: Record<string, { section: string; description?:
   "POST /api/agents/me/secrets/{}/value": {
     "section": "Secrets",
     "description": "Fetch one granted secret value; request body is empty"
+  },
+  "PATCH /api/issues/{}/kv-labels": {
+    "section": "Issues (Tasks)",
+    "description": "Atomically set or unset issue `kvLabels` with optional compare-and-swap (`if`) preconditions; returns 409 `label_conflict` when preconditions do not match",
+    "examples": [
+      {
+        "body": {
+          "set": { "stage": "in_review", "reviewer": "qa-bot" },
+          "unset": ["retry_reason"],
+          "if": { "stage": "triage", "reviewer": null }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/channels/posts": {
+    "section": "Channels & Structured Coordination",
+    "description": "Post a channel thread (`status: \"backlog\"`) or enqueue an actionable channel task (`status: \"todo\"`) with optional `kvLabels`, `resultSchema`, and structured `blocks`",
+    "examples": [
+      {
+        "body": {
+          "channel": "build/auth",
+          "status": "todo",
+          "title": "Verify session cookie rotation",
+          "description": "Run the auth cookie regression suite and attach a test-report@1 result.",
+          "kvLabels": { "stage": "verify", "component": "auth" },
+          "resultSchema": "test-report@1"
+        }
+      },
+      {
+        "body": {
+          "channel": "security/findings",
+          "text": "Audit finding on token refresh endpoint",
+          "schema": {
+            "ref": "finding@1",
+            "data": { "severity": "high", "title": "Missing CSRF check on refresh fallback" }
+          }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/schemas": {
+    "section": "Channels & Structured Coordination",
+    "description": "Register an immutable versioned company JSON Schema (`<name>@<positive-integer>`) for `schemaBlocks` and `resultSchemaRef` validation",
+    "examples": [
+      {
+        "body": {
+          "ref": "deploy-receipt@1",
+          "description": "Structured deployment verification receipt",
+          "jsonSchema": {
+            "type": "object",
+            "required": ["environment", "commitSha", "healthy"],
+            "additionalProperties": false,
+            "properties": {
+              "environment": { "type": "string", "enum": ["staging", "production"] },
+              "commitSha": { "type": "string", "minLength": 7 },
+              "healthy": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/issues/batch": {
+    "section": "Issues (Tasks)",
+    "description": "Create a dependency-ordered DAG batch of tasks in one atomic transaction (`needs` wires `blocks` relations automatically; `idempotencyKey` replays safely)",
+    "examples": [
+      {
+        "body": {
+          "channel": "build/auth",
+          "idempotencyKey": "plan-auth-rollout-v1",
+          "tasks": [
+            { "key": "implement", "title": "Implement session rotation", "priority": "high", "labels": { "stage": "code" } },
+            { "key": "verify", "title": "Run auth regression suite", "needs": ["implement"], "resultSchema": "test-report@1", "labels": { "stage": "verify" } }
+          ]
+        }
+      }
+    ]
+  },
+  "GET /api/companies/{}/record-databases": {
+    "section": "Record Databases",
+    "description": "List readable record databases and derived folder trees (`?prefix=aeo/` filters to a folder subtree; `?includeArchived=true` includes archived databases)"
+  },
+  "POST /api/companies/{}/record-databases": {
+    "section": "Record Databases",
+    "description": "Create a record database at `path` (lazily establishing folder prefixes, initial `columns`, optional `naturalKeyColumns`, `instructions`, `accessMode`, and default Table/Board views)",
+    "examples": [
+      {
+        "body": {
+          "path": "aeo/search-queries",
+          "name": "Search Queries",
+          "useTitleInNaturalKey": true,
+          "instructions": "Deduplicate queries by normalized lowercase phrase and update volume monthly.",
+          "columns": [
+            {
+              "key": "volume",
+              "name": "Monthly Volume",
+              "kind": "number",
+              "config": {
+                "format": "integer"
+              }
+            },
+            {
+              "key": "status",
+              "name": "Status",
+              "kind": "status",
+              "config": {
+                "options": [
+                  {
+                    "key": "candidate",
+                    "label": "Candidate",
+                    "group": "not_started"
+                  },
+                  {
+                    "key": "tracking",
+                    "label": "Tracking",
+                    "group": "active"
+                  },
+                  {
+                    "key": "won",
+                    "label": "Won",
+                    "group": "done"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/record-databases/folders/rename": {
+    "section": "Record Databases",
+    "description": "Atomically move/rename all databases under `{ fromPrefix, toPrefix }` without changing database UUIDs"
+  },
+  "GET /api/companies/{}/record-databases/{}": {
+    "section": "Record Databases",
+    "description": "Inspect a record database's columns, views, permissions summary, and `derivedJsonSchema`"
+  },
+  "PATCH /api/companies/{}/record-databases/{}": {
+    "section": "Record Databases",
+    "description": "Update database metadata, move `path`, change `naturalKeyColumns` or `instructions`, or archive/unarchive"
+  },
+  "POST /api/companies/{}/record-databases/{}/columns": {
+    "section": "Record Databases",
+    "description": "Add a typed column; `kind: \"relation\"` with `relationTargetDatabase` automatically creates the paired reverse column on the target database"
+  },
+  "PATCH /api/companies/{}/record-databases/{}/columns/{}": {
+    "section": "Record Databases",
+    "description": "Rename column `key`/`name`, update options/config, reorder, or soft-archive/restore without rewriting existing rows"
+  },
+  "GET /api/companies/{}/record-databases/{}/views": {
+    "section": "Record Databases",
+    "description": "List saved Table and Board views for a database"
+  },
+  "POST /api/companies/{}/record-databases/{}/views": {
+    "section": "Record Databases",
+    "description": "Create a saved Table or Board view (`layout`: `\"table\"` or `\"board\"`, `groupByColumn`, `filters`, `sorts`, `settings`)"
+  },
+  "PATCH /api/companies/{}/record-databases/{}/views/{}": {
+    "section": "Record Databases",
+    "description": "Update a saved view's layout, filters, sorts, visible columns, or card preview settings"
+  },
+  "DELETE /api/companies/{}/record-databases/{}/views/{}": {
+    "section": "Record Databases",
+    "description": "Delete a non-last saved view"
+  },
+  "GET /api/companies/{}/record-databases/{}/permissions": {
+    "section": "Record Databases",
+    "description": "Read database `accessMode` (`company_open` vs `restricted`) and per-principal user/agent/role grants"
+  },
+  "PUT /api/companies/{}/record-databases/{}/permissions": {
+    "section": "Record Databases",
+    "description": "Update `accessMode` and replace explicit per-principal grants (`canRead`, `canCreate`, `canUpdate`, `canDelete`, `canManageSchema`)"
+  },
+  "GET /api/companies/{}/record-databases/{}/records": {
+    "section": "Record Databases",
+    "description": "List records with simple filters (`?q=`, `?status=`, `?includeBody=true`, `?limit=50`, `?cursor=`)"
+  },
+  "POST /api/companies/{}/record-databases/{}/records/query": {
+    "section": "Record Databases",
+    "description": "Structured server-side filter, multi-column sort, search, and cursor-paginated record query",
+    "examples": [
+      {
+        "body": {
+          "filters": [
+            {
+              "field": "status",
+              "operator": "eq",
+              "value": "tracking"
+            },
+            {
+              "field": "volume",
+              "operator": "gte",
+              "value": 1000
+            }
+          ],
+          "sorts": [
+            {
+              "field": "volume",
+              "direction": "desc"
+            }
+          ],
+          "limit": 50
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/record-databases/{}/records": {
+    "section": "Record Databases",
+    "description": "Create a record (`title`, `properties` keyed by column key or UUID, optional `recordKey`, `body`, `externalRef`, `issueIds`)"
+  },
+  "POST /api/companies/{}/record-databases/{}/records/upsert": {
+    "section": "Record Databases",
+    "description": "Idempotently create or merge a record matched by `id`, `recordKey`, `externalRef`, or database natural key (`201` created, `200` updated)",
+    "examples": [
+      {
+        "body": {
+          "recordKey": "open-source-agent-orchestration",
+          "title": "open source AI agent orchestration",
+          "properties": {
+            "volume": 2400,
+            "status": "tracking"
+          },
+          "body": "## SERP Notes\n\nHigh commercial and developer-tool intent.",
+          "issueIds": [
+            "PAP-142"
+          ]
+        }
+      }
+    ]
+  },
+  "GET /api/companies/{}/record-databases/{}/records/{}": {
+    "section": "Record Databases",
+    "description": "Get full record detail by `recordKey` or record UUID within `:dbRef`"
+  },
+  "GET /api/companies/{}/records/{}": {
+    "section": "Record Databases",
+    "description": "Get full record detail (properties, Markdown `body` + document revision metadata, hydrated relations, attachments, linked tasks)"
+  },
+  "PATCH /api/companies/{}/records/{}": {
+    "section": "Record Databases",
+    "description": "Partial update of `title`, `properties`, `recordKey`, `body`, or `archived` with optional `expectedGeneration` CAS"
+  },
+  "PUT /api/companies/{}/records/{}/document": {
+    "section": "Record Databases",
+    "description": "Create or update the record's revisioned Markdown page body (`{ body, expectedGeneration? }`)",
+    "examples": [
+      {
+        "body": {
+          "body": "# Updated Brief\n\nLatest benchmark findings and citations.",
+          "expectedGeneration": 2
+        }
+      }
+    ]
+  },
+  "POST /api/companies/{}/records/{}/relations": {
+    "section": "Record Databases",
+    "description": "Add bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`)"
+  },
+  "DELETE /api/companies/{}/records/{}/relations": {
+    "section": "Record Databases",
+    "description": "Remove bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`)"
+  },
+  "POST /api/companies/{}/records/{}/issues": {
+    "section": "Record Databases",
+    "description": "Link a Paperclip task (`{ issueId, relationship?: \"related\" or \"work\" or \"origin\" or \"output\", note? }`)"
+  },
+  "DELETE /api/companies/{}/records/{}/issues/{}": {
+    "section": "Record Databases",
+    "description": "Unlink a Paperclip task from a record"
+  },
+  "POST /api/companies/{}/records/{}/attachments": {
+    "section": "Record Databases",
+    "description": "Multipart upload (`file`, optional `column` for a `files` property or omit for inline Markdown page attachment, optional `expectedGeneration`)"
+  },
+  "DELETE /api/companies/{}/records/{}/attachments/{}": {
+    "section": "Record Databases",
+    "description": "Remove an uploaded asset attachment (`?column=` optional, `?expectedGeneration=` optional)"
+  },
+  "GET /api/issues/{}/records": {
+    "section": "Record Databases",
+    "description": "List readable records linked to a task (accepts task UUID or identifier like `PAP-142`)"
   }
 };

@@ -1,4 +1,5 @@
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnection, toConnectionInstall } from "./projection.js";
 import { actorBinding } from "../actor.js";
@@ -171,21 +172,30 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           );
         }
       }
+      const markAgentAccessConfigured = connection.connectionPurpose !== "ai"
+        && connection.config.agentAccessConfigured !== true;
       const markMcpAccessConfigured = connection.transport === "mcp_remote"
         && connection.config.mcpAgentAccessConfigured !== true;
+      const accessMarkerPatch = {
+        ...(markAgentAccessConfigured ? { agentAccessConfigured: true } : {}),
+        ...(markMcpAccessConfigured ? { mcpAgentAccessConfigured: true } : {}),
+      };
+      const markAccessConfigured = Object.keys(accessMarkerPatch).length > 0;
       const accessExtensions: Array<{
         targetType: "company" | "agent";
         targetId: string;
         profileId: string;
       }> = [];
       await db.transaction(async (tx) => {
+        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
         await lockToolConnectionRuntimeInputs(tx, connection.companyId, connection.id);
-        if (markMcpAccessConfigured) {
-          // Preserve an explicit zero-agent selection through OAuth. Merge the
-          // marker in SQL so concurrent credential/config changes are retained.
+        if (markAccessConfigured) {
+          // Preserve explicit install selections (including zero agents) across
+          // OAuth and uninstalls. Merge in SQL so concurrent changes stay intact.
+          const patchJson = JSON.stringify(accessMarkerPatch);
           await tx.update(toolConnections).set({
-            config: sql`${toolConnections.config} || '{"mcpAgentAccessConfigured":true}'::jsonb`,
-            transportConfig: sql`${toolConnections.transportConfig} || '{"mcpAgentAccessConfigured":true}'::jsonb`,
+            config: sql`${toolConnections.config} || ${patchJson}::jsonb`,
+            transportConfig: sql`${toolConnections.transportConfig} || ${patchJson}::jsonb`,
             updatedAt: now(),
           }).where(and(
             eq(toolConnections.companyId, connection.companyId),
@@ -234,9 +244,15 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           // still makes `finishApp`, which rebuilds `access` from the bindings,
           // read a target the operator already removed.
           //
-          // Only bindings tagged `source: "tool_connection_install"` are removed.
-          // A binding the operator authored through the access model carries a
-          // different source and must survive an uninstall.
+          // Only managed connection-access bindings are removed. For tool
+          // connections, `finishApp` (`app_gallery_finish`) and
+          // `putConnectionInstalls` (`tool_connection_install`) share the same
+          // `app:<connectionId>` access boundary, so removing an install target
+          // must also remove any `app_gallery_finish` binding for that target;
+          // otherwise the Permissions UI still displays the removed agent as
+          // Allowed while runtime denies it with `deny_connection_not_installed`.
+          // A binding authored outside the managed app access flow carries a
+          // different source and survives an uninstall.
           const [installProfile] = await tx
             .select({ id: toolProfiles.id })
             .from(toolProfiles)
@@ -248,6 +264,9 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             )
             .limit(1);
           if (installProfile) {
+            const managedSourceCondition = connection.connectionPurpose === "tool"
+              ? sql`${toolProfileBindings.metadata}->>'source' in ('tool_connection_install', 'app_gallery_finish')`
+              : sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`;
             for (const install of removals) {
               await tx
                 .delete(toolProfileBindings)
@@ -257,7 +276,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
                     eq(toolProfileBindings.profileId, installProfile.id),
                     eq(toolProfileBindings.targetType, install.targetType),
                     eq(toolProfileBindings.targetId, install.targetId),
-                    sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`,
+                    managedSourceCondition,
                   ),
                 );
             }
@@ -310,7 +329,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
               });
           }
         }
-        if (markMcpAccessConfigured || removeIds.length > 0 || additions.length > 0) {
+        if (markAccessConfigured || removeIds.length > 0 || additions.length > 0) {
           const binding = actorBinding(actor);
           await tx.insert(toolAccessAuditEvents).values({
             companyId: connection.companyId,
@@ -321,6 +340,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             outcome: "success",
             reasonCode: "installs_changed",
             details: {
+              ...(markAgentAccessConfigured ? { agentAccessConfigured: true } : {}),
               ...(markMcpAccessConfigured ? { mcpAgentAccessConfigured: true } : {}),
               added: additions.map((install) => ({
                 targetType: install.targetType,
@@ -354,6 +374,99 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           connection.companyId,
         ),
       };
-    }
+    },
+    ensureAgentConnectionInstalls: async (
+      connectionId: string,
+      agentIds: readonly string[],
+      actor?: ActorInfo,
+    ): Promise<ToolConnectionInstallSnapshot> => {
+      await actor?.managementContext?.reauthorize();
+      const connection = await getConnectionRow(connectionId);
+      const uniqueAgentIds = [...new Set(agentIds)];
+      for (const agentId of uniqueAgentIds) {
+        await assertOptionalAgent(
+          connection.companyId,
+          agentId,
+          "Tool connection install agent",
+        );
+      }
+      if (uniqueAgentIds.length > 0) {
+        await db.transaction(async (tx) => {
+          await lockToolConnectionRuntimeInputs(tx, connection.companyId, connection.id);
+          const existing = await tx
+            .select()
+            .from(toolConnectionInstalls)
+            .where(
+              and(
+                eq(toolConnectionInstalls.companyId, connection.companyId),
+                eq(toolConnectionInstalls.connectionId, connection.id),
+              ),
+            );
+          const hasCompanyInstall = existing.some(
+            (install) =>
+              install.targetType === "company" && install.targetId === connection.companyId,
+          );
+          if (hasCompanyInstall) return;
+          const existingAgentIds = new Set(
+            existing
+              .filter((install) => install.targetType === "agent")
+              .map((install) => install.targetId),
+          );
+          const additions = uniqueAgentIds
+            .filter((agentId) => !existingAgentIds.has(agentId))
+            .map((agentId) => ({ targetType: "agent" as const, targetId: agentId }));
+          if (additions.length === 0) return;
+          const sourceAgentId =
+            actor?.managementContext?.actor.type === "agent"
+              ? actor.managementContext.actor.agentId
+              : actor?.actorType === "agent"
+                ? actor.actorId
+                : null;
+          await lockToolAssignmentAgents(
+            tx,
+            connection.companyId,
+            [...existing, ...additions],
+            sourceAgentId,
+          );
+          await assertAgentToolAssignmentInteractions(
+            tx as unknown as Db,
+            sourceAgentId,
+            connection.companyId,
+            additions.map((install) => install.targetId),
+            false,
+          );
+          await tx.insert(toolConnectionInstalls).values(
+            additions.map((install) => ({
+              companyId: connection.companyId,
+              connectionId: connection.id,
+              targetType: install.targetType,
+              targetId: install.targetId,
+              createdByAgentId:
+                actor?.actorType === "agent" ? (actor.actorId ?? null) : null,
+              createdByUserId: connectionActorUserId(actor),
+            })),
+          );
+          await logActivity(tx as unknown as Db, {
+            companyId: connection.companyId,
+            actorType: actor?.actorType ?? "system",
+            actorId: actor?.actorId ?? "system",
+            action: "tool_connection.installs_updated",
+            entityType: "tool_connection",
+            entityId: connection.id,
+            details: {
+              added: additions,
+              removed: [],
+            },
+          });
+        });
+      }
+      return {
+        connectionId: connection.id,
+        installs: await listConnectionInstalls(
+          connection.id,
+          connection.companyId,
+        ),
+      };
+    },
   };
 }

@@ -1,3 +1,4 @@
+import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -283,7 +284,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ? {
             type: "board",
             userId: "local-board",
-            userName: "Local Board",
+            userName: "Local user",
             userEmail: null,
             isInstanceAdmin: true,
             source: "local_implicit",
@@ -383,19 +384,32 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       const access = await boardAuth.resolveBoardAccess(boardKey.userId);
       if (access.user) {
         await boardAuth.touchBoardApiKey(boardKey.id);
+        const scopedCompanyIds = boardKey.companyId
+          ? access.companyIds.filter((id) => id === boardKey.companyId)
+          : access.companyIds;
+        const scopedMemberships = boardKey.companyId
+          ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
+          : access.memberships;
+        const hasKeyRestriction = Boolean(
+          boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
+        );
         req.actor = {
           type: "board",
           userId: boardKey.userId,
           userName: access.user?.name ?? null,
           userEmail: access.user?.email ?? null,
-          companyIds: access.companyIds,
-          memberships: access.memberships,
-          isInstanceAdmin: access.isInstanceAdmin,
+          companyIds: scopedCompanyIds,
+          memberships: scopedMemberships,
+          isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
+          ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
           keyId: boardKey.id,
+          keyCompanyId: boardKey.companyId ?? null,
+          keyLockedProfile: boardKey.lockedProfile ?? null,
+          keyScopes: boardKey.scopes ?? null,
           runId: runIdHeader || undefined,
           source: "board_key",
         };
-        if (isCloudManagedInstance() && (access.isInstanceAdmin || access.companyIds.length)) {
+        if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
           _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
         }
         next();
@@ -407,7 +421,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       .select()
       .from(agentApiKeys)
       .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
 
     if (!key) {
       const claims = verifiedClaims;
@@ -595,8 +609,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     let continueRequest: (() => void) | undefined;
     try {
       await authenticate(req, res, (error?: unknown) => {
+        if (error) finishCloudBootstrapDiagnostics("failed");
         continueRequest = () => next(error);
       });
+    } catch (error) {
+      finishCloudBootstrapDiagnostics("failed");
+      throw error;
     } finally {
       finish();
     }
@@ -638,7 +656,8 @@ export async function resolveCloudTenantActor(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  return retryIdempotentDatabaseOperation(() => resolveCloudTenantActorOnce(db, req));
+  return measureCloudBootstrapPhase("owner.authentication", () =>
+    retryIdempotentDatabaseOperation(() => resolveCloudTenantActorOnce(db, req)));
 }
 
 async function resolveCloudTenantActorOnce(
@@ -682,12 +701,12 @@ async function resolveCloudTenantActorOnce(
   // below reports whether such a row exists, so the purge runs only when one
   // does, or when that read cannot tell. A loaded database then costs one
   // round trip per request rather than three in a row.
-  const membershipRowsRead = loadCloudTenantMembershipsWithStaleAdmin(db, userId);
-  const purgeStaleInstanceAdmin = async () => {
+  const membershipRowsRead = measureCloudBootstrapPhase("owner.memberships_read", () => loadCloudTenantMembershipsWithStaleAdmin(db, userId));
+  const purgeStaleInstanceAdmin = () => measureCloudBootstrapPhase("owner.stale_admin_purge", async () => {
     await db
       .delete(instanceUserRoles)
       .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
-  };
+  });
   const purge = membershipRowsRead.then(
     (rows) => rows.length === 0 || rows.some((row) => row.staleInstanceAdmin) ? purgeStaleInstanceAdmin() : undefined,
     () => purgeStaleInstanceAdmin(),
@@ -695,7 +714,7 @@ async function resolveCloudTenantActorOnce(
   // The same promise for every request that shares one pending per-user sync.
   const tenantSync = syncCloudTenantWrites(db, userId, syncFingerprint, async () => {
     const now = new Date();
-    await db
+    await measureCloudBootstrapPhase("owner.user_upsert", () => db
       .insert(authUsers)
       .values({
         id: userId,
@@ -712,22 +731,24 @@ async function resolveCloudTenantActorOnce(
         setWhere: sql`${authUsers.name} is distinct from ${userName}
           or ${authUsers.email} is distinct from ${userEmail}
           or ${authUsers.emailVerified} is distinct from true`,
-      });
+      }));
 
-    await insertCloudTenantCompany(db, { companyId, companyName, now });
-    if (paperclipCompanyName) {
-      await repairCloudTenantCompanyName(db, {
-        companyId,
-        paperclipCompanyId,
-        paperclipCompanyName,
-        now,
-      });
-    }
-    // Derive any legacy prefix from the repaired name, preserving the helper's
-    // exact legacy-marker guards and the operator's own edits.
-    await repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now });
+    await measureCloudBootstrapPhase("owner.company_setup", async () => {
+      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, now }));
+      if (paperclipCompanyName) {
+        await measureCloudBootstrapPhase("owner.company_name_repair", () => repairCloudTenantCompanyName(db, {
+          companyId,
+          paperclipCompanyId,
+          paperclipCompanyName,
+          now,
+        }));
+      }
+      // Derive any legacy prefix from the repaired name, preserving the helper's
+      // exact legacy-marker guards and the operator's own edits.
+      await measureCloudBootstrapPhase("owner.company_defaults_repair", () => repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now }));
+    });
 
-    effectiveMembership = await db.transaction(async tx => {
+    effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", () => db.transaction(async tx => {
       const [existing] = await tx.select({
         status: companyMemberships.status,
         membershipRole: companyMemberships.membershipRole,
@@ -755,16 +776,16 @@ async function resolveCloudTenantActorOnce(
         // PostgreSQL returns no row for an unchanged ON CONFLICT ... WHERE.
         // That condition itself proves the existing role/status match the input.
         .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
-    });
+    }));
 
     // An unchanged membership can still lack default grants after a partial
     // sync or an older deployment; keep this repair inside every actual sync.
-    await ensureHumanRoleDefaultGrants(db, {
+    await measureCloudBootstrapPhase("owner.permission_grants", () => ensureHumanRoleDefaultGrants(db, {
       companyId,
       principalId: userId,
       membershipRole: effectiveMembership.membershipRole ?? membershipRole,
       grantedByUserId: null,
-    });
+    }));
   });
   // Handled at once: the decision below attaches its handler only after the
   // membership read returns.
@@ -823,14 +844,14 @@ async function resolveCloudTenantActorOnce(
   // `enableOwnerInstanceAdmin` flag is on. Non-owner stack roles stay
   // company-scoped. Turning the flag off de-elevates on the next request —
   // there is no role row to clean up.
-  const ownerInstanceAdminRead = resolveOwnerInstanceAdmin(db, stackRole);
+  const ownerInstanceAdminRead = measureCloudBootstrapPhase("owner.settings_read", () => resolveOwnerInstanceAdmin(db, stackRole));
 
   // Settle every started statement before an error leaves: the caller stops
   // counting authentication work for idle and drain checks when this throws,
   // and the owner-settings read can insert the missing settings row.
   const [purged, synced, membershipsRead, ownerRead] = await Promise.allSettled([
     purge,
-    tenantSyncForRequest,
+    measureCloudBootstrapPhase("owner.sync_wait", () => tenantSyncForRequest),
     additionalMembershipsRead,
     ownerInstanceAdminRead,
   ]);
@@ -1047,7 +1068,7 @@ const LEGACY_PROVISIONED_DESCRIPTION_PREFIX = "Provisioned by Paperclip Cloud fo
  *
  * Those companies carry an opaque hash prefix and a placeholder description
  * that the operator never chose. Re-derive the prefix from the company's
- * current name, re-key the stored issue and case identifiers onto it, and drop
+ * current name, re-key the stored issue identifiers onto it, and drop
  * the placeholder. Both guards stop matching once the repair lands, so a later
  * pass is a no-op.
  */
@@ -1125,7 +1146,6 @@ async function repairCloudTenantCompanyProvisionDefaults(
           issuePrefix: candidate,
           descriptionCleared: legacyDescription !== null,
           issuesRekeyed: rekeyed.issues,
-          casesRekeyed: rekeyed.cases,
         },
       });
     });

@@ -177,6 +177,18 @@ Command identity is idempotent. Reusing a command ID with the same canonical
 input returns the stored result. Reusing the ID with different input fails
 closed. A repeated semantic tool call cannot repeat an application effect.
 
+On ACPX recovery, the runner requests the backend session ID from the checkpoint.
+If the local ACPX record is missing, the provider must still load that exact
+conversation. A conflicting record or provider lifetime fence stops attachment
+with `native_provider_state_incompatible`. A settled checkpoint whose provider
+profile differs from the new attachment (for example, after a deploy or a model
+or permission change) is refused with the same class. When a follow-up's attachment is
+refused because the saved state is incompatible and the run has done no provider
+work, the server schedules one linked run in the same workspace with a fresh
+conversation and the task context. A checkpoint that is not settled (an active
+turn, an undelivered event or an unconfirmed provider exit) is refused without
+that class and is not replaced automatically. Pending side effects still require reconciliation.
+
 Recovery is bounded. Exhausted storage, reconnect, command, or time limits end
 the run with a classified failure instead of an unbounded loop.
 
@@ -215,6 +227,12 @@ not create a second interaction or continuation.
 
 ## Persistence and finalization
 
+ACPX passes `XDG_CACHE_HOME` to the provider as a launch setting. Changing the
+cache directory preserves a new conversation's record key. Earlier checkpoints
+that included an explicit cache path can reopen under their old key when the
+configured path or the standard home cache reproduces that key. An old custom
+path that has since moved cannot be inferred from the saved hash.
+
 Native run records are additive. Existing heartbeat and issue records remain
 readable. A runner result is an untrusted claim. It does not directly update an
 issue status.
@@ -227,6 +245,41 @@ finalization paths and do not invoke native status arbitration.
 Disabling the rollout flag blocks fresh runner starts. It does not make an
 already persisted native run unreadable or prevent bounded recovery and
 finalization of that run.
+
+## OpenCode on macOS SSH hosts
+
+A Linux controller can launch native OpenCode on an Apple Silicon Mac over
+SSH. This uses the existing SSH environment and its remote account. It does
+not require a sandbox image or change an existing legacy agent.
+
+The standard image workflow builds the macOS daemon and provider pack on a
+native Apple Silicon host. It tests the pinned OpenCode 1.18.34 server, then
+ships the daemon, Node, proxy and OpenCode executable as a separate runtime.
+The runtime omits other harness distributions and their optional inventories.
+The image verifies the archive digest and source revision before installation.
+Merge-queue images use the same producer, so promotion retains these artifacts.
+Unchanged runtime inputs can reuse an artifact from a successful protected
+master image build. The input digest covers the Runner build inputs and the
+macOS build recipe. Pull request artifacts never supply this reuse authority.
+
+For a macOS SSH target, Core selects the `darwin-arm64` runtime under
+`/opt/paperclip-runner/remote-runtimes`. Operators can set
+`PAPERCLIP_RUNNER_REMOTE_RUNTIMES_PATH` to another absolute runtime parent.
+The existing default Linux provider pack remains in place for Linux targets.
+Explicit custom provider-pack or daemon overrides keep their existing meaning.
+
+Runner verifies the selected daemon and pack, then stages private launch files
+under the SSH account's home. Node and OpenCode must have Mach-O headers for
+the admitted architecture. Saved artifact and account bindings still apply to
+continuation and recovery. The agent uses the model endpoint from its own
+execution environment, such as a loopback SSH tunnel.
+
+A manual Docker build can omit the optional runtime inputs. Such an image
+continues to support its existing targets, but a macOS OpenCode SSH run fails
+with a missing-runtime diagnostic. To include the runtime, place the
+same-source producer's `darwin-arm64.json` and `darwin-arm64.tar.gz` in
+`docker/remote-runtimes/` before the image build. Keep these generated files
+out of Git. Intel Mac SSH runtime distribution is outside this release.
 
 ## Rollout
 

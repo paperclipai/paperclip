@@ -1,0 +1,1 @@
+ALTER TABLE "issue_attachments" ADD COLUMN "issue_level" boolean DEFAULT false NOT NULL;

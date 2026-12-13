@@ -13,14 +13,17 @@ import {
   agentWakeupRequests,
   agents,
   companies,
+  completionContracts,
   createDb,
   environmentLeases,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
+  nativeRunResults,
   subscribeDatabaseWork,
 } from "@paperclipai/db";
 import {
@@ -35,6 +38,7 @@ import {
 } from "./postgres.js";
 import type { WakeQueuePostgresAdapterDeps } from "./postgres.js";
 import { createReleaseIssueExecution } from "../application/use-cases.js";
+import { createFreshIssueRunAdmission } from "../application/fresh-issue-run.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
 
 // Proves the atomicity and company-scope properties the security review
@@ -75,9 +79,12 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     // `heartbeat_runs.wakeup_request_id` references `agent_wakeup_requests.id`,
     // so the run row must go first.
     await db.delete(nativeRunFinalizations);
+    await db.delete(nativeRunResults);
     await db.delete(heartbeatRuns);
+    await db.delete(completionContracts);
     await db.delete(agentWakeupRequests);
     await db.delete(issueRecoveryActions);
+    await db.delete(issueThreadInteractions);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -241,6 +248,43 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         await expect(fresh.readCommentCandidates({ ...input, receiptScope, checkExecutionBlocker: false }))
           .resolves.toMatchObject({ handoffAgentId: formerAgentId, candidates: [{ id: wakeId }] });
         expect(blocker).toHaveBeenCalledTimes(1);
+
+        // When a required interrupt receipt owned by the admitting agent cannot
+        // be adopted because an execution blocker is active, fresh admission
+        // must consult the blocker and abort before inserting a wake request or
+        // queued run that would fail claim-time interrupt authority.
+        const interruptWakeId = await seedDeferredWake({ companyId, agentId, issueId });
+        const admitFresh = createFreshIssueRunAdmission(fresh);
+        const commentId = randomUUID();
+        const blockedInterruptRun = await admitFresh({
+          receipt: {
+            agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+            payload: { issueId, commentId }, requestedByActorType: "user", requestedByActorId: "operator-1",
+            idempotencyKey: `queued-comment-interrupt:${interruptWakeId}`,
+          },
+          issue: { id: issueId, assigneeAgentId: agentId, isConversation: true },
+          executionWaitRequestId: interruptWakeId,
+          queuedCommentInterruptId: interruptWakeId,
+          ownsReconstructionContinuation: false,
+          contextSnapshot: { issueId, wakeCommentId: commentId, wakeCommentIds: [commentId] },
+          resolveSessionIdBefore: async () => null,
+          continuationAttempt: 0,
+          explicitContinuationRunId: null,
+          retryOfRunId: null,
+          reconciledSourceRunId: null,
+          reconciledRestoreRetryCount: null,
+          resolveResponsibleUserId: async () => "operator-1",
+          recordContinuationDelivery: async () => {},
+        });
+        expect(blockedInterruptRun).toBeUndefined();
+        expect(blocker).toHaveBeenCalledTimes(2);
+        expect(blocker).toHaveBeenLastCalledWith(tx, companyId, issueId);
+        const insertedInterruptWakes = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, `queued-comment-interrupt:${interruptWakeId}`)));
+        expect(insertedInterruptWakes).toEqual([]);
+        const insertedQueuedRuns = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
+        expect(insertedQueuedRuns).toEqual([]);
 
         const select = vi.spyOn(tx, "select");
         try {
@@ -1028,6 +1072,37 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
   });
 
+  it.each(["queued", "running", "scheduled_retry"])("does not queue a second run when the new assignee already has a %s run after a reassignment Stop", async status => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const nextAgentId = await seedAgent({ companyId, name: "NextOwner" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: nextAgentId, status: "in_progress" });
+    const runId = await seedRun({ companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, resultJson: {
+      reassignmentStopRequested: true,
+      nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId,
+        scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+        intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() },
+    } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const nextRunId = await seedRun({ companyId, agentId: nextAgentId, status, contextSnapshot: { issueId } });
+    const mentionWakeId = await seedDeferredWake({ companyId, agentId: nextAgentId, issueId });
+    await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
+      .where(eq(agentWakeupRequests.id, mentionWakeId));
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => { throw new Error("must not escalate a stopped run"); },
+        escalateStrandedRecoveryIssueInPlace: async () => { throw new Error("must not escalate a stopped run"); } },
+    });
+
+    const result = await release({ companyId, runId, now: new Date() });
+
+    expect(result).toMatchObject({ outcome: { kind: "released" }, postCommitEffects: [] });
+    expect((await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, nextAgentId)))).map(row => row.id)).toEqual([nextRunId]);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, mentionWakeId)))[0].status)
+      .toBe("deferred_issue_execution");
+  });
+
   it("releases an acknowledged interrupt Stop without blocking or retiring the settling executor", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });
@@ -1202,6 +1277,92 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     }
   });
 
+  it.each(["retryable_failure", "terminal_failure"] as const)(
+    "preserves task claim when a failed native run already accepted a succeeded result in %s",
+    async (coordinatorPhase) => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const runId = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId } });
+      const contractId = randomUUID();
+      const resultId = randomUUID();
+      await db.insert(completionContracts).values({
+        id: contractId,
+        companyId,
+        issueId,
+        revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1",
+        policyVersion: "fixture",
+        risk: "standard",
+        completionAuthority: "server_arbiter",
+        incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: {},
+        canonicalSha256: "a".repeat(64),
+        createdByActorType: "system",
+        createdByActorId: "test",
+      });
+      await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        completionContractId: contractId,
+        errorCode: "adapter_failed",
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(nativeRunResults).values({
+        id: resultId,
+        companyId,
+        issueId,
+        runId,
+        completionContractId: contractId,
+        serverFingerprint: resultId,
+        schemaStatus: "accepted",
+        resultJson: {
+          result: { reportedWorkDisposition: "yielded" },
+          terminal: {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "completed",
+            runTerminalState: "succeeded",
+            reportedWorkDisposition: "yielded",
+          },
+        },
+        canonicalSha256: "b".repeat(64),
+      });
+      await db.insert(nativeRunFinalizations).values({
+        companyId,
+        issueId,
+        runId,
+        phase: coordinatorPhase,
+        resultId,
+        failureCode: "workspace_finalization_failed",
+      });
+      const [existing] = await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        status: "active",
+        kind: "active_run_watchdog",
+        ownerType: "agent",
+        ownerAgentId: agentId,
+        cause: "workspace_finalization_failed",
+        fingerprint: `workspace-finalize:${runId}`,
+        evidence: { runId },
+        nextAction: "Repair and re-run workspace finalization for the persisted native result.",
+      }).returning();
+
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => undefined as never);
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const [afterAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, existing.id));
+      if (coordinatorPhase === "retryable_failure") {
+        expect(afterIssue.status).toBe("in_progress");
+        expect(afterAction.evidence.nativeFailureBlock).toBeUndefined();
+      } else {
+        expect(afterIssue.status).toBe("blocked");
+        expect(afterAction.evidence).toMatchObject({
+          nativeFailureBlock: { runId, statusVersion: afterIssue.statusVersion },
+        });
+      }
+    },
+  );
+
   it("does not open a reconciliation incident for a native run whose model the provider rejected", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });
@@ -1296,6 +1457,50 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(successor.contextSnapshot).toMatchObject({ wakeCommentIds: [comment.id] });
     await release({ companyId, runId, now: new Date() });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(2);
+  });
+
+  async function releaseReviewParticipantRun(input: {
+    retryReason?: string;
+    interactionStatus: "pending" | "accepted" | null;
+  }) {
+    const companyId = await seedCompany();
+    const executorId = await seedAgent({ companyId, name: "Executor" });
+    const reviewerId = await seedAgent({ companyId, name: "Reviewer" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: executorId, status: "in_review" });
+    await db.update(issues).set({ executionState: { status: "pending", currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: reviewerId } } }).where(eq(issues.id, issueId));
+    const runId = await seedRun({ companyId, agentId: reviewerId, status: "succeeded", contextSnapshot: {
+      issueId, wakeReason: "execution_review_requested", ...(input.retryReason ? { retryReason: input.retryReason } : {}) } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    if (input.interactionStatus) {
+      await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation",
+        status: input.interactionStatus, continuationPolicy: "wake_assignee", createdByAgentId: reviewerId,
+        sourceRunId: runId, payload: { version: 1, prompt: "Approve this stage?" } });
+    }
+    const escalateStrandedAssignedIssue = vi.fn(async () => undefined);
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const result = await release({ companyId, runId, now: new Date() });
+    const reviewerRuns = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, reviewerId)));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    return { result, reviewerRuns, issue, escalateStrandedAssignedIssue };
+  }
+
+  it.each([undefined, "execution_review_participant_recovery"])(
+    "leaves a review waiting on a pending wake_assignee interaction (retryReason %s)", async (retryReason) => {
+    const { result, reviewerRuns, issue, escalateStrandedAssignedIssue } =
+      await releaseReviewParticipantRun({ retryReason, interactionStatus: "pending" });
+    expect(result.outcome.kind).toBe("released");
+    expect(reviewerRuns).toHaveLength(1);
+    expect(issue.status).toBe("in_review");
+    expect(escalateStrandedAssignedIssue).not.toHaveBeenCalled();
+  });
+
+  it.each(["accepted", null] as const)("still recovers the review participant without a pending interaction (%s)", async (interactionStatus) => {
+    const { result, reviewerRuns } = await releaseReviewParticipantRun({ interactionStatus });
+    expect(result.outcome.kind).toBe("queued_review_participant_recovery");
+    expect(reviewerRuns).toHaveLength(2);
   });
 
   it("leaves deferred work untouched until the effective execution hold clears", async () => {

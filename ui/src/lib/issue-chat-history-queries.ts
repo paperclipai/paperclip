@@ -15,6 +15,7 @@ import { queryKeys } from "@/lib/queryKeys";
 export interface RecentIssueRunWindow {
   runs: RunForIssue[];
   hasEarlierRuns: boolean;
+  earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
 }
 
 export function recentIssueActivityQueryKey(issueRef: string) {
@@ -27,7 +28,19 @@ export function recentIssueRunWindowQueryKey(issueRef: string) {
 
 /** Base key of the batched input facts for the comments in the chat window. */
 export function issueCommentInputFactsQueryKey(issueRef: string) {
-  return [...queryKeys.issues.activity(issueRef), "comment-inputs"] as const;
+  return ["issues", "comment-inputs", issueRef] as const;
+}
+
+/** New IDs get their first read from useIssueIdBatches. A later receipt refreshes its existing batch. */
+export function invalidateCommentInputFacts(client: QueryClient, ref: string, commentId: string | null) {
+  const key = issueCommentInputFactsQueryKey(ref);
+  const batches = client.getQueryData<string[][]>([...key, "batch-ids"]);
+  const batch = commentId && batches?.find(ids => ids.includes(commentId));
+  if (commentId && !batch) return;
+  const filters = batch ? { queryKey: [...key, "batch", batch], exact: true } : { queryKey: [...key, "batch"] };
+  // An initial read already in flight can predate this receipt. Invalidation alone would join it.
+  void client.cancelQueries(filters);
+  void client.invalidateQueries(filters);
 }
 
 /** The saved (not optimistic) comment ids whose input facts the chat reads, sorted. */
@@ -92,7 +105,7 @@ export async function fetchRecentIssueRunWindow(
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
   }
-  return buildRecentIssueRunWindow(recent, previous, !reconciledFullHistory && previousWindow?.hasEarlierRuns === true);
+  return buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun);
 }
 
 /**
@@ -103,17 +116,22 @@ export function buildRecentIssueRunWindow(
   recent: RunForIssue[],
   previous: RunForIssue[] = [],
   previouslyHadEarlierRuns = false,
+  previousEarlierRun?: RecentIssueRunWindow["earlierRun"],
 ): RecentIssueRunWindow {
   // The second row refreshes a just-finished predecessor. Start with only
   // the latest run, then keep every run observed while this task is open.
   const visible = new Set([...previous.map((run) => run.runId), ...recent.slice(0, 1).map((run) => run.runId)]);
-  return {
+  const omitted = recent.find((run) => !visible.has(run.runId));
+  const retained = recent.length >= 2 && previouslyHadEarlierRuns;
+  const window: RecentIssueRunWindow = {
     runs: [...new Map([...previous, ...recent].filter((run) => visible.has(run.runId)).map((run) => [run.runId, run])).values()],
     // A first run is already visible. The disclosure needs evidence of an
     // omitted run, and must retain that evidence as later turns arrive.
-    hasEarlierRuns: recent.some((run) => !visible.has(run.runId))
-      || (recent.length >= 2 && previouslyHadEarlierRuns),
+    hasEarlierRuns: !!omitted || retained,
   };
+  const earlierRun = omitted ? { runId: omitted.runId, status: omitted.status, resultJson: omitted.resultJson } : retained ? previousEarlierRun : undefined;
+  if (earlierRun) window.earlierRun = earlierRun;
+  return window;
 }
 
 /** Prefetched answers for live state stay usable only briefly. */

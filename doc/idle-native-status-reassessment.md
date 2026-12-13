@@ -25,6 +25,13 @@ history, changed authoritative task status/version, or a retired selected
 completion review. The owner still classifies the selected result and appends
 assessments and decisions through the existing status committer.
 
+Once an ordinary conversation turn has an applied preserve decision and a
+published reply, subsequent active/in-progress and waiting/in-review transitions
+belong to the conversation. Status/version drift alone does not append a new
+assessment to that answered run. Existing audit history is retained. Changed
+work products, retired reviews and changes to other task statuses still enter
+the normal reassessment path. Missing replies retain their recovery path.
+
 A settled worker makes no recurring queries. Insufficient evidence is dormant.
 Real contention or operational failure keeps a retry. A saved retry or lease
 expiry keeps its actual future deadline. Startup reconstructs candidates in

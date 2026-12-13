@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -47,6 +48,51 @@ def emit(value):
     sys.stdout.flush()
 
 
+def collect_failure(child):
+    done_read, done_write = os.pipe()
+    result = []
+
+    def wait():
+        result.append(child.wait())
+        os.write(done_write, b"x")
+
+    threading.Thread(target=wait, daemon=True).start()
+    descriptor = child.stdout.fileno()
+    os.set_blocking(descriptor, False)
+    readers = {descriptor, done_read}
+    marker = b"runner_ingress_bind_conflict"
+    tail, found = b"", False
+
+    def consume():
+        nonlocal tail, found
+        try:
+            chunk = os.read(descriptor, 4096)
+        except BlockingIOError:
+            return False
+        if not chunk:
+            readers.discard(descriptor)
+            return False
+        combined = tail + chunk
+        found = found or marker in combined
+        tail = combined[-(len(marker) - 1):]
+        return True
+
+    try:
+        while True:
+            ready, _, _ = select.select(readers, [], [])
+            if descriptor in ready:
+                consume()
+            if done_read in ready:
+                for _ in range(16):
+                    if not consume():
+                        break
+                return result[0], found
+    finally:
+        child.stdout.close()
+        os.close(done_read)
+        os.close(done_write)
+
+
 def main():
     left, right = socket.socketpair()
     # Duplicate above fd4 before closing originals: either original may be fd4.
@@ -60,7 +106,7 @@ def main():
     try:
         child = subprocess.Popen(
             sys.argv[1:] + ["--host-control-fd", "4"],
-            pass_fds=(4,), stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
+            pass_fds=(4,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
     finally:
         os.close(4)
@@ -110,13 +156,16 @@ def main():
 
     threading.Thread(target=forward, daemon=True).start()
     # Never report completion based on the wrapper's own lifetime.
-    code = child.wait()
+    code, bind_conflict = collect_failure(child)
+    failure = "runner_ingress_bind_conflict" if code != 0 and bind_conflict else None
     with output:
         emit({"fixture": "exited", "code": code if code >= 0 else None,
-              "signal": signal.Signals(-code).name if code < 0 else None})
+              "signal": signal.Signals(-code).name if code < 0 else None,
+              **({"failure": failure} if failure else {})})
 
 
 if __name__ == "__main__":
+    status = 0
     try:
         if len(sys.argv) == 5 and sys.argv[1] == "--cleanup":
             cleanup()
@@ -124,4 +173,9 @@ if __name__ == "__main__":
             main()
     except Exception:
         # Do not reflect subprocess arguments, ticket frames, or provider output.
-        sys.exit(1)
+        status = 1
+    # The forward thread may still be blocked in stdin.readline holding the
+    # stdin buffer lock. Normal interpreter shutdown would then abort while
+    # closing stdin (SIGABRT plus a macOS crash dialog), so skip finalization.
+    # emit() already flushed every receipt.
+    os._exit(status)

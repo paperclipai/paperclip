@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  archiveImageDigest, assertPipelineUnchanged, changedSince, createRecord, repositoryId, selectArtifact, selectVerifiedRun, verifyRecord, workflowPath,
+  archiveImageDigest, assertPipelineUnchanged, changedSince, createRecord, repositoryId, resolveFindWaitMs, selectArtifact, selectVerifiedRun, verifyRecord, workflowPath,
 } from "./merge-group-image.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,10 +96,16 @@ test("reads a real tar archive through the system tar", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("promotion proves commit, tree, architecture and archive digest", () => {
+test("promotion proves commit, tree, architecture, Runner inputs digest and archive digest", () => {
   const digest = `sha256:${"e".repeat(64)}`;
+  const runnerInputsDigest = "1".repeat(64);
   const record = createRecord({ sha, tree, arch: "amd64", digest });
   assert.equal(verifyRecord({ record, sha, tree, arch: "amd64", archiveDigest: digest }), digest);
+  const publishedRecord = createRecord({ sha, tree, arch: "amd64", digest, runnerInputsDigest });
+  assert.equal(verifyRecord({ record: publishedRecord, sha, tree, arch: "amd64", archiveDigest: digest, runnerInputsDigest }), digest);
+  assert.throws(() => verifyRecord({ record: publishedRecord, sha, tree, arch: "amd64", archiveDigest: digest, runnerInputsDigest: "" }), /different Runner image/);
+  assert.throws(() => verifyRecord({ record, sha, tree, arch: "amd64", archiveDigest: digest, runnerInputsDigest }), /different Runner image/);
+  assert.throws(() => verifyRecord({ record: publishedRecord, sha, tree, arch: "amd64", archiveDigest: digest, runnerInputsDigest: "2".repeat(64) }), /different Runner image/);
   for (const [change, pattern] of [
     [{ sha: "f".repeat(40) }, /different commit/],
     [{ tree: "f".repeat(40) }, /different tree/],
@@ -113,8 +119,19 @@ test("promotion proves commit, tree, architecture and archive digest", () => {
 
 test("a push that changes the merge-group pipeline is built from source, not promoted", () => {
   assert.doesNotThrow(() => assertPipelineUnchanged([]));
-  assert.doesNotThrow(() => assertPipelineUnchanged(["Dockerfile", "server/src/index.ts", "scripts/standard-image-contract.mjs"]));
-  for (const file of [".github/workflows/docker-merge-group.yml", ".github/workflows/docker.yml", "scripts/merge-group-image.mjs", "scripts/assert-orphan-reaping.sh"]) {
+  assert.doesNotThrow(() => assertPipelineUnchanged(["Dockerfile", "server/src/index.ts"]));
+  for (const file of [
+    ".github/workflows/docker-merge-group.yml",
+    ".github/workflows/docker.yml",
+    "scripts/runner-image-resolve.mjs",
+    "scripts/runner-image-publish.mjs",
+    "scripts/runner-image-identity.mjs",
+    "scripts/runner-image-layout.mjs",
+    "scripts/runner-image-oci.mjs",
+    "scripts/standard-image-contract.mjs",
+    "scripts/merge-group-image.mjs",
+    "scripts/assert-orphan-reaping.sh",
+  ]) {
     assert.throws(() => assertPipelineUnchanged(["server/src/index.ts", file]), /changes the merge-group image pipeline/, file);
   }
 });
@@ -162,23 +179,33 @@ test("the CLI refuses to record outside a merge group or promote outside a canon
   ]) for (const command of ["find", "verify"]) assert.match(run(command, env), /only for canonical master pushes/);
 });
 
-test("the merge-queue build has no publishing credentials or paid infrastructure", () => {
+test("the merge-queue build has no publishing credentials or AWS release fleet access", () => {
   const workflow = readFileSync(path.join(root, ".github", "workflows", "docker-merge-group.yml"), "utf8");
   const triggers = workflow.split("\non:\n")[1].split("\n\n")[0];
   assert.equal(triggers.trim(), "merge_group:", "only the merge queue triggers this build");
   assert.match(workflow, /^permissions: \{\}$/m);
   const permissions = [...workflow.matchAll(/^    permissions:\n((?: {6}.+\n)+)/gm)].map(match => match[1].trim());
   assert.ok(permissions.length > 0);
-  for (const block of permissions) assert.equal(block, "contents: read");
-  assert.doesNotMatch(workflow, /secrets\.|packages: write|id-token|attestations|docker\/login-action|cache-to:|push: true|environment:|runs-on\//);
+  for (const block of permissions) {
+    assert.ok(block.split("\n").map(line => line.trim()).every(line => /^(contents|actions|attestations): read$/.test(line)));
+  }
+  assert.doesNotMatch(workflow, /secrets\.|packages: write|id-token|attestations: write|docker\/login-action|cache-to:|push: true|environment:|runs-on\//);
   assert.doesNotMatch(workflow, /pull_request_target|workflow_run|workflow_dispatch/);
   assert.match(workflow, /persist-credentials: false/);
   assert.match(workflow, /github\.event\.merge_group\.base_ref == 'refs\/heads\/master'/);
   assert.match(workflow, /github\.repository_id == '1170821064'/);
   assert.match(workflow, /push: false/);
+  const buildJob = workflow.split("\n  build:\n")[1];
+  assert.ok(buildJob, "merge-group workflow must define a build job");
+  assert.match(buildJob, /containerd-snapshotter/);
+  assert.ok(buildJob.indexOf("containerd-snapshotter") < buildJob.indexOf("Set up Docker Buildx"));
   assert.match(workflow, /scripts\/assert-orphan-reaping\.sh/);
   assert.ok(workflow.indexOf("assert-orphan-reaping.sh") < workflow.indexOf("merge-group-image.mjs record"),
     "the record is written only after the probe passes");
+  for (const jobName of ["macos_runner_runtime", "runner_image", "build"]) {
+    const jobBlock = workflow.split(`\n  ${jobName}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
+    assert.doesNotMatch(jobBlock, /CORE_RELEASE_AWS_ENABLED/, `${jobName} runs on merge_group even when AWS release builders are active`);
+  }
 });
 
 test("master promotes only after proof and otherwise builds exactly as before", () => {
@@ -188,7 +215,15 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   const step = name => { const found = steps.find(item => item.startsWith(`      - name: ${name}\n`)); assert.ok(found, name); return found; };
   const order = name => steps.indexOf(step(name));
   assert.match(step("Find the merge-queue build of this commit"),
-    /if: needs.runner_image.outputs.mode != 'published' && github.repository == 'paperclipai\/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs\/heads\/master'/);
+    /if: github.repository == 'paperclipai\/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs\/heads\/master'/);
+  assert.match(step("Find the merge-queue build of this commit"),
+    /MERGE_GROUP_FIND_WAIT_MS: \$\{\{ vars\.CORE_RELEASE_AWS_ENABLED == 'true' && '90000' \|\| '180000' \}\}/);
+  assert.equal(resolveFindWaitMs({}), 180_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "0" }), 0);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "45000" }), 45_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "999999" }), 180_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "-1" }), 180_000);
+  assert.equal(resolveFindWaitMs({ MERGE_GROUP_FIND_WAIT_MS: "invalid" }), 180_000);
   for (const name of ["Find the merge-queue build of this commit", "Download the merge-queue image", "Promote the merge-queue image"]) {
     assert.match(step(name), /continue-on-error: true/, `${name} must fall back to the build`);
   }
@@ -200,14 +235,22 @@ test("master promotes only after proof and otherwise builds exactly as before", 
     assert.match(step(name), /git show "\$BEFORE:scripts\/merge-group-image.mjs" > "\$trusted"/);
     assert.doesNotMatch(step(name), /node scripts\/merge-group-image\.mjs/);
   }
-  assert.match(promote, /node "\$trusted" verify --arch "\$ARCH" --dir "\$DIRECTORY" --since "\$BEFORE"/);
+  assert.match(promote, /node "\$trusted" verify --arch "\$ARCH" --dir "\$DIRECTORY" --since "\$BEFORE" --runner-inputs-digest "\$RUNNER_INPUTS_DIGEST"/);
   assert.ok(promote.indexOf('"$trusted" verify') < promote.indexOf("skopeo copy"));
   assert.ok(promote.indexOf("skopeo copy --all --preserve-digests") < promote.indexOf('echo "digest=$digest" >> "$GITHUB_OUTPUT"'),
     "the promoted digest becomes an output only after the exact bytes are pushed");
   assert.match(promote, /GITHUB_OUTPUT='' node "\$trusted" verify/);
   assert.ok(promote.indexOf("command -v skopeo") < promote.indexOf('"$trusted" verify'),
     "a runner without skopeo reports that promotion is unavailable before it tries");
-  for (const name of ["Set up Docker Buildx", "Compute schema migration labels", "Docker meta", "Build and push by digest"]) {
+  for (const name of [
+    "Download the native macOS SSH runtime",
+    "Compute build version",
+    "Compute tool cache epoch",
+    "Set up Docker Buildx",
+    "Compute schema migration labels",
+    "Docker meta",
+    "Build and push by digest",
+  ]) {
     assert.match(step(name), /if: steps.promote.outputs.digest == ''/, `${name} runs whenever nothing was promoted`);
     assert.ok(order(name) > order("Promote the merge-queue image"));
   }
@@ -216,4 +259,77 @@ test("master promotes only after proof and otherwise builds exactly as before", 
   assert.match(step("Verify PID 1 reaps orphaned processes"), /IMAGE_DIGEST: \$\{\{ steps.image.outputs.digest \}\}/);
   assert.match(step("Export digest"), /digest="\$\{\{ steps.image.outputs.digest \}\}"/);
   assert.match(leg, /permissions:\n\s+contents: read\n\s+packages: write\n\s+actions: read/);
+});
+
+function runPublishedImageProbe(t, { failures = 0, error = "manifest unknown", probeStatus = 0 } = {}) {
+  const directory = mkdtempSync(path.join(tmpdir(), "image-probe-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const callsPath = path.join(directory, "calls.jsonl"), sleepsPath = path.join(directory, "sleeps.txt");
+  writeFileSync(callsPath, ""); writeFileSync(sleepsPath, "");
+  writeFileSync(path.join(directory, "docker"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.PROBE_CALLS, JSON.stringify(args) + "\\n");
+const pulls = fs.readFileSync(process.env.PROBE_CALLS, "utf8").trim().split("\\n").map(JSON.parse).filter(call => call[0] === "pull").length;
+if (args[0] === "pull" && pulls <= Number(process.env.PROBE_PULL_FAILURES)) {
+  console.error(process.env.PROBE_PULL_ERROR); process.exit(125);
+}
+if (args[0] === "run") process.exit(Number(process.env.PROBE_RUN_STATUS));
+`, { mode: 0o755 });
+  writeFileSync(path.join(directory, "sleep"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PROBE_SLEEPS"\n', { mode: 0o755 });
+  const workflow = readFileSync(path.join(root, ".github/workflows/docker.yml"), "utf8");
+  const step = workflow.split("      - name: Verify PID 1 reaps orphaned processes\n")[1].split(/\n      #|\n      - name:/)[0];
+  const script = step.split("        run: |\n")[1].replace(/^          /gm, "");
+  const result = spawnSync("bash", ["-c", script], {
+    cwd: root, encoding: "utf8", timeout: 10_000,
+    env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}`,
+      IMAGE_NAME: "ghcr.io/example/image", IMAGE_DIGEST: `sha256:${"a".repeat(64)}`, PLATFORM: "linux/arm64",
+      PID_FILE: path.join(directory, "absent.pid"), PROBE_CALLS: callsPath, PROBE_SLEEPS: sleepsPath,
+      PROBE_PULL_FAILURES: String(failures), PROBE_PULL_ERROR: error, PROBE_RUN_STATUS: String(probeStatus) },
+  });
+  const calls = readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  return { result, pulls: calls.filter(call => call[0] === "pull"), runs: calls.filter(call => call[0] === "run"),
+    sleeps: readFileSync(sleepsPath, "utf8").trim().split("\n").filter(Boolean) };
+}
+
+test("the published-image probe explicitly pulls its exact platform and digest before running once", t => {
+  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(pulls, [["pull", "--platform", "linux/arm64", `ghcr.io/example/image@sha256:${"a".repeat(64)}`]]);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(runs[0], ["run", "--rm", "-i", "--pull", "never", "--platform", "linux/arm64", pulls[0][3], "sh", "-s"]);
+  assert.deepEqual(sleeps, []);
+});
+
+test("the published-image probe retries a manifest visibility delay against the same digest", t => {
+  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { failures: 2 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(pulls.length, 3);
+  assert.ok(pulls.every(call => JSON.stringify(call) === JSON.stringify(pulls[0])));
+  assert.equal(runs.length, 1);
+  assert.deepEqual(sleeps, ["5", "5"]);
+});
+
+test("the published-image probe fails after six unavailable-manifest pulls without running", t => {
+  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { failures: 99 });
+  assert.equal(result.status, 125);
+  assert.equal(pulls.length, 6);
+  assert.equal(runs.length, 0);
+  assert.deepEqual(sleeps, ["5", "5", "5", "5", "5"]);
+});
+
+test("the published-image probe does not retry authentication failures", t => {
+  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { failures: 99, error: "unauthorized: authentication required" });
+  assert.equal(result.status, 125);
+  assert.equal(pulls.length, 1);
+  assert.equal(runs.length, 0);
+  assert.deepEqual(sleeps, []);
+});
+
+test("the published-image probe never retries an orphan-reaping failure", t => {
+  const { result, pulls, runs, sleeps } = runPublishedImageProbe(t, { probeStatus: 42 });
+  assert.equal(result.status, 42);
+  assert.equal(pulls.length, 1);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(sleeps, []);
 });

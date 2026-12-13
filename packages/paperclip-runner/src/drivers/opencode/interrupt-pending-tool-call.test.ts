@@ -96,7 +96,7 @@ it.each(["idle-after-settle", "idle-before-settle", "aborted-error"] as const)(
         releaseTool(new Error("Paperclip stopped the active provider turn"));
         await toolResponse;
       }
-      await session.interrupt?.({ turnId: turn.turnId, reason: "Cancelled by a board operator" });
+      await session.interrupt?.({ turnId: turn.turnId, reason: "Cancelled by a user" });
       expect(aborts).toEqual([ownedSessionId]);
       await settle();
       if (abortReport !== "idle-after-settle") {

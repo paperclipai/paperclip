@@ -137,4 +137,61 @@ describe("batched run secret redaction", () => {
     resolveVersion.mockRejectedValueOnce(new Error("unavailable"));
     await expect(registry.redactForRuns("company", [{ id: "a", text: secret }])).rejects.toThrow("unavailable");
   });
+
+  it("uses preloaded registries without querying DB when all run IDs are covered, and falls back fail-closed if any run ID is missing", async () => {
+    const entry = { fingerprintSha256: "preloaded-one", material: { value: secret } };
+    const { registry, select } = fixture([
+      { id: "a", contextSnapshot: { paperclipSecretRedactions: [entry] } },
+      { id: "b", contextSnapshot: { paperclipSecretRedactions: [{ fingerprintSha256: "db-two", material: { value: "db-only-secret" } }] } },
+    ]);
+    const preloaded = new Map([
+      ["a", { contextSnapshot: { paperclipSecretRedactions: [entry] }, credentialConnectionName: null }],
+    ]);
+
+    const skipped = await registry.redactForRuns("company", [{ id: "a", text: `leak ${secret}` }], null, { preloadedRegistries: preloaded });
+    expect(select).not.toHaveBeenCalled();
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+    expect(skipped).toEqual([{ id: "a", text: `leak ${REDACTED_EVENT_VALUE}` }]);
+
+    const fallback = await registry.redactForRuns(
+      "company",
+      [{ id: "a", text: secret }, { id: "b", text: "db-only-secret" }],
+      null,
+      { preloadedRegistries: preloaded },
+    );
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(fallback).toEqual([{ id: "a", text: REDACTED_EVENT_VALUE }, { id: "b", text: REDACTED_EVENT_VALUE }]);
+  });
+});
+
+describe("bounded task notification redaction", () => {
+  beforeEach(() => { resolveVersion.mockClear(); });
+  const entry = (id: number, value = secret) => ({ fingerprintSha256: `fixture-${id}`, material: { value } });
+  const run = (id: number, entries = [entry(0)]) => ({ id: `run-${id}`, contextSnapshot: { paperclipSecretRedactions: entries } });
+  function fixture(groups: unknown[][]) {
+    const limit = vi.fn(async () => groups.shift() ?? []);
+    const db = { select: () => ({ from: () => ({ where: () => ({ orderBy: () => ({ limit }) }) }) }) };
+    return { registry: createRunSecretRedactionRegistry(db as unknown as Db), limit };
+  }
+  it.each([
+    { name: "too many unique secrets", rows: Array.from({ length: 65 }, (_, id) => run(id, [entry(id)])) },
+    { name: "too much encrypted material", rows: Array.from({ length: 8 }, (_, id) => run(id, [entry(id, "x".repeat(9000))])) },
+    { name: "an oversized SQL-projected registry", rows: [{ id: "oversized", contextSnapshot: null }] },
+  ])("rejects $name before resolving any secret", async ({ rows }) => {
+    const { registry } = fixture([rows, []]);
+    await expect(registry.redactForIssueNotification("company", "task", { body: secret })).rejects.toThrow("budget exceeded");
+    expect(resolveVersion).not.toHaveBeenCalled();
+  });
+  it("bounds the union of legacy and current task histories", async () => {
+    const { registry } = fixture([Array.from({ length: 65 }, (_, id) => run(id)), Array.from({ length: 64 }, (_, id) => run(id + 65))]);
+    await expect(registry.redactForIssueNotification("company", "task", secret)).rejects.toThrow("budget exceeded");
+    expect(resolveVersion).not.toHaveBeenCalled();
+  });
+  it("deduplicates overlapping histories and resolves repeated secrets once", async () => {
+    const rows = Array.from({ length: 128 }, (_, id) => run(id));
+    const { registry, limit } = fixture([rows, rows]);
+    expect(await registry.redactForIssueNotification("company", "task", { body: secret })).toEqual({ body: REDACTED_EVENT_VALUE });
+    expect(limit).toHaveBeenCalledTimes(2);
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+  });
 });

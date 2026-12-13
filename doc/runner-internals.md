@@ -84,17 +84,25 @@ CLI paths that use stdin avoid that separate limit for the wake prompt.
 
 ## Adding a native Runner harness
 
-Google Antigravity's pending integration uses the official ACP server 1.4.3 with
-a pinned native admission patch. `paperclipai runtime setup antigravity` installs
-its verified assets on macOS ARM64 as the OS user running Paperclip. Setup does
-not enable global execution: qualification remains pending and admission is
-closed by default. An isolated company can use a finite trusted server-startup
-candidate authorization bound to the exact model, local platform, profile and
-native closure. The candidate's recorded setup and two-turn task reused the same
-owner's managed personal-default Google subscription on macOS ARM64 with
-`gemini-3.8-flash-low`; fresh consent and API-key live acceptance remain separate
-gates. Workspace OAuth is not runtime authentication. See the
-[contract, evidence, and remaining gates](plans/2026-10-28-antigravity-integration.md).
+Google Antigravity's pending integration uses the official ACP server 1.5.2 with
+a pinned native admission patch. The patcher rewrites the Python archive in the
+`.par_data` section of the macOS (Mach-O, re-signed ad hoc) and Linux (ELF)
+servers, and writes the helper digest from the verified closure declaration into
+a generated module, so one admission source serves every platform.
+`paperclipai runtime setup antigravity` installs its verified assets
+(`1.5.2-paperclip.2`) on macOS ARM64, Linux x64 and Linux ARM64 as the OS user
+running Paperclip; macOS Intel is inventory-only. Launches execute a sealed,
+runner-owned copy of the closure verified once per closure; a provider's
+superseded closure stores are retired once no live runner holds them. The
+patch also types a failed managed turn (overload, rate limit with retry time,
+quota, rejected key, refused model) so the server can retry or explain it.
+Authentication is a Gemini API key (`gemini-api-key`) or personal Google
+sign-in (Paperclip host only). Setup does not enable global execution:
+qualification remains pending and admission is closed by default. An isolated
+company can use a finite trusted server-startup candidate authorization bound
+to the exact model, local platform, profile and native closure. Live acceptance
+on 1.5.2 remains open. Workspace OAuth is not runtime authentication. See the
+[current plan and ledger](plans/2026-11-22-antigravity-qualification.md).
 
 To add a harness/provider to the new native Paperclip Runner, use
 [create-runner-adapter](../.agents/skills/create-runner-adapter/SKILL.md), the
@@ -147,8 +155,8 @@ Saved OpenCode agents keep their runner and runtime policies.
 Plugin environment drivers can declare `requiresAgent: true` when their leases
 need an agent-owned resource. The host selects that plugin's lifecycle work only for
 agents on that environment. See [Required plugin work](./AGENT-LIFECYCLE.md#required-plugin-work).
-Moving a ready agent to an environment that needs a new plugin automatically
-pauses execution, waits for stop completion, starts the required resources, and
+Moving a ready agent to an environment that needs a new plugin, or another
+driver of the same plugin, automatically pauses execution, waits for stop completion, starts the required resources, and
 verifies the saved configuration before allowing work. Existing pause holds
 still apply; the user does not need to pause or resume the agent for this move.
 Setup saves the draft and environment, runs its
@@ -554,6 +562,14 @@ that classification finishes.
 - A runner that died before its first authenticated connection can restart on
   the same run only when its durable root proves that no provider authority or
   checkpoint exists. Paperclip quarantines the incomplete root first.
+- A sandbox startup that passes its deadline is cancelled, and its task is stopped.
+  Paperclip queues the same wake again when the provider confirms the stop and the
+  saved evidence shows no process request, session, turn, Runner checkpoint, or
+  result. The new run uses the interrupted preparation retry limits. It resumes
+  the saved session when the stopped task still holds the session state of the
+  earlier run. Otherwise, it starts a new session. Messages that wait behind the
+  cancelled run stay in order behind the new run. A startup that a person, a pause,
+  a budget, or a reassignment stopped is not queued again.
 - A live but mismatched or unverifiable process fails closed. Paperclip does not
   signal it or spawn a replacement.
 - A persisted proposed or terminal result is reconciled before any runner or
@@ -594,6 +610,23 @@ Only successful turns retain a live warm provider session. A structured failed
 or cancelled result must retire that session and collect its managed files before
 heartbeat stops the reusable sandbox. A later retry can resume the same sandbox
 without inheriting the stopped provider transport.
+
+A stopped run has no accepted result, so `publishStoppedNativeSession` moves the
+task's session link to it after its environment lease is released. It does so
+only for an acknowledged Stop whose turn the provider accepted and then ended
+with no request or background work waiting, whose controller journal is settled,
+and whose provider reports that the task stopped and kept its session state. An
+existing link is replaced only when its run belongs to the same task and agent
+and finished before the stopped run started, which is the rule for accepted
+results. A newer run, a reset, a conversation or any missing evidence leaves the
+link unchanged. A task without a link then starts a new session on its next run.
+The outcome is logged as `stopped run's task session`. If the provider later
+confirms that the retained state is gone, the next run retires the stopped run's
+controller state and starts a new session.
+
+A Stop that ends a wait for background work counts as a Stop of that turn: the
+saved session records it as cancelled and no longer waiting, and the closing
+Runner commits the run terminal that it held for the wait.
 
 A rejected warm-session close retains its owner, even when no managed instruction
 copy exists. Idle expiry, failed-turn release, and restart must not report that
@@ -697,10 +730,18 @@ pnpm exec vitest run server/src/__tests__/native-session-resumption.test.ts -t '
 
 ## Native Runner credential refreshes
 
-Core handles PRP `auth.credentials.updated` notifications for managed Codex and
-Grok subscriptions across local, SSH, sandbox, and supported plugin Runner tasks.
-After validating the company, agent, run, session, and Runner binding, it exports
-the selected account and writes newer credentials directly to the tenant secret.
+Native credential preparation opts a harness into PRP `auth.credentials.updated`
+handling. Core validates the company, agent, run, session, and Runner binding
+before recording the event. A credential that supports live writeback also
+supplies its provider and synchronization callback.
+Core uses it only for a matching provider and the `harness-auth` binding.
+Managed Codex, Grok, and Antigravity subscriptions support live writeback on
+local, SSH, sandbox, and compatible plugin Runner tasks. Antigravity keeps the
+original OAuth settings and replaces only the refresh token. The agent and any
+process it starts are trusted not to substitute another account's token in the
+harness credential file. Core accepts a rotation from that file for the connection
+that seeded the run. The account update and the run's expected credential hash
+advance in the same database transaction.
 Grant, secret, version-selector, session-epoch, and provider freshness checks are
 shared across execution targets. Explicit reconnects and revoked grants win over
 old refreshes. Providers that do not emit this event keep their existing flow;
@@ -724,3 +765,45 @@ records rotation, unchanged credential, changed binding, undispatched task, or a
 null export. No secret bytes appear in PRP events or lease metadata. The plugin
 provider must support live account-bound exports before enabling the paired Core
 handler.
+
+## Native task context delivery
+
+`get_task_context` includes a bounded child-task overview. Child titles and
+descriptions can be excerpts, marked by `titleTruncated` or
+`descriptionTruncated`. Use `get_task_context` with `view: "full"` to read
+the complete authorized context JSON in bounded text pages, including child
+requirements and exact accepted/source plan revisions. Continue with the returned
+`nextOffset` and `contextDigest`; concatenate only pages with the same digest.
+The live authority retains one serialized snapshot, up to 16 MiB, and rechecks
+access before each page. Pages do not reload every child description or serialize
+the full context again. Start at offset 0 to refresh the snapshot. If a restart
+rebuilds a different snapshot, discard prior pages and restart. A larger snapshot
+returns `paperclip_runner_context_snapshot_too_large`; use scoped comment and
+document reads instead. This route also works
+for native reviewers, Muse, and skill tests without adding a tool grant.
+`childTasksTruncated` reports when the overview omits rows. The full view still
+includes at most 100 visible children; broader task discovery remains subject to
+the profile's existing read permissions.
+The overview does not rewrite the source tasks or shorten the active task's
+scope and approval context.
+
+Saved continuation review outcomes use the child's current task and channel
+access. Inaccessible outcomes are omitted from a fresh full-context read without
+changing the saved continuation. Cached pages recheck these children even when
+they are outside the current child-task overview. The semantic authority returns
+`paperclip_runner_context_access_revoked` if access changes between pages; start
+a new full-context read instead of retrying the old snapshot.
+
+The complete response must fit the native tool-result delivery budget. If the
+remaining active-task or approval context is too large, the tool returns
+`paperclip_runner_task_context_too_large` with bounded approval references and
+the same scoped paging read instead
+of leaving a result that the Runner cannot deliver. This is an incomplete read,
+not evidence that omitted requirements or approval gates are absent.
+The native tool fingerprint advances for the added paging arguments. Saved
+threads with the older tool schema receive a fresh provider bootstrap, while
+their saved session, workspace and command journal remain available to recovery.
+Completed children count as read only when the overview returns them or all
+pages of their full snapshot have been read in order. Failed reads and skipped
+pages do not clear the parent completion gate. Oversized overview failures retain
+the fresh run and saved-continuation authority used by completion drivers.

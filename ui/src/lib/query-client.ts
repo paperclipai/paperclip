@@ -28,7 +28,7 @@ import {
   type RefetchOptions,
   type RefetchQueryFilters,
 } from "@tanstack/react-query";
-import { classifyError, describeError, errorRetryAfterMs, isTransientError } from "@/api/errors";
+import { classifyError, describeError, errorRetryAfterMs, isExpectedRemoteMcpAppError, isTransientError } from "@/api/errors";
 import { MAX_PROBE_DELAY_MS, PROBE_BACKOFF_MS, type ConnectivityStore } from "./connectivity";
 
 export interface AppMutationMeta extends Record<string, unknown> {
@@ -104,9 +104,24 @@ export function reconnectDelayFor(failureCount: number, error: unknown): number 
 /** A successful response whose expected state has not arrived yet. */
 export class QueryNotReadyError extends Error {}
 
-/** Query errors worth a Sentry event: not outages, not denials or missing items. */
+/**
+ * A successful read that found a state the user must resolve, such as another
+ * active sign-in. It carries status 409, so it classifies as a conflict: the
+ * page shows its message, a retry would read the same state, and it is not a
+ * Sentry event.
+ */
+export class QueryStateConflictError extends Error {
+  readonly status = 409;
+}
+
+/**
+ * Query errors worth a Sentry event: not outages, not denials or missing
+ * items, and not a remote MCP app's own outage relayed by Paperclip.
+ */
 export function shouldReportQueryError(error: unknown): boolean {
-  return !(error instanceof QueryNotReadyError) && classifyError(error) === "unknown";
+  return !(error instanceof QueryNotReadyError)
+    && classifyError(error) === "unknown"
+    && !isExpectedRemoteMcpAppError(error);
 }
 
 export interface MutationErrorToast {

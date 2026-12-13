@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { agentWakeupRequests, agents, chatActions, chatConversations, createDb, issues, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
+import { dueChatAction, nextChatActionAt } from "../services/chat-action-work.js";
+import { githubResponseCommentService } from "../services/chat-github-response-comments.js";
+import { githubChatReviewService } from "../services/chat-github-reviews.js";
+import { githubRunReplyState } from "../services/chat-run-publications.js";
+import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "../services/chat-work-notifications.js";
 import { unadmittedChatWakeupCondition } from "../services/durable-chat-wakeup.js";
 
 // Pins which saved chat input holds an issue as "not admitted". Recovery skips
@@ -167,5 +172,210 @@ describe("unadmitted chat wakeup condition", () => {
     walk((row!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
     expect(scans.length).toBeGreaterThan(0);
     for (const scan of scans) expect(scan).toMatch(/Index.*Scan:chat_actions_company_issue_kind_idx/);
+  });
+
+  it("uses chat_actions partial indexes for GitHub run reply state and scheduled work polling", async () => {
+    const s = await seed();
+    const runId = randomUUID();
+    const explainChatActions = async (querySql: string, params: unknown[]) => {
+      const [row] = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${querySql}`, params as never[]);
+      const seqScans: string[] = [];
+      const indexScans: string[] = [];
+      const walk = (node: Record<string, unknown>) => {
+        const nodeType = String(node["Node Type"] ?? "");
+        const relation = node["Relation Name"];
+        const indexName = node["Index Name"];
+        if (relation === "chat_actions" && nodeType.includes("Seq Scan")) seqScans.push(nodeType);
+        if (typeof indexName === "string" && indexName.startsWith("chat_actions_")) {
+          indexScans.push(`${nodeType}:${indexName}`);
+        }
+        for (const child of (node.Plans as Array<Record<string, unknown>> | undefined) ?? []) walk(child);
+      };
+      walk((row!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+      return { seqScans, indexScans };
+    };
+    const captureSelects = async (fn: () => Promise<void>) => {
+      const captured: Array<{ sql: string; params: unknown[] }> = [];
+      const previousDebug = db.$client.options.debug;
+      db.$client.options.debug = (_conn: number, text: string, params: unknown[]) => {
+        if (/^select\b/i.test(text.trim()) && text.includes('"chat_actions"')) {
+          captured.push({ sql: text, params: [...params] });
+        }
+      };
+      try {
+        await fn();
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+      return captured;
+    };
+
+    try {
+      await db.$client.unsafe(
+        `insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload, result)
+         select $1::uuid, $2::uuid, 'github_webhook_ingress', 'hist-ingress-' || g, 'processed',
+           jsonb_build_object('deliveryId', 'd-' || g, 'body', repeat('x', 500)),
+           jsonb_build_object('httpStatus', 200, 'retryable', false)
+         from generate_series(1, 4000) g`,
+        [s.companyId, s.endpointId],
+      );
+      await db.$client.unsafe(
+        `insert into chat_actions (company_id, endpoint_id, conversation_id, kind, provider_action_id, status, payload, result)
+         select $1::uuid, $2::uuid, $3::uuid, 'github_review_publication', 'hist-pub-' || g, 'processed',
+           jsonb_build_object('operation', 'comment', 'session', jsonb_build_object('companyId', $1::text, 'issueId', gen_random_uuid()::text, 'runId', gen_random_uuid()::text, 'agentId', $4::text)),
+           jsonb_build_object('id', 'c-' || g, 'url', 'https://github.com/o/r/pull/1#issuecomment-' || g)
+         from generate_series(1, 500) g`,
+        [s.companyId, s.endpointId, s.conversationId, s.agentId],
+      );
+      await db.$client.unsafe(
+        `insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload)
+         select $1::uuid, $2::uuid, 'task_control_authorization', 'hist-auth-' || g, 'issued',
+           jsonb_build_object('publicationId', gen_random_uuid()::text)
+         from generate_series(1, 500) g`,
+        [s.companyId, s.endpointId],
+      );
+
+      const pubId = randomUUID();
+      const ingressId = randomUUID();
+      const retryId = randomUUID();
+      await db.insert(chatActions).values([
+        {
+          id: pubId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          conversationId: s.conversationId,
+          kind: "github_review_publication",
+          providerActionId: `pub-target-${pubId}`,
+          status: "processing",
+          payload: {
+            operation: "comment",
+            session: { companyId: s.companyId, issueId: s.issueId, runId, agentId: s.agentId },
+          },
+          result: { replyWriteStarted: true },
+        },
+        {
+          id: ingressId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          kind: "github_webhook_ingress",
+          providerActionId: `ingress-target-${ingressId}`,
+          status: "received",
+          payload: { deliveryId: "target" },
+        },
+        {
+          id: retryId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          kind: "failed_run_retry",
+          providerActionId: `retry-target-${retryId}`,
+          status: "issued",
+          payload: { issueId: s.issueId },
+        },
+      ]);
+      await db.$client.unsafe("analyze chat_actions");
+
+      let replyState: Awaited<ReturnType<typeof githubRunReplyState>> | undefined;
+      const replyQueries = await captureSelects(async () => {
+        replyState = await githubRunReplyState(db, {
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          issueId: s.issueId,
+          runId,
+        });
+      });
+      expect(replyState).toBe("unsettled");
+      expect(replyQueries).toHaveLength(1);
+      const replyPlan = await explainChatActions(replyQueries[0]!.sql, replyQueries[0]!.params);
+      expect(replyPlan.seqScans).toEqual([]);
+      expect(replyPlan.indexScans.some((scan) => scan.endsWith(":chat_actions_github_run_publications_idx"))).toBe(true);
+
+      await db.update(chatActions)
+        .set({ status: "processed", result: { id: "c-target", url: "https://github.com/o/r/pull/1#issuecomment-target" } })
+        .where(eq(chatActions.id, pubId));
+      await expect(githubRunReplyState(db, {
+        companyId: s.companyId,
+        endpointId: s.endpointId,
+        issueId: s.issueId,
+        runId,
+      })).resolves.toBe("confirmed");
+
+      let ingressNext: number | null = null;
+      const scheduledKinds = Object.keys(CHAT_ACTION_QUEUES) as ScheduledChatAction[];
+      const workQueries = await captureSelects(async () => {
+        for (const kind of scheduledKinds) {
+          const at = await nextChatActionAt(db, kind);
+          if (kind === "github_webhook_ingress") ingressNext = at;
+        }
+      });
+      expect(ingressNext).toBe(0);
+      expect(workQueries).toHaveLength(scheduledKinds.length);
+      for (const query of workQueries) {
+        const plan = await explainChatActions(query.sql, query.params);
+        expect(plan.seqScans).toEqual([]);
+        expect(plan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
+      }
+
+      const noProviderFetch: typeof fetch = async () => {
+        throw new Error("unexpected provider call");
+      };
+      const githubReviewQueries = await captureSelects(async () => {
+        const reviews = githubChatReviewService(db, noProviderFetch);
+        await reviews.nextPendingAt();
+        await reviews.processPending();
+      });
+      expect(githubReviewQueries).toHaveLength(2);
+      for (const query of githubReviewQueries) {
+        const plan = await explainChatActions(query.sql, query.params);
+        expect(plan.seqScans).toEqual([]);
+        expect(plan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
+      }
+
+      const githubResponseQueries = await captureSelects(async () => {
+        await githubResponseCommentService(db, noProviderFetch).processPending();
+      });
+      expect(githubResponseQueries.length).toBeGreaterThanOrEqual(1);
+      const pendingResponsePlan = await explainChatActions(githubResponseQueries[0]!.sql, githubResponseQueries[0]!.params);
+      expect(pendingResponsePlan.seqScans).toEqual([]);
+      expect(pendingResponsePlan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
+
+      const voiceDispatchSql = db
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(and(eq(chatActions.kind, "speko_voice_reply_push"), eq(chatActions.status, "dispatching")))
+        .orderBy(asc(chatActions.id))
+        .limit(100)
+        .toSQL();
+      const voiceDispatchPlan = await explainChatActions(voiceDispatchSql.sql, voiceDispatchSql.params);
+      expect(voiceDispatchPlan.seqScans).toEqual([]);
+      expect(voiceDispatchPlan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
+
+      const dueIngressQuery = db
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(dueChatAction("github_webhook_ingress", Date.now()))
+        .orderBy(asc(chatActions.createdAt))
+        .limit(25);
+      const dueIngressRows = await dueIngressQuery;
+      expect(dueIngressRows.map((row) => row.id)).toContain(ingressId);
+      const dueIngressSql = dueIngressQuery.toSQL();
+      const dueIngressPlan = await explainChatActions(dueIngressSql.sql, dueIngressSql.params);
+      expect(dueIngressPlan.seqScans).toEqual([]);
+      expect(dueIngressPlan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
+
+      const dueRetryQuery = db
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(dueChatAction("failed_run_retry", Date.now()))
+        .orderBy(asc(chatActions.createdAt), asc(chatActions.id))
+        .limit(20);
+      const dueRetryRows = await dueRetryQuery;
+      expect(dueRetryRows.map((row) => row.id)).toContain(retryId);
+      const dueRetrySql = dueRetryQuery.toSQL();
+      const dueRetryPlan = await explainChatActions(dueRetrySql.sql, dueRetrySql.params);
+      expect(dueRetryPlan.seqScans).toEqual([]);
+      expect(dueRetryPlan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
+    } finally {
+      await db.delete(chatActions).where(eq(chatActions.companyId, s.companyId));
+    }
   });
 });

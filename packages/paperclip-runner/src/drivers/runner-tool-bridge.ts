@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { compactToolDescription, compactToolInputSchema, re2PortableSchema } from "./re2-schema-patterns.js";
 import { appendSemanticToolReceipt, semanticCanonicalJson as canonicalJson, semanticInputSha256, type SemanticToolReceipt } from "./semantic-tool-receipt.js";
 import {
   createServer,
@@ -15,6 +16,7 @@ import { RepeatedToolInputRejectionGuard } from "./repeated-tool-input-rejection
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -22,6 +24,22 @@ import {
   PRP_COMPLETION_TOOL_DESCRIPTION,
   PRP_COMPLETION_TOOL_NAME,
 } from "../contracts/completion-result.js";
+import {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  TOOL_LIST_BUDGET_DIAGNOSTIC_SCHEMA,
+  antigravityBridgeToolListBudget,
+  applyToolListBudget,
+  estimateToolListBytes,
+  type RunnerToolListBudget,
+} from "./tool-list-budget.js";
+
+export {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  TOOL_LIST_BUDGET_DIAGNOSTIC_SCHEMA,
+  antigravityBridgeToolListBudget,
+  estimateToolListBytes,
+  type RunnerToolListBudget,
+};
 
 export const RUNNER_TOOL_SCOPE_TOKEN_HEADER = "x-paperclip-runner-scope-token";
 
@@ -67,11 +85,27 @@ export interface RunnerToolBridgeOptions {
   scopeToken?: () => string | null;
   /** Receives one JSON diagnostic per call accepted after input coercion. */
   onDiagnostic?: (message: string) => void;
+  /** Regex dialect of the client reading tools/list. "re2" serves RE2-portable
+   * patterns (Antigravity CLI); calls are still validated with the originals. */
+  schemaPatternDialect?: "ecma" | "re2";
+  /** Strip verbose schema metadata from tools/list so MCP clients with a tight
+   * tool-declaration byte budget (Antigravity CLI) keep every Paperclip tool
+   * including `paperclip_finish` and `paperclip_block`. Calls are still
+   * validated against the original full schemas. */
+  compactToolSchemas?: boolean;
+  /** Optional declaration byte budget for `tools/list`. When the served catalog
+   * would exceed this budget, reserved lifecycle and core coordination tools
+   * are kept first and overflow tools are omitted from `tools/list` while
+   * remaining admitted for `tools/call`. */
+  toolListBudget?: RunnerToolListBudget;
 }
 
 export interface RunnerToolBridge {
   readonly url: string;
   readonly secret: string;
+  /** Every tool name this bridge admits: the served catalog, its reserved
+   * finish and block tools, and any private tools. */
+  readonly admittedToolNames: readonly string[];
   close(): Promise<void>;
 }
 
@@ -164,12 +198,31 @@ export async function startRunnerToolBridge(
     }
   }
   const admittedTools = [...visibleTools, ...privateTools];
+  const servedTools = applyToolListBudget(
+    visibleTools.map(tool => {
+      let inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+      let description = tool.description;
+      if (options.schemaPatternDialect === "re2") {
+        inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
+      }
+      if (options.compactToolSchemas === true) {
+        inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
+        description = compactToolDescription(description);
+      }
+      return inputSchema === tool.inputSchema && description === tool.description
+        ? tool
+        : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
+    }),
+    options.toolListBudget,
+    canonicalRunnerToolName,
+    options.onDiagnostic,
+  );
   const calls = new Map<string, AdmittedCall>();
   const controllers = new Map<string, AbortController>();
   const context = {
     secret,
     preserveToolNames: options.preserveToolNames === true,
-    visibleTools,
+    visibleTools: servedTools,
     admittedTools: new Map(admittedTools.map((tool) => [tool.name, tool])),
     validators,
     rejections: new RepeatedToolInputRejectionGuard(),
@@ -243,6 +296,7 @@ export async function startRunnerToolBridge(
   return Object.freeze({
     url: typeof address === "string" ? "http://localhost/mcp" : `http://127.0.0.1:${address.port}/mcp`,
     secret,
+    admittedToolNames: Object.freeze(admittedTools.map((tool) => tool.name)),
     async close() {
       if (closed) return;
       closed = true;
