@@ -3376,6 +3376,23 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "whoisxml",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Look up structured WHOIS domain registration records, DNS records, domain availability, and zero-cost API credit balances via WhoisXML API.",
+      "evidence": [
+        "https://whois.whoisxmlapi.com/documentation/making-requests",
+        "https://dns-lookup.whoisxmlapi.com/api/documentation/making-requests",
+        "https://domain-availability.whoisxmlapi.com/api/documentation/making-requests"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted WhoisXML API key with zero-cost account-balance probe, verified all 4 read-only REST tools defaulted to Allowed with Track D whoisxml-default-v1 enabled, and executed a live read-only Paperclip agent task calling whoisxml_lookup_whois, whoisxml_lookup_dns, whoisxml_check_availability, and whoisxml_get_balance. Not run: reconnect and revocation flows.",
+      "keyPermissions": "Copy your WhoisXML API key from https://user.whoisxmlapi.com/products."
     }
   ]
 }
