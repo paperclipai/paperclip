@@ -3916,6 +3916,86 @@ describe("agent issue mutation checkout ownership", () => {
       );
     });
 
+    it("lets a watchdog run clear a stranded recovery on a watched leaf it does not own", async () => {
+      denyBaseBoundary();
+      mockIssueService.getById.mockResolvedValue(
+        makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }),
+      );
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }),
+        ...patch,
+      }));
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+        id: recoveryActionId,
+        ownerAgentId,
+      });
+
+      const app = await createApp(watchdogActor(), createWatchdogDb());
+      const res = await request(app).patch(`/api/issues/${issueId}`).send({ status: "todo" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status: "todo" }),
+      );
+    });
+
+    it("lets a watchdog run cancel a stranded recovery leaf it does not own", async () => {
+      denyBaseBoundary();
+      mockIssueService.getById.mockResolvedValue(
+        makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }),
+      );
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }),
+        ...patch,
+      }));
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+        id: recoveryActionId,
+        ownerAgentId,
+      });
+
+      const app = await createApp(watchdogActor(), createWatchdogDb());
+      const res = await request(app).patch(`/api/issues/${issueId}`).send({ status: "cancelled" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status: "cancelled" }),
+      );
+    });
+
+    it("lets a watchdog run resolve a stranded recovery action on a watched leaf", async () => {
+      denyBaseBoundary();
+      mockIssueService.getById.mockResolvedValue(
+        makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }),
+      );
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+        id: recoveryActionId,
+        ownerAgentId,
+        kind: "productivity_review",
+        ownerType: "agent",
+        status: "active",
+        evidence: {},
+      });
+      mockIssueRecoveryActionService.resolveActiveForIssue.mockResolvedValue({
+        id: recoveryActionId,
+        status: "resolved",
+        outcome: "restored",
+      });
+
+      const app = await createApp(watchdogActor(), createWatchdogDb());
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send({
+          actionId: recoveryActionId,
+          outcome: "restored",
+          sourceIssueStatus: "blocked",
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueRecoveryActionService.resolveActiveForIssue).toHaveBeenCalled();
+    });
+
     it("still denies a watchdog run mutating an issue outside the watched subtree", async () => {
       denyBaseBoundary();
       mockIssueService.getById.mockResolvedValue(makeIssue({ assigneeAgentId: ownerAgentId }));

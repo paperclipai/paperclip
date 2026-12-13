@@ -7564,6 +7564,37 @@ export function issueRoutes(
     return false;
   }
 
+  async function requireTaskWatchdogRecoveryAuthority(
+    req: Request,
+    issue: { id: string; companyId: string },
+  ) {
+    if (req.actor.type !== "agent") return false;
+    const watchdogScope = await resolveTaskWatchdogMutationScope(db, req.actor);
+    if (watchdogScope.kind !== "watchdog") return false;
+    const scopeResult = await taskWatchdogScopeAllowsIssueMutation(
+      db,
+      watchdogScope,
+      issue,
+    );
+    if (scopeResult.kind === "invalid") return false;
+    if (watchdogScope.watchdogIssueId && issue.id === watchdogScope.watchdogIssueId) {
+      return true;
+    }
+    const revalidated = await taskWatchdogsSvc.revalidateMutationScope(watchdogScope);
+    if (revalidated.allowed) return true;
+    throw conflict(revalidated.reason, {
+      watchedIssueId: watchdogScope.watchedIssueId,
+      watchdogId: watchdogScope.watchdogId,
+      runStopFingerprint: watchdogScope.stopFingerprint,
+      currentState: revalidated.classification?.state ?? null,
+      currentStopFingerprint:
+        revalidated.classification &&
+        "stopFingerprint" in revalidated.classification
+          ? revalidated.classification.stopFingerprint
+          : null,
+    });
+  }
+
   async function requireRecoveryActionAuthority(
     req: Request,
     issue: { id: string; companyId: string; assigneeAgentId: string | null },
@@ -7601,6 +7632,7 @@ export function issueRoutes(
     ) {
       return true;
     }
+    if (await requireTaskWatchdogRecoveryAuthority(req, issue)) return true;
 
     throw forbidden("Agent cannot resolve another owner's recovery action", {
       issueId: issue.id,
@@ -7654,7 +7686,8 @@ export function issueRoutes(
         issue.assigneeAgentId,
       )),
     );
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant) {
+    const hasWatchdogGrant = await requireTaskWatchdogRecoveryAuthority(req, issue);
+    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant && !hasWatchdogGrant) {
       throw forbidden(
         "Recovery ownership does not authorize this source issue mutation",
         {
@@ -7679,7 +7712,7 @@ export function issueRoutes(
     const conflictingRunId = [issue.checkoutRunId, issue.executionRunId].find(
       (runId) => runId && runId !== actorRunId,
     );
-    if (conflictingRunId && !hasPolicyGrant) {
+    if (conflictingRunId && !hasPolicyGrant && !hasWatchdogGrant) {
       throw conflict(
         "Source issue mutation is locked by another active checkout or run",
         {
@@ -7696,7 +7729,8 @@ export function issueRoutes(
       isSourceOwner &&
       issue.status === "in_progress" &&
       !actorRunId &&
-      !hasPolicyGrant
+      !hasPolicyGrant &&
+      !hasWatchdogGrant
     ) {
       throw unauthorized("Agent run id required");
     }
@@ -10904,19 +10938,45 @@ export function issueRoutes(
       )
         return;
       if (req.actor.type === "agent") {
-        const boundaryDecision = await decideIssueAccess(
-          req,
-          existing,
-          "issue:mutate",
-        );
-        if (!boundaryDecision.allowed) {
-          await denyIssueWrite(
-            req,
-            res,
+        const watchdogScope = await resolveTaskWatchdogMutationScope(db, req.actor);
+        if (watchdogScope.kind !== "none") {
+          const scopeResult = await taskWatchdogScopeAllowsIssueMutation(
+            db,
+            watchdogScope,
             existing,
-            issueWriteDenialCodeForDecision(boundaryDecision),
           );
-          return;
+          if (scopeResult.kind === "invalid") {
+            res.status(403).json({
+              error: scopeResult.detail,
+              details: {
+                issueId: existing.id,
+                securityPrinciples: [
+                  "Least Privilege",
+                  "Complete Mediation",
+                  "Fail Securely",
+                ],
+              },
+            });
+            return;
+          }
+          if (!(await assertFreshTaskWatchdogSourceMutation(res, watchdogScope, existing))) {
+            return;
+          }
+        } else {
+          const boundaryDecision = await decideIssueAccess(
+            req,
+            existing,
+            "issue:mutate",
+          );
+          if (!boundaryDecision.allowed) {
+            await denyIssueWrite(
+              req,
+              res,
+              existing,
+              issueWriteDenialCodeForDecision(boundaryDecision),
+            );
+            return;
+          }
         }
         if (!requireAgentRunId(req, res)) return;
         if (

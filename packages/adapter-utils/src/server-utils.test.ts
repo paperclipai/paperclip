@@ -3483,6 +3483,9 @@ describe("WATCHDOG_DEFAULT_MANDATE", () => {
       "restore a live path inside the watched subtree",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
+      "clearing a stranded recovery action",
+    );
+    expect(WATCHDOG_DEFAULT_MANDATE).toContain(
       "Do not impersonate users granting approvals",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
@@ -3493,6 +3496,9 @@ describe("WATCHDOG_DEFAULT_MANDATE", () => {
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
       "create a linked engineering follow-up outside the watched source tree",
+    );
+    expect(WATCHDOG_DEFAULT_MANDATE).toContain(
+      "Do not record active-run output watchdog decisions",
     );
   });
 
