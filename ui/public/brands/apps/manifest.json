@@ -855,6 +855,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "turso",
+      "provider": "Turso",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/turso.svg",
+      "darkAsset": "/brands/apps/turso-dark.svg"
     }
   ]
 }

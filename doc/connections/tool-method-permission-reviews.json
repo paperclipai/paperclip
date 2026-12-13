@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "turso",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Turso organizations, groups, libSQL databases, usage metrics, and edge locations, and create or delete databases via the Turso Platform API v1 (`Authorization: Bearer <token>`).",
+      "evidence": [
+        "https://docs.turso.tech/api-reference/introduction",
+        "https://api.turso.tech/v1/organizations"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Turso Platform API tokens grant organization, group, and database management access scoped to the authenticated Turso account."
     }
   ]
 }
