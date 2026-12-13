@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "mediastack",
+      "method": "mediastack-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search live and historical global news articles and list supported media sources via Mediastack REST API (read-only).",
+      "evidence": [
+        "https://mediastack.com/documentation",
+        "https://api.mediastack.com/v1/news"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Mediastack API access key (sent as access_key query param over HTTPS against https://api.mediastack.com/v1) in Chrome, verified 2 read-only actions enabled (both defaulting to Allowed), and ran read-only Paperclip Runner task CON-57 invoking both tools (mediastack_search_news returning 10,000 total / 2 English articles and mediastack_list_sources returning 16 total / 2 BBC sources). Reconnect and key revocation not run.",
+      "keyPermissions": "Copy your API Access Key from the Mediastack Dashboard. Read-only access to /v1/news and /v1/sources."
     }
   ]
 }
