@@ -288,17 +288,15 @@ export function openMeteoClient(
         }
 
         case "open_meteo_get_air_quality": {
-          assertAllowedKeys(params, ["latitude", "longitude", "forecastDays", "timezone"]);
+          assertAllowedKeys(params, ["latitude", "longitude", "timezone"]);
           const latitude = requireCoord(params.latitude, "latitude", -90, 90);
           const longitude = requireCoord(params.longitude, "longitude", -180, 180);
-          const forecastDays = optionalInt(params.forecastDays, "forecastDays", 1, 5) ?? 1;
           const timezone = optionalTimezone(params.timezone);
 
           const payload = await getJson(airQualityTransport, "/air-quality", {
             latitude,
             longitude,
             current: "us_aqi,european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide",
-            forecast_days: forecastDays,
             timezone,
           });
           return airQualityTransport.sanitize({

@@ -150,12 +150,6 @@ export const openMeteoOperations: readonly OpenMeteoOperation[] = [
             maximum: 180,
             description: "Longitude in decimal degrees (-180 to 180).",
           },
-          forecastDays: {
-            type: "integer",
-            minimum: 1,
-            maximum: 5,
-            description: "Number of forecast days (1-5, default 1).",
-          },
           timezone: {
             type: "string",
             description: "IANA timezone or 'auto' (default: auto).",

@@ -146,18 +146,56 @@ describe("Open-Meteo REST connector", () => {
       expect(req.method).toBe("GET");
       expect(req.authHeader).toBeUndefined();
     }
-    expect(new URL(seen[1]!.url).origin + new URL(seen[1]!.url).pathname).toBe(
-      "https://geocoding-api.open-meteo.com/v1/search",
-    );
-    expect(new URL(seen[2]!.url).origin + new URL(seen[2]!.url).pathname).toBe(
-      "https://api.open-meteo.com/v1/forecast",
-    );
-    expect(new URL(seen[3]!.url).origin + new URL(seen[3]!.url).pathname).toBe(
-      "https://air-quality-api.open-meteo.com/v1/air-quality",
-    );
-    expect(new URL(seen[4]!.url).origin + new URL(seen[4]!.url).pathname).toBe(
-      "https://archive-api.open-meteo.com/v1/archive",
-    );
+    const probeUrl = new URL(seen[0]!.url);
+    expect(probeUrl.origin + probeUrl.pathname).toBe("https://api.open-meteo.com/v1/forecast");
+    expect(Object.fromEntries(probeUrl.searchParams.entries())).toEqual({
+      latitude: "0",
+      longitude: "0",
+      current: "temperature_2m",
+      forecast_days: "1",
+    });
+
+    const geoUrl = new URL(seen[1]!.url);
+    expect(geoUrl.origin + geoUrl.pathname).toBe("https://geocoding-api.open-meteo.com/v1/search");
+    expect(Object.fromEntries(geoUrl.searchParams.entries())).toEqual({
+      name: "San Francisco",
+      count: "2",
+      language: "en",
+      countryCode: "US",
+      format: "json",
+    });
+
+    const forecastUrl = new URL(seen[2]!.url);
+    expect(forecastUrl.origin + forecastUrl.pathname).toBe("https://api.open-meteo.com/v1/forecast");
+    expect(Object.fromEntries(forecastUrl.searchParams.entries())).toEqual({
+      latitude: "37.7749",
+      longitude: "-122.4194",
+      current: "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
+      daily: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max",
+      forecast_days: "3",
+      temperature_unit: "fahrenheit",
+      timezone: "auto",
+    });
+
+    const airUrl = new URL(seen[3]!.url);
+    expect(airUrl.origin + airUrl.pathname).toBe("https://air-quality-api.open-meteo.com/v1/air-quality");
+    expect(Object.fromEntries(airUrl.searchParams.entries())).toEqual({
+      latitude: "37.7749",
+      longitude: "-122.4194",
+      current: "us_aqi,european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide",
+      timezone: "auto",
+    });
+
+    const histUrl = new URL(seen[4]!.url);
+    expect(histUrl.origin + histUrl.pathname).toBe("https://archive-api.open-meteo.com/v1/archive");
+    expect(Object.fromEntries(histUrl.searchParams.entries())).toEqual({
+      latitude: "37.7749",
+      longitude: "-122.4194",
+      start_date: "2026-12-01",
+      end_date: "2026-12-01",
+      daily: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max",
+      timezone: "auto",
+    });
   });
 
   it("rejects unknown tools, out-of-range coordinates, invalid calendar dates, and reversed ranges", async () => {
