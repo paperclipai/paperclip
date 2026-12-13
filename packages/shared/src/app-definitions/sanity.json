@@ -28,7 +28,8 @@
         "dcr"
       ],
       "grantKinds": [
-        "user"
+        "user",
+        "organization"
       ],
       "whenToUse": "Use browser sign-in for Sanity's official hosted MCP server.",
       "defaults": {

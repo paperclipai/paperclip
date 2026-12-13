@@ -2051,6 +2051,7 @@ it("exposes Sanity in the app store with 76 reviewed MCP tools and Allowed read/
   expect(app!.branding?.logoUrl).toBe("/brands/apps/sanity.svg");
   expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/sanity-dark.svg");
   expect(app!.methods.map((m) => m.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]!.grantKinds).toEqual(["user", "organization"]);
   expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.reviewedTools?.read).toHaveLength(37);
   expect(app!.reviewedTools?.write).toHaveLength(25);
