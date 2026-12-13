@@ -3,6 +3,23 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "kit",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read Kit (ConvertKit) account, subscribers, tags, signup forms, sequences, and broadcasts, and upsert subscribers or create/apply tags via the reviewed REST adapter against https://api.kit.com/v4.",
+      "evidence": [
+        "https://developers.kit.com/v4",
+        "https://app.kit.com/account_settings/developer_settings"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create a Kit V4 API key under Settings -> Developer. Paperclip invokes only reviewed read endpoints and subscriber/tag writes; destructive unsubscribe/deletion actions are excluded in v1.",
+      "evidenceLimit": "Live-verified read-only account, subscriber, form, and tag calls against https://api.kit.com/v4; subscriber/tag write paths are unit-tested."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",

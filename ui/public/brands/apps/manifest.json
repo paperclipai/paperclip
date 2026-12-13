@@ -322,6 +322,15 @@
       "localAsset": "/brands/apps/kernel.svg"
     },
     {
+      "slug": "kit",
+      "provider": "Kit",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kit.png",
+      "aliases": [
+        "ConvertKit"
+      ]
+    },
+    {
       "slug": "kitful",
       "provider": "Kitful",
       "catalogVisible": true,

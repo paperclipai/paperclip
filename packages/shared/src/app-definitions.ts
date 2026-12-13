@@ -60,6 +60,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "attio",
   "canva",
   "otter-ai",
+  "kit",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
