@@ -71,7 +71,7 @@ describe("Wikipedia Track B REST connector", () => {
 
   it("executes probe and all 4 tools with stripped Authorization, descriptive User-Agent, HTML stripping, and pagination", async () => {
     const calls: Array<{ method: string; url: string; auth: string | null; ua: string | null }> = [];
-    const client = wikipediaClient({}, async (url, init) => {
+    const client = wikipediaClient({ Authorization: "Bearer caller-secret", authorization: "Bearer caller-secret-2" }, async (url, init) => {
       const h = new Headers(init.headers);
       calls.push({
         method: init.method ?? "GET",
@@ -94,6 +94,12 @@ describe("Wikipedia Track B REST connector", () => {
           content_urls: { desktop: { page: "https://en.wikipedia.org/wiki/Paper_clip" } },
           thumbnail: { source: "https://upload.wikimedia.org/clip.jpg" },
         });
+      }
+      if (url.includes("/api/rest_v1/page/summary/AC%2FDC")) {
+        return jsonResponse({ pageid: 19001, title: "AC/DC", type: "standard", extract: "Australian rock band." });
+      }
+      if (url.includes("/api/rest_v1/page/summary/...And_Justice_for_All_(album)")) {
+        return jsonResponse({ pageid: 19002, title: "...And Justice for All (album)", type: "standard", extract: "Fourth studio album by Metallica." });
       }
       if (url.includes("list=search")) {
         return jsonResponse({
@@ -158,6 +164,12 @@ describe("Wikipedia Track B REST connector", () => {
     expect(summary.pageId).toBe(51873);
     expect(summary.wikibaseItem).toBe("Q8353");
 
+    expect(await client.invoke("wikipedia_get_page_summary", { title: "AC/DC" })).toMatchObject({ pageId: 19001, title: "AC/DC" });
+    expect(await client.invoke("wikipedia_get_page_summary", { title: "...And Justice for All (album)" })).toMatchObject({
+      pageId: 19002,
+      title: "...And Justice for All (album)",
+    });
+
     const extract = await client.invoke("wikipedia_get_page_extract", { title: "Paper clip", introOnly: true, maxChars: 500 }) as {
       pageId: number;
       truncated: boolean;
@@ -176,6 +188,15 @@ describe("Wikipedia Track B REST connector", () => {
     expect(otd.nextOffset).toBe(1);
     expect(otd.items[0]?.text).toBe("Event 1");
 
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET ${WIKIPEDIA_DEFAULT_URL}/api/rest_v1/page/summary/Wikipedia`,
+      `GET ${WIKIPEDIA_DEFAULT_URL}/w/api.php?action=query&list=search&srsearch=Paperclip&srlimit=2&sroffset=0&format=json&formatversion=2`,
+      `GET ${WIKIPEDIA_DEFAULT_URL}/api/rest_v1/page/summary/Paper_clip`,
+      `GET ${WIKIPEDIA_DEFAULT_URL}/api/rest_v1/page/summary/AC%2FDC`,
+      `GET ${WIKIPEDIA_DEFAULT_URL}/api/rest_v1/page/summary/...And_Justice_for_All_(album)`,
+      `GET ${WIKIPEDIA_DEFAULT_URL}/w/api.php?action=query&prop=extracts%7Cinfo&inprop=url&explaintext=1&exintro=1&exchars=500&titles=Paper+clip&redirects=1&format=json&formatversion=2`,
+      `GET ${WIKIPEDIA_DEFAULT_URL}/api/rest_v1/feed/onthisday/selected/12/13`,
+    ]);
     for (const c of calls) {
       expect(c.auth).toBeNull();
       expect(c.ua).toContain("PaperclipConnector");
@@ -193,8 +214,9 @@ describe("Wikipedia Track B REST connector", () => {
       ["wikipedia_search_pages", { query: "" }],
       ["wikipedia_search_pages", { query: "test", limit: 0 }],
       ["wikipedia_search_pages", { query: "test", extra: true }],
-      ["wikipedia_get_page_summary", { title: "../etc/passwd" }],
-      ["wikipedia_get_page_summary", { title: "foo/bar" }],
+      ["wikipedia_get_page_summary", { title: "." }],
+      ["wikipedia_get_page_summary", { title: ".." }],
+      ["wikipedia_get_page_summary", { title: "bad\ntitle" }],
       ["wikipedia_get_page_extract", { title: "Paper", maxChars: 50 }],
       ["wikipedia_get_on_this_day", { month: 2, day: 30 }],
       ["wikipedia_get_on_this_day", { month: 13, day: 1 }],
@@ -225,6 +247,21 @@ describe("Wikipedia Track B REST connector", () => {
     await expect(rateClient.invoke("wikipedia_get_page_summary", { title: "Wikipedia" })).rejects.toMatchObject({
       status: 429,
       details: { code: "wikipedia_rate_limited" },
+    });
+
+    // Pending-request abort -> 504 wikipedia_deadline_exceeded
+    const abortController = new AbortController();
+    const abortClient = wikipediaClient(
+      {},
+      async () => {
+        abortController.abort();
+        return new Promise<Response>(() => {});
+      },
+      abortController.signal,
+    );
+    await expect(abortClient.invoke("wikipedia_get_page_summary", { title: "Wikipedia" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "wikipedia_deadline_exceeded" },
     });
 
     // 4 MiB cap

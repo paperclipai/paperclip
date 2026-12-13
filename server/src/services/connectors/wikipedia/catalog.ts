@@ -11,8 +11,8 @@ const pageTitleSchema = z
   .max(255, "Page title must be at most 255 characters.")
   .refine((value) => !/[\u0000-\u001f\u007f]/.test(value), "Page title must not contain control characters.")
   .refine(
-    (value) => value !== "." && value !== ".." && !value.includes("..") && !value.includes("/") && !value.includes("\\"),
-    "Page title must not contain path traversal segments or slashes.",
+    (value) => value !== "." && value !== "..",
+    "Page title must not be '.' or '..'.",
   );
 
 const DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
