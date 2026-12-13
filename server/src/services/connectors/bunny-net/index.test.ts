@@ -210,10 +210,16 @@ describe("bunny-net reviewed REST connector", () => {
       details: { pullZoneCount: 0 },
     });
 
-    const pullZones = (await client.invoke("bunny_net_list_pull_zones", {})) as {
+    const pullZones = (await client.invoke("bunny_net_list_pull_zones", { page: 2 })) as {
+      currentPage: number;
+      totalItems: number | null;
+      hasMoreItems: boolean | null;
       count: number;
       pullZones: Array<Record<string, unknown>>;
     };
+    expect(pullZones.currentPage).toBe(2);
+    expect(pullZones.totalItems).toBeNull();
+    expect(pullZones.hasMoreItems).toBeNull();
     expect(pullZones.count).toBe(1);
     expect(String(pullZones.pullZones[0]?.name)).not.toContain(SECRET_KEY);
 

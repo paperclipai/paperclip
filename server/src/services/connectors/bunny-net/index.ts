@@ -188,14 +188,14 @@ function unwrapPaginatedOrArray(raw: unknown): {
   items: unknown[];
   currentPage: number | null;
   totalItems: number | null;
-  hasMoreItems: boolean;
+  hasMoreItems: boolean | null;
 } | null {
   if (Array.isArray(raw)) {
     return {
       items: raw,
-      currentPage: 1,
-      totalItems: raw.length,
-      hasMoreItems: false,
+      currentPage: null,
+      totalItems: null,
+      hasMoreItems: null,
     };
   }
   const obj = asRecord(raw);
@@ -203,8 +203,8 @@ function unwrapPaginatedOrArray(raw: unknown): {
     return {
       items: obj.Items,
       currentPage: asNumber(obj.CurrentPage),
-      totalItems: asNumber(obj.TotalItems) ?? obj.Items.length,
-      hasMoreItems: asBoolean(obj.HasMoreItems) ?? false,
+      totalItems: asNumber(obj.TotalItems),
+      hasMoreItems: asBoolean(obj.HasMoreItems),
     };
   }
   return null;
@@ -497,7 +497,7 @@ export function bunnyNetClient(
             });
             return redactAndSanitize({
               currentPage: unwrapped.currentPage ?? input.page ?? 1,
-              totalItems: unwrapped.totalItems ?? pullZones.length,
+              totalItems: unwrapped.totalItems,
               hasMoreItems: unwrapped.hasMoreItems,
               count: pullZones.length,
               pullZones,
@@ -536,7 +536,7 @@ export function bunnyNetClient(
             });
             return redactAndSanitize({
               currentPage: unwrapped.currentPage ?? input.page ?? 1,
-              totalItems: unwrapped.totalItems ?? storageZones.length,
+              totalItems: unwrapped.totalItems,
               hasMoreItems: unwrapped.hasMoreItems,
               count: storageZones.length,
               storageZones,
@@ -594,7 +594,7 @@ export function bunnyNetClient(
             });
             return redactAndSanitize({
               currentPage: unwrapped.currentPage ?? input.page ?? 1,
-              totalItems: unwrapped.totalItems ?? dnsZones.length,
+              totalItems: unwrapped.totalItems,
               hasMoreItems: unwrapped.hasMoreItems,
               count: dnsZones.length,
               dnsZones,
