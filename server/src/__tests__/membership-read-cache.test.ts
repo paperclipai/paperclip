@@ -13,8 +13,10 @@ import {
   invalidatePermissionGrantReadCache,
   isDatabaseTransaction,
   readCachedActiveMembership,
+  readCachedCloudTenantMembershipsWithStaleAdmin,
   readCachedInstanceAdmin,
   readCachedPermissionGrant,
+  withScopedMembershipCacheInvalidation,
 } from "../services/membership-read-cache.js";
 import { accessService } from "../services/access.js";
 import { authorizationService, readInstanceAdmin } from "../services/authorization.js";
@@ -163,6 +165,65 @@ describe("membership read cache unit invariants", () => {
     expect(await readCachedInstanceAdmin(db, "u-1", async () => (++loads, true))).toBe(true);
     expect(loads).toBe(2);
     invalidateInstanceAdminReadCache(db, "u-1");
+  });
+
+  it("invalidates touched buckets even when a transaction rejects after touching auth tables", async () => {
+    const db = {
+      async transaction(callback: (tx: unknown) => Promise<unknown>) {
+        const tx = {
+          delete: () => ({ where: async () => undefined }),
+          rollback: () => {},
+        };
+        await callback(tx);
+        throw new Error("connection lost after commit");
+      },
+    };
+    const key = {
+      companyId: "co-1",
+      principalType: "user" as const,
+      principalId: "user-1",
+      permissionKey: "tasks:assign" as const,
+    };
+    let loads = 0;
+    expect(await readCachedPermissionGrant(db, key, async () => ({ v: ++loads }))).toEqual({ v: 1 });
+    expect(await readCachedPermissionGrant(db, key, async () => ({ v: ++loads }))).toEqual({ v: 1 });
+
+    await expect(
+      db.transaction(async (tx) => {
+        (tx as { delete: (table: unknown) => unknown }).delete(principalPermissionGrants);
+      }),
+    ).rejects.toThrow("connection lost after commit");
+
+    expect(await readCachedPermissionGrant(db, key, async () => ({ v: ++loads }))).toEqual({ v: 2 });
+  });
+
+  it("keeps scoped membership writes from evicting other users' cached reads", async () => {
+    const db = {
+      async transaction(callback: (tx: unknown) => Promise<unknown>) {
+        const tx = {
+          insert: () => ({ values: async () => undefined }),
+          rollback: () => {},
+        };
+        return callback(tx);
+      },
+    };
+    let loadsA = 0;
+    let loadsB = 0;
+    expect(await readCachedCloudTenantMembershipsWithStaleAdmin(db, "user-a", async () => [`a-${++loadsA}`])).toEqual(["a-1"]);
+    expect(await readCachedCloudTenantMembershipsWithStaleAdmin(db, "user-b", async () => [`b-${++loadsB}`])).toEqual(["b-1"]);
+
+    await withScopedMembershipCacheInvalidation(
+      db,
+      { companyId: "co-1", principalType: "user", principalId: "user-a" },
+      () => db.transaction(async (tx) => {
+        (tx as { insert: (table: unknown) => unknown }).insert(companyMemberships);
+      }),
+    );
+
+    expect(await readCachedCloudTenantMembershipsWithStaleAdmin(db, "user-a", async () => [`a-${++loadsA}`])).toEqual(["a-2"]);
+    expect(await readCachedCloudTenantMembershipsWithStaleAdmin(db, "user-b", async () => [`b-${++loadsB}`])).toEqual(["b-1"]);
+    expect(loadsA).toBe(2);
+    expect(loadsB).toBe(1);
   });
 });
 

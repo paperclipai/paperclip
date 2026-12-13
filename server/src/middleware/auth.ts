@@ -55,6 +55,7 @@ import {
   readCachedCloudTenantMembershipsWithStaleAdmin,
   readCachedInstanceAdmin,
   readCachedResponsibleUserMemberships,
+  withScopedMembershipCacheInvalidation,
 } from "../services/membership-read-cache.js";
 import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
@@ -188,7 +189,12 @@ async function repairCloudTenantDefaultGrants(
   db: Db,
   input: { companyId: string; userId: string; membershipRole: string },
 ) {
-  await db.transaction(async (tx) => {
+  const scope = {
+    companyId: input.companyId,
+    principalType: "user" as const,
+    principalId: input.userId,
+  };
+  await withScopedMembershipCacheInvalidation(db, scope, () => db.transaction(async (tx) => {
     await tx.execute(sql`select set_config('lock_timeout', ${`${CLOUD_TENANT_GRANT_REPAIR_LOCK_TIMEOUT_MS}ms`}, true),
       set_config('statement_timeout', ${`${CLOUD_TENANT_GRANT_REPAIR_STATEMENT_TIMEOUT_MS}ms`}, true)`);
     await ensureHumanRoleDefaultGrants(tx as unknown as Db, {
@@ -197,12 +203,8 @@ async function repairCloudTenantDefaultGrants(
       membershipRole: input.membershipRole,
       grantedByUserId: null,
     });
-  });
-  invalidatePermissionGrantReadCache(db, {
-    companyId: input.companyId,
-    principalType: "user",
-    principalId: input.userId,
-  });
+  }));
+  invalidatePermissionGrantReadCache(db, scope);
 }
 
 async function auditAgentJwtRunHeaderMismatch(
@@ -712,9 +714,11 @@ async function resolveCloudTenantActorOnce(
   // round trip per request rather than three in a row.
   const membershipRowsRead = measureCloudBootstrapPhase("owner.memberships_read", () => loadCloudTenantMembershipsWithStaleAdmin(db, userId));
   const purgeStaleInstanceAdmin = () => measureCloudBootstrapPhase("owner.stale_admin_purge", async () => {
-    await db
-      .delete(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
+    await withScopedMembershipCacheInvalidation(db, { userId }, async () => {
+      await db
+        .delete(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
+    });
     invalidateInstanceAdminReadCache(db, userId);
   });
   const purge = membershipRowsRead.then(
@@ -758,46 +762,43 @@ async function resolveCloudTenantActorOnce(
       await measureCloudBootstrapPhase("owner.company_defaults_repair", () => repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now }));
     });
 
-    effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", () => db.transaction(async tx => {
-      const [existing] = await tx.select({
-        status: companyMemberships.status,
-        membershipRole: companyMemberships.membershipRole,
-      }).from(companyMemberships).where(and(
-        eq(companyMemberships.companyId, companyId),
-        eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, userId),
-      )).for("update");
-      // Serialize authority restoration and its notice while retaining the
-      // guarded upsert that leaves unchanged memberships untouched.
-      if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
-        await notifyChatCompanyAuthorityChange(tx, { companyId });
-        await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
-      }
-      return tx
-        .insert(companyMemberships)
-        .values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole, updatedAt: now })
-        .onConflictDoUpdate({
-          target: [companyMemberships.companyId, companyMemberships.principalType, companyMemberships.principalId],
-          set: { status: "active", membershipRole, updatedAt: now },
-          setWhere: sql`${companyMemberships.status} is distinct from 'active'
-            or ${companyMemberships.membershipRole} is distinct from ${membershipRole}`,
-        })
-        .returning({ companyId: companyMemberships.companyId, membershipRole: companyMemberships.membershipRole, status: companyMemberships.status })
-        // PostgreSQL returns no row for an unchanged ON CONFLICT ... WHERE.
-        // That condition itself proves the existing role/status match the input.
-        .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
-    }));
-    invalidateMembershipReadCache(db, { companyId, principalType: "user", principalId: userId });
+    const userScope = { companyId, principalType: "user" as const, principalId: userId };
+    effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", () =>
+      withScopedMembershipCacheInvalidation(db, userScope, () => db.transaction(async tx => {
+        const [existing] = await tx.select({
+          status: companyMemberships.status,
+          membershipRole: companyMemberships.membershipRole,
+        }).from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId),
+        )).for("update");
+        if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
+          await notifyChatCompanyAuthorityChange(tx, { companyId });
+          await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
+        }
+        return tx
+          .insert(companyMemberships)
+          .values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole, updatedAt: now })
+          .onConflictDoUpdate({
+            target: [companyMemberships.companyId, companyMemberships.principalType, companyMemberships.principalId],
+            set: { status: "active", membershipRole, updatedAt: now },
+            setWhere: sql`${companyMemberships.status} is distinct from 'active'
+              or ${companyMemberships.membershipRole} is distinct from ${membershipRole}`,
+          })
+          .returning({ companyId: companyMemberships.companyId, membershipRole: companyMemberships.membershipRole, status: companyMemberships.status })
+          .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
+      })));
+    invalidateMembershipReadCache(db, userScope);
 
-    // An unchanged membership can still lack default grants after a partial
-    // sync or an older deployment; keep this repair inside every actual sync.
-    await measureCloudBootstrapPhase("owner.permission_grants", () => ensureHumanRoleDefaultGrants(db, {
-      companyId,
-      principalId: userId,
-      membershipRole: effectiveMembership.membershipRole ?? membershipRole,
-      grantedByUserId: null,
-    }));
-    invalidatePermissionGrantReadCache(db, { companyId, principalType: "user", principalId: userId });
+    await measureCloudBootstrapPhase("owner.permission_grants", () =>
+      withScopedMembershipCacheInvalidation(db, userScope, () => ensureHumanRoleDefaultGrants(db, {
+        companyId,
+        principalId: userId,
+        membershipRole: effectiveMembership.membershipRole ?? membershipRole,
+        grantedByUserId: null,
+      })));
+    invalidatePermissionGrantReadCache(db, userScope);
   });
   // Handled at once: the decision below attaches its handler only after the
   // membership read returns.

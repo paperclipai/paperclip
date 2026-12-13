@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "@paperclipai/db";
 import {
   authUsers,
@@ -47,6 +48,12 @@ export type MembershipCacheInvalidationScope = {
 
 type MutationTableKind = "memberships" | "grants" | "instanceAdmins" | "authUsers";
 
+type ScopedInvalidationContext = {
+  db: object;
+  scope: MembershipCacheInvalidationScope;
+  touched: Set<MutationTableKind>;
+};
+
 type MutationHooksTarget = {
   insert?: (table: unknown, ...rest: unknown[]) => unknown;
   update?: (table: unknown, ...rest: unknown[]) => unknown;
@@ -55,6 +62,7 @@ type MutationHooksTarget = {
 };
 
 const stores = new WeakMap<object, MembershipReadCacheStore>();
+const scopedInvalidations = new AsyncLocalStorage<ScopedInvalidationContext>();
 
 function createBucket<T>(): CacheBucket<T> {
   return {
@@ -156,6 +164,59 @@ function invalidateByTableKind(store: MembershipReadCacheStore, kind: MutationTa
   clearBucket(store.responsibleUserMemberships);
 }
 
+function invalidateScopedByTableKind(
+  db: object,
+  store: MembershipReadCacheStore,
+  kind: MutationTableKind,
+  scope: MembershipCacheInvalidationScope,
+): void {
+  if (kind === "memberships") {
+    invalidateMembershipReadCache(db, scope);
+    return;
+  }
+  if (kind === "grants") {
+    invalidatePermissionGrantReadCache(db, scope);
+    return;
+  }
+  if (kind === "instanceAdmins") {
+    const userId = scope.userId ?? (scope.principalType === "user" ? scope.principalId : undefined);
+    invalidateInstanceAdminReadCache(db, userId);
+    return;
+  }
+  clearBucket(store.responsibleUserMemberships);
+}
+
+function flushTableKind(db: object, store: MembershipReadCacheStore, kind: MutationTableKind): void {
+  const activeScope = scopedInvalidations.getStore();
+  if (activeScope && activeScope.db === db) {
+    activeScope.touched.add(kind);
+    invalidateScopedByTableKind(db, store, kind, activeScope.scope);
+    return;
+  }
+  invalidateByTableKind(store, kind);
+}
+
+export async function withScopedMembershipCacheInvalidation<T>(
+  db: object,
+  scope: MembershipCacheInvalidationScope,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return work();
+  const context: ScopedInvalidationContext = { db, scope, touched: new Set() };
+  return scopedInvalidations.run(context, async () => {
+    try {
+      return await work();
+    } finally {
+      const store = stores.get(db);
+      if (store) {
+        for (const kind of context.touched) {
+          invalidateScopedByTableKind(db, store, kind, scope);
+        }
+      }
+    }
+  });
+}
+
 function installMutationHooks(db: object, store: MembershipReadCacheStore): void {
   if (store.hooked || !Object.isExtensible(db)) return;
   store.hooked = true;
@@ -173,8 +234,8 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
           const kind = classifyTable(table);
           const builder = bound(table, ...rest);
           if (!kind || (kind === "authUsers" && method !== "delete")) return builder;
-          invalidateByTableKind(store, kind);
-          return hookBuilder(method, builder, () => invalidateByTableKind(store, kind));
+          flushTableKind(db, store, kind);
+          return hookBuilder(method, builder, () => flushTableKind(db, store, kind));
         },
       });
     } catch {
@@ -191,6 +252,8 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
         writable: true,
         value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
           const touched = new Set<MutationTableKind>();
+          const activeScope = scopedInvalidations.getStore();
+          const matchingScope = activeScope && activeScope.db === db ? activeScope : null;
           const wrapTx = (tx: unknown): unknown => {
             if (!tx || typeof tx !== "object" || !Object.isExtensible(tx)) return tx;
             const txTarget = tx as MutationHooksTarget;
@@ -206,6 +269,7 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
                     const kind = classifyTable(table);
                     if (kind && (kind !== "authUsers" || method === "delete")) {
                       touched.add(kind);
+                      matchingScope?.touched.add(kind);
                     }
                     return boundTxMethod(table, ...args);
                   },
@@ -232,11 +296,27 @@ function installMutationHooks(db: object, store: MembershipReadCacheStore): void
             return tx;
           };
 
+          const flushTouched = () => {
+            for (const kind of touched) {
+              if (matchingScope) {
+                invalidateScopedByTableKind(db, store, kind, matchingScope.scope);
+              } else {
+                invalidateByTableKind(store, kind);
+              }
+            }
+          };
+
           const result = boundTransaction((tx) => callback(wrapTx(tx)), ...rest);
-          return Promise.resolve(result).then((resolved) => {
-            for (const kind of touched) invalidateByTableKind(store, kind);
-            return resolved;
-          });
+          return Promise.resolve(result).then(
+            (resolved) => {
+              flushTouched();
+              return resolved;
+            },
+            (error) => {
+              flushTouched();
+              throw error;
+            },
+          );
         },
       });
     } catch {
