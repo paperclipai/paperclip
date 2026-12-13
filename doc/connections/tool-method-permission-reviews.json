@@ -1656,8 +1656,8 @@
         "https://mixpanel.com/blog/mixpanel-mcp-server/",
         "https://mcp.mixpanel.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.mixpanel.com/mcp`, discovered 90 MCP tools (50 read, 40 write) all defaulted to Allowed with Agent instructions ON, and executed a real Paperclip agent task returning live org Paperclip (`3119161`), project `4058202`, and live events (`$session_start`, `$session_end`)."
     },
     {
       "app": "netlify",

@@ -2037,3 +2037,14 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("exposes Mixpanel in the app store with DCR OAuth, agent instructions, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "mixpanel");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/mixpanel.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/mixpanel-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("mixpanel-default-v1");
+  expect(app!.methods[0]?.oauthClientRegistration).toBe("dcr");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://mcp.mixpanel.com/mcp");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
