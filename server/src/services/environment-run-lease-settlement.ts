@@ -1,5 +1,6 @@
 import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
-import { environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, environments, executionWorkspaces, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
@@ -11,6 +12,7 @@ import { OWNER_GONE_ATTESTATION_KEY } from "./recovery/owner-gone-attestation.js
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
+import { releaseFailedSaveRemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
 
 /** Failure reason written on a run lease the shared ownership path settled. */
 export const ORPHANED_RUN_LEASE_FAILURE_REASON = "orphaned_active_lease_recovered";
@@ -66,7 +68,13 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
       // run this process executes.
       return { settled: false, reason: "current_boot_owns_run" };
     }
-    const kept = await keptByAnotherObligation(tx, lease);
+    let kept = await keptByAnotherObligation(tx, lease);
+    // The export this lease is kept for can never happen when the run's own
+    // save already failed (its SSH host went away): set the unverified files
+    // aside, untouched, so the task continues from its last save.
+    if (kept === "workspace_export_pending" && await releaseFailedSaveEpochOnLease(tx, lease, runId, context.now)) {
+      kept = await keptByAnotherObligation(tx, lease);
+    }
     if (kept) return { settled: false, reason: kept };
 
     const recovery = { recoveredOrphanedRunLease: true, ownerProof: context.proof.reason };
@@ -110,6 +118,16 @@ async function currentBootOwnsRun(tx: Db, lease: LeaseRow, runControllerBootId: 
     .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, lease.heartbeatRunId!),
       eq(nativeRunFinalizations.companyId, lease.companyId)));
   return native?.controllerBootId === bootId;
+}
+
+async function releaseFailedSaveEpochOnLease(tx: Db, lease: LeaseRow, runId: string, now: Date): Promise<boolean> {
+  if (!sharesRemoteWorkspaceInsteadOfSandbox(lease) || !lease.executionWorkspaceId) return false;
+  const [workspace] = await tx.select().from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.id, lease.executionWorkspaceId), eq(executionWorkspaces.companyId, lease.companyId)))
+    .for("update", { skipLocked: true });
+  const authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
+  if (!workspace || !authority || authority.writerRunId !== runId || authority.location?.leaseId !== lease.id) return false;
+  return (await releaseFailedSaveRemoteWorkspaceWriter(tx, { workspace, authority, callerLeaseId: lease.id, now })) !== null;
 }
 
 export function sharesRemoteWorkspaceInsteadOfSandbox(lease: Pick<LeaseRow, "provider" | "metadata">): boolean {

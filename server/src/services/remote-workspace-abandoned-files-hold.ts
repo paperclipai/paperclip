@@ -49,13 +49,24 @@ export function abandonedWorkspaceFilesHeldSql(companyId: SQL | string, provider
       and coalesce(jsonb_typeof(held_receipt->'released'), 'null') = 'null')`;
 }
 
+/**
+ * The hold keeps a provider sandbox (and the files inside it) from being
+ * destroyed. An SSH lease names the shared remote workspace path, not a
+ * sandbox: releasing it destroys nothing and the abandoned root stays on the
+ * host, so the hold never applies to it (it would only park the lease).
+ */
+function sshLease(lease: Pick<typeof environmentLeases.$inferSelect, "provider" | "providerLeaseId">): boolean {
+  return lease.provider === "ssh" && Boolean(lease.providerLeaseId?.startsWith("ssh://"));
+}
+
 export function abandonedWorkspaceFilesHeldOnLeaseRowSql(): SQL {
   return sql`(${environmentLeases.providerLeaseId} is not null and coalesce(${environmentLeases.provider}, 'local') <> 'local'
+    and not (${environmentLeases.provider} = 'ssh' and ${environmentLeases.providerLeaseId} like 'ssh://%')
     and ${abandonedWorkspaceFilesHeldSql(sql`${environmentLeases.companyId}`, sql`${environmentLeases.providerLeaseId}`)})`;
 }
 
 export async function abandonedWorkspaceFilesHeldOnLease(db: Pick<Db, "select">, lease: HoldLease): Promise<boolean> {
-  if (!lease.providerLeaseId || !lease.provider || lease.provider === "local") return false;
+  if (!lease.providerLeaseId || !lease.provider || lease.provider === "local" || sshLease(lease)) return false;
   const [row] = await db.select({ held: sql<boolean>`${abandonedWorkspaceFilesHeldSql(sql`${companies.id}`, lease.providerLeaseId)}` })
     .from(companies).where(eq(companies.id, lease.companyId)).limit(1);
   return row?.held === true;
