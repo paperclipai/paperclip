@@ -1818,12 +1818,13 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Incident and on-call changes require a full-access API key and role access.",
+      "supportedActions": "Read PagerDuty incidents, services, teams, users, escalation policies, schedules, activity, change events, alert grouping, event orchestrations, and status pages, and manage PagerDuty operational resources via the official PagerDuty hosted MCP server (18 reviewed tools: 11 read, 7 write).",
       "evidence": [
+        "https://mcp.pagerduty.com/mcp",
         "https://support.pagerduty.com/main/docs/pagerduty-mcp-server"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (Authorization: Token token=<key>) against https://mcp.pagerduty.com/mcp, synced all 18 hosted MCP tools (11 read, 7 write) all defaulted to Allowed with Track D pagerduty-default-v1 enabled, and ran a strictly read-only Paperclip agent task invoking browse_teams, browse_services, browse_escalation_policies, and browse_incidents against live PagerDuty account data. Not run: reconnect and revocation flows; write actions (manage_*) and EU endpoint (mcp-api-key-eu) were not exercised live.",
       "keyPermissions": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
