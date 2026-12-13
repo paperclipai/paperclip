@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,35 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Jam (jam-dev) in the app store with Bearer PAT primary, OAuth DCR secondary, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "jam-dev");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/jam-dev.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/jam-dev-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("jam-dev-default-v1");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    defaults: { serverUrl: "https://mcp.jam.dev/mcp" },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: { serverUrl: "https://mcp.jam.dev/mcp", scopesHint: ["mcp:read", "mcp:write"] },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(22);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.destructive).toHaveLength(15);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["listJams", "listFolders", "listMembers", "getDetails"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["addResource", "markRelated", "submitFeedback"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["deleteJam", "deleteFolder", "deleteComment"]));
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

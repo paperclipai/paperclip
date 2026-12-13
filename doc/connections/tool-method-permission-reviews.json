@@ -3311,6 +3311,39 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "jam-dev",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "key-scoped",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Jam bug reports, video recordings, console logs, network requests, user events, folders, comments, and recording links via Jam hosted MCP.",
+      "evidence": [
+        "https://mcp.jam.dev/mcp",
+        "https://jam.dev/docs/debug-a-jam/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via vaulted Jam Personal Access Token against `https://mcp.jam.dev/mcp`, discovered all 40 MCP tools (22 read, 3 write, 15 destructive) with explicit reviewedTools and quarantineNewEntries enabled, confirmed all actions default to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live Jam workspace folder/member/jam counts. (write and destructive mutations not separately exercised in automated run)"
+    },
+    {
+      "app": "jam-dev",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect Jam bug reports, video recordings, console logs, network requests, user events, folders, comments, and recording links via Jam hosted MCP.",
+      "evidence": [
+        "https://mcp.jam.dev/.well-known/oauth-protected-resource",
+        "https://jam.dev/docs/debug-a-jam/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run"
     }
   ]
 }

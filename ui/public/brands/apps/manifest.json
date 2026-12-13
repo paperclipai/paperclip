@@ -611,7 +611,7 @@
     {
       "slug": "jam-dev",
       "provider": "Jam.dev",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/jam-dev.svg",
       "darkAsset": "/brands/apps/jam-dev-dark.svg",
       "aliases": [
