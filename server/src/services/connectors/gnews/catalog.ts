@@ -55,6 +55,21 @@ const maxSchema = z
   .optional()
   .describe("Maximum number of articles to return (1-100; free plan caps at 10).");
 
+const pageSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(1000)
+  .optional()
+  .describe("1-based result page number.");
+
+const nullableSchema = z
+  .array(z.enum(["description", "content", "image"]))
+  .min(1)
+  .max(3)
+  .optional()
+  .describe("Article attributes allowed to be null/missing (description, content, image).");
+
 const categorySchema = z
   .enum(["general", "world", "nation", "business", "technology", "entertainment", "sports", "science", "health"])
   .optional()
@@ -87,9 +102,11 @@ export const gnewsOperations = [
         .max(3)
         .optional()
         .describe("Article attributes to search within (title, description, content)."),
+      nullable: nullableSchema,
       from: isoUtcSchema.optional().describe("Filter articles published on or after this UTC timestamp."),
       to: isoUtcSchema.optional().describe("Filter articles published on or before this UTC timestamp."),
       sortby: z.enum(["publishedAt", "relevance"]).optional().describe("Sort order (publishedAt or relevance)."),
+      page: pageSchema,
     })
       .strict()
       .refine(v => !v.from || !v.to || v.from <= v.to, {
@@ -108,8 +125,10 @@ export const gnewsOperations = [
       country: countrySchema,
       max: maxSchema,
       q: z.string().trim().min(1).max(200).optional().describe("Optional keyword filter on top headlines."),
+      nullable: nullableSchema,
       from: isoUtcSchema.optional().describe("Filter headlines published on or after this UTC timestamp."),
       to: isoUtcSchema.optional().describe("Filter headlines published on or before this UTC timestamp."),
+      page: pageSchema,
     })
       .strict()
       .refine(v => !v.from || !v.to || v.from <= v.to, {

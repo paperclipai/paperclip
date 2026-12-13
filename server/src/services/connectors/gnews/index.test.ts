@@ -71,24 +71,46 @@ describe("GNews reviewed REST connector", () => {
     ).toBe(false);
   });
 
-  it("probes via X-Api-Key header without forwarding Authorization and redacts secrets", async () => {
+  it("probes via X-Api-Key header without forwarding Authorization and redacts raw + encoded secrets in invoke output", async () => {
+    const specialKey = "gn_secret+key/value=123";
+    const encodedKey = encodeURIComponent(specialKey);
     const seen: Array<{ url: string; auth: string | null; xApiKey: string | null }> = [];
-    const client = gnewsClient(AUTH_HEADERS, async (url, init) => {
+    const client = gnewsClient({ Authorization: `Bearer ${specialKey}` }, async (url, init) => {
       const h = new Headers(init.headers);
       seen.push({ url, auth: h.get("authorization"), xApiKey: h.get("x-api-key") });
       return jsonResponse({
         totalArticles: 1,
-        articles: [{ id: "1", title: `Headline ${SECRET_KEY}`, url: "https://news.example.com/1" }],
+        articles: [
+          {
+            id: "1",
+            title: `Headline ${specialKey}`,
+            description: `Encoded ${encodedKey}`,
+            url: `https://news.example.com/1?token=${encodedKey}`,
+            source: { name: `News ${specialKey}`, url: "https://news.example.com" },
+          },
+        ],
       });
     });
 
     const probed = await client.probe() as { ok: boolean; totalArticles: number; sampleCount: number };
     expect(probed).toEqual({ ok: true, totalArticles: 1, sampleCount: 1 });
+
+    const searched = await client.invoke("gnews_search_articles", { q: "test" });
+    const serialized = JSON.stringify(searched);
+    expect(serialized).not.toContain(specialKey);
+    expect(serialized).not.toContain(encodedKey);
+    expect(serialized).toContain("[REDACTED]");
+
     expect(seen).toEqual([
       {
         url: "https://gnews.io/api/v4/top-headlines?category=general&lang=en&max=1",
         auth: null,
-        xApiKey: SECRET_KEY,
+        xApiKey: specialKey,
+      },
+      {
+        url: "https://gnews.io/api/v4/search?q=test",
+        auth: null,
+        xApiKey: specialKey,
       },
     ]);
 
@@ -109,9 +131,11 @@ describe("GNews reviewed REST connector", () => {
       country: "us",
       max: 5,
       in: ["title", "description"],
+      nullable: ["description", "image"],
       from: "2026-12-01T00:00:00Z",
       to: "2026-12-13T23:59:59Z",
       sortby: "publishedAt",
+      page: 2,
     }) as { totalArticles: number; count: number; articles: Array<Record<string, unknown>> };
     expect(search.totalArticles).toBe(42);
     expect(search.count).toBe(1);
@@ -123,21 +147,23 @@ describe("GNews reviewed REST connector", () => {
       country: "us",
       max: 3,
       q: "AI",
+      nullable: ["content"],
       from: "2026-12-01T00:00:00Z",
       to: "2026-12-13T23:59:59Z",
+      page: 3,
     }) as { count: number };
     expect(headlines.count).toBe(1);
 
     expect(seen).toEqual([
       {
         method: "GET",
-        url: "https://gnews.io/api/v4/search?q=paperclip&lang=en&country=us&max=5&from=2026-12-01T00%3A00%3A00Z&to=2026-12-13T23%3A59%3A59Z&sortby=publishedAt&in=title%2Cdescription",
+        url: "https://gnews.io/api/v4/search?q=paperclip&lang=en&country=us&max=5&from=2026-12-01T00%3A00%3A00Z&to=2026-12-13T23%3A59%3A59Z&sortby=publishedAt&page=2&in=title%2Cdescription&nullable=description%2Cimage",
         auth: null,
         xApiKey: SECRET_KEY,
       },
       {
         method: "GET",
-        url: "https://gnews.io/api/v4/top-headlines?category=technology&lang=en&country=us&max=3&q=AI&from=2026-12-01T00%3A00%3A00Z&to=2026-12-13T23%3A59%3A59Z",
+        url: "https://gnews.io/api/v4/top-headlines?category=technology&lang=en&country=us&max=3&q=AI&from=2026-12-01T00%3A00%3A00Z&to=2026-12-13T23%3A59%3A59Z&page=3&nullable=content",
         auth: null,
         xApiKey: SECRET_KEY,
       },

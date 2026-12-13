@@ -295,9 +295,13 @@ export function gnewsClient(
         from: args.from,
         to: args.to,
         sortby: args.sortby,
+        page: args.page,
       };
       if (Array.isArray(args.in) && args.in.length > 0) {
         query.in = (args.in as string[]).join(",");
+      }
+      if (Array.isArray(args.nullable) && args.nullable.length > 0) {
+        query.nullable = (args.nullable as string[]).join(",");
       }
       const response = await transport.send({ path: "/search", method: "GET", query });
       const result = parseArticlesResponse(response.body);
@@ -317,7 +321,11 @@ export function gnewsClient(
         q: args.q,
         from: args.from,
         to: args.to,
+        page: args.page,
       };
+      if (Array.isArray(args.nullable) && args.nullable.length > 0) {
+        query.nullable = (args.nullable as string[]).join(",");
+      }
       const response = await transport.send({ path: "/top-headlines", method: "GET", query });
       const result = parseArticlesResponse(response.body);
       return sanitizeOutput({
