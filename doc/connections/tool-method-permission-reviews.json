@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "netlify",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Official Netlify hosted MCP server (18 reviewed tools: 12 read, 4 write, 2 destructive) covering teams, projects, deploys, observability logs, extensions, and agent runners.",
+      "evidence": [
+        "https://docs.netlify.com/build/build-with-ai/agent-setup-guides/agent-setup-overview/",
+        "https://netlify-mcp.netlify.app/mcp"
+      ],
+      "keyPermissions": "Create a Personal Access Token in Netlify under User settings -> Applications. Access reflects the user account team and site permissions.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Netlify Personal Access Token against `https://netlify-mcp.netlify.app/mcp`, discovered 18 reviewed MCP tools (12 read, 4 write, 2 destructive, `quarantineNewEntries: true`) all defaulted to Allowed with Agent instructions ON, and executed a strictly read-only Paperclip agent task invoking `netlify-user-services-reader`, `netlify-team-services-reader`, and `netlify-project-services-reader` returning user `dotta@paperclip.ing`, team `Paperclip` (`6a90518697e6efc63094da77`), and site `paperclip-test-site` (`38b80387-6711-48de-8557-e012c59fa5a9`)."
     }
   ]
 }
