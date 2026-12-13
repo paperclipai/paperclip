@@ -68,6 +68,17 @@ describe("opencage connector", () => {
     const client = openCageClient({ Authorization: `Bearer ${secret}` }, async (url, init) => {
       const headers = new Headers(init.headers);
       calls.push({ url, method: init.method ?? "GET", auth: headers.get("authorization") });
+      const parsed = new URL(url);
+      if (!parsed.searchParams.has("q")) {
+        return jsonResponse(
+          {
+            rate: { limit: 2500, remaining: 2498, reset: 1797206400 },
+            results: [],
+            status: { code: 400, message: "missing or bad query" },
+          },
+          400,
+        );
+      }
       return jsonResponse({
         total_results: 1,
         rate: { limit: 2500, remaining: 2498, reset: 1797206400 },
@@ -85,7 +96,6 @@ describe("opencage connector", () => {
 
     expect(await client.probe()).toEqual({
       connected: true,
-      sampleCount: 1,
       rateLimit: 2500,
       rateRemaining: 2498,
     });
@@ -113,6 +123,7 @@ describe("opencage connector", () => {
     expect(rate).toEqual({ limit: 2500, remaining: 2498, reset: 1797206400 });
 
     expect(calls).toHaveLength(4);
+    expect(new URL(calls[0]!.url).searchParams.has("q")).toBe(false);
     for (const call of calls) {
       expect(call.method).toBe("GET");
       expect(call.auth).toBeNull();
@@ -218,13 +229,24 @@ describe("opencage connector", () => {
     await protoSafe.invoke("opencage_forward_geocode", { query: "Berlin" });
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 
+    const oversizedProbe = openCageClient({ Authorization: "Bearer ok" }, async () =>
+      new Response("x".repeat(65 * 1024), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(oversizedProbe.probe()).rejects.toMatchObject({
+      status: 502,
+      details: { code: "opencage_output_limit" },
+    });
+
     const oversized = openCageClient({ Authorization: "Bearer ok" }, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 64), {
         status: 200,
         headers: { "content-type": "application/json" },
       }),
     );
-    await expect(oversized.probe()).rejects.toMatchObject({
+    await expect(oversized.invoke("opencage_forward_geocode", { query: "Berlin" })).rejects.toMatchObject({
       status: 502,
       details: { code: "opencage_output_limit" },
     });

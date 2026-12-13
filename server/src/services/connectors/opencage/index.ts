@@ -20,6 +20,7 @@ export {
 } from "./catalog.js";
 
 const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_PROBE_BYTES = 64 * 1024;
 const COUNTRYCODE_PATTERN = /^[a-z]{2}(?:,[a-z]{2}){0,9}$/i;
 const LANGUAGE_PATTERN = /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/;
 
@@ -301,18 +302,100 @@ export function openCageClient(
     return transport.sanitize(redactKey(value, apiKey)) as T;
   }
 
+  async function readBoundedText(response: Response, limit: number): Promise<string> {
+    if (!response.body) return "";
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > limit) {
+          await reader.cancel().catch(() => {});
+          throw new HttpError(502, "OpenCage response exceeded the size limit.", {
+            code: "opencage_output_limit",
+          });
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+      return out;
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+  }
+
   async function probe() {
-    const { body } = await transport.send({
-      path: "/json",
-      method: "GET",
-      query: { q: "Berlin", limit: 1, no_annotations: 1 },
+    const response = await transport.withinDeadline(async () => {
+      try {
+        return await wireRequest(`${OPENCAGE_BASE_URL}/json`, {
+          method: "GET",
+          headers: { Accept: "application/json", "User-Agent": "Paperclip" },
+          signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) {
+          throw new HttpError(504, "OpenCage request exceeded its deadline.", {
+            code: "opencage_deadline_exceeded",
+          });
+        }
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(502, "OpenCage read request failed due to a network or transport error.", {
+          code: "opencage_outcome_unknown",
+        });
+      }
     });
-    const parsed = parseGeocodeResponse(body);
+
+    if (response.status !== 400) {
+      if (response.status >= 400) {
+        throw openCageHttpError(response.status);
+      }
+      throw new HttpError(502, `OpenCage probe returned unexpected HTTP ${response.status}.`, {
+        code: "opencage_invalid_response",
+      });
+    }
+
+    const rawText = await transport.withinDeadline(() => readBoundedText(response, MAX_PROBE_BYTES));
+    let body: unknown;
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      throw new HttpError(502, "OpenCage probe returned invalid JSON.", {
+        code: "opencage_invalid_response",
+      });
+    }
+
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HttpError(502, "OpenCage probe returned an invalid payload.", {
+        code: "opencage_invalid_response",
+      });
+    }
+    const record = body as Record<string, unknown>;
+    const statusObj =
+      record.status && typeof record.status === "object" && !Array.isArray(record.status)
+        ? (record.status as Record<string, unknown>)
+        : null;
+    if (
+      statusObj?.code !== 400 ||
+      typeof statusObj.message !== "string" ||
+      !/missing or bad query/i.test(statusObj.message)
+    ) {
+      throw new HttpError(502, "OpenCage probe returned an unexpected 400 payload.", {
+        code: "opencage_invalid_response",
+      });
+    }
+    const rateRaw =
+      record.rate && typeof record.rate === "object" && !Array.isArray(record.rate)
+        ? (record.rate as Record<string, unknown>)
+        : null;
     return sanitize({
       connected: true,
-      sampleCount: parsed.count,
-      rateLimit: parsed.rate?.limit ?? null,
-      rateRemaining: parsed.rate?.remaining ?? null,
+      rateLimit: typeof rateRaw?.limit === "number" ? rateRaw.limit : null,
+      rateRemaining: typeof rateRaw?.remaining === "number" ? rateRaw.remaining : null,
     });
   }
 
