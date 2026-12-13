@@ -146,7 +146,7 @@
     "packages/shared/src/app-definitions/hubspot.json": "419e96a5cd608c7d417fe0f523ffd1d6303c70d2",
     "packages/shared/src/app-definitions/hugging-face.json": "6567ad1e62c007da1702fc314736c2d3aa1d4499",
     "packages/shared/src/app-definitions/imessage-photon.json": "8bb89ba6dc11289a6ab4e844fa0c09ac03f16c19",
-    "packages/shared/src/app-definitions/jira.json": "fde575a3f52b4c7e9aceeb5ea21c322cc0bafd22",
+    "packages/shared/src/app-definitions/jira.json": "dfbd513169336d7e2aab5b73b1afafe0b70138a1",
     "packages/shared/src/app-definitions/kernel.json": "bdf3d17edd364d4cc127edbcfc4bc907c994f48a",
     "packages/shared/src/app-definitions/kitful.json": "248936dbb1cfaddf3dd8a4a5ca8a3ee419e2ffae",
     "packages/shared/src/app-definitions/klaviyo.json": "839d800d676aa97ba3b4538302dcebe30096ab75",

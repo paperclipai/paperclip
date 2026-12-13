@@ -118,6 +118,6 @@
     "id": "jira-default-v1",
     "version": 1,
     "label": "Jira agent workflow guidance",
-    "text": "When working with Jira via Atlassian MCP, start with `getAccessibleAtlassianResources` to obtain the target site's `cloudId`, and use `getVisibleJiraProjects` or `searchJiraIssuesUsingJql` to locate projects and issues before mutating them. Always fetch issue details (`getJiraIssue`) and valid transitions (`getTransitionsForJiraIssue`) or issue-type metadata (`getJiraProjectIssueTypesMetadata`) before calling `createJiraIssue`, `editJiraIssue`, or `transitionJiraIssue`. Before retrying an uncertain create (`createJiraIssue`, `addCommentToJiraIssue`), search first to avoid duplicate issues or comments."
+    "text": "When working with Jira via Atlassian MCP, start with `getAccessibleAtlassianResources` to obtain the target site's `cloudId`, and use `getVisibleJiraProjects` or `searchJiraIssuesUsingJql` to locate projects and issues. Before calling `createJiraIssue`, inspect the target project and issue-type metadata (`getVisibleJiraProjects`, `getJiraProjectIssueTypesMetadata`, `getJiraIssueTypeMetaWithFields`). Before calling `editJiraIssue` or `transitionJiraIssue`, fetch the existing issue (`getJiraIssue`) and valid transitions (`getTransitionsForJiraIssue`). Before retrying an uncertain create (`createJiraIssue`, `addCommentToJiraIssue`), search first to avoid duplicate issues or comments."
   }
 }
