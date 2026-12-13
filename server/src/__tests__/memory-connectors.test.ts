@@ -4,7 +4,7 @@ import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "../servi
 
 describe("memory tool governance", () => {
   it.each([
-    ["mem0", "add_memory", "write"], ["mem0", "search_memories", "read"],
+    ["mem0", "add_memory", "destructive"], ["mem0", "search_memories", "read"],
     ["mem0", "delete_entities", "destructive"], ["zep", "add_memory_to_graph", "write"],
     ["supermemory", "add_memory", "destructive"], ["supermemory", "select-space", "write"],
     ["supermemory", "get_profile", "read"], ["cognee", "remember", "write"],
