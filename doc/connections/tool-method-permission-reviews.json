@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "knock",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "Knock's hosted MCP server uses WorkOS AuthKit DCR where the user selects the target Knock account and access level (Read only or Read and write) interactively during OAuth consent rather than via static OAuth scope strings.",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Knock environments, message delivery logs/events/content, documentation, and Management API specs/reads, and manage workflows/templates via Knock's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.knock.app/mcp",
+        "https://docs.knock.app/developer-tools/mcp-server"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via OAuth DCR against `https://mcp.knock.app/mcp` (WorkOS AuthKit, `Paperclip Sandbox`, Read and write access), discovered 13 MCP tools (10 read, 3 write) all defaulted to Allowed with Track D `knock-default-v1` ON, and executed a real read-only Paperclip agent task invoking `list_environments`, `search_documentation`, and `execute_mapi_read` returning live account data. Not run: `execute_mapi_write`, `start_knock_agent`, `stop_knock_agent`, token refresh, and revocation."
     }
   ]
 }
