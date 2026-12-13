@@ -107,13 +107,15 @@ function extractApiKey(headers: Record<string, string>): string {
   return "";
 }
 
-function checkApiError(body: unknown) {
+function checkApiError(body: unknown, sanitize: (value: unknown) => unknown) {
   const obj = record(body);
   if (obj.status !== "error") return;
   const code = typeof obj.code === "number" ? obj.code : 502;
-  const message = typeof obj.message === "string" && obj.message.trim()
+  const rawMessage = typeof obj.message === "string" && obj.message.trim()
     ? obj.message.trim()
     : "Twelve Data returned an API error.";
+  const sanitized = sanitize(rawMessage);
+  const message = typeof sanitized === "string" ? sanitized : "Twelve Data returned an API error.";
   if (code === 401 || code === 403) {
     throw failure(401, "twelvedata_unauthorized", "Twelve Data rejected the API key.");
   }
@@ -137,8 +139,6 @@ export function twelveDataClient(
 ) {
   const apiKey = extractApiKey(headers);
 
-  // Twelve Data accepts `Authorization: apikey <key>` header (avoiding query-string leakage).
-  // Pass `Bearer <key>` to createGovernedRestTransport for secret redaction, then rewrite on wire.
   const twelveDataRequest: TwelveDataRequest = (url, init) => {
     const outgoing: Record<string, string> = {};
     if (init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
@@ -206,7 +206,7 @@ export function twelveDataClient(
 
   async function probe() {
     const res = await transport.send({ path: "/api_usage", method: "GET" });
-    checkApiError(res.body);
+    checkApiError(res.body, transport.sanitize);
     const body = record(res.body);
     if (typeof body.plan_limit !== "number") {
       throw failure(502, "twelvedata_invalid_response", "Invalid Twelve Data api_usage probe response.");
@@ -234,7 +234,7 @@ export function twelveDataClient(
           throw failure(422, "twelvedata_invalid_input", "interval must be a supported Twelve Data bar interval.");
         }
         const res = await transport.send({ path: "/quote", method: "GET", query: { symbol, exchange, interval } });
-        checkApiError(res.body);
+        checkApiError(res.body, transport.sanitize);
         const q = record(res.body);
         if (typeof q.symbol !== "string") {
           throw failure(502, "twelvedata_invalid_response", "Invalid Twelve Data quote payload.");
@@ -267,7 +267,7 @@ export function twelveDataClient(
         const symbol = requireSymbol(args.symbol);
         const exchange = optionalExchange(args.exchange);
         const res = await transport.send({ path: "/price", method: "GET", query: { symbol, exchange } });
-        checkApiError(res.body);
+        checkApiError(res.body, transport.sanitize);
         const body = record(res.body);
         if (typeof body.price !== "string") {
           throw failure(502, "twelvedata_invalid_response", "Invalid Twelve Data price payload.");
@@ -302,7 +302,7 @@ export function twelveDataClient(
             end_date: end?.iso,
           },
         });
-        checkApiError(res.body);
+        checkApiError(res.body, transport.sanitize);
         const body = record(res.body);
         const meta = record(body.meta);
         if (!Array.isArray(body.values)) {
@@ -338,7 +338,7 @@ export function twelveDataClient(
         const symbol = requireNonEmptyString(args.symbol, "symbol", 64);
         const outputsize = optionalInt(args.outputsize, "outputsize", 1, 50) ?? 15;
         const res = await transport.send({ path: "/symbol_search", method: "GET", query: { symbol, outputsize } });
-        checkApiError(res.body);
+        checkApiError(res.body, transport.sanitize);
         const body = record(res.body);
         if (!Array.isArray(body.data)) {
           throw failure(502, "twelvedata_invalid_response", "Invalid Twelve Data symbol_search payload.");
@@ -370,13 +370,13 @@ export function twelveDataClient(
         }
         const country = args.country !== undefined ? requireNonEmptyString(args.country, "country", 64) : undefined;
         const res = await transport.send({ path: "/market_state", method: "GET", query: { exchange, code, country } });
-        checkApiError(res.body);
+        checkApiError(res.body, transport.sanitize);
         if (!Array.isArray(res.body)) {
           throw failure(502, "twelvedata_invalid_response", "Invalid Twelve Data market_state payload.");
         }
         result = {
           count: res.body.length,
-          exchanges: res.body.slice(0, 50).map((ex) => {
+          exchanges: res.body.map((ex) => {
             const e = record(ex);
             return {
               name: typeof e.name === "string" ? e.name : null,
@@ -394,7 +394,7 @@ export function twelveDataClient(
       case "twelvedata_get_api_usage": {
         assertPlainObject(parameters, []);
         const res = await transport.send({ path: "/api_usage", method: "GET" });
-        checkApiError(res.body);
+        checkApiError(res.body, transport.sanitize);
         const body = record(res.body);
         if (typeof body.plan_limit !== "number") {
           throw failure(502, "twelvedata_invalid_response", "Invalid Twelve Data api_usage payload.");

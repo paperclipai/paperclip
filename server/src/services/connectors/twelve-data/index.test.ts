@@ -175,12 +175,22 @@ describe("Twelve Data REST connector", () => {
     ).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("twelvedata_unknown", {})).rejects.toMatchObject({ status: 404 });
 
-    // Logical HTTP 200 error payloads from Twelve Data
     const logical401 = twelveDataClient(
       { Authorization: "apikey bad_key" },
       vi.fn(async () => jsonResponse({ code: 401, message: "apikey is invalid", status: "error" })),
     );
     await expect(logical401.probe()).rejects.toMatchObject({ status: 401, details: { code: "twelvedata_unauthorized" } });
+
+    const logical400WithSecret = twelveDataClient(
+      { Authorization: "apikey td_leaked_secret_999" },
+      vi.fn(async () => jsonResponse({ code: 400, message: "Invalid symbol for key td_leaked_secret_999", status: "error" })),
+    );
+    await expect(logical400WithSecret.invoke("twelvedata_get_price", { symbol: "AAPL" })).rejects.toThrow(/Invalid symbol for key/);
+    try {
+      await logical400WithSecret.invoke("twelvedata_get_price", { symbol: "AAPL" });
+    } catch (err) {
+      expect(String(err)).not.toContain("td_leaked_secret_999");
+    }
 
     const logical429 = twelveDataClient(
       { Authorization: "apikey td_test_key" },
