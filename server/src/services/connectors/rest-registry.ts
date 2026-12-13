@@ -1,5 +1,6 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import { STORYBLOK_TOOLS, isStoryblokConnection, isCurrentStoryblokCatalogEntry, storyblokClient, storyblokRisk } from "./storyblok/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "storyblok", name: "Storyblok",
+    matches: isStoryblokConnection, tools: STORYBLOK_TOOLS,
+    risk: storyblokRisk, isCurrent: isCurrentStoryblokCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      storyblokClient(headers, request, signal, deadlineAt),
   },
 ];
 
