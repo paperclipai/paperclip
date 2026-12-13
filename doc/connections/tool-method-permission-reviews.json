@@ -2880,8 +2880,8 @@
         "https://www.daytona.io/docs/toolbox-openapi.json",
         "https://github.com/daytona/clients/tree/main/cli/mcp"
       ],
-      "reviewedAt": "2026-10-15",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Daytona organization API key against `https://app.daytona.io/api`, discovered 274 actions (108 read, 166 write) all defaulted to Allowed with Track D Agent instructions ON (`daytona-default-v1`), and executed `daytona_api_list_sandboxes` live as `Connector Tester` in 1.1s returning 23 real sandboxes in organization `b9b5b425-4cb7-454d-914b-c82e20d6f337`.",
       "keyPermissions": "Create an organization key with the read, write, and delete permissions for the resources you intend to manage. Daytona toolbox access is available to every valid organization key, even without selected scopes. Some user or administration endpoints require provider user authentication and will reject an API key."
     },
     {
