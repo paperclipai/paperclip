@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "copper",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-write",
+      "supportedActions": "Read Copper account metadata (copper_get_account), search and retrieve companies, people, opportunities, and tasks (copper_search_companies, copper_get_company, copper_search_people, copper_get_person, copper_search_opportunities, copper_search_tasks), and create tasks or companies (copper_create_task, copper_create_company) via the Copper Developer API v1.",
+      "evidence": [
+        "https://developer.copper.com/",
+        "https://api.copper.com/developer_api/v1/account"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted `user_email:api_key` credential (sent as `X-PW-AccessToken`, `X-PW-Application: developer_api`, and `X-PW-UserEmail` with `Authorization` stripped against `https://api.copper.com/developer_api/v1`), verified all 9 tools (Reads 7, Writes 2) default to Allowed, and executed live Paperclip Runner task CON-60 across 5 read tools (`copper_get_account`: account `624353` / `Dotta B's Company` / `America/Los_Angeles`; `copper_search_companies`: `count: 1`, `totalCount: 1`, `78132694` `Paperclip Test Company`; `copper_get_company(78132694)`; `copper_search_people` + `copper_get_person(187158184)`: `Paperclip Test Person`). (`copper_search_opportunities`, `copper_search_tasks`, `copper_create_task`, `copper_create_company`, reconnect, and revocation were unit-tested only to avoid mutating the sandbox workspace)",
+      "keyPermissions": "Generate an API key in Copper Settings -> Integrations -> API Keys (https://app.copper.com/settings/api_keys) and supply user_email:api_key."
     }
   ]
 }
