@@ -3311,6 +3311,35 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "zenodo",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only search and retrieval of public Zenodo records, communities, community records, and open-access licenses.",
+      "evidence": [
+        "https://developers.zenodo.org/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
+    },
+    {
+      "app": "zenodo",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only search and retrieval of Zenodo records, communities, community records, and licenses with authenticated rate limits.",
+      "evidence": [
+        "https://developers.zenodo.org/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run",
+      "keyPermissions": "Zenodo personal access tokens authenticate read-only REST API queries for higher rate limits."
     }
   ]
 }
