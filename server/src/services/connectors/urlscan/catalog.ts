@@ -1,41 +1,10 @@
 import { isIP } from "node:net";
 import { z } from "zod";
+import { isPublicIpAddress } from "../../../lib/ip-address.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
 export const URLSCAN_DEFAULT_URL = "https://urlscan.io/api/v1";
 export const URLSCAN_METHOD = "rest-api-key";
-
-function isPrivateOrReservedIpv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function isPrivateOrReservedIpv6(raw: string): boolean {
-  const ip = raw.toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip === "::" || ip === "::1") return true;
-  if (ip.startsWith("::ffff:")) {
-    const mapped = ip.slice(7);
-    if (isIP(mapped) === 4) return isPrivateOrReservedIpv4(mapped);
-    return true;
-  }
-  const first = ip.split(":")[0] || "0";
-  const value = Number.parseInt(first, 16);
-  if (Number.isNaN(value)) return true;
-  if ((value & 0xfe00) === 0xfc00) return true;
-  if ((value & 0xffc0) === 0xfe80) return true;
-  if ((value & 0xff00) === 0xff00) return true;
-  return false;
-}
 
 export function isSafePublicHttpUrl(raw: string): boolean {
   let parsed: URL;
@@ -51,9 +20,7 @@ export function isSafePublicHttpUrl(raw: string): boolean {
     return false;
   }
   const bareHost = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
-  const ipVersion = isIP(bareHost);
-  if (ipVersion === 4) return !isPrivateOrReservedIpv4(bareHost);
-  if (ipVersion === 6) return !isPrivateOrReservedIpv6(bareHost);
+  if (isIP(bareHost) !== 0) return isPublicIpAddress(bareHost);
   return hostname.includes(".");
 }
 

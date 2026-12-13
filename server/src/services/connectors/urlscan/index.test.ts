@@ -67,10 +67,12 @@ describe("urlscan.io Track B REST connector", () => {
       });
       const parsed = new URL(url);
       if (parsed.pathname === "/api/v1/search/") {
+        const isPage2 = parsed.searchParams.get("search_after") === "1700000000000,cursor_1";
         return jsonResponse({
           total: 10,
-          has_more: false,
+          has_more: !isPage2,
           results: [{
+            sort: isPage2 ? [1699999999000, "cursor_2"] : [1700000000000, "cursor_1"],
             task: { uuid: TEST_UUID, url: "https://paperclip.ing/", domain: "paperclip.ing", apexDomain: "paperclip.ing", visibility: "public", time: "2026-12-13T10:00:00Z" },
             page: { status: 200, country: "US", ip: "1.2.3.4", server: "cloudflare", title: `Paperclip ${API_KEY}` },
             result: `https://urlscan.io/api/v1/result/${TEST_UUID}/`,
@@ -95,21 +97,34 @@ describe("urlscan.io Track B REST connector", () => {
 
     const search = await client.invoke("urlscan_search", { q: "domain:paperclip.ing", size: 5 }) as {
       total: number;
+      hasMore: boolean;
+      nextSearchAfter: string | null;
       results: Array<{ title: string }>;
     };
     expect(search.total).toBe(10);
+    expect(search.hasMore).toBe(true);
+    expect(search.nextSearchAfter).toBe("1700000000000,cursor_1");
     expect(search.results[0]?.title).not.toContain(API_KEY);
+
+    const searchPage2 = await client.invoke("urlscan_search", {
+      q: "domain:paperclip.ing",
+      size: 5,
+      searchAfter: search.nextSearchAfter!,
+    }) as { hasMore: boolean; nextSearchAfter: string | null };
+    expect(searchPage2.hasMore).toBe(false);
+    expect(searchPage2.nextSearchAfter).toBeNull();
 
     const res = await client.invoke("urlscan_get_result", { uuid: TEST_UUID }) as { uuid: string; page: { title: string } };
     expect(res.uuid).toBe(TEST_UUID);
     expect(res.page.title).toBe("Example Domain");
 
-    const submitted = await client.invoke("urlscan_submit_scan", { url: "https://example.com", visibility: "unlisted", tags: ["qa"] }) as { uuid: string };
+    const submitted = await client.invoke("urlscan_submit_scan", { url: "https://192.0.1.1/", visibility: "unlisted", tags: ["qa"] }) as { uuid: string };
     expect(submitted.uuid).toBe(TEST_UUID);
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       `GET ${URLSCAN_DEFAULT_URL}/search/?q=domain%3Aexample.com&size=1`,
       `GET ${URLSCAN_DEFAULT_URL}/search/?q=domain%3Apaperclip.ing&size=5`,
+      `GET ${URLSCAN_DEFAULT_URL}/search/?q=domain%3Apaperclip.ing&size=5&search_after=1700000000000%2Ccursor_1`,
       `GET ${URLSCAN_DEFAULT_URL}/result/${TEST_UUID}/`,
       `POST ${URLSCAN_DEFAULT_URL}/scan/`,
     ]);
@@ -117,7 +132,7 @@ describe("urlscan.io Track B REST connector", () => {
       expect(c.apiKeyHeader).toBe(API_KEY);
       expect(c.authHeader).toBeNull();
     }
-    expect(calls[3]?.body).toEqual({ url: "https://example.com", visibility: "unlisted", tags: ["qa"] });
+    expect(calls[4]?.body).toEqual({ url: "https://192.0.1.1/", visibility: "unlisted", tags: ["qa"] });
   });
 
   it("rejects invalid/private/traversal inputs with zero calls and enforces error, 4 MiB, and write-timeout invariants", async () => {
@@ -135,6 +150,8 @@ describe("urlscan.io Track B REST connector", () => {
       ["urlscan_get_result", { uuid: "../etc/passwd" }],
       ["urlscan_submit_scan", { url: "http://127.0.0.1/admin" }],
       ["urlscan_submit_scan", { url: "http://169.254.169.254/latest/meta-data" }],
+      ["urlscan_submit_scan", { url: "http://198.51.100.1/" }],
+      ["urlscan_submit_scan", { url: "http://[2001:db8::1]/" }],
       ["urlscan_submit_scan", { url: "http://[::1]/" }],
       ["urlscan_submit_scan", { url: "https://user:pass@example.com/" }],
       ["urlscan_submit_scan", { url: "file:///etc/passwd" }],

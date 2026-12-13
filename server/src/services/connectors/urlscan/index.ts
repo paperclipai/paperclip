@@ -186,7 +186,8 @@ export function urlscanClient(
             }),
           });
           const obj = expectObject(clean(res.body), "search");
-          const results = expectObjectList(obj.results, "search results").map((item) => {
+          const rawResults = expectObjectList(obj.results, "search results");
+          const results = rawResults.map((item) => {
             const task = record(item.task);
             const page = record(item.page);
             return {
@@ -204,9 +205,15 @@ export function urlscanClient(
               resultUrl: typeof item.result === "string" ? item.result : null,
             };
           });
+          const hasMore = typeof obj.has_more === "boolean" ? obj.has_more : false;
+          const lastSort = rawResults[rawResults.length - 1]?.sort;
+          const nextSearchAfter = hasMore && Array.isArray(lastSort) && lastSort.length > 0
+            ? lastSort.map((part) => String(part)).join(",")
+            : null;
           return {
             total: typeof obj.total === "number" ? obj.total : results.length,
-            hasMore: typeof obj.has_more === "boolean" ? obj.has_more : false,
+            hasMore,
+            nextSearchAfter,
             count: results.length,
             results,
           };
