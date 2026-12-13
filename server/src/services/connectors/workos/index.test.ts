@@ -163,14 +163,22 @@ describe("WorkOS REST connector", () => {
     expect(p1).toMatchObject({ organizations: [expect.objectContaining({ id: "org_1" })], listMetadata: { after: "org_1" } });
     expect(p2).toMatchObject({ organizations: [expect.objectContaining({ id: "org_2" })], listMetadata: { after: null } });
 
-    await expect(pagedClient.invoke("workos_get_organization", { organizationId: "../bad" })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_get_organization", { organizationId: "org_1", extra: true })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_get_user", { userId: "../bad" })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_list_organizations", { limit: 0 })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_list_users", { email: "not-an-email" })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_send_invitation", { email: "bad-email" })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_create_organization", { name: "", unknownKey: 1 })).rejects.toMatchObject({ status: 422 });
-    await expect(pagedClient.invoke("workos_update_organization", { organizationId: "org_1" })).rejects.toMatchObject({ status: 422 });
+    const invalidCases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+      ["workos_list_organizations", { limit: 0 }, { limit: 1, extra: true }],
+      ["workos_get_organization", { organizationId: "../bad" }, { organizationId: "org_1", extra: true }],
+      ["workos_list_users", { email: "not-an-email" }, { limit: 1, extra: true }],
+      ["workos_get_user", { userId: "../bad" }, { userId: "user_1", extra: true }],
+      ["workos_list_connections", { limit: 101 }, { limit: 1, extra: true }],
+      ["workos_list_directories", { order: "invalid" }, { limit: 1, extra: true }],
+      ["workos_create_organization", { name: "" }, { name: "Acme", extra: true }],
+      ["workos_update_organization", { organizationId: "org_1" }, { organizationId: "org_1", name: "Acme", extra: true }],
+      ["workos_send_invitation", { email: "bad-email" }, { email: "ok@example.com", extra: true }],
+    ];
+    expect(invalidCases.map(([name]) => name).sort()).toEqual(WORKOS_TOOLS.map((t) => t.name).sort());
+    for (const [toolName, invalidArgs, unknownKeyArgs] of invalidCases) {
+      await expect(pagedClient.invoke(toolName, invalidArgs)).rejects.toMatchObject({ status: 422 });
+      await expect(pagedClient.invoke(toolName, unknownKeyArgs)).rejects.toMatchObject({ status: 422 });
+    }
     await expect(pagedClient.invoke("workos_unknown", {})).rejects.toMatchObject({ status: 404 });
 
     const abortController = new AbortController();
