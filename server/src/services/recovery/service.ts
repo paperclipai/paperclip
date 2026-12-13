@@ -29,6 +29,7 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { isPersonRecoveryWakeup } from "../../modules/wake-queue/domain/values.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
@@ -1155,6 +1156,32 @@ export function recoveryService(
       if ((await waiting).has(issue.id)) return true;
     }
     return (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0;
+  }
+
+  // Whether the issue has an in-flight run the agent can still claim while it
+  // is not invokable: the queued-run claim admits only person-requested
+  // recovery wakes in that state, so those are the runs that can move the
+  // issue forward without the sweep's escalation.
+  async function hasInFlightPersonRecoveryRun(companyId: string, issueId: string) {
+    const rows = await db
+      .select({
+        requestedByActorType: agentWakeupRequests.requestedByActorType,
+        reason: agentWakeupRequests.reason,
+        payload: agentWakeupRequests.payload,
+      })
+      .from(heartbeatRuns)
+      .innerJoin(
+        agentWakeupRequests,
+        eq(heartbeatRuns.wakeupRequestId, agentWakeupRequests.id),
+      )
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notInArray(heartbeatRuns.status, [...TERMINAL_HEARTBEAT_RUN_STATUSES]),
+        ),
+      );
+    return rows.some((row) => isPersonRecoveryWakeup(row));
   }
 
   async function getLatestIssueRun(
@@ -5210,6 +5237,16 @@ export function recoveryService(
         continue;
       }
       if (issue.status !== "in_review" && !agentInvokable) {
+        // A non-invokable agent can still execute person-requested recovery
+        // work: the claim admits person-recovery wakes (for example the
+        // resumed run queued when a task blocked on an AI-connection repair is
+        // restored). While such a run is in flight it owns the issue's next
+        // transition; blocking here would cancel it at the execution gate. If
+        // it settles badly, a later pass escalates on the terminal run.
+        if (await hasInFlightPersonRecoveryRun(issue.companyId, issue.id)) {
+          result.skipped += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||

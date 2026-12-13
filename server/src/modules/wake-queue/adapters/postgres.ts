@@ -56,7 +56,7 @@ import {
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
-import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
+import { evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
@@ -80,6 +80,7 @@ import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
+  isPersonRecoveryWakeup,
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
@@ -262,6 +263,40 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   };
 }
 
+// Whether the issue has a deferred wake a person raised as recovery that a
+// runnable agent can still claim: an invokable agent, or an errored one that
+// passes the same recovery evaluation the queued-run claim gate applies. Used
+// to keep a deferred recovery wake ahead of the pre-drain "blocked" outcome.
+async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, issueId: string): Promise<boolean> {
+  const rows = await tx
+    .select({
+      agentId: agentWakeupRequests.agentId,
+      requestedByActorType: agentWakeupRequests.requestedByActorType,
+      reason: agentWakeupRequests.reason,
+      payload: agentWakeupRequests.payload,
+    })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+    ));
+  for (const row of rows) {
+    if (!isPersonRecoveryWakeup(row)) continue;
+    const [agent] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, row.agentId), eq(agents.companyId, companyId)))
+      .limit(1);
+    if (!agent) continue;
+    const runnable = agent.status === "error"
+      ? await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent)
+      : await evaluateAgentInvokabilityFromDb(tx, agent);
+    if (runnable.invokable) return true;
+  }
+  return false;
+}
+
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun): WakeQueueTransaction {
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
@@ -278,8 +313,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0] ?? null);
       if (!agent) return null;
       const invokability = await evaluateAgentInvokabilityFromDb(tx, agent);
+      const errored = !invokability.invokable && invokability.reason === "error";
       return { id: agent.id, companyId: agent.companyId, name: agent.name, invokable: invokability.invokable,
-        paused: !invokability.invokable && invokability.reason === "paused" };
+        paused: !invokability.invokable && invokability.reason === "paused",
+        errored,
+        errorRecoveryInvokable: errored
+          ? (await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent)).invokable
+          : false };
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
@@ -1626,7 +1666,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         )).limit(1);
         if (successor) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
 
-        if (preDrain.kind === "blocked") {
+        // A person-requested recovery wake deferred behind this run already
+        // owns the task's next turn: an errored agent the claim gate still
+        // admits for recovery can run it, so the drain gets to promote it
+        // instead of the release escalating the task back to blocked.
+        if (preDrain.kind === "blocked" && !(await hasRunnableDeferredPersonRecoveryWake(tx, input.companyId, issueRow.id))) {
           return {
             outcome: {
               kind: "blocked",
