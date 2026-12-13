@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "meilisearch",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search indexes, inspect server version, index stats, documents, and tasks, and create indexes or upsert documents in Meilisearch Cloud via the reviewed REST adapter.",
+      "evidence": [
+        "https://www.meilisearch.com/docs/reference/api/overview",
+        "https://www.meilisearch.com/docs/reference/api/search"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via Bearer API key against Meilisearch Cloud (`*.meilisearch.io`), probed `GET /version`, verified all 8 tools (6 read, 2 write) defaulted to Allowed, and executed a read-only Paperclip agent task returning live version (`1.60.0`), index (`paperclip_test`), search hit (`Paperclip Test Document`), and task (`0`, `succeeded`) data. (write mutations, reconnect, and revocation not exercised live in automated run; write paths covered by unit tests)",
+      "keyPermissions": "Use a Search-only API key for read-only access or a scoped Admin API key from Meilisearch Cloud project settings."
     }
   ]
 }
