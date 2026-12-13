@@ -58,7 +58,7 @@ export async function uploadVerifiedProviderPack(input: {
     if (capability.exitCode !== 0 || capability.timedOut) throw Error("runner_remote_provider_archive_transport_unavailable");
   }
   const requiredAssets = requiredProviderAssetNames(input.provider, input.manifest);
-  if (archive && requiredAssets && requiredAssets.length > 0 && input.verifyStagedCore) {
+  if (archive && input.runner.syncIn && requiredAssets && requiredAssets.length > 0 && input.verifyStagedCore) {
     input.signal?.throwIfAborted();
     if (await input.verifyStagedCore()) {
       const supplemented = await measure("provider_pack.upload", () => stageProviderPackArchive({
@@ -87,7 +87,7 @@ export async function uploadVerifiedProviderPack(input: {
     throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
   }
   await measure("provider_pack.upload", async () => {
-    if (archive && await stageProviderPackArchive({
+    if (archive && input.runner.syncIn && await stageProviderPackArchive({
       archive, runner: input.runner, targetPath: input.targetPath,
       reuseRoots: input.reuseRoots, trace: input.trace,
       provider: input.provider, manifest: input.manifest,

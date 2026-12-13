@@ -2771,6 +2771,31 @@ it("requires a remote OpenCode executable before resolving controller dependenci
   })).toBe("/provider-pack/opencode");
 });
 
+it("allows macOS remote provider paths inside runnerFilesystemRoot while rejecting leaked controller paths", () => {
+  const macRemoteRoot = "/Users/remote-user/Paperclip/.paperclip-workspaces/ws/.paperclip-runtime/paperclip-runner";
+  expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+    macRemoteRoot,
+    [
+      ["provider Node", `${macRemoteRoot}/provider-pack/node_modules/node/bin/node`],
+      ["OpenCode proxy", `${macRemoteRoot}/provider-pack/dist/cli/opencode-app-server-proxy.cjs`],
+      ["OpenCode executable", `${macRemoteRoot}/provider-pack/node_modules/opencode-ai/bin/opencode`],
+    ],
+  )).not.toThrow();
+
+  for (const [remoteRoot, badPath] of [
+    ["/workspace/.paperclip-runtime/paperclip-runner", "/Users/controller/node"],
+    [macRemoteRoot, "/Users/controller/node"],
+    [macRemoteRoot, `${macRemoteRoot}-other/provider-pack/node`],
+    [macRemoteRoot, `${macRemoteRoot}/../../other/node`],
+    ["/", "/Users/controller/node"],
+  ] as const) {
+    expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+      remoteRoot,
+      [["provider Node", badPath]],
+    )).toThrow("runner_remote_provider_artifact_incompatible: provider Node path belongs to the controller host");
+  }
+});
+
 it("derives the ACPX package authority only from the verified dist/cli layout", () => {
   const runnerPackageRoot = fileURLToPath(new URL("../..", import.meta.url));
   expect(

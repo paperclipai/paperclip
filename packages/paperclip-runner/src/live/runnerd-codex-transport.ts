@@ -3882,6 +3882,31 @@ function opencodeRunnerLaunchProfile(
   };
 }
 
+function assertRemoteProviderPathsNotControllerHost(
+  runnerFilesystemRoot: string,
+  providerPaths: readonly (readonly [string, string])[],
+): void {
+  const normalizedRemoteRoot = posix.normalize(runnerFilesystemRoot).replace(/\/+$/, "");
+  const remoteRootPrefix = normalizedRemoteRoot.length > 1 ? `${normalizedRemoteRoot}/` : null;
+  for (const [label, candidate] of providerPaths) {
+    const normalizedCandidate = posix.normalize(candidate);
+    const insideRemoteRoot = remoteRootPrefix !== null && (
+      normalizedCandidate === normalizedRemoteRoot ||
+      normalizedCandidate.startsWith(remoteRootPrefix)
+    );
+    if (
+      !insideRemoteRoot && (
+        candidate.startsWith("/Users/") ||
+        /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
+      )
+    ) {
+      throw new Error(
+        `runner_remote_provider_artifact_incompatible: ${label} path belongs to the controller host`,
+      );
+    }
+  }
+}
+
 function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions): string {
   if (options.opencodeCommand !== undefined) return options.opencodeCommand;
   if (options.runnerFilesystemRoot) {
@@ -6568,16 +6593,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? [["OpenCode proxy", opencodeProxyPath], ["OpenCode executable", opencodeExecutable!]] as const
           : [["ACPX sidecar", acpxSidecarPath]] as const),
       ] as const;
-      for (const [label, candidate] of providerPaths) {
-        if (
-          candidate.startsWith("/Users/") ||
-          /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
-        ) {
-          throw new Error(
-            `runner_remote_provider_artifact_incompatible: ${label} path belongs to the controller host`,
-          );
-        }
-      }
+      assertRemoteProviderPathsNotControllerHost(
+        this.options.runnerFilesystemRoot,
+        providerPaths,
+      );
       if (!this.options.providerNodeCommand) {
         throw new Error(
           "runner_remote_provider_launch_unprepared: remote JS provider omitted its provider-pack Node executable",
@@ -10069,6 +10088,7 @@ export const runnerdLaunchProfileInternals = Object.freeze({
   openedThreadModelProvider,
   acpxProviderPackageAuthority,
   acpxRunnerLaunchProfile,
+  assertRemoteProviderPathsNotControllerHost,
   resolveBuildOwnedCliArtifact,
   resolveRunnerOpenCodeExecutable,
   maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
