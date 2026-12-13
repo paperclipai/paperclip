@@ -172,6 +172,18 @@ describe("auth0 connector", () => {
     for (const call of apiCalls) {
       expect(call.auth).toBe(`Bearer ${TEST_TOKEN}`);
     }
+
+    let secondInstanceTokenCalls = 0;
+    const secondClient = auth0Client({ Authorization: `Bearer ${TEST_URL}` }, async (url, init) => {
+      if (url.endsWith("/oauth/token")) {
+        secondInstanceTokenCalls++;
+        return jsonResponse({ access_token: "unexpected", expires_in: 3600 });
+      }
+      expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${TEST_TOKEN}`);
+      return jsonResponse({ total: 1, clients: [{ client_id: "app_1", name: "Default App" }] });
+    });
+    expect(await secondClient.probe()).toEqual({ connected: true, domain: TEST_DOMAIN, totalClients: 1 });
+    expect(secondInstanceTokenCalls).toBe(0);
   });
 
   it("rejects non-auth0 tenant URLs, path traversal IDs, empty updates, and unknown keys with zero upstream calls", async () => {
@@ -221,13 +233,29 @@ describe("auth0 connector", () => {
     });
   });
 
-  it("maps HTTP errors, guards malformed responses, preserves pre-aborted write deadline vs active write outcome_unknown, and enforces 4 MiB cap", async () => {
-    const authFailClient = auth0Client({ Authorization: `Bearer ${TEST_URL}` }, async () =>
+  it("maps HTTP errors, guards malformed responses, preserves pre-aborted write deadline vs active write outcome_unknown, handles token aborts, and enforces 4 MiB cap", async () => {
+    const authFailUrl = `https://cid_authfail:csec_authfail@${TEST_DOMAIN}`;
+    const authFailClient = auth0Client({ Authorization: `Bearer ${authFailUrl}` }, async () =>
       jsonResponse({ error: "access_denied" }, 401),
     );
     await expect(authFailClient.probe()).rejects.toMatchObject({
       status: 401,
       details: { code: "auth0_auth_failed" },
+    });
+
+    const tokenAbortUrl = `https://cid_tokabort:csec_tokabort@${TEST_DOMAIN}`;
+    const tokenAbortController = new AbortController();
+    const tokenAbortClient = auth0Client(
+      { Authorization: `Bearer ${tokenAbortUrl}` },
+      async () => {
+        tokenAbortController.abort();
+        throw new DOMException("Aborted", "AbortError");
+      },
+      tokenAbortController.signal,
+    );
+    await expect(tokenAbortClient.probe()).rejects.toMatchObject({
+      status: 504,
+      details: { code: "auth0_deadline_exceeded" },
     });
 
     const badWriteClient = auth0Client({ Authorization: `Bearer ${TEST_URL}` }, async url => {
