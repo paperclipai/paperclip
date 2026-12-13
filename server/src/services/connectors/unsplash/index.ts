@@ -30,6 +30,18 @@ function redactToken(value: unknown, token: string): unknown {
   return value;
 }
 
+function requireIdRecordList(items: unknown[], message: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const item of items) {
+    const obj = record(item);
+    if (!obj || typeof obj.id !== "string" || !obj.id) {
+      throw failure(502, "unsplash_invalid_response", message);
+    }
+    out.push(obj);
+  }
+  return out;
+}
+
 function summarizePhoto(raw: unknown): Record<string, unknown> {
   const row = record(raw) ?? {};
   const urls = record(row.urls);
@@ -225,7 +237,7 @@ export function unsplashClient(
         result = {
           total: data.total,
           totalPages: typeof data.total_pages === "number" ? data.total_pages : null,
-          results: data.results.map(summarizePhoto),
+          results: requireIdRecordList(data.results, "Unsplash returned an invalid photo search item.").map(summarizePhoto),
         };
         break;
       }
@@ -250,7 +262,9 @@ export function unsplashClient(
         });
         const data = await getJson(`/photos/random${qs}`);
         if (Array.isArray(data)) {
-          result = { photos: data.map(summarizePhoto) };
+          result = {
+            photos: requireIdRecordList(data, "Unsplash returned an invalid random photo item.").map(summarizePhoto),
+          };
         } else {
           const obj = record(data);
           if (!obj || typeof obj.id !== "string" || !obj.id) {
@@ -271,7 +285,9 @@ export function unsplashClient(
         if (!Array.isArray(data)) {
           throw failure(502, "unsplash_invalid_response", "Unsplash returned an unexpected photo list payload.");
         }
-        result = { photos: data.map(summarizePhoto) };
+        result = {
+          photos: requireIdRecordList(data, "Unsplash returned an invalid photo list item.").map(summarizePhoto),
+        };
         break;
       }
 
@@ -288,7 +304,7 @@ export function unsplashClient(
         result = {
           total: data.total,
           totalPages: typeof data.total_pages === "number" ? data.total_pages : null,
-          results: data.results.map(summarizeCollection),
+          results: requireIdRecordList(data.results, "Unsplash returned an invalid collection item.").map(summarizeCollection),
         };
         break;
       }
@@ -303,7 +319,9 @@ export function unsplashClient(
         if (!Array.isArray(data)) {
           throw failure(502, "unsplash_invalid_response", "Unsplash returned an unexpected topics payload.");
         }
-        result = { topics: data.map(summarizeTopic) };
+        result = {
+          topics: requireIdRecordList(data, "Unsplash returned an invalid topic item.").map(summarizeTopic),
+        };
         break;
       }
 
@@ -319,7 +337,9 @@ export function unsplashClient(
         if (!Array.isArray(data)) {
           throw failure(502, "unsplash_invalid_response", "Unsplash returned an unexpected user photos payload.");
         }
-        result = { photos: data.map(summarizePhoto) };
+        result = {
+          photos: requireIdRecordList(data, "Unsplash returned an invalid user photo item.").map(summarizePhoto),
+        };
         break;
       }
 

@@ -227,6 +227,32 @@ describe("Unsplash REST connector", () => {
       details: { code: "unsplash_invalid_response" },
     });
 
+    const nullList = unsplashClient(
+      { Authorization: `Bearer ${secret}` },
+      async () => jsonResponse([null]),
+    );
+    await expect(nullList.invoke("unsplash_get_random_photo", { count: 2 })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "unsplash_invalid_response" },
+    });
+    await expect(nullList.invoke("unsplash_list_photos", {})).rejects.toMatchObject({
+      status: 502,
+      details: { code: "unsplash_invalid_response" },
+    });
+
+    const missingIdSearch = unsplashClient(
+      { Authorization: `Bearer ${secret}` },
+      async () => jsonResponse({ total: 1, total_pages: 1, results: [{ slug: "no-id" }] }),
+    );
+    await expect(missingIdSearch.invoke("unsplash_search_photos", { query: "sky" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "unsplash_invalid_response" },
+    });
+    await expect(missingIdSearch.invoke("unsplash_search_collections", { query: "office" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "unsplash_invalid_response" },
+    });
+
     const echoed = unsplashClient(
       { Authorization: `Bearer ${secret}` },
       async () => jsonResponse([{ ...samplePhoto, description: `Key ${secret} echoed` }]),
