@@ -68,9 +68,9 @@ export function registerDeferredReceiptWork(
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
           interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
-            where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
+            where r.company_id = ${agentWakeupRequests}.company_id and r.agent_id = ${agentWakeupRequests}.agent_id
               and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-              and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+              and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests}.id::text)`,
         };
         const eligible = and(
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
@@ -91,9 +91,9 @@ export function registerDeferredReceiptWork(
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
               dependencyResolvedWakePayloadSql,
               assignmentWakePayloadSql,
-              sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
+              sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests}.company_id
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests}.id::text)`,
             )),
         );
         const prioritized = kind === "deferred" && !cursor
@@ -125,9 +125,9 @@ export function registerDeferredReceiptWork(
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
             interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
-              where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
+              where r.company_id = ${agentWakeupRequests}.company_id and r.agent_id = ${agentWakeupRequests}.agent_id
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests}.id::text)`,
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
             eq(agentWakeupRequests.id, entry.id)));
           if (!current) return null;
