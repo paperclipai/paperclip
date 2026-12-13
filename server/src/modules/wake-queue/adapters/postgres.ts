@@ -273,6 +273,7 @@ async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, 
     .select({
       agentId: agentWakeupRequests.agentId,
       requestedByActorType: agentWakeupRequests.requestedByActorType,
+      requestedByActorId: agentWakeupRequests.requestedByActorId,
       reason: agentWakeupRequests.reason,
       payload: agentWakeupRequests.payload,
     })
@@ -282,8 +283,22 @@ async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, 
       eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
       sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
     ));
+  const treeControlSvc = issueTreeControlService(tx);
+  const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
   for (const row of rows) {
     if (!isPersonRecoveryWakeup(row)) continue;
+    // decideWakeOutcome applies this same gate at promotion time: an active
+    // pause hold suppresses every deferred wake that is not the hold's own
+    // verified tree-control interaction. Such a wake cannot own the task's
+    // next turn, so it must not keep the release from escalating blocked.
+    if (activePauseHold && !(await isVerifiedIssueTreeControlInteractionWake(tx, {
+      companyId,
+      issueId,
+      agentId: row.agentId,
+      contextSnapshot: parseObject(parseObject(row.payload)[DEFERRED_WAKE_CONTEXT_KEY]),
+      requestedByActorType: row.requestedByActorType,
+      requestedByActorId: row.requestedByActorId,
+    }))) continue;
     const [agent] = await tx
       .select()
       .from(agents)
