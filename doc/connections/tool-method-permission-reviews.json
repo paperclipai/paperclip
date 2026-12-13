@@ -3267,6 +3267,21 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "canny",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Reviewed native REST adapter covering 11 Canny API v1 tools (7 read: boards, posts, post detail, comments, votes, status changes, users; 4 write: create post, change post status, create comment, create vote).",
+      "evidence": [
+        "https://developers.canny.io/api-reference"
+      ],
+      "keyPermissions": "Copy the Secret API Key from Canny Settings -> API & Webhooks. Canny API keys have workspace-level access; Paperclip enforces action-level read/write policies on all 11 reviewed tools.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: live browser connect probed POST /boards/list (200), discovered 11 reviewed REST tools (7 Read, 4 Write) all defaulted to Allowed; live Permissions Test dialog (0.2s) and real Paperclip agent task (CON-6) returned Feature Requests (6b1df496e0c533fb027685a9) and Paperclip Test Item (6b1df4a04f037b7ead7a4495)."
     }
   ]
 }

@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2036,20 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Canny in the app store with rest_api method, agent instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "canny");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/canny.svg");
+  expect(app!.agentInstructions?.id).toBe("canny-default-v1");
+  const restMethod = app!.methods.find((method) => method.key === "rest-api-key");
+  expect(restMethod).toBeDefined();
+  expect(restMethod?.transport).toBe("rest_api");
+  expect(restMethod?.auth).toBe("api_key");
+  expect(restMethod?.defaults?.serverUrl).toBe("https://canny.io/api/v1");
+  expect(recommendedDefaultsForApp(app!, "rest-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });
