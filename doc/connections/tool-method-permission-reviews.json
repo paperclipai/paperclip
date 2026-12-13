@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "pusher",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-write",
+      "supportedActions": "Inspect occupied Pusher channels (pusher_list_channels), channel info (pusher_get_channel), and presence users (pusher_get_channel_users), and trigger realtime events (pusher_trigger_event, pusher_trigger_batch) via HMAC-SHA256 signed Pusher Channels HTTP API.",
+      "evidence": [
+        "https://pusher.com/docs/channels/library_auth_reference/rest-api/",
+        "https://dashboard.pusher.com/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Pusher Channels App URL (HMAC-SHA256 signed requests against `https://api-us2.pusher.com/apps/2219645`), verified all 5 tools (3 read, 2 write) default to Allowed, and executed live Paperclip Runner task CON-56 on the Sandbox app (`pusher_list_channels`: `count: 0`, `pusher_get_channel` `paperclip-sandbox-test`: `occupied: false`, `pusher_trigger_event` `paperclip-verify`: `triggered: true`). (batch trigger, presence users, and reconnect/revocation not separately exercised live; unit tests cover all 5 tools, HMAC-SHA256 + body_md5 signing, path traversal rejection, write outcome_unknown, and secret redaction)",
+      "keyPermissions": "Use your Pusher Channels app credentials formatted as https://<key>:<secret>@api-<cluster>.pusher.com/apps/<app_id>."
     }
   ]
 }

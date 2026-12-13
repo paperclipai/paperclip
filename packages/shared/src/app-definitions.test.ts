@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(109);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2060,4 +2060,20 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Pusher in the app store with Allowed read/write defaults, reviewedTools, and agentInstructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "pusher");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/pusher.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["api-key"]);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools).toMatchObject({
+    read: ["pusher_list_channels", "pusher_get_channel", "pusher_get_channel_users"],
+    write: ["pusher_trigger_event", "pusher_trigger_batch"],
+    destructive: [],
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.agentInstructions?.id).toBe("pusher-default-v1");
 });
