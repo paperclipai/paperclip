@@ -79,10 +79,21 @@ describe("Instatus Track B REST connector", () => {
         return jsonResponse({ id: "upd1234", message: "Monitoring fix", status: "MONITORING", notify: false });
       }
       if (url === `${INSTATUS_API_URL}/v1/page1234/incidents/inc1234` && method === "GET") {
-        return jsonResponse({ id: "inc1234", name: "API Latency", status: "INVESTIGATING", updates: [{ id: "upd1", message: "Looking into it", status: "INVESTIGATING" }] });
+        return jsonResponse({
+          id: "inc1234",
+          name: "API Latency",
+          status: "INVESTIGATING",
+          components: [{ id: "comp1234", name: "Website", status: "DEGRADEDPERFORMANCE", uniqueEmail: "secret@instatus.com" }],
+          updates: [{ id: "upd1", message: "Looking into it", status: "INVESTIGATING" }],
+        });
       }
       if (url.startsWith(`${INSTATUS_API_URL}/v1/page1234/incidents`) && method === "GET") {
-        return jsonResponse([{ id: "inc1234", name: "API Latency", status: "INVESTIGATING" }]);
+        return jsonResponse([{
+          id: "inc1234",
+          name: "API Latency",
+          status: "INVESTIGATING",
+          components: [{ id: "comp1234", name: "Website", status: "DEGRADEDPERFORMANCE", uniqueEmail: "secret@instatus.com" }],
+        }]);
       }
       if (url === `${INSTATUS_API_URL}/v1/page1234/incidents` && method === "POST") {
         return jsonResponse({ id: "inc5678", name: "Outage", status: "INVESTIGATING" });
@@ -102,8 +113,14 @@ describe("Instatus Track B REST connector", () => {
     expect(comps.components[0]).toMatchObject({ id: "comp1234", status: "OPERATIONAL" });
     expect(comps.components[0]).not.toHaveProperty("uniqueEmail");
 
-    expect(await client.invoke("instatus_list_incidents", { pageId: "page1234", page: 1, perPage: 5 })).toMatchObject({ incidents: [{ id: "inc1234" }] });
-    expect(await client.invoke("instatus_get_incident", { pageId: "page1234", incidentId: "inc1234" })).toMatchObject({ id: "inc1234", updates: [{ id: "upd1" }] });
+    const incList = await client.invoke("instatus_list_incidents", { pageId: "page1234", page: 1, perPage: 5 }) as { incidents: Array<{ components: Array<Record<string, unknown>> }> };
+    expect(incList.incidents[0]).toMatchObject({ id: "inc1234", components: [{ id: "comp1234", name: "Website", status: "DEGRADEDPERFORMANCE" }] });
+    expect(incList.incidents[0]?.components[0]).not.toHaveProperty("uniqueEmail");
+
+    const incDetail = await client.invoke("instatus_get_incident", { pageId: "page1234", incidentId: "inc1234" }) as { components: Array<Record<string, unknown>> };
+    expect(incDetail).toMatchObject({ id: "inc1234", components: [{ id: "comp1234", name: "Website", status: "DEGRADEDPERFORMANCE" }], updates: [{ id: "upd1" }] });
+    expect(incDetail.components[0]).not.toHaveProperty("uniqueEmail");
+
     expect(await client.invoke("instatus_list_maintenances", { pageId: "page1234", page: 1, perPage: 5 })).toMatchObject({ maintenances: [{ id: "mnt1234" }] });
     expect(await client.invoke("instatus_create_incident", {
       pageId: "page1234",
@@ -112,6 +129,13 @@ describe("Instatus Track B REST connector", () => {
       status: "INVESTIGATING",
       components: ["comp1234"],
       componentStatus: "MAJOROUTAGE",
+    })).toMatchObject({ id: "inc5678" });
+    expect(await client.invoke("instatus_create_incident", {
+      pageId: "page1234",
+      name: "Resolved Notice",
+      message: "Postmortem",
+      status: "RESOLVED",
+      components: ["comp1234"],
     })).toMatchObject({ id: "inc5678" });
     expect(await client.invoke("instatus_add_incident_update", {
       pageId: "page1234",
@@ -125,7 +149,7 @@ describe("Instatus Track B REST connector", () => {
       status: "DEGRADEDPERFORMANCE",
     })).toMatchObject({ id: "comp1234", status: "DEGRADEDPERFORMANCE" });
 
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(10);
     for (const c of calls) {
       expect(c.auth).toBe(`Bearer ${SECRET}`);
     }
@@ -137,6 +161,12 @@ describe("Instatus Track B REST connector", () => {
       method: "POST",
       body: { name: "Outage", message: "Investigating", status: "INVESTIGATING", notify: false, components: ["comp1234"], statuses: [{ id: "comp1234", status: "MAJOROUTAGE" }] },
     });
+    expect(calls[7]).toMatchObject({
+      url: `${INSTATUS_API_URL}/v1/page1234/incidents`,
+      method: "POST",
+      body: { name: "Resolved Notice", message: "Postmortem", status: "RESOLVED", notify: false, components: ["comp1234"] },
+    });
+    expect(calls[7]?.body).not.toHaveProperty("statuses");
   });
 
   it("rejects invalid inputs with 0 upstream calls, invalid list items, HTTP errors, unconfirmed writes, 4 MiB cap, and write timeout", async () => {

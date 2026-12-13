@@ -27,6 +27,22 @@ const componentFields = ["id", "name", "description", "status", "internalStatus"
 const incidentFields = ["id", "name", "status", "impact", "started", "resolved", "createdAt", "updatedAt", "url"];
 const maintenanceFields = ["id", "name", "status", "start", "duration", "createdAt", "updatedAt"];
 
+function projectIncidentComponents(raw: unknown): Array<Record<string, unknown> | string> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((entry) => {
+    if (typeof entry === "string") return entry;
+    return pick(entry, ["id", "name", "status"]);
+  });
+}
+
+function projectIncident(raw: Record<string, unknown>): Record<string, unknown> {
+  const components = projectIncidentComponents(raw.components);
+  return {
+    ...pick(raw, incidentFields),
+    ...(components !== undefined ? { components } : {}),
+  };
+}
+
 function expectIdList(body: unknown, label: string, fields: string[]): Array<Record<string, unknown>> {
   if (!Array.isArray(body)) {
     throw failure(502, "instatus_invalid_response", `Instatus did not return a valid ${label} list.`);
@@ -143,7 +159,16 @@ export function instatusClient(
       case "instatus_list_incidents": {
         const query = compact({ page: args.page, per_page: args.perPage });
         const response = await transport.send({ path: `/v1/${encodeURIComponent(String(args.pageId))}/incidents`, method: "GET", query });
-        const incidents = expectIdList(response.body, "incidents", incidentFields);
+        if (!Array.isArray(response.body)) {
+          throw failure(502, "instatus_invalid_response", "Instatus did not return a valid incidents list.");
+        }
+        const incidents = response.body.map((item) => {
+          const obj = record(item);
+          if (typeof obj.id !== "string" || !obj.id.trim()) {
+            throw failure(502, "instatus_invalid_response", "Instatus returned an incidents entry without a valid id.");
+          }
+          return projectIncident(obj);
+        });
         result = { incidents };
         break;
       }
@@ -157,7 +182,7 @@ export function instatusClient(
           throw failure(502, "instatus_invalid_response", "Instatus did not return a valid incident object.");
         }
         result = {
-          ...pick(incident, incidentFields),
+          ...projectIncident(incident),
           updates: Array.isArray(incident.updates)
             ? incident.updates.map(u => pick(u, ["id", "message", "status", "notify", "started", "createdAt"]))
             : undefined,
@@ -173,17 +198,18 @@ export function instatusClient(
       }
       case "instatus_create_incident": {
         const componentIds = Array.isArray(args.components) ? args.components.map(String) : [];
-        const statusValue = typeof args.componentStatus === "string" ? args.componentStatus : "DEGRADEDPERFORMANCE";
         const payload = compact({
           name: args.name,
           message: args.message,
           status: args.status,
           notify: args.notify ?? false,
           components: componentIds,
-          statuses: componentIds.map(id => ({ id, status: statusValue })),
+          statuses: typeof args.componentStatus === "string"
+            ? componentIds.map(id => ({ id, status: args.componentStatus }))
+            : undefined,
         });
         const created = await sendWrite(`/v1/${encodeURIComponent(String(args.pageId))}/incidents`, "POST", payload);
-        result = pick(created, incidentFields);
+        result = projectIncident(created);
         break;
       }
       case "instatus_add_incident_update": {
