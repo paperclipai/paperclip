@@ -855,6 +855,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "htmlcss-to-image",
+      "provider": "HTML/CSS to Image",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/htmlcss-to-image.png",
+      "darkAsset": "/brands/apps/htmlcss-to-image-dark.png"
     }
   ]
 }
