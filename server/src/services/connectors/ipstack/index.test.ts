@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../../errors.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 import { restConnectorFor } from "../rest-registry.js";
@@ -210,16 +210,48 @@ describe("ipstack REST connector", () => {
     expect(sanitized).not.toContain(TEST_KEY);
     expect(sanitized).not.toContain(encodeURIComponent(TEST_KEY));
 
-    let retryAttempts = 0;
-    const transient429 = ipstackClient({ Authorization: `Bearer ${TEST_KEY}` }, async () => {
-      retryAttempts += 1;
-      if (retryAttempts === 1) {
-        return jsonResponse({ success: false, error: { code: 106, type: "rate_limit_reached", info: "Slow down" } }, 429);
-      }
-      return jsonResponse({ ip: "8.8.8.8", country_code: "US" });
+    const seenFieldsUrls: string[] = [];
+    const partialFields = ipstackClient({ Authorization: `Bearer ${TEST_KEY}` }, async (url) => {
+      seenFieldsUrls.push(url);
+      return jsonResponse({ country_code: "US", city: "Austin" });
     });
-    expect(await transient429.probe()).toEqual({ ok: true, ip: "8.8.8.8", countryCode: "US" });
-    expect(retryAttempts).toBe(2);
+    expect(await partialFields.invoke("ipstack_lookup_ip", { ip: "8.8.8.8", fields: "country_code,city" })).toMatchObject({
+      ip: null,
+      countryCode: "US",
+      city: "Austin",
+    });
+    expect(seenFieldsUrls[0]).toBe(
+      `${IPSTACK_API_URL}/8.8.8.8?fields=ip%2Ccountry_code%2Ccity&access_key=${encodeURIComponent(TEST_KEY)}`,
+    );
+
+    vi.useFakeTimers();
+    try {
+      let retryAttempts = 0;
+      const transient429 = ipstackClient({ Authorization: `Bearer ${TEST_KEY}` }, async () => {
+        retryAttempts += 1;
+        if (retryAttempts === 1) {
+          return jsonResponse({ success: false, error: { code: 106, type: "rate_limit_reached", info: "Slow down" } }, 429);
+        }
+        return jsonResponse({ ip: "8.8.8.8", country_code: "US" });
+      });
+      const probePromise = transient429.probe();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(await probePromise).toEqual({ ok: true, ip: "8.8.8.8", countryCode: "US" });
+      expect(retryAttempts).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    let usageLimitCalls = 0;
+    const exhaustedQuota = ipstackClient({ Authorization: `Bearer ${TEST_KEY}` }, async () => {
+      usageLimitCalls += 1;
+      return jsonResponse({ success: false, error: { code: 104, type: "usage_limit_reached", info: "Monthly quota exhausted" } }, 200);
+    });
+    await expect(exhaustedQuota.invoke("ipstack_lookup_requester", {})).rejects.toMatchObject({
+      status: 429,
+      details: { code: "ipstack_rate_limited" },
+    });
+    expect(usageLimitCalls).toBe(1);
 
     const apiLayerErrors: Array<[Record<string, unknown>, number, string]> = [
       [{ success: false, error: { code: 101, type: "invalid_access_key", info: `Bad key ${TEST_KEY}` } }, 401, "ipstack_unauthorized"],

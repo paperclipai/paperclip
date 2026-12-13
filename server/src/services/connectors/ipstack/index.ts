@@ -24,8 +24,8 @@ export type IpstackRequest = GovernedRestRequest;
 
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
-function failure(status: number, code: string, message: string): HttpError {
-  return new HttpError(status, message, { code });
+function failure(status: number, code: string, message: string, extra?: Record<string, unknown>): HttpError {
+  return new HttpError(status, message, { code, ...extra });
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -64,8 +64,11 @@ function mapIpstackApiError(body: Record<string, unknown>, apiKey: string, sanit
   if (errCode === 101 || errType === "invalid_access_key" || errType === "missing_access_key") {
     return failure(401, "ipstack_unauthorized", safeInfo);
   }
-  if (errCode === 104 || errCode === 106 || errType === "usage_limit_reached" || errType === "rate_limit_reached") {
-    return failure(429, "ipstack_rate_limited", safeInfo);
+  if (errCode === 104 || errType === "usage_limit_reached") {
+    return failure(429, "ipstack_rate_limited", safeInfo, { retryable: false });
+  }
+  if (errCode === 106 || errType === "rate_limit_reached") {
+    return failure(429, "ipstack_rate_limited", safeInfo, { retryable: true });
   }
   if (
     errCode === 105 ||
@@ -82,8 +85,9 @@ function mapIpstackApiError(body: Record<string, unknown>, apiKey: string, sanit
   return failure(502, "ipstack_request_failed", safeInfo);
 }
 
-function summarizeIpRecord(row: Record<string, unknown>) {
-  if (typeof row.ip !== "string" || row.ip.length === 0) {
+function summarizeIpRecord(row: Record<string, unknown>, allowOmittedIp = false) {
+  const hasIp = typeof row.ip === "string" && row.ip.length > 0;
+  if (!hasIp && (!allowOmittedIp || Object.keys(row).length === 0)) {
     throw failure(502, "ipstack_invalid_response", "ipstack returned a geolocation record without an IP address.");
   }
   const location = record(row.location);
@@ -93,7 +97,7 @@ function summarizeIpRecord(row: Record<string, unknown>) {
   const security = record(row.security);
 
   return {
-    ip: row.ip,
+    ip: hasIp ? (row.ip as string) : null,
     type: typeof row.type === "string" ? row.type : null,
     hostname: typeof row.hostname === "string" ? row.hostname : null,
     continentCode: typeof row.continent_code === "string" ? row.continent_code : null,
@@ -161,7 +165,10 @@ function buildQuery(args: Record<string, unknown>): Record<string, unknown> {
   if (args.hostname === true) query.hostname = "1";
   if (args.security === true) query.security = "1";
   if (typeof args.language === "string") query.language = args.language;
-  if (typeof args.fields === "string") query.fields = args.fields;
+  if (typeof args.fields === "string") {
+    const tokens = args.fields.split(",").map((part) => part.trim()).filter(Boolean);
+    query.fields = tokens.includes("ip") ? args.fields : `ip,${args.fields}`;
+  }
   return query;
 }
 
@@ -270,7 +277,7 @@ export function ipstackClient(
         if (error instanceof HttpError) {
           const details = record(error.details) ?? {};
           const code = typeof details.code === "string" ? details.code : "ipstack_request_failed";
-          if (error.status === 429 && attempt < 2) {
+          if (error.status === 429 && details.retryable !== false && attempt < 2) {
             await sleepWithAbort(1100 * (attempt + 1));
             continue;
           }
@@ -309,14 +316,14 @@ export function ipstackClient(
         const raw = await getJson(`/${encodeURIComponent(ip)}`, buildQuery(args));
         const data = record(raw);
         if (!data) throw failure(502, "ipstack_invalid_response", "ipstack returned a non-object geolocation payload.");
-        return summarizeIpRecord(data);
+        return summarizeIpRecord(data, typeof args.fields === "string");
       }
 
       case "ipstack_lookup_requester": {
         const raw = await getJson("/check", buildQuery(args));
         const data = record(raw);
         if (!data) throw failure(502, "ipstack_invalid_response", "ipstack returned a non-object requester payload.");
-        return summarizeIpRecord(data);
+        return summarizeIpRecord(data, typeof args.fields === "string");
       }
 
       case "ipstack_bulk_lookup": {
@@ -327,10 +334,11 @@ export function ipstackClient(
         if (!list) {
           throw failure(502, "ipstack_invalid_response", "ipstack bulk lookup returned a non-array payload.");
         }
+        const allowOmittedIp = typeof args.fields === "string";
         const results = list.map((item) => {
           const obj = record(item);
           if (!obj) throw failure(502, "ipstack_invalid_response", "ipstack bulk lookup returned a malformed entry.");
-          return summarizeIpRecord(obj);
+          return summarizeIpRecord(obj, allowOmittedIp);
         });
         return { count: results.length, results };
       }
