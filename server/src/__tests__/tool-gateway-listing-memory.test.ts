@@ -29,6 +29,9 @@ import {
 } from "../services/tool-access-policy.js";
 import { withRunExecutionTiming } from "../services/execution-preparation-timing.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
+import * as policyModule from "../services/tool-access-policy.js";
+import { assignedToolName, createAssignedMcpTools } from "../services/native-runtime/assigned-mcp-tools.js";
+import { startOpenCodeMcpBridge } from "../vendor/paperclip-runner/testing.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -105,6 +108,100 @@ describeEmbeddedPostgres("tool gateway listing memory", () => {
     expect(largeListing.statements.length).toBe(smallListing.statements.length);
     expect(largeListing.statements.length).toBeLessThan(100);
     expect(largeListing.tools.filter((tool) => tool.catalogEntryId)).toHaveLength(498);
+  });
+
+  it("returns a targeted OpenCode search without waiting for unrelated policy checks", async () => {
+    const fixture = await createListingFixture(db, 20);
+    const auth = { gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: fixture.token.token };
+    const expected = (await createToolGatewayService(db).listToolsForNamedGateway(auth))
+      .find((tool) => tool.catalogEntryId === fixture.entries[3]!.id)!;
+    const resultName = assignedToolName(expected.name);
+    const unrelated = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const matching = Promise.withResolvers<void>();
+    const releaseMatching = Promise.withResolvers<void>();
+    let armed = false;
+    let holdMatching = false;
+    const createPolicyService = policyModule.toolAccessPolicyService;
+    const factory = vi.spyOn(policyModule, "toolAccessPolicyService").mockImplementation((...args) => {
+      const service = createPolicyService(...args);
+      return { ...service, async decide(input, options) {
+        if (armed && input.request.catalogEntryId === fixture.entries[4]!.id) {
+          unrelated.resolve();
+          await release.promise;
+        }
+        if (holdMatching && input.request.catalogEntryId === expected.catalogEntryId) {
+          matching.resolve();
+          await releaseMatching.promise;
+        }
+        return service.decide(input, options);
+      } };
+    });
+    const gateway = createToolGatewayService(db);
+    factory.mockRestore();
+    const assigned = await createAssignedMcpTools({ ...auth, gateway, delivery: "on_demand" });
+    const bridge = await startOpenCodeMcpBridge({ tools: assigned.definitions(), handler: (call) => assigned.execute(call) });
+    let id = 0;
+    const search = async () => {
+      const response = await fetch(bridge.url, {
+        method: "POST", headers: { Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: {
+          name: "paperclip_search_assigned_tools", arguments: { query: resultName },
+        } }),
+      });
+      const { result } = await response.json();
+      expect(result.isError).not.toBe(true);
+      return JSON.parse(result.content[0].text);
+    };
+    try {
+      armed = true;
+      const pending = search();
+      const first = await Promise.race([pending.then(() => "result"), unrelated.promise.then(() => "unrelated policy")]);
+      release.resolve();
+      const page = await pending;
+      expect(first).toBe("result");
+      expect(page).toEqual({ tools: [expect.objectContaining({ name: resultName, description: expect.stringContaining("approval") })], nextOffset: null });
+      holdMatching = true;
+      const pendingMatching = search();
+      const firstMatching = await Promise.race([pendingMatching.then(() => "result"), matching.promise.then(() => "matching policy")]);
+      releaseMatching.resolve();
+      expect(await pendingMatching).toEqual(page);
+      expect(firstMatching).toBe("matching policy");
+      await db.insert(toolPolicies).values({
+        companyId: fixture.company.id, name: `Revoke search result ${randomUUID()}`, policyType: "block",
+        priority: 5, selectors: { catalogEntryId: fixture.entries[3]!.id },
+      });
+      expect(await search()).toEqual({ tools: [], nextOffset: null });
+    } finally {
+      release.resolve();
+      releaseMatching.resolve();
+      await bridge.close();
+      assigned.close();
+    }
+  });
+
+  it("lists virtual search only for matching candidates with an authorized on-demand target", async () => {
+    const fixture = await createListingFixture(db, 6, { connectionCount: 2 });
+    await db.update(toolConnections)
+      .set({ config: { ...fixture.connection.config, onDemandTools: { enabled: true } } })
+      .where(eq(toolConnections.id, fixture.connection.id));
+    const gateway = createToolGatewayService(db);
+    const auth = { gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: fixture.token.token };
+    const names = async (candidateToolNames?: string[]) => (await gateway.listToolsForNamedGateway({
+      ...auth, candidateToolNames,
+    })).map((tool) => tool.name);
+    const directTool = (await gateway.listToolsForNamedGateway(auth))
+      .find((tool) => tool.catalogEntryId === fixture.entries[5]!.id);
+    expect(directTool).toBeDefined();
+    expect(await names()).toContain("search_tools");
+    expect(await names(["search_tools"])).toEqual(["search_tools"]);
+    expect(await names([directTool!.name])).toEqual([directTool!.name]);
+
+    await db.insert(toolPolicies).values({
+      companyId: fixture.company.id, name: `Block on-demand targets ${randomUUID()}`, policyType: "block",
+      priority: 5, selectors: { connectionId: fixture.connection.id },
+    });
+    expect(await names(["search_tools"])).toEqual([]);
   });
 
   it("cleans expired named tokens in bounded batches and retains valid tokens", async () => {
