@@ -223,16 +223,30 @@ describe("EmailOctopus REST connector", () => {
 
     const client = emailoctopusClient(HEADERS, noop);
     await expect(client.invoke("emailoctopus_unknown", {})).rejects.toMatchObject({ status: 404 });
-    await expect(client.invoke("emailoctopus_get_list", { listId: ".." })).rejects.toMatchObject({ status: 422 });
-    await expect(client.invoke("emailoctopus_get_contact", { listId: "l1", contactId: "a/b" })).rejects.toMatchObject({
-      status: 422,
-    });
-    await expect(
-      client.invoke("emailoctopus_create_contact", { listId: "l1", emailAddress: "not-an-email" }),
-    ).rejects.toMatchObject({ status: 422 });
-    await expect(
-      client.invoke("emailoctopus_update_contact", { listId: "l1", contactId: "c1" }),
-    ).rejects.toMatchObject({ status: 422 });
+
+    const invalidCases: Array<[string, Record<string, unknown>]> = [
+      ["emailoctopus_list_lists", { limit: 0 }],
+      ["emailoctopus_list_lists", { unexpected: true }],
+      ["emailoctopus_get_list", { listId: ".." }],
+      ["emailoctopus_get_list", { listId: "l1", unexpected: true }],
+      ["emailoctopus_list_contacts", { listId: "../bad" }],
+      ["emailoctopus_list_contacts", { listId: "l1", status: "unknown" }],
+      ["emailoctopus_list_contacts", { listId: "l1", unexpected: true }],
+      ["emailoctopus_get_contact", { listId: "l1", contactId: "a/b" }],
+      ["emailoctopus_get_contact", { listId: "l1", contactId: "c1", unexpected: true }],
+      ["emailoctopus_list_tags", { listId: "." }],
+      ["emailoctopus_list_tags", { listId: "l1", unexpected: true }],
+      ["emailoctopus_list_campaigns", { limit: 101 }],
+      ["emailoctopus_list_campaigns", { unexpected: true }],
+      ["emailoctopus_create_contact", { listId: "l1", emailAddress: "not-an-email" }],
+      ["emailoctopus_create_contact", { listId: "l1", emailAddress: "a@example.com", unexpected: true }],
+      ["emailoctopus_update_contact", { listId: "l1", contactId: "c1" }],
+      ["emailoctopus_update_contact", { listId: "l1", contactId: "c1", status: "subscribed", unexpected: true }],
+    ];
+
+    for (const [toolName, args] of invalidCases) {
+      await expect(client.invoke(toolName, args)).rejects.toMatchObject({ status: 422 });
+    }
     expect(calls).toBe(0);
   });
 
