@@ -44,6 +44,14 @@ describe("ConvertAPI reviewed REST connector", () => {
     expect(CONVERTAPI_TOOLS).toHaveLength(6);
     expect(CONVERTAPI_TOOLS.filter((t) => convertapiRisk(t.name) === "read")).toHaveLength(3);
     expect(CONVERTAPI_TOOLS.filter((t) => convertapiRisk(t.name) === "write")).toHaveLength(3);
+    for (const tool of CONVERTAPI_TOOLS) {
+      expect(tool.inputSchema.type).toBe("object");
+    }
+    const convertFileTool = CONVERTAPI_TOOLS.find((t) => t.name === "convertapi_convert_file");
+    expect(convertFileTool?.inputSchema.anyOf).toEqual([
+      { required: ["fileUrl"] },
+      { required: ["fileData", "fileName"] },
+    ]);
   });
 
   it("probes /user with Bearer auth and redacts leaked secrets in probe and invoke", async () => {

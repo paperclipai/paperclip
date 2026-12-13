@@ -16,9 +16,26 @@ function operation(
   description: string,
   risk: "read" | "write" | "destructive",
   schema: z.ZodType,
+  inputSchemaOverride?: Record<string, unknown>,
 ) {
-  return { name: `convertapi_${name}`, title, description, risk, schema };
+  return { name: `convertapi_${name}`, title, description, risk, schema, inputSchemaOverride };
 }
+
+const convertFileJsonSchema: Record<string, unknown> = {
+  ...(z.toJSONSchema(
+    z
+      .object({
+        fromFormat: formatSlug.describe("Source format (e.g. 'txt', 'docx', 'html', 'pdf')."),
+        toFormat: formatSlug.describe("Target format (e.g. 'pdf', 'png', 'txt', 'jpg')."),
+        fileUrl: z.string().url().max(2048).optional().describe("Publicly reachable HTTPS URL of the source file."),
+        fileData: z.string().min(1).max(2_000_000).optional().describe("Base64-encoded file contents."),
+        fileName: z.string().min(1).max(256).optional().describe("File name when providing fileData (e.g. 'notes.txt')."),
+        storeFile: z.boolean().optional().describe("Store output file on ConvertAPI and return a download URL (default true)."),
+      })
+      .strict(),
+  ) as Record<string, unknown>),
+  anyOf: [{ required: ["fileUrl"] }, { required: ["fileData", "fileName"] }],
+};
 
 export const convertapiOperations = [
   operation(
@@ -77,6 +94,7 @@ export const convertapiOperations = [
         })
         .strict(),
     ]),
+    convertFileJsonSchema,
   ),
   operation(
     "convert_web_to_pdf",
@@ -107,11 +125,11 @@ export const convertapiOperations = [
 ] as const;
 
 export const CONVERTAPI_TOOLS = convertapiOperations.map(
-  ({ name, title, description, risk, schema }) => ({
+  ({ name, title, description, risk, schema, inputSchemaOverride }) => ({
     name,
     title,
     description,
-    inputSchema: z.toJSONSchema(schema) as Record<string, unknown>,
+    inputSchema: inputSchemaOverride ?? (z.toJSONSchema(schema) as Record<string, unknown>),
     annotations: {
       readOnlyHint: risk === "read",
       destructiveHint: risk === "destructive",
