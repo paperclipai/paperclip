@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "algolia",
   "name": "Algolia",
-  "description": "Search Algolia indices, inspect records, rules, synonyms, analytics, and manage search configurations from your Paperclip agents.",
+  "description": "Read-only search and inspection of Algolia applications, indices, records, rules, synonyms, and analytics from your Paperclip agents.",
   "categories": [
     "developer",
     "data"
@@ -23,8 +23,8 @@
   "agentInstructions": {
     "id": "algolia-default-v1",
     "version": 1,
-    "summary": "Tell agents how to inspect Algolia applications, indices, records, and settings safely.",
-    "text": "Use Algolia when searching indices, inspecting Algolia applications, index settings, rules, synonyms, or search analytics.\n\n- Start with read-only tools to list applications and indices and inspect index settings or sample records before proposing any changes.\n- Always confirm the exact `applicationId` and `indexName` before updating settings, rules, synonyms, or records.\n- Treat index clearing, index deletion, and bulk record overwrites carefully; verify against non-production indices unless explicitly instructed otherwise."
+    "summary": "Tell agents how to discover and invoke read-only Algolia MCP tools for applications, indices, records, and analytics.",
+    "text": "Use Algolia for read-only inspection of Algolia applications, indices, sample records, index settings, rules, synonyms, and search analytics.\n\n- Call `algolia_discover_tools` first to find the relevant read-only operation for your goal (for example listing applications, listing indices, searching records, or inspecting index settings).\n- Call `algolia_describe_tool` to inspect the exact parameters for the discovered operation before calling `algolia_call_read_tool`.\n- Always confirm the exact `applicationId` and `indexName` in responses, and note that Algolia's hosted Productivity MCP is strictly read-only (no write, update, or delete operations)."
   },
   "methods": [
     {
