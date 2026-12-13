@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "apilayer-numverify",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Validate phone numbers with carrier, location, and line-type lookup (numverify_validate_phone) and list/search supported country dialing codes (numverify_list_countries) via the Numverify REST API.",
+      "evidence": [
+        "https://numverify.com/documentation",
+        "https://apilayer.net/api/countries"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API Access Key (sent in `access_key` query param with `Authorization` stripped against `https://apilayer.net/api`), verified both read-only tools default to Allowed, and executed live Paperclip Runner task CON-57 invoking both tools (`numverify_validate_phone` `14158586273`: `valid: true`, `US`, `Novato`, `AT&T Mobility LLC`, `mobile`; `numverify_list_countries` `query: United`: `totalCount: 3` — `AE +971`, `GB +44`, `US +1`). (reconnect/revocation not separately exercised live; unit tests cover bounded HTTP 429 retry + fail-fast, APILayer `success:false` error mapping, malformed payloads, and raw+encoded key redaction)",
+      "keyPermissions": "Copy your Numverify API Access Key from https://numverify.com/dashboard."
     }
   ]
 }
