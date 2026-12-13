@@ -3390,7 +3390,7 @@
         "https://api.geoapify.com/v1/geocode/search"
       ],
       "reviewedAt": "2026-12-13",
-      "liveProof": "verified-live: Connected live via vaulted API key (sent in `apiKey` query param with `Authorization` stripped against `https://api.geoapify.com`), verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-63 across 4 tools (`geoapify_geocode_search` `Berlin`: `52.5173885, 13.3951309`; `geoapify_geocode_reverse`: `U Unter den Linden, Unter den Linden 26, 10117 Berlin, Germany`; `geoapify_search_places` `catering.cafe`: `count: 2` / `Coffee Lab`; `geoapify_ip_geolocation` `8.8.8.8`: `Mountain View, United States / US`). (`geoapify_autocomplete`, reconnect, and revocation verified via unit tests)",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `apiKey` query param with `Authorization` stripped against `https://api.geoapify.com`), verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-63 across 4 tools (`geoapify_geocode_search` `Berlin`: `52.5173885, 13.3951309`; `geoapify_geocode_reverse`: `U Unter den Linden, Unter den Linden 26, 10117 Berlin, Germany`; `geoapify_search_places` `catering.cafe`: `count: 2` / `Coffee Lab`; `geoapify_ip_geolocation` `8.8.8.8`: `Mountain View, United States / US`). `geoapify_autocomplete` verified via unit tests. Reconnect and revocation not run live.",
       "keyPermissions": "Create or copy a project API key from https://myprojects.geoapify.com/."
     }
   ]
