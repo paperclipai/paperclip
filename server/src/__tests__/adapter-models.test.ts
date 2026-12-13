@@ -20,6 +20,7 @@ describe("adapter model listing", () => {
   beforeEach(() => {
     delete process.env.OPENAI_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
     delete process.env.ANTHROPIC_BASE_URL;
     delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
     delete process.env.CLAUDE_CODE_USE_BEDROCK;
@@ -207,6 +208,283 @@ describe("adapter model listing", () => {
     if (adapter === "kimi_local") {
       expect(models).toContainEqual({ id: "kimi-code/kimi-for-coding", label: "K2.8 Preview" });
     }
+  });
+
+  describe("agent-scoped discovery context", () => {
+    const gatewayEnv = {
+      ANTHROPIC_BASE_URL: "http://gateway.local:8317",
+      ANTHROPIC_API_KEY: "sk-gateway",
+    };
+
+    const guardedFetch = ((...args: Parameters<typeof fetch>) => fetch(...args)) as typeof fetch;
+    const agentCtx = (env: Record<string, string>) => ({ env, fetch: guardedFetch });
+
+    it("enumerates the agent's gateway when the server has no provider env", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          data: [{ id: "kimi-k3", owned_by: "kimi" }],
+        }),
+      } as Response);
+
+      expect(await listAdapterModels("claude_local")).toEqual(claudeFallbackModels);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const scoped = await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe("http://gateway.local:8317/v1/models");
+      expect(scoped).toEqual([{ id: "kimi-k3", label: "kimi-k3 (kimi)" }]);
+    });
+
+    it("prefers the OpenAI dialect for a custom gateway so upstreams keep canonical IDs", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "grok-4.6", owned_by: "xai" }] }),
+      } as Response);
+
+      await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+
+      const headers = fetchSpy.mock.calls[0]?.[1]?.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer sk-gateway");
+      expect(headers["x-api-key"]).toBeUndefined();
+    });
+
+    it("falls back to the Anthropic dialect when the gateway returns no OpenAI listing", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({}) } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }] }),
+        } as Response);
+
+      const models = await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const headers = fetchSpy.mock.calls[1]?.[1]?.headers as Record<string, string>;
+      expect(headers["x-api-key"]).toBe("sk-gateway");
+      expect(models).toEqual([{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+    });
+
+    it("does not append first-party Anthropic models a gateway cannot route", async () => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response);
+
+      const models = await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+
+      expect(models.some((model) => model.id === "claude-opus-4-8")).toBe(false);
+    });
+
+    it("accepts ANTHROPIC_AUTH_TOKEN as the discovery credential", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response);
+
+      await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://gateway.local:8317", ANTHROPIC_AUTH_TOKEN: "tok-123" }),
+      );
+
+      const headers = fetchSpy.mock.calls[0]?.[1]?.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer tok-123");
+    });
+
+    it("keeps Bearer auth for an ANTHROPIC_AUTH_TOKEN in the Anthropic dialect fallback", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({}) } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }] }),
+        } as Response);
+
+      const models = await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://gateway.local:8317", ANTHROPIC_AUTH_TOKEN: "tok-123" }),
+      );
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const headers = fetchSpy.mock.calls[1]?.[1]?.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer tok-123");
+      expect(headers["anthropic-version"]).toBeDefined();
+      expect(headers["x-api-key"]).toBeUndefined();
+      expect(models).toEqual([{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+    });
+
+    it("caches per base URL so two agents on different gateways do not collide", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "grok-4.6", owned_by: "xai" }] }),
+        } as Response);
+
+      const first = await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+      const second = await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://other.local:9000", ANTHROPIC_API_KEY: "sk-other" }),
+      );
+      const firstAgain = await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(first).toEqual([{ id: "kimi-k3", label: "kimi-k3 (kimi)" }]);
+      expect(second).toEqual([{ id: "grok-4.6", label: "grok-4.6 (xai)" }]);
+      expect(firstAgain).toEqual(first);
+    });
+
+    it("honours a Bedrock agent env without reaching the network", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      const models = await listAdapterModels("claude_local", {
+        env: { CLAUDE_CODE_USE_BEDROCK: "1" },
+      });
+
+      expect(models[0]?.id).toBe("global.anthropic.claude-fable-5-2");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("never pairs an agent endpoint with the server's ambient credential", async () => {
+      process.env.ANTHROPIC_API_KEY = "sk-ant-server";
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response);
+
+      const models = await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://gateway.local:8317" }),
+      );
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(models).toEqual(claudeFallbackModels);
+    });
+
+    it("keeps the server's own Bedrock mode out of an agent's gateway scope", async () => {
+      process.env.CLAUDE_CODE_USE_BEDROCK = "1";
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response);
+
+      const models = await listAdapterModels("claude_local", agentCtx(gatewayEnv));
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(models).toEqual([{ id: "kimi-k3", label: "kimi-k3 (kimi)" }]);
+    });
+
+    it("routes an agent-scoped request through the supplied guarded fetch", async () => {
+      const plainFetch = vi.spyOn(globalThis, "fetch");
+      const guarded = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: RequestInit) => ({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response));
+
+      const models = await listAdapterModels("claude_local", {
+        env: gatewayEnv,
+        fetch: guarded as unknown as typeof fetch,
+      });
+
+      expect(guarded).toHaveBeenCalledTimes(1);
+      expect(guarded.mock.calls[0]?.[0]).toBe("http://gateway.local:8317/v1/models");
+      expect(plainFetch).not.toHaveBeenCalled();
+      expect(models).toEqual([{ id: "kimi-k3", label: "kimi-k3 (kimi)" }]);
+    });
+
+    it("falls back to the built-in list when the guard rejects the endpoint", async () => {
+      const guarded = vi.fn(async () => {
+        throw new Error("Model discovery endpoint is not allowed to reach a private address");
+      });
+
+      const models = await listAdapterModels("claude_local", {
+        env: { ANTHROPIC_BASE_URL: "http://169.254.169.254", ANTHROPIC_API_KEY: "sk-gateway" },
+        fetch: guarded as unknown as typeof fetch,
+      });
+
+      expect(guarded).toHaveBeenCalledTimes(2);
+      expect(models).toEqual(claudeFallbackModels);
+    });
+
+    it("refuses an agent gateway when no guarded fetch accompanies the agent env", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response);
+
+      const models = await listAdapterModels("claude_local", { env: gatewayEnv });
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(models).toEqual(claudeFallbackModels);
+    });
+
+    it("still discovers Anthropic's own API without a guarded fetch", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }] }),
+      } as Response);
+
+      const models = await listAdapterModels("claude_local", { env: { ANTHROPIC_API_KEY: "sk-ant-agent" } });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://api.anthropic.com/v1/models");
+      expect(models.some((model) => model.id === "claude-sonnet-4-6")).toBe(true);
+    });
+
+    it.each([
+      ["a non-HTTP scheme", "file:///etc/passwd"],
+      ["userinfo in the authority", "http://user:pass@gateway.local:8317"],
+    ])("never sends the credential to an endpoint with %s", async (_label, baseUrl) => {
+      const guarded = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response));
+
+      const models = await listAdapterModels("claude_local", {
+        env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_API_KEY: "sk-gateway" },
+        fetch: guarded as unknown as typeof fetch,
+      });
+
+      expect(guarded).not.toHaveBeenCalled();
+      expect(models).toEqual(claudeFallbackModels);
+    });
+
+    it("bounds the cache instead of retaining every historical gateway", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "kimi-k3", owned_by: "kimi" }] }),
+      } as Response);
+
+      for (let index = 0; index < 33; index += 1) {
+        await listAdapterModels(
+          "claude_local",
+          agentCtx({ ANTHROPIC_BASE_URL: `http://gateway-${index}.local`, ANTHROPIC_API_KEY: "sk-gateway" }),
+        );
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(33);
+
+      fetchSpy.mockClear();
+      fetchSpy.mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ id: "grok-4.6", owned_by: "xai" }] }),
+      } as Response);
+
+      const evicted = await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://gateway-0.local", ANTHROPIC_API_KEY: "sk-gateway" }),
+      );
+      const retained = await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://gateway-32.local", ANTHROPIC_API_KEY: "sk-gateway" }),
+      );
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(evicted).toEqual([{ id: "grok-4.6", label: "grok-4.6 (xai)" }]);
+      expect(retained).toEqual([{ id: "kimi-k3", label: "kimi-k3 (kimi)" }]);
+    });
   });
 
   it("includes current Cursor fallbacks when runtime discovery is unavailable", async () => {

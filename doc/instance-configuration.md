@@ -44,6 +44,25 @@ credentials, query strings, fragments, and wildcards are ignored. Matching is
 by exact normalized origin, so allowing one port does not allow another.
 Link-local destinations remain denied even when explicitly listed.
 
+## Model Discovery Private Endpoints
+
+A `claude_local` agent can point `ANTHROPIC_BASE_URL` at a model gateway in its
+own adapter environment. When the model picker names that agent, the server
+asks the gateway for its model list. That request uses the same DNS-pinning
+guard as the HTTP adapter. It does not follow redirects, and it rejects
+loopback, RFC1918/private, and link-local or cloud-metadata destinations.
+
+A gateway on a private network needs an exact origin in this list:
+
+```sh
+PAPERCLIP_MODEL_DISCOVERY_PRIVATE_ENDPOINT_ALLOWLIST=http://gateway.internal.example:8317,https://10.0.0.42
+```
+
+The entry rules are the same as for
+`PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST`. An agent configuration
+cannot change this list. If the guard rejects the endpoint, the picker shows
+the built-in model list.
+
 ## Company Deletion Toggle
 
 Company deletion is intended as a dev/debug capability and can be disabled at runtime:
