@@ -135,7 +135,13 @@ describe("Shippo REST connector", () => {
           status: "SUCCESS",
           address_from: { object_id: ADDR_FROM },
           address_to: { object_id: ADDR_TO },
-          rates: [{ object_id: "11223344556677889900aabbccddeeff", provider: "USPS", servicelevel: { name: "Priority Mail" }, amount: "8.50", currency: "USD" }],
+          rates: Array.from({ length: 12 }, (_, idx) => ({
+            object_id: `${String(idx).padStart(2, "0")}223344556677889900aabbccddeeff`,
+            provider: "USPS",
+            servicelevel: { name: `Service ${idx + 1}` },
+            amount: `${(8.5 + idx).toFixed(2)}`,
+            currency: "USD",
+          })),
         }, 201);
       }
       throw new Error(`Unexpected request: ${method} ${url}`);
@@ -183,7 +189,8 @@ describe("Shippo REST connector", () => {
     expect(carriers).toMatchObject({ count: 1, carrierAccounts: [expect.objectContaining({ carrier: "usps" })] });
     expect(tracking).toMatchObject({ trackingNumber: "SHIPPO_TRANSIT", status: "TRANSIT", historyCount: 1 });
     expect(createdAddress).toMatchObject({ objectId: ADDR_TO, name: "Jane Doe" });
-    expect(createdShipment).toMatchObject({ objectId: SHIPMENT_ID, rateCount: 1 });
+    expect(createdShipment).toMatchObject({ objectId: SHIPMENT_ID, rateCount: 12 });
+    expect((createdShipment as { rates: unknown[] }).rates).toHaveLength(12);
 
     const addrPost = seen.find((c) => c.method === "POST" && c.url === "https://api.goshippo.com/addresses/");
     expect(addrPost?.body).toEqual({

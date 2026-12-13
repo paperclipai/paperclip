@@ -189,7 +189,7 @@ function summarizeShipment(raw: unknown) {
     addressFrom: summarizeAddress(s.address_from),
     addressTo: summarizeAddress(s.address_to),
     rateCount: rates.length,
-    rates: rates.slice(0, 10),
+    rates,
     test: typeof s.test === "boolean" ? s.test : null,
     metadata: typeof s.metadata === "string" ? s.metadata : null,
     createdAt: typeof s.object_created === "string" ? s.object_created : null,
