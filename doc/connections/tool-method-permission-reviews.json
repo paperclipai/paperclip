@@ -3376,6 +3376,20 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "open-library",
+      "method": "public-rest",
+      "auth": "none",
+      "policy": "public-endpoint",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search Open Library books and authors, retrieve work and author details, list author works, look up ISBN bibliographic records, and browse subjects via Open Library's public REST API.",
+      "evidence": [
+        "https://openlibrary.org/developers/api"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via zero-config public REST against https://openlibrary.org, verified all 7 read-only REST tools defaulted to Allowed, and executed a real Paperclip agent task calling open_library_search_books, open_library_get_work, open_library_get_author, open_library_lookup_isbn, and open_library_get_subject. Not run: open_library_search_authors, open_library_list_author_works, reconnect, and revocation flows."
     }
   ]
 }
