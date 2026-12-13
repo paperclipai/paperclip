@@ -855,6 +855,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "shippo",
+      "provider": "Shippo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/shippo.png",
+      "darkAsset": "/brands/apps/shippo-dark.png"
     }
   ]
 }
