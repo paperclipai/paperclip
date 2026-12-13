@@ -98,7 +98,7 @@
   "agentInstructions": {
     "id": "retool-default-v1",
     "version": 1,
-    "text": "Use Retool to inspect workspace apps, workflows, resources, and organization configuration before proposing or applying changes. Return exact resource or app names and links when reporting findings, and confirm target environments before running write or admin actions."
+    "text": "Use Retool to inspect workspace apps, workflows, resources, and organization configuration before proposing or applying changes. Return exact resource or app names and links when reporting findings, confirm target environments before running write or admin actions, and if a Retool call fails, report the failure honestly without claiming success and inspect state rather than blindly retrying writes."
   },
   "methods": [
     {
