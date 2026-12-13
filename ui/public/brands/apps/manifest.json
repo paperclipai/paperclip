@@ -80,6 +80,13 @@
       "localAsset": "/brands/apps/beehiiv.png"
     },
     {
+      "slug": "better-stack",
+      "provider": "Better Stack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/better-stack.svg",
+      "darkAsset": "/brands/apps/better-stack-dark.svg"
+    },
+    {
       "slug": "bitly",
       "provider": "Bitly",
       "catalogVisible": true,

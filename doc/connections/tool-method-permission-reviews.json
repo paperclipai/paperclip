@@ -3,6 +3,23 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "better-stack",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read Better Stack Uptime monitors, SLA metrics, incidents, and status pages, and acknowledge or resolve active incidents via the reviewed REST adapter against https://uptime.betterstack.com/api/v2.",
+      "evidence": [
+        "https://betterstack.com/docs/uptime/api/getting-started-with-uptime-api/",
+        "https://uptime.betterstack.com/api-tokens"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create an Uptime API token in Better Stack under Integrations -> API tokens. Paperclip invokes only reviewed monitor/incident/status-page reads and incident acknowledge/resolve writes; destructive deletions are excluded in v1.",
+      "evidenceLimit": "Live-verified read-only monitor, incident, and status-page calls against https://uptime.betterstack.com/api/v2; incident acknowledge/resolve writes are unit-tested."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",
