@@ -1,5 +1,12 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import {
+  PIXABAY_TOOLS,
+  isPixabayConnection,
+  isCurrentPixabayCatalogEntry,
+  pixabayClient,
+  pixabayRisk,
+} from "./pixabay/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +86,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "pixabay", name: "Pixabay",
+    matches: isPixabayConnection, tools: PIXABAY_TOOLS,
+    risk: pixabayRisk, isCurrent: isCurrentPixabayCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      pixabayClient(headers, request, signal, deadlineAt),
   },
 ];
 
