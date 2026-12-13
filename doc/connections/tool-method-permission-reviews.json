@@ -1411,12 +1411,12 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Create peers/sessions and save memory under the API key project.",
+      "supportedActions": "Read and write Honcho workspaces, peers, sessions, scopes, messages, conclusions, and dreams across 42 reviewed MCP tools (26 read, 9 write, 7 destructive) under the configured API key and workspace.",
       "evidence": [
         "https://honcho.dev/docs/v3/guides/integrations/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "hugging-face",

@@ -10,6 +10,10 @@ describe("memory tool governance", () => {
     ["supermemory", "get_profile", "read"], ["cognee", "remember", "write"],
     ["cognee", "recall", "read"], ["cognee", "forget", "destructive"],
     ["honcho", "create_peer", "write"], ["honcho", "future_unknown_action", "write"],
+    ["honcho", "inspect_workspace", "read"], ["honcho", "workspace_chat", "read"],
+    ["honcho", "chat", "read"], ["honcho", "inspect_session", "read"],
+    ["honcho", "delete_session", "destructive"], ["honcho", "schedule_dream", "destructive"],
+    ["honcho", "set_metadata", "destructive"],
   ])("classifies %s %s even with a misleading read hint", (provider, name, expected) => {
     expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, provider)).toBe(expected);
   });
