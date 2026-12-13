@@ -50,7 +50,6 @@ const INTERRUPTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 
 export type LoadLatestInterruptionRunsOptions = {
   terminalIssueIds?: ReadonlySet<string>;
-  executionRunIdByIssue?: ReadonlyMap<string, string | null>;
 };
 
 export async function loadLatestInterruptionRuns(
@@ -64,21 +63,11 @@ export async function loadLatestInterruptionRuns(
 
   const uuidTexts = uniqueIds.map((id) => (INTERRUPTION_UUID_RE.test(id) ? id : ""));
   const activeFlags = uniqueIds.map((id) => (options?.terminalIssueIds?.has(id) ? "0" : "1"));
-  const hasKnownExecutionRunIds = options?.executionRunIdByIssue !== undefined;
-  const execRunIdTexts = hasKnownExecutionRunIds
-    ? uniqueIds.map((id) => {
-        const runId = options.executionRunIdByIssue!.get(id);
-        return typeof runId === "string" && INTERRUPTION_UUID_RE.test(runId) ? runId : "";
-      })
-    : null;
 
-  const requested = hasKnownExecutionRunIds
-    ? sql`unnest(${sql.param(uniqueIds)}::text[], ${sql.param(uuidTexts)}::text[], ${sql.param(activeFlags)}::text[], ${sql.param(execRunIdTexts)}::text[]) as requested_interruption_issues(requested_issue_id, requested_uuid_text, is_active_flag, known_execution_run_id_text)`
-    : sql`unnest(${sql.param(uniqueIds)}::text[], ${sql.param(uuidTexts)}::text[], ${sql.param(activeFlags)}::text[]) as requested_interruption_issues(requested_issue_id, requested_uuid_text, is_active_flag)`;
+  const requested = sql`unnest(${sql.param(uniqueIds)}::text[], ${sql.param(uuidTexts)}::text[], ${sql.param(activeFlags)}::text[]) as requested_interruption_issues(requested_issue_id, requested_uuid_text, is_active_flag)`;
   const requestedIssueId = sql<string>`"requested_interruption_issues"."requested_issue_id"`;
   const requestedUuid = sql<string | null>`nullif("requested_interruption_issues"."requested_uuid_text", '')::uuid`;
   const requestedIsActive = sql<boolean>`"requested_interruption_issues"."is_active_flag" = '1'`;
-  const knownExecutionRunId = sql<string | null>`nullif("requested_interruption_issues"."known_execution_run_id_text", '')::uuid`;
 
   const reqIssue = alias(issues, "req_interruption_issue");
   const ownerRun = alias(heartbeatRuns, "owner_interruption_run");
@@ -180,7 +169,7 @@ export async function loadLatestInterruptionRuns(
     "setupCommandFailure" jsonb
   )`;
 
-  const baseQuery = db
+  return db
     .select({
       issueId: requestedIssueId,
       id: selectedRunId,
@@ -278,42 +267,22 @@ export async function loadLatestInterruptionRuns(
         'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
       ) else '{}'::jsonb end`.as("result_json"),
     })
-    .from(requested);
-
-  const withOwner = hasKnownExecutionRunIds
-    ? baseQuery.leftJoin(
-        ownerRun,
-        and(
-          sql`${knownExecutionRunId} is not null`,
-          eq(ownerRun.companyId, companyId),
-          eq(ownerRun.id, knownExecutionRunId),
-          sql`${ownerRun.status} in ('queued', 'running')`,
-          ownerMatchesIssue,
-          taskAttemptCondition({
-            status: sql`${ownerRun.status}`,
-            startedAt: sql`${ownerRun.startedAt}`,
-            errorCode: sql`${ownerRun.errorCode}`,
-          }),
-        ),
-      )
-    : baseQuery
-        .leftJoin(reqIssue, and(eq(reqIssue.companyId, companyId), eq(reqIssue.id, requestedUuid)))
-        .leftJoin(
-          ownerRun,
-          and(
-            eq(ownerRun.companyId, companyId),
-            eq(ownerRun.id, reqIssue.executionRunId),
-            sql`${ownerRun.status} in ('queued', 'running')`,
-            ownerMatchesIssue,
-            taskAttemptCondition({
-              status: sql`${ownerRun.status}`,
-              startedAt: sql`${ownerRun.startedAt}`,
-              errorCode: sql`${ownerRun.errorCode}`,
-            }),
-          ),
-        );
-
-  return withOwner
+    .from(requested)
+    .leftJoin(reqIssue, and(eq(reqIssue.companyId, companyId), eq(reqIssue.id, requestedUuid)))
+    .leftJoin(
+      ownerRun,
+      and(
+        eq(ownerRun.companyId, companyId),
+        eq(ownerRun.id, reqIssue.executionRunId),
+        sql`${ownerRun.status} in ('queued', 'running')`,
+        ownerMatchesIssue,
+        taskAttemptCondition({
+          status: sql`${ownerRun.status}`,
+          startedAt: sql`${ownerRun.startedAt}`,
+          errorCode: sql`${ownerRun.errorCode}`,
+        }),
+      ),
+    )
     .leftJoinLateral(nativeCandidate, sql`true`)
     .leftJoinLateral(firstClassCandidate, sql`true`)
     .leftJoinLateral(legacyCandidate, sql`true`)

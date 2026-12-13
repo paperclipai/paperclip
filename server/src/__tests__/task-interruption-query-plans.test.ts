@@ -662,7 +662,8 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
 
     const doneFailedRunId = randomUUID();
     const cancelledRunId = randomUUID();
-    const runningRunId = randomUUID();
+    const olderQueuedOwnerRunId = randomUUID();
+    const newerFailedOnActiveRunId = randomUUID();
     const activeFailedRunId = randomUUID();
 
     await db.insert(heartbeatRuns).values([
@@ -694,15 +695,29 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
         contextSnapshot: { issueId: cancelledWithCancelledRun!.id },
       },
       {
-        id: runningRunId,
+        id: olderQueuedOwnerRunId,
         companyId,
         agentId,
         nativeIssueId: activeRunning!.id,
         issueId: activeRunning!.id,
         scopeKind: "issue",
         runtimeMode: "native",
-        status: "running",
+        status: "queued",
+        createdAt: new Date(Date.now() - 60_000),
+        contextSnapshot: { issueId: activeRunning!.id },
+      },
+      {
+        id: newerFailedOnActiveRunId,
+        companyId,
+        agentId,
+        nativeIssueId: activeRunning!.id,
+        issueId: activeRunning!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "adapter_failed",
         createdAt: new Date(Date.now() - 10_000),
+        finishedAt: new Date(Date.now() - 5_000),
         contextSnapshot: { issueId: activeRunning!.id },
       },
       {
@@ -732,7 +747,7 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       },
     ]);
 
-    await db.update(issues).set({ executionRunId: runningRunId }).where(eq(issues.id, activeRunning!.id));
+    await db.update(issues).set({ executionRunId: olderQueuedOwnerRunId }).where(eq(issues.id, activeRunning!.id));
 
     const [doneWait] = await db
       .insert(agentWakeupRequests)
@@ -769,7 +784,6 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       const terminalRunsQ = terminalCaptured.queries.find((q) => q.query.includes("native_interruption_run"));
       expect(terminalRunsQ).toBeDefined();
       expect(terminalRunsQ!.query).not.toContain('left join "agents"');
-      expect(terminalRunsQ!.query).not.toContain('"req_interruption_issue"');
 
       expect(terminalCaptured.result.get(doneWithFailedRunAndWait!.id)).toEqual({
         intentId: doneWait!.id,
@@ -795,42 +809,29 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       });
       expect(terminalCaptured.result.get(doneWithoutRuns!.id)).toBeNull();
 
-      const fullRows = [
+      const staleBatch = [
         doneWithFailedRunAndWait!,
         cancelledWithCancelledRun!,
         doneWithoutRuns!,
-        { ...activeRunning!, executionRunId: runningRunId },
+        { ...activeRunning!, executionRunId: null },
         activeFailedWithDisclosure!,
         unstartedTodo!,
       ];
-      const minimalRows = fullRows.map(({ id, companyId: cId, status, assigneeAgentId, projectId }) => ({
-        id,
-        companyId: cId,
-        status,
-        assigneeAgentId,
-        projectId,
-      }));
 
-      const withExecRun = await captureClientQueries(planDb, () =>
-        taskInterruptionPresentations(planDb, companyId, fullRows),
-      );
-      const withoutExecRun = await captureClientQueries(planDb, () =>
-        taskInterruptionPresentations(planDb, companyId, minimalRows),
+      const mixedCaptured = await captureClientQueries(planDb, () =>
+        taskInterruptionPresentations(planDb, companyId, staleBatch),
       );
 
       expect(
-        withExecRun.queries.find((q) => q.query.includes("native_interruption_run"))?.query,
-      ).not.toContain('"req_interruption_issue"');
-      expect(
-        withoutExecRun.queries.find((q) => q.query.includes("native_interruption_run"))?.query,
+        mixedCaptured.queries.find((q) => q.query.includes("native_interruption_run"))?.query,
       ).toContain('"req_interruption_issue"');
-      expect(Object.fromEntries(withExecRun.result)).toEqual(Object.fromEntries(withoutExecRun.result));
-      expect(withExecRun.result.get(activeRunning!.id)).toMatchObject({
+      expect(mixedCaptured.result.get(activeRunning!.id)).toMatchObject({
         state: "working",
-        observedRunId: runningRunId,
-        observedRunStatus: "running",
+        canRetry: false,
+        observedRunId: olderQueuedOwnerRunId,
+        observedRunStatus: "queued",
       });
-      expect(withExecRun.result.get(activeFailedWithDisclosure!.id)).toMatchObject({
+      expect(mixedCaptured.result.get(activeFailedWithDisclosure!.id)).toMatchObject({
         state: "failed",
         canRetry: true,
         providerFailure: { category: "rate_limit", message: "Rate limited by upstream provider." },

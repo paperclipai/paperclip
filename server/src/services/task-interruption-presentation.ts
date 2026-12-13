@@ -87,7 +87,7 @@ function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status
 }
 
 type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId"> &
-  Partial<Pick<typeof issues.$inferSelect, "unblockDescriptor" | "executionRunId">>;
+  Partial<Pick<typeof issues.$inferSelect, "unblockDescriptor">>;
 type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "status" | "scheduledRetryAt" | "errorCode" | "livenessState" | "resultJson"> & {
   agentId?: string | null;
@@ -651,6 +651,120 @@ async function loadInterruptionWave2(params: {
   };
 }
 
+type FailureDisclosure = {
+  issueId: string;
+  id: string;
+  providerFailureRunId: string;
+  setupFailureRunId: string;
+  providerFailure: TaskInterruptionPresentation["providerFailure"];
+  workspaceFailure: TaskInterruptionPresentation["workspaceFailure"];
+  setupFailure: TaskInterruptionPresentation["setupFailure"];
+};
+
+type RedactionOutcome =
+  | {
+      ok: true;
+      redacted: Array<{
+        providerFailure?: TaskInterruptionPresentation["providerFailure"];
+        workspaceFailure?: TaskInterruptionPresentation["workspaceFailure"];
+        setupFailure?: TaskInterruptionPresentation["setupFailure"];
+      }>;
+      settings: { censorUsernameInLogs: boolean };
+    }
+  | { ok: false };
+
+function applyRedactedFailureDisclosures(
+  result: Map<string, TaskInterruptionPresentation | null>,
+  disclosures: readonly FailureDisclosure[],
+  redactionOutcome: RedactionOutcome | null,
+) {
+  if (!redactionOutcome || !disclosures.length) return;
+  if (!redactionOutcome.ok) {
+    for (const { issueId } of disclosures) {
+      const presentation = result.get(issueId);
+      if (!presentation) continue;
+      delete presentation.providerFailure;
+      delete presentation.workspaceFailure;
+      delete presentation.setupFailure;
+    }
+    return;
+  }
+  const { redacted, settings } = redactionOutcome;
+  const safe = disclosures.map((_, index) => ({
+    providerFailure: redacted[3 * index]?.providerFailure,
+    workspaceFailure: redacted[3 * index + 1]?.workspaceFailure,
+    setupFailure: redacted[3 * index + 2]?.setupFailure,
+  }));
+  const safeMessage = (value: unknown) => typeof value === "string"
+    ? [...redactCurrentUserText(value, { enabled: settings.censorUsernameInLogs })].slice(0, 4000).join("") : "";
+  disclosures.forEach(({ issueId }, index) => {
+    const presentation = result.get(issueId);
+    if (!presentation) return;
+    if (presentation.providerFailure) {
+      const value = safe[index]?.providerFailure;
+      const failure = readProviderFailure({ ...value, message: safeMessage(value?.message) });
+      if (failure) presentation.providerFailure = failure;
+      else delete presentation.providerFailure;
+    }
+    if (presentation.workspaceFailure) {
+      const message = safeMessage(safe[index]?.workspaceFailure?.message);
+      if (message.trim()) presentation.workspaceFailure = { message };
+      else delete presentation.workspaceFailure;
+    }
+    if (presentation.setupFailure) {
+      const value = safe[index]?.setupFailure;
+      const whole = (text: unknown) => typeof text === "string"
+        ? redactCurrentUserText(text, { enabled: settings.censorUsernameInLogs }) : "";
+      const command = whole(value?.command), message = whole(value?.message);
+      const failure = value && command.trim() && message.trim()
+        ? boundSetupCommandFailure({ ...value, command, output: value.output == null ? null : whole(value.output) || null, message })
+        : null;
+      if (failure) presentation.setupFailure = failure;
+      else delete presentation.setupFailure;
+    }
+  });
+}
+
+async function emitTaskInterruptionFailures(params: {
+  db: Db;
+  companyId: string;
+  activeIssues: readonly ProjectionIssue[];
+  result: ReadonlyMap<string, TaskInterruptionPresentation | null>;
+  runMap: ReadonlyMap<string, ProjectionRun>;
+  actionMap: ReadonlyMap<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>;
+  waitMap: ReadonlyMap<string, ProjectionWait>;
+  retryWaitMap: ReadonlyMap<string, ProjectionWait>;
+  agentMap: ReadonlyMap<string, { adapterType: string }>;
+  now: number;
+}) {
+  const { db, companyId, activeIssues, result, runMap, actionMap, waitMap, retryWaitMap, agentMap, now } = params;
+  const sentryFailures = activeIssues.flatMap(issue => {
+    const presentation = result.get(issue.id);
+    const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
+      retryWait: retryWaitMap.get(issue.id) };
+    const run = facts.run;
+    const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
+    const changedAt = taskInterruptionChangedAt(facts);
+    if (presentation?.responsibility === "system" && presentation.state === "failed" && run && run.agentId && runStatus
+        && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
+      return [{ issueId: issue.id, run, runStatus, intentId: presentation.intentId }];
+    }
+    return [];
+  });
+  if (!sentryFailures.length) return;
+  const missingAgentIds = [...new Set(sentryFailures.flatMap(({ run }) =>
+    run.agentId && !agentMap.has(run.agentId) ? [run.agentId] : []))];
+  const extraAdapters = missingAgentIds.length
+    ? new Map((await db.select({ id: agents.id, adapterType: agents.adapterType }).from(agents)
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, missingAgentIds)))).map(row => [row.id, row.adapterType]))
+    : null;
+  for (const { issueId, run, runStatus, intentId } of sentryFailures) {
+    captureTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
+      runId: run.id, runStatus, intentId, runErrorCode: run.errorCode ?? null,
+      agentAdapter: agentMap.get(run.agentId!)?.adapterType ?? extraAdapters?.get(run.agentId!) ?? "unknown" });
+  }
+}
+
 /** A scheduled retry has no outcome yet, so its provider failure is read from
  * the predecessor it retries: the countdown keeps its reason.
  * Batch list reads rather than doing seven queries per row. Keep run logs and
@@ -677,9 +791,6 @@ export async function taskInterruptionPresentations(
   const activeIssues = selected.filter(issue => !isTerminalIssue(issue));
   const activeIds = activeIssues.map(issue => issue.id);
   const terminalIssueIds = new Set(selected.filter(isTerminalIssue).map(issue => issue.id));
-  const executionRunIdByIssue = selected.every(issue => Object.hasOwn(issue, "executionRunId"))
-    ? new Map(selected.map(issue => [issue.id, issue.executionRunId ?? null]))
-    : undefined;
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
   const agentIds = [...new Set(activeIssues.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
@@ -687,7 +798,7 @@ export async function taskInterruptionPresentations(
   const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows] = await Promise.all([
     observe(
       "wave1_runs",
-      () => loadLatestInterruptionRuns(db, companyId, ids, { terminalIssueIds, executionRunIdByIssue }),
+      () => loadLatestInterruptionRuns(db, companyId, ids, { terminalIssueIds }),
       { "paperclip.issue_list.issue_count": ids.length },
     ),
     // Keep at most two candidates per task: latest Retry and latest other input.
@@ -1049,75 +1160,19 @@ export async function taskInterruptionPresentations(
 
   const [, redactionOutcome] = await Promise.all([restoreHoldsPromise, redactionPromise]);
 
-  if (redactionOutcome && disclosures.length) {
-    if (redactionOutcome.ok) {
-      const { redacted, settings } = redactionOutcome;
-      const safe = disclosures.map((_, index) => ({ providerFailure: redacted[3 * index]?.providerFailure,
-        workspaceFailure: redacted[3 * index + 1]?.workspaceFailure, setupFailure: redacted[3 * index + 2]?.setupFailure }));
-      const safeMessage = (value: unknown) => typeof value === "string"
-        ? [...redactCurrentUserText(value, { enabled: settings.censorUsernameInLogs })].slice(0, 4000).join("") : "";
-      disclosures.forEach(({ issueId }, index) => {
-        const presentation = result.get(issueId);
-        if (!presentation) return;
-        if (presentation.providerFailure) {
-          const value = safe[index]?.providerFailure;
-          const failure = readProviderFailure({ ...value, message: safeMessage(value?.message) });
-          if (failure) presentation.providerFailure = failure;
-          else delete presentation.providerFailure;
-        }
-        if (presentation.workspaceFailure) {
-          const message = safeMessage(safe[index]?.workspaceFailure?.message);
-          if (message.trim()) presentation.workspaceFailure = { message };
-          else delete presentation.workspaceFailure;
-        }
-        if (presentation.setupFailure) {
-          const value = safe[index]?.setupFailure;
-          const whole = (text: unknown) => typeof text === "string" ? redactCurrentUserText(text, { enabled: settings.censorUsernameInLogs }) : "";
-          const command = whole(value?.command), message = whole(value?.message);
-          const failure = value && command.trim() && message.trim()
-            ? boundSetupCommandFailure({ ...value, command, output: value.output == null ? null : whole(value.output) || null, message })
-            : null;
-          if (failure) presentation.setupFailure = failure;
-          else delete presentation.setupFailure;
-        }
-      });
-    } else {
-      for (const { issueId } of disclosures) {
-        const presentation = result.get(issueId);
-        if (!presentation) continue;
-        delete presentation.providerFailure;
-        delete presentation.workspaceFailure;
-        delete presentation.setupFailure;
-      }
-    }
-  }
-
-  const sentryFailures = activeIssues.flatMap(issue => {
-    const presentation = result.get(issue.id);
-    const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
-      retryWait: retryWaitMap.get(issue.id) };
-    const run = facts.run;
-    const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
-    const changedAt = taskInterruptionChangedAt(facts);
-    if (presentation?.responsibility === "system" && presentation.state === "failed" && run && run.agentId && runStatus
-        && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
-      return [{ issueId: issue.id, run, runStatus, intentId: presentation.intentId }];
-    }
-    return [];
+  applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
+  await emitTaskInterruptionFailures({
+    db,
+    companyId,
+    activeIssues,
+    result,
+    runMap,
+    actionMap,
+    waitMap,
+    retryWaitMap,
+    agentMap,
+    now,
   });
-  if (sentryFailures.length) {
-    const missingAgentIds = [...new Set(sentryFailures.flatMap(({ run }) =>
-      run.agentId && !agentMap.has(run.agentId) ? [run.agentId] : []))];
-    const extraAdapters = missingAgentIds.length
-      ? new Map((await db.select({ id: agents.id, adapterType: agents.adapterType }).from(agents)
-          .where(and(eq(agents.companyId, companyId), inArray(agents.id, missingAgentIds)))).map(row => [row.id, row.adapterType]))
-      : null;
-    for (const { issueId, run, runStatus, intentId } of sentryFailures) {
-      captureTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
-        runId: run.id, runStatus, intentId, runErrorCode: run.errorCode ?? null,
-        agentAdapter: agentMap.get(run.agentId!)?.adapterType ?? extraAdapters?.get(run.agentId!) ?? "unknown" });
-    }
-  }
   return result;
 }
 
