@@ -3311,6 +3311,21 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "trigger-dev",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List/inspect runs, schedules, and queues, and trigger, cancel, or replay background tasks in the Trigger.dev environment associated with the secret key.",
+      "evidence": [
+        "https://trigger.dev/docs/management/overview"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
+      "keyPermissions": "Trigger.dev environment Secret API keys (tr_dev_..., tr_stg_..., tr_prod_...) scope access to a single project environment."
     }
   ]
 }
