@@ -325,6 +325,7 @@ export const updateRecordColumnSchema = z
 export const listRecordDatabasesQuerySchema = z
   .object({
     prefix: recordDatabaseQueryPrefixSchema.optional(),
+    search: z.string().trim().min(1).max(200).optional(),
     includeArchived: booleanQueryParam(false),
   })
   .strict();

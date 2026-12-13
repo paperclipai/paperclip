@@ -341,9 +341,17 @@ export async function listDatabases(
       })
     : allRows;
 
-  const filteredRows = query.prefix
+  const prefixFilteredRows = query.prefix
     ? readableRows.filter((dbRow) => matchesRecordDatabasePrefix(dbRow.path, query.prefix!))
     : readableRows;
+
+  const searchTerm = query.search?.trim().toLowerCase();
+  const filteredRows = searchTerm
+    ? prefixFilteredRows.filter((dbRow) => {
+        const haystacks = [dbRow.path, dbRow.name, dbRow.singularName, dbRow.description];
+        return haystacks.some((val) => typeof val === "string" && val.toLowerCase().includes(searchTerm));
+      })
+    : prefixFilteredRows;
 
   const databases = await hydrateDatabaseSummariesInTx(
     db,

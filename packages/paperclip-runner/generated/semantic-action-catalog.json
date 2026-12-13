@@ -3409,6 +3409,610 @@
   {
     "allowedModes": [
       "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "List company Record Databases and slash-path folders. Call first to reuse existing trackers.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "prefix": {
+          "description": "Optional folder slash-prefix filter, e.g. aeo or marketing/.",
+          "type": "string"
+        },
+        "search": {
+          "description": "Optional search query across database names, paths, and descriptions.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "operationId": "list_record_databases",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "List record databases",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Read a Record Database's columns, options, relations, views, natural keys, and instructions.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "description": "Database slash-path (e.g. aeo/queries) or UUID.",
+          "type": "string"
+        },
+        "includeArchivedColumns": {
+          "type": "boolean"
+        },
+        "includeJsonSchema": {
+          "description": "Include derived Draft 2020-12 JSON Schema.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "database"
+      ],
+      "type": "object"
+    },
+    "operationId": "get_record_database",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Read record database schema",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Create a company Record Database at a slash-path with typed columns, natural keys, and sharing.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accessMode": {
+          "enum": [
+            "company_open",
+            "restricted"
+          ],
+          "type": "string"
+        },
+        "columns": {
+          "description": "Initial columns: each { name, kind (text|number|boolean|select|multi_select|status|date|url|email|user|agent|files|relation|json), key?, description?, required?, config?: { options?, format?, currencyCode?, multiline?, includeTime?, multiple?, accept?, cardinality? }, relationTargetDatabase?, reverseColumnName?, reverseColumnKey?, reverseCardinality? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "description": "Standing guidance for agents maintaining this database (page body contract, deduplication, human approval boundaries).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Human display title; defaults to humanized path leaf.",
+          "type": "string"
+        },
+        "naturalKeyColumns": {
+          "description": "Column keys used to deduplicate records on upsert.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Slash-path up to 4 segments (lowercase letters, digits, hyphens, underscores; e.g. marketing/campaigns).",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "Optional grants (defaults accessMode to restricted and preserves calling agent access): each { principalType: user|agent|role, principalId, canRead?, canCreate?, canUpdate?, canDelete?, canManageSchema? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "singularName": {
+          "type": "string"
+        },
+        "useTitleInNaturalKey": {
+          "description": "Include normalized record title in natural-key upsert matching.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "operationId": "create_record_database",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Create record database",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Update a Record Database's metadata, columns, Table/Board views, permissions, or folder prefix.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accessMode": {
+          "enum": [
+            "company_open",
+            "restricted"
+          ],
+          "type": "string"
+        },
+        "archived": {
+          "description": "True to archive database; false to restore.",
+          "type": "boolean"
+        },
+        "columns": {
+          "description": "Add (omit column: { name, kind, key?, description?, required?, position?, config?, relationTargetDatabase?, reverseColumnName?, reverseColumnKey?, reverseCardinality? }) or update existing (set column to key/UUID: only { column, key?, name?, description?, config?, required?, position?, archived? }).",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "database": {
+          "description": "Target database slash-path or UUID (required unless renameFolder is used).",
+          "type": "string"
+        },
+        "deleteViewIds": {
+          "description": "View UUIDs to delete.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "naturalKeyColumns": {
+          "description": "Replacement natural-key column keys/UUIDs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Move/rename this database to a new slash-path.",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "Replacement grants: each { principalType: user|agent|role, principalId, canRead?, canCreate?, canUpdate?, canDelete?, canManageSchema? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "renameFolder": {
+          "additionalProperties": true,
+          "description": "Atomically rename a folder prefix: { fromPrefix, toPrefix }.",
+          "type": "object"
+        },
+        "singularName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "useTitleInNaturalKey": {
+          "type": "boolean"
+        },
+        "views": {
+          "description": "Create (omit viewId) or update (set viewId) views: each { viewId?, name?, layout?: table|board, groupByColumnId?, visibleColumnIds?, filters?, sorts?, settings?: { colorColumns?, cardPreview?: none|document|files, cardLayout?: compact|list, cardSize?, openMode?, hideEmptyGroups?, wrapContent? }, isDefault? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "operationId": "update_record_database",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Update record database",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Filter and sort records in database, or omit database to list records linked to taskId (active task).",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "database": {
+          "description": "Database slash-path (e.g. aeo/queries) or UUID. Omit to list records linked to taskId or the active task.",
+          "type": "string"
+        },
+        "filters": {
+          "description": "Filter clauses: each { field, operator (eq|neq|in|not_in|contains|not_contains|gt|gte|lt|lte|is_empty|is_not_empty), value? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "includeBody": {
+          "type": "boolean"
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "search": {
+          "type": "string"
+        },
+        "sorts": {
+          "description": "Sort clauses: each { field, direction?: asc|desc }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "taskId": {
+          "description": "Paperclip task UUID or identifier (e.g. ACME-142) when listing task-linked records.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "operationId": "query_records",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Query or list records",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Read one record: properties, generation, Markdown page body, relations, files, and task links.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "description": "Database slash-path or UUID (required when record is a recordKey).",
+          "type": "string"
+        },
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "record": {
+          "description": "Record UUID, or recordKey when database is also provided.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "operationId": "get_record",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Read one record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Idempotently create or update a record matched by id, recordKey, externalRef, or natural key.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Markdown page body (brief, copy draft, notes, forensics).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "type": "string"
+        },
+        "expectedGeneration": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "externalRef": {
+          "additionalProperties": true,
+          "description": "External identity: { provider, objectType?, externalId, url? }.",
+          "type": "object"
+        },
+        "id": {
+          "description": "Explicit record UUID in database (404 if not found).",
+          "type": "string"
+        },
+        "properties": {
+          "additionalProperties": true,
+          "description": "Column values keyed by column key or UUID.",
+          "type": "object"
+        },
+        "recordKey": {
+          "description": "Caller-defined unique key within database.",
+          "type": "string"
+        },
+        "tasks": {
+          "description": "Tasks to link: each { issueId, relationship?: work|origin|output|related, note? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "database",
+        "title"
+      ],
+      "type": "object"
+    },
+    "operationId": "upsert_record",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Upsert a record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Update a record's properties, Markdown page body, archive state, relations, or task links.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "archived": {
+          "description": "True to archive record; false to restore.",
+          "type": "boolean"
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database": {
+          "description": "Database slash-path or UUID (required when record is a recordKey).",
+          "type": "string"
+        },
+        "expectedGeneration": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "externalRef": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "properties": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "record": {
+          "description": "Record UUID, or recordKey when database is also provided.",
+          "type": "string"
+        },
+        "recordKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relations": {
+          "description": "Relation changes: each { column, add?: string[], remove?: string[] }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "removeAttachments": {
+          "description": "Attachments to remove: each { assetId, column? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "tasks": {
+          "description": "Task link changes: each { issueId, relationship?: work|origin|output|related, note?, unlink?: boolean }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "operationId": "update_record",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Update a record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Upload a workspace file (path) or artifact (artifactId) to a record's files column or page.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "description": "Existing company/run artifact UUID to copy into a record-scoped attachment (specify path or artifactId, not both).",
+          "type": "string"
+        },
+        "column": {
+          "description": "Optional files column key or UUID (omit for inline Markdown page attachment).",
+          "type": "string"
+        },
+        "contentType": {
+          "type": "string"
+        },
+        "database": {
+          "description": "Database slash-path or UUID (required when record is a recordKey).",
+          "type": "string"
+        },
+        "expectedGeneration": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Workspace-relative or authorized task file path to upload.",
+          "type": "string"
+        },
+        "record": {
+          "description": "Record UUID, or recordKey when database is also provided.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "operationId": "attach_record_file",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Attach file to record",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
       "skill_test"
     ],
     "description": "Create a project after considering existing projects and available repositories. repositoryIds and repositoryUrls accept multiple existing repositories. Use HTTPS GitHub repositoryUrls when an accessible repo is not in the catalog; this registers project repositories, not remote GitHub repositories. Non-code projects may omit repositories. Cannot combine repositoryIds/repositoryUrls with workspace. Reuse the idempotency key on retries.",

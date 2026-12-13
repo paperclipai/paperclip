@@ -312,7 +312,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                   <tr className="border-b border-border bg-muted/40 text-xs text-muted-foreground">
                     <th className="px-3.5 py-2.5 font-medium">Database</th>
                     <th className="px-3.5 py-2.5 text-right font-medium">Records</th>
-                    <th className="px-3.5 py-2.5 text-right font-medium">Updated</th>
+                    <th className="hidden px-3.5 py-2.5 text-right font-medium sm:table-cell">Updated</th>
                     <th className="w-10 px-2 py-2.5 text-right font-medium">
                       <span className="sr-only">Actions</span>
                     </th>
@@ -356,7 +356,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                         <td className="px-3.5 py-2.5 text-right align-middle font-mono text-xs text-foreground">
                           {formatNumber(recCount)}
                         </td>
-                        <td className="px-3.5 py-2.5 text-right align-middle font-mono text-xs text-muted-foreground whitespace-nowrap">
+                        <td className="hidden px-3.5 py-2.5 text-right align-middle font-mono text-xs text-muted-foreground whitespace-nowrap sm:table-cell">
                           {relativeTime(db.updatedAt)}
                         </td>
                         <td className="px-2 py-2 text-right align-middle">
@@ -367,7 +367,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                                 variant="ghost"
                                 size="icon-xs"
                                 aria-label={`Actions for ${db.name}`}
-                                className="opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                                className="opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
                               >
                                 <MoreHorizontal className="size-4" />
                               </Button>

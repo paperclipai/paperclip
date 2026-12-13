@@ -549,7 +549,7 @@ export function RecordBoardView({
 
   return (
     <div className="space-y-2">
-      <RecordHorizontalScrollArea className="flex items-start gap-3 pb-2">
+      <RecordHorizontalScrollArea className="flex snap-x snap-mandatory items-start gap-3 pb-2 sm:snap-none">
       {lanes.map((lane) => {
         const dotVar = lane.option
           ? recordOptionCssVar(lane.option)
@@ -579,7 +579,7 @@ export function RecordBoardView({
             onDrop={readOnly ? undefined : (e) => handleDropOnLane(e, lane.optionKey)}
             style={recordBoardLaneSurfaceStyle(lane.option, settings.colorColumns)}
             className={cn(
-              "flex shrink-0 flex-col gap-2 rounded-lg border p-2 transition-colors",
+              "flex max-w-full shrink-0 snap-start flex-col gap-2 rounded-lg border p-2 transition-colors",
               laneWidthClass,
               settings.colorColumns ? "border-border" : "border-transparent bg-muted/20",
               isDragTarget && "ring-2 ring-ring/50",

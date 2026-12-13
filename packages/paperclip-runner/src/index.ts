@@ -47,6 +47,8 @@ export {
   inspectStagedRunAttachment,
   inspectRetainedRunInstructions,
   inspectStagedRunAttachmentHeader,
+  inspectReconcilableSuspendReceiptState,
+  type ReconcilableSuspendReceipt,
   type StagedRunAttachment,
   type DurablePrpControlPlaneOptions,
   type DurablePrpCheckpoint,

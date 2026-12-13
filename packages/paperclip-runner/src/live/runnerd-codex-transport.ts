@@ -22,7 +22,7 @@ import { configuredEnvironment } from "../configured-environment.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
 import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import { NATIVE_ASSET_PROVIDERS } from "../drivers/acpx/provider-assets-root.js";
-import { preconfiguredHomeEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
+import { normalizeTransportHomeEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
 import { isAcpxCanonicalInputMethod } from "../drivers/acpx/profile-extensions.js";
 import { RunnerdTraceFrameIndex } from "./runnerd-trace-frame-index.js";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
@@ -78,6 +78,7 @@ import type {
 import { NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError, runAttachRecoveryClass } from "../contracts/harness-driver.js";
 import {
   DurablePrpControlPlane,
+  inspectReconcilableSuspendReceiptState,
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
@@ -234,6 +235,31 @@ function assertSuspendedRunnerState(
     state.schema !== "paperclip.runner.durable.state.v1" ||
     !recoveryIdentityMatches(state, expected) ||
     state.lifecycle !== "suspended"
+  ) {
+    throw new Error("native_runner_authority_rotation_requires_settled_state");
+  }
+}
+
+function assertStagedSourceSuspendState(
+  runnerState: Record<string, unknown>,
+  controlPlaneState: Record<string, unknown>,
+  expected: DurableRecoveryIdentity,
+): void {
+  if (runnerState.lifecycle === "suspended") {
+    assertSuspendedRunnerState(runnerState, expected);
+    return;
+  }
+  if (
+    runnerState.lifecycle !== "ready" ||
+    runnerState.pendingProviderCleanup == null ||
+    !inspectReconcilableSuspendReceiptState({
+      runnerState,
+      controlPlaneState,
+      expectedIdentity: expected,
+      allowPendingProviderCleanup: true,
+      allowReadyCleanupWindow: true,
+      allowTrailingRecoveryProbes: true,
+    }).ok
   ) {
     throw new Error("native_runner_authority_rotation_requires_settled_state");
   }
@@ -1779,6 +1805,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   providerNodeCommandSha256?: string;
   /** Digest of the build-owned provider-pack manifest that authorized remote artifacts. */
   providerPackAuthorityDigest?: string;
+  providerPackRoot?: string;
   acpxRuntimeDirectory?: string;
   harnessStateDirectory?: string;
   managedProfile?: {
@@ -3763,6 +3790,7 @@ function acpxRunnerLaunchProfile(
       options.acpxSidecarPath !== undefined ||
       options.acpxSidecarSha256 !== undefined ||
       options.providerPackAuthorityDigest !== undefined ||
+      options.providerPackRoot !== undefined ||
       command !== buildCommand ||
       !buildSidecarCandidates.includes(sidecarScript)
     ) {
@@ -3854,6 +3882,37 @@ function opencodeRunnerLaunchProfile(
     executable,
     executableSha256,
   };
+}
+
+function assertRemoteProviderPathsNotControllerHost(
+  admittedPackRoot: string | undefined,
+  providerPaths: readonly (readonly [string, string])[],
+): void {
+  const normalizedPackRoot = admittedPackRoot
+    ? posix.normalize(admittedPackRoot).replace(/\/+$/, "")
+    : "";
+  const packRootPrefix =
+    normalizedPackRoot.length > 1 && posix.isAbsolute(normalizedPackRoot)
+      ? `${normalizedPackRoot}/`
+      : null;
+  for (const [label, candidate] of providerPaths) {
+    const normalizedCandidate = posix.normalize(candidate);
+    const insidePackRoot = packRootPrefix !== null && (
+      normalizedCandidate === normalizedPackRoot ||
+      normalizedCandidate.startsWith(packRootPrefix)
+    );
+    if (
+      !insidePackRoot && (
+        candidate.startsWith("/Users/") ||
+        normalizedCandidate.startsWith("/Users/") ||
+        /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
+      )
+    ) {
+      throw new Error(
+        `runner_remote_provider_artifact_incompatible: ${label} path belongs to the controller host`,
+      );
+    }
+  }
 }
 
 function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions): string {
@@ -3990,14 +4049,20 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
     const providerPackageAuthority = acpxProviderPackageAuthority(
       sidecarPath, packageRoot, input.options.acpxAgent,
     );
+    const acpxAgent = input.options.acpxAgent ?? "codex";
+    const acpxEnvironment = normalizeTransportHomeEnvironment({
+      ...input.options,
+      provider: "acpx",
+      acpxAgent,
+    });
     const credentialBinding = createAcpxCredentialBinding(
-      input.options.environment, input.options.acpxAgent ?? "codex", input.identity.normalizedSessionId,
+      acpxEnvironment, acpxAgent, input.identity.normalizedSessionId,
     );
-    const credentialFile = assertAcpxCredentialFileAdmissible(input.options.environment, input.options.acpxAgent ?? "codex");
+    const credentialFile = assertAcpxCredentialFileAdmissible(acpxEnvironment, acpxAgent);
     return {
       ...createSanitizedAcpxSpawnInput(
-        input.options.environment,
-        input.options.acpxAgent ?? "codex",
+        acpxEnvironment,
+        acpxAgent,
       ).env,
       ...(credentialBinding === undefined ? {} : { [ACPX_CREDENTIAL_BINDING_ENV]: credentialBinding }),
       ...(input.options.acpxAgent === "grok" && input.options.environment?.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET
@@ -4414,25 +4479,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("acpxMode requires the ACPX provider");
     }
     if (options.provider === "acpx") resolveAcpxProviderMode(options.acpxAgent ?? "codex", options.acpxMode);
-    if (options.homeMode === "preconfigured") {
-      if ((options.provider ?? "codex") !== "codex" && !(options.provider === "acpx" && ["claude", "codex"].includes(options.acpxAgent ?? "codex"))) {
-        throw new Error("preconfigured_home_unsupported_provider");
-      }
-      const source = options.environment ?? process.env;
-      const homes = options.runnerFilesystemRoot ? Object.fromEntries(
-        ["HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
-          .flatMap(key => source[key] === undefined ? [] : [[key, source[key]!]]),
-      ) : preconfiguredHomeEnvironment(source);
-      if (!homes.HOME) throw new Error("preconfigured_home_unavailable");
-      this.options = { ...options, environment: { ...source, ...homes,
-        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-        ...(options.acpxAgent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
-      } };
-    }
-    if (options.homeMode !== "preconfigured" && options.environment?.PAPERCLIP_RUNNER_HOME_MODE !== undefined) {
-      const environment = { ...options.environment };
-      delete environment.PAPERCLIP_RUNNER_HOME_MODE;
-      this.options = { ...options, environment };
+    const normalizedEnvironment = normalizeTransportHomeEnvironment(options);
+    if (normalizedEnvironment !== options.environment) {
+      this.options = { ...options, environment: normalizedEnvironment };
     }
     if (options.adoptExistingRunner && !options.stateDirectory?.trim()) {
       throw new Error("native_adopted_runner_state_directory_required");
@@ -5279,6 +5328,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ? await this.#registerControlPlane(core, desired)
       : null;
     const previousRelease = this.#controlPlaneRelease;
+    const previousCheckpoint = this.#controlPlaneCheckpoint;
     let previousReleased = false;
     let activationStarted = false;
     try {
@@ -5426,6 +5476,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!previousReleased) await previousRelease?.();
       previousReleased = true;
       this.#controlPlaneRelease = registration?.release ?? null;
+      this.#controlPlaneCheckpoint = registration?.checkpoint ?? null;
       this.#releaseEpisode = null;
       if (retainingSource) {
         core.enableSemanticInputDispatch(desired);
@@ -5436,7 +5487,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
-      if (!this.#closed) this.#controlPlaneRelease = previousReleased ? null : previousRelease;
+      if (!this.#closed) {
+        this.#controlPlaneRelease = previousReleased ? null : previousRelease;
+        this.#controlPlaneCheckpoint = previousReleased ? null : previousCheckpoint;
+      }
       await Promise.resolve()
         .then(() => registration?.release())
         .catch(() => undefined);
@@ -5444,6 +5498,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Once the completed handoff is exposed, an activation failure makes
         // both routes unavailable; neither remains an ordinary-work owner.
         this.#controlPlaneRelease = null;
+        this.#controlPlaneCheckpoint = null;
         if (!previousReleased) {
           await Promise.resolve()
             .then(() => previousRelease?.())
@@ -6546,16 +6601,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? [["OpenCode proxy", opencodeProxyPath], ["OpenCode executable", opencodeExecutable!]] as const
           : [["ACPX sidecar", acpxSidecarPath]] as const),
       ] as const;
-      for (const [label, candidate] of providerPaths) {
-        if (
-          candidate.startsWith("/Users/") ||
-          /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
-        ) {
-          throw new Error(
-            `runner_remote_provider_artifact_incompatible: ${label} path belongs to the controller host`,
-          );
-        }
-      }
+      assertRemoteProviderPathsNotControllerHost(
+        this.options.providerPackRoot,
+        providerPaths,
+      );
       if (!this.options.providerNodeCommand) {
         throw new Error(
           "runner_remote_provider_launch_unprepared: remote JS provider omitted its provider-pack Node executable",
@@ -7134,12 +7183,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!this.options.adoptExistingRunner) {
         if (localStateOwner) {
           if (!candidateRunnerState) throw new Error("native_runner_authority_rotation_state_unavailable");
-          assertSuspendedRunnerState(candidateRunnerState, identity);
+          assertStagedSourceSuspendState(candidateRunnerState, controlPlaneState, identity);
         } else {
           if (!this.options.readRunnerState || !this.options.prepareExternalRunnerState) throw new Error("native_runner_prp_run_rotation_unavailable");
           await this.options.prepareExternalRunnerState();
-          assertSuspendedRunnerState(await this.options.readRunnerState(), identity);
+          candidateRunnerState = await this.options.readRunnerState();
+          assertStagedSourceSuspendState(candidateRunnerState, controlPlaneState, identity);
         }
+      } else if (candidateRunnerState === null && this.options.readRunnerState) {
+        candidateRunnerState = await this.options.readRunnerState();
       }
       sourceAttachmentTarget = queuedSourceAttachment ? null : desiredIdentity;
       desiredIdentity = identity;
@@ -7458,6 +7510,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Reconnecting the exact run authority has no run.attach command to wake
     // provider restoration. Queue a unique, side-effect-free barrier before
     // runnerd starts so every provider backend restores its durable session.
+    const providerCleanupStopCommandId =
+      sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
+        ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
+        : null;
     const recoveryProbeCommandId =
       warmRecovery === null && exactAuthority && runAttachment === null
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
@@ -7846,6 +7902,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // restores the provider. An adopted runner had no launch step.
     if (adoptedRunner) this.#startupSteps?.begin("provider.session.load");
     else this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    if (providerCleanupStopCommandId !== null) {
+      await this.#waitCommand("turn.stop", providerCleanupStopCommandId, admissionDeadline, true);
+    }
     if (recoveryProbeCommandId !== null) {
       await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId, admissionDeadline, true);
       if (this.#checkpointProviderIdentityExpectation !== null) {
@@ -10037,6 +10096,7 @@ export const runnerdLaunchProfileInternals = Object.freeze({
   openedThreadModelProvider,
   acpxProviderPackageAuthority,
   acpxRunnerLaunchProfile,
+  assertRemoteProviderPathsNotControllerHost,
   resolveBuildOwnedCliArtifact,
   resolveRunnerOpenCodeExecutable,
   maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,

@@ -396,6 +396,11 @@
   --gtc-folder-row-actions: 1rem minmax(0, 1fr) auto auto;
   --sz-folder-rail: 13.25rem;
   --sz-folder-sheet-max: 80dvh;
+  --sz-record-drawer-default: 672px;
+  --sz-record-drawer-min: 400px;
+  --sz-record-drawer-viewport-margin: 48px;
+  --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
+  --sz-record-popover-max-h: 80dvh;
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -2968,6 +2973,60 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   border-radius: calc(var(--radius) - 3px);
   background-color: color-mix(in oklab, var(--accent) 35%, transparent);
   overflow-x: auto;
+}
+
+.paperclip-mermaid-interactive {
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.paperclip-mermaid-interactive:hover,
+.paperclip-mermaid-interactive:focus-visible {
+  border-color: color-mix(in oklab, var(--foreground) 25%, var(--border));
+}
+
+.paperclip-mermaid-expand-hint {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.4rem;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 4px);
+  background-color: color-mix(in oklab, var(--background) 85%, transparent);
+  color: var(--muted-foreground);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, color 150ms ease;
+}
+
+.paperclip-mermaid-interactive:hover .paperclip-mermaid-expand-hint,
+.paperclip-mermaid-interactive:focus-visible .paperclip-mermaid-expand-hint {
+  opacity: 1;
+  color: var(--foreground);
+}
+
+.paperclip-mermaid-gallery {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--card);
+  color: var(--card-foreground);
+  max-width: 90vw;
+  max-height: 82vh;
+}
+
+.paperclip-mermaid-gallery svg {
+  display: block;
+  width: min(82vw, 68rem);
+  max-width: 82vw !important;
+  max-height: 76vh;
+  height: auto;
 }
 
 .paperclip-mermaid svg {

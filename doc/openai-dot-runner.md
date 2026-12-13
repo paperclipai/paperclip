@@ -45,6 +45,9 @@ Runner setting in addition to Dot.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
+If the default computer cannot run Dot, an invitation uses the active managed
+Runner sandbox when one is available. This choice applies to the invited agent.
+
 The setup prompt asks Dot to handle routine text replies to your direct Paperclip
 chat messages in the same chat. This includes checking task status, assignees,
 or comment counts when you ask and Dot already has access. If Dot needs to confirm

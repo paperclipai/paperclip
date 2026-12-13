@@ -7,6 +7,9 @@ import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readabl
   reviewOutcomeIssueIds } from "./native-task-context-access.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
+import {
+  assertTaskReassignmentStorageCompatible,
+} from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import { aiConnectionService } from "../ai-connections.js";
@@ -51,6 +54,7 @@ import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } 
 import { callProjectTool } from "../project-tools.js";
 import { callResponsibilityTool, isResponsibilityTool, RESPONSIBILITY_TOOL_NAMES, responsibilityToolsDisabledError } from "../responsibility-tools.js";
 import { callRoutineTool, ROUTINE_TOOL_NAMES } from "../routine-tools.js";
+import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -164,7 +168,7 @@ import { logger } from "../../middleware/logger.js";
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
 const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
-const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable"]);
+const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable", "attach_record_file"]);
 const IMPLEMENTED_OPERATIONS = new Set<string>([
   "send_chat_message",
   "submit_complaint", "submit_suggestion",
@@ -175,7 +179,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context",
-  ...RESPONSIBILITY_TOOL_NAMES, ...ROUTINE_TOOL_NAMES,
+  ...RESPONSIBILITY_TOOL_NAMES, ...ROUTINE_TOOL_NAMES, ...RECORD_TOOL_NAMES,
 ]);
 
 /** Closed first-party native Muse profile. No connector, generic API, credential or workspace grants. */
@@ -997,6 +1001,32 @@ export class PaperclipRunnerToolAuthority {
         if (!apiUrl || !token) throw new Error("Routine tool authentication is unavailable");
         return callRoutineTool({ name: call.tool, arguments: input, apiUrl, token,
           companyId: this.binding.companyId, companyPrefix: await this.#companyPagePrefix() });
+      }
+      case "list_record_databases":
+      case "get_record_database":
+      case "create_record_database":
+      case "update_record_database":
+      case "query_records":
+      case "get_record":
+      case "upsert_record":
+      case "update_record":
+      case "attach_record_file": {
+        const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+        const token = this.#apiToken(context);
+        if (!apiUrl || !token) throw new Error("Record tool authentication is unavailable");
+        return callRecordTool({
+          name: call.tool,
+          arguments: input,
+          apiUrl,
+          token,
+          companyId: this.binding.companyId,
+          issueId: this.binding.issueId,
+          agentId: this.binding.agentId,
+          agentRole: context.actor.role,
+          runId: this.binding.runId,
+          companyPrefix: await this.#companyPagePrefix(),
+          readFile: (file) => this.#readApiFile(file),
+        });
       }
       case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), await this.#companyPagePrefix());
       case "hire_agent": {
@@ -1855,8 +1885,8 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #readApiFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }> {
+    await this.#assertDotApiFileAccess("", { files: [file] });
     if (this.binding.dotRuntime) {
-      await this.#assertDotApiFileAccess("", { files: [file] });
       if (file.path) {
         const bytes = await readWorkspaceUploadFile(this.binding.workspaceRoot!, file.path);
         await this.#assertDotApiFileAccess("", { files: [file] });
@@ -2448,8 +2478,9 @@ export class PaperclipRunnerToolAuthority {
         authorizedChannel?.kind === "existing"
           ? authorizedChannel.channel.defaultProjectId
           : null;
+      const explicitProjectId = nullableProviderId(input.projectId);
       const projectId =
-        nullableProviderId(input.projectId) ??
+        explicitProjectId ??
         parentProjectId ??
         channelDefaultProjectId;
       if (this.binding.museRuntime && projectId) {
@@ -2475,8 +2506,21 @@ export class PaperclipRunnerToolAuthority {
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy },
       });
       if (trust.kind === "denied") throw forbidden(trust.detail);
+      const createExecutionPolicy =
+        input.requiredQualityReview !== undefined
+          ? normalizeIssueExecutionPolicy({
+              ...(trust.kind === "low_trust_review"
+                ? { authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }
+                : {}),
+              requiredQualityReview: requiredQualityReviewSchema.parse(input.requiredQualityReview),
+            })
+          : trust.kind === "low_trust_review"
+            ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
+            : undefined;
       return {
         projectId,
+        explicitProjectId,
+        createExecutionPolicy,
         trust,
         parentIssueId,
         placedParentId,
@@ -2490,6 +2534,8 @@ export class PaperclipRunnerToolAuthority {
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
       const {
         projectId,
+        explicitProjectId,
+        createExecutionPolicy,
         trust,
         parentIssueId,
         placedParentId,
@@ -2542,16 +2588,11 @@ export class PaperclipRunnerToolAuthority {
       const createInput = {
         id: issueId,
         projectId,
+        ...(explicitProjectId ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: this.#privacyActor(context.run),
+        ...(createExecutionPolicy !== undefined ? { executionPolicy: createExecutionPolicy } : {}),
         ...(trust.kind === "low_trust_review" ? {
-          executionPolicy: { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) },
           sourceTrust: buildLowTrustSourceTrust({ issueId, runId: this.binding.runId, agentId: this.binding.agentId }),
-        } : {}),
-        ...(input.requiredQualityReview !== undefined ? {
-          executionPolicy: normalizeIssueExecutionPolicy({
-            ...(trust.kind === "low_trust_review" ? { authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } } : {}),
-            requiredQualityReview: requiredQualityReviewSchema.parse(input.requiredQualityReview),
-          }),
         } : {}),
         initialPlan: nullableProviderId(input.initialPlan),
         title: requiredString(input.title),
@@ -2788,6 +2829,13 @@ export class PaperclipRunnerToolAuthority {
       const target = await authorize(tx as unknown as Db, context.run);
       if (await priorReceipt(tx as unknown as Db)) return null;
       validate(target);
+      if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
+        await assertTaskReassignmentStorageCompatible(tx as unknown as Db, {
+          companyId: this.binding.companyId,
+          target,
+          assigneeAgentId,
+        });
+      }
       await assertReassignmentComment(tx as unknown as Db, target);
       return target;
     });
@@ -2842,6 +2890,13 @@ export class PaperclipRunnerToolAuthority {
       const prior = await priorReceipt(tx);
       if (prior) return prior;
       validate(target);
+      if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
+        await assertTaskReassignmentStorageCompatible(tx, {
+          companyId: this.binding.companyId,
+          target,
+          assigneeAgentId,
+        });
+      }
       if (target.executionRunId && target.executionRunId !== prepared?.executionRunId) {
         throw new Error("paperclip_runner_reassignment_conflict: a new execution started; refresh before retrying");
       }

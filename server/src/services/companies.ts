@@ -122,6 +122,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     status: companies.status,
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
+    stopReason: companies.stopReason,
+    stoppedAt: companies.stoppedAt,
+    aiBillingPolicy: companies.aiBillingPolicy,
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
@@ -551,7 +554,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return result.company;
     },
 
-    remove: (id: string) => deleteCompany(db, id),
+    remove: (id: string, actorUserId?: string | null) => deleteCompany(db, id, actorUserId),
 
     stats: () =>
       Promise.all([

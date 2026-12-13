@@ -18,6 +18,7 @@ export {
 } from "./oauthFailureMessages";
 import { bindAccount } from "@/lib/account-scope";
 import { StepHeader } from "./ConnectionSetupHeader";
+import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
@@ -4407,16 +4408,41 @@ function KeyStep({
 
         {!usingVercel && method?.auth === "oauth" && customerOAuthClientRequired ? (
           <div id={customOAuthFieldsId} role="region" aria-label="Your OAuth app">
-            <OAuthClientFields
-              entry={entry}
-              method={method}
-              callbackUrl={oauthCallbackUrl}
-              clientId={oauthClientId}
-              onClientIdChange={onOAuthClientIdChange}
-              clientSecret={oauthClientSecret}
-              onClientSecretChange={onOAuthClientSecretChange}
-              required
-            />
+            {selfHostedGoogleClient ? (
+              <GoogleOAuthAgentSetup
+                entry={entry}
+                method={method}
+                callbackUrl={oauthCallbackUrl}
+                hasCredentials={
+                  oauthClientId.trim().length > 0
+                  || oauthClientSecret.trim().length > 0
+                }
+                error={error}
+                manualFields={
+                  <OAuthClientFields
+                    entry={entry}
+                    method={method}
+                    callbackUrl={oauthCallbackUrl}
+                    clientId={oauthClientId}
+                    onClientIdChange={onOAuthClientIdChange}
+                    clientSecret={oauthClientSecret}
+                    onClientSecretChange={onOAuthClientSecretChange}
+                    required
+                  />
+                }
+              />
+            ) : (
+              <OAuthClientFields
+                entry={entry}
+                method={method}
+                callbackUrl={oauthCallbackUrl}
+                clientId={oauthClientId}
+                onClientIdChange={onOAuthClientIdChange}
+                clientSecret={oauthClientSecret}
+                onClientSecretChange={onOAuthClientSecretChange}
+                required
+              />
+            )}
           </div>
         ) : null}
 
