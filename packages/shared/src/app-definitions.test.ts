@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1607,6 +1607,7 @@ describe("AppDefinition catalog", () => {
       "aws:aws-role:accessLevel",
       "aws:aws-role:endpointRegion",
       "clickhouse:mcp-oauth:serviceId",
+      "grafana:rest-api-key:stack",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
       "shopify:storefront-mcp:storeDomain",
@@ -2036,4 +2037,20 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Grafana in the app store with stack tenant field, rest_api method, agent instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "grafana");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/grafana.svg");
+  expect(app!.agentInstructions?.id).toBe("grafana-default-v1");
+  const restMethod = app!.methods.find((method) => method.key === "rest-api-key");
+  expect(restMethod?.transport).toBe("rest_api");
+  expect(restMethod?.auth).toBe("api_key");
+  expect(restMethod?.defaults?.serverUrlTemplate).toBe("https://{stack}.grafana.net/api");
+  expect(restMethod?.tenantFields?.some((f) => f.key === "stack")).toBe(true);
+  expect(recommendedDefaultsForApp(app!, "rest-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });

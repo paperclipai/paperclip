@@ -837,6 +837,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/attio.svg",
       "darkAsset": "/brands/apps/attio-dark.svg"
+    },
+    {
+      "slug": "grafana",
+      "provider": "Grafana",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/grafana.svg"
     }
   ]
 }

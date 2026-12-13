@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "grafana",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Reviewed native REST adapter covering 10 Grafana HTTP API tools (7 read: folders, search, dashboard detail, datasources, annotations, alert rules, firing alerts; 3 write: create folder, create annotation, save dashboard).",
+      "evidence": [
+        "https://grafana.com/docs/grafana/latest/developers/http_api/",
+        "https://grafana.com/docs/grafana/latest/administration/service-accounts/"
+      ],
+      "keyPermissions": "Create a Grafana Service Account token in Administration -> Users and access -> Service accounts with the minimum role required for your workflows.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: live browser connect on savvykayak3108.grafana.net probed GET /api/folders (200), discovered 10 reviewed REST tools (7 Read, 3 Write) all defaulted to Allowed; real Paperclip agent task (CON-9) invoked grafana_list_folders and grafana_search returning live folder sharedwithme."
     }
   ]
 }
