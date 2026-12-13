@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "templated",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Templated account quota, templates, layers, folders, and renders, and generate new image/PDF renders or delete templates via the Templated v1 REST API.",
+      "evidence": [
+        "https://api.templated.io/v1",
+        "https://templated.io/docs"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (read-only): Connected live via vaulted API key against https://api.templated.io/v1, verified all 8 reviewed REST tools default to Allowed with Track D templated-default-v1 enabled, and ran real Paperclip Runner agent task executing templated_get_account, templated_list_templates, templated_list_renders, and templated_list_folders returning live account quota (Free plan, 0/50 credits used, team 315d4a18-09ea-4288-85ff-6fd868384c8c). Not run live: templated_create_render, templated_delete_template, reconnect, and revocation (write/delete response handling and secret redaction are covered by unit tests).",
+      "keyPermissions": "Copy your API key from the Templated dashboard under API Keys. The key stays encrypted in the Paperclip vault."
     }
   ]
 }
