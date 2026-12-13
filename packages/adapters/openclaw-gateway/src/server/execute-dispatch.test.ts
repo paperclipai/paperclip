@@ -1,6 +1,15 @@
+import { generateKeyPairSync, verify, type KeyObject } from "node:crypto";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+type ConnectParams = {
+  auth?: { token?: string; deviceToken?: string };
+  client: { id: string; mode: string; platform: string; deviceFamily?: string };
+  role: string;
+  scopes: string[];
+  device?: { id: string; publicKey: string; signature: string; signedAt: number; nonce: string };
+};
 
 const websocketState = vi.hoisted(() => ({
   connectionAttempts: 0,
@@ -8,6 +17,7 @@ const websocketState = vi.hoisted(() => ({
   failAgentRequests: 0,
   events: [] as string[],
   messages: [] as string[],
+  connectParams: [] as ConnectParams[],
   assistantChunks: [] as Array<{ delta: string; text?: string }>,
 }));
 
@@ -40,6 +50,7 @@ vi.mock("ws", async () => {
     send(payload: string) {
       const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string } };
       if (request.method === "agent") websocketState.messages.push(request.params?.message ?? "");
+      if (request.method === "connect") websocketState.connectParams.push(JSON.parse(payload).params);
       websocketState.events.push(`send:${request.method}`);
       if (request.method === "agent" && websocketState.failAgentRequests > 0) {
         websocketState.failAgentRequests--;
@@ -77,6 +88,23 @@ vi.mock("ws", async () => {
 });
 
 import { execute } from "./execute.js";
+import { testEnvironment } from "./test.js";
+
+function expectConnectSignature(publicKey: KeyObject, auth: ConnectParams["auth"]) {
+  expect(websocketState.connectParams).toHaveLength(1);
+  const { client, role, scopes, device, auth: sentAuth } = websocketState.connectParams[0]!;
+  expect(sentAuth).toEqual(auth);
+  expect(device).toBeDefined();
+  if (!device) throw new Error("Missing device proof in connect");
+  expect(device.nonce).toBe("test-nonce");
+  expect(device.publicKey).toBe(publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64url"));
+  const signedToken = auth?.token ?? auth?.deviceToken ?? "";
+  const payload = [
+    "v3", device.id, client.id, client.mode, role, scopes.join(","), device.signedAt,
+    signedToken, device.nonce, client.platform, client.deviceFamily ?? "",
+  ].join("|");
+  expect(verify(null, Buffer.from(payload), publicKey, Buffer.from(device.signature, "base64url"))).toBe(true);
+}
 
 function createContext(input: {
   onDispatch?: () => void;
@@ -119,11 +147,52 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.failAgentRequests = 0;
     websocketState.events = [];
     websocketState.messages = [];
+    websocketState.connectParams = [];
     websocketState.assistantChunks = [];
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each([
+    { deviceToken: "paired-token" },
+    { token: "shared-token", deviceToken: "paired-token" },
+  ])("signs the presented credential in the run handshake (%j)", async (auth) => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const ctx = createContext();
+    Object.assign(ctx.config, {
+      disableDeviceAuth: false,
+      devicePrivateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
+      deviceToken: auth.deviceToken,
+      authToken: auth.token,
+      scopes: ["operator.write"],
+    });
+
+    expect((await execute(ctx)).exitCode).toBe(0);
+    expectConnectSignature(publicKey, auth);
+  });
+
+  it.each([
+    { deviceToken: "paired-token" },
+    { token: "shared-token", deviceToken: "paired-token" },
+  ])("signs the presented credential in the connection test (%j)", async (auth) => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "openclaw_gateway",
+      config: {
+        url: "ws://127.0.0.1:18789",
+        devicePrivateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
+        deviceToken: auth.deviceToken,
+        authToken: auth.token,
+        scopes: ["operator.write"],
+      },
+    });
+
+    expectConnectSignature(publicKey, auth);
+    expect(result.status).toBe("pass");
+    expect(result.checks.map((check) => check.code)).toContain("openclaw_gateway_probe_ok");
   });
 
   it("preserves a space delta when the event also includes accumulated text", async () => {

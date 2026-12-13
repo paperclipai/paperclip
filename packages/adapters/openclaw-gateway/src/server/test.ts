@@ -6,6 +6,7 @@ import type {
 import { asString, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
+import { buildDeviceProof, resolveDeviceIdentity, type GatewayDeviceIdentity } from "./device-auth.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -94,6 +95,13 @@ async function probeGateway(input: {
   url: string;
   headers: Record<string, string>;
   authToken: string | null;
+  pairedDevice: {
+    identity: GatewayDeviceIdentity;
+    token: string;
+    clientId: string;
+    clientMode: string;
+    deviceFamily: string | null;
+  } | null;
   role: string;
   scopes: string[];
   timeoutMs: number;
@@ -139,6 +147,31 @@ async function probeGateway(input: {
         }
 
         const connectId = randomUUID();
+        const { pairedDevice } = input;
+        const clientId = pairedDevice?.clientId ?? "gateway-client";
+        const clientMode = pairedDevice?.clientMode ?? "probe";
+        const auth = {
+          ...(input.authToken ? { token: input.authToken } : {}),
+          ...(pairedDevice ? { deviceToken: pairedDevice.token } : {}),
+        };
+        let device;
+        if (pairedDevice) {
+          try {
+            device = buildDeviceProof(pairedDevice.identity, {
+              clientId,
+              clientMode,
+              role: input.role,
+              scopes: input.scopes,
+              auth,
+              nonce,
+              platform: process.platform,
+              deviceFamily: pairedDevice.deviceFamily,
+            });
+          } catch {
+            finish("failed");
+            return;
+          }
+        }
         ws.send(
           JSON.stringify({
             type: "req",
@@ -148,20 +181,16 @@ async function probeGateway(input: {
               minProtocol: 4,
               maxProtocol: 4,
               client: {
-                id: "gateway-client",
+                id: clientId,
                 version: "paperclip-probe",
                 platform: process.platform,
-                mode: "probe",
+                mode: clientMode,
+                ...(pairedDevice?.deviceFamily ? { deviceFamily: pairedDevice.deviceFamily } : {}),
               },
               role: input.role,
               scopes: input.scopes,
-              ...(input.authToken
-                ? {
-                    auth: {
-                      token: input.authToken,
-                    },
-                  }
-                : {}),
+              ...(input.authToken || pairedDevice ? { auth } : {}),
+              ...(device ? { device } : {}),
             },
           }),
         );
@@ -252,7 +281,13 @@ export async function testEnvironment(
   const role = nonEmpty(config.role) ?? "operator";
   const scopes = toStringArray(config.scopes);
 
-  if (authToken || password) {
+  const deviceToken = nonEmpty(config.deviceToken);
+  const devicePrivateKey = nonEmpty(config.devicePrivateKeyPem);
+  const disableDeviceAuth = config.disableDeviceAuth === true ||
+    ["true", "1"].includes(nonEmpty(config.disableDeviceAuth)?.toLowerCase() ?? "");
+  const hasPairedDevice = !disableDeviceAuth && Boolean(deviceToken && devicePrivateKey);
+
+  if (authToken || password || hasPairedDevice) {
     checks.push({
       code: "openclaw_gateway_auth_present",
       level: "info",
@@ -273,6 +308,15 @@ export async function testEnvironment(
         url: url.toString(),
         headers,
         authToken,
+        pairedDevice: hasPairedDevice && deviceToken && devicePrivateKey
+          ? {
+              identity: resolveDeviceIdentity(devicePrivateKey),
+              token: deviceToken,
+              clientId: nonEmpty(config.clientId) ?? "gateway-client",
+              clientMode: nonEmpty(config.clientMode) ?? "backend",
+              deviceFamily: nonEmpty(config.deviceFamily),
+            }
+          : null,
         role,
         scopes: scopes.length > 0 ? scopes : ["operator.admin"],
         timeoutMs: 3_000,
