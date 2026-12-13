@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "softr",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Softr workspaces, apps, databases, tables, records, and workflows via Softr's official hosted MCP server using a vaulted Personal Access Token.",
+      "evidence": [
+        "https://mcp.softr.io/mcp",
+        "https://docs.softr.io"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
+      "keyPermissions": "Create a Personal Access Token in Softr Studio account settings. The token inherits the user's workspace permissions; Paperclip cannot elevate token permissions."
     }
   ]
 }
