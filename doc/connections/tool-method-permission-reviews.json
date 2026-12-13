@@ -3311,6 +3311,23 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "prismic",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect and manage Prismic repositories, custom types, slices, documents, and media via Prismic hosted MCP.",
+      "evidence": [
+        "https://mcp.prismic.io/.well-known/oauth-protected-resource",
+        "https://mcp.prismic.io/.well-known/oauth-authorization-server",
+        "https://prismic.io/docs/ai"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.prismic.io/mcp`, discovered all MCP tools with explicit reviewedTools classification and quarantineNewEntries enabled, confirmed all actions default to Allowed, and executed a real Paperclip Runner agent task returning live Prismic repository data. (write mutations and token refresh not separately exercised in automated run)",
+      "providerDefaultReason": "Prismic's OAuth authorization server metadata publishes no scopes_supported list; repository permissions are governed by the authenticated Prismic account during browser OAuth consent."
     }
   ]
 }

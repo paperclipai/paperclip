@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,28 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Prismic in the app store with OAuth DCR, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "prismic");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/prismic.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/prismic-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("prismic-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: { serverUrl: "https://mcp.prismic.io/mcp" },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(24);
+  expect(app!.reviewedTools?.write).toHaveLength(7);
+  expect(app!.reviewedTools?.destructive).toHaveLength(10);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["list_repositories", "list_locales", "query_documents"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["create_document", "create_release", "upload_asset"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["archive_documents", "delete_releases", "publish_release"]));
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

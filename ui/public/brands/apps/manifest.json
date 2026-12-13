@@ -849,6 +849,13 @@
       "provider": "Otter.ai",
       "catalogVisible": true,
       "localAsset": "/brands/apps/otter-ai.png"
+    },
+    {
+      "slug": "prismic",
+      "provider": "Prismic",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/prismic.svg",
+      "darkAsset": "/brands/apps/prismic-dark.svg"
     }
   ]
 }
