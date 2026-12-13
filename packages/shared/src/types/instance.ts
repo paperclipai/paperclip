@@ -118,6 +118,7 @@ export interface InstanceExperimentalSettings {
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;
   enableGoalsSidebarLink: boolean;
+  enableTaskToasts: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
   enablePaperclipDeveloperMode: boolean;

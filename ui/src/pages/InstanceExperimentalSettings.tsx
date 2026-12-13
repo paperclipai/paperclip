@@ -490,6 +490,17 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Task pop-ups"
+          description="Show a pop-up for changes on tasks you take part in. Turn it off to see task changes only in Inbox and Tasks."
+          checked={experimentalQuery.data?.enableTaskToasts ?? true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableTaskToasts: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableTaskToasts"
+          managed={managedKeys.enableTaskToasts}
+          ariaLabel="Toggle task pop-ups setting"
+        />
+
+        <ExperimentalToggleCard
           title="Experimental File Viewer"
           description="Show task detail controls for browsing and previewing workspace files relative to a task."
           checked={enableExperimentalFileViewer}

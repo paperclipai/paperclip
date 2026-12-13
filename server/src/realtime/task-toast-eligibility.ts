@@ -2,6 +2,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { extractUserMentionIds, type LiveEvent } from "@paperclipai/shared";
 import { touchedByUserCondition } from "../services/issue-participation.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 
 const TASK_ACTIONS = new Set(["issue.created", "issue.updated", "issue.comment_added"]);
 const RUN_STATUSES = new Set(["failed", "timed_out", "cancelled"]);
@@ -20,6 +21,7 @@ export async function taskToastEligible(db: Db, event: LiveEvent, userId: string
     issueId = run?.issueId ?? null;
   }
   if (!issueId) return false;
+  if ((await instanceSettingsService(db).getExperimental()).enableTaskToasts === false) return false;
 
   const [issue] = await db.select({
     description: issues.description,

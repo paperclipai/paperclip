@@ -353,6 +353,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableTaskToasts: {
+    title: "Task pop-ups",
+    description:
+      "Show a pop-up for changes on tasks you take part in. Turn it off to see task changes only in Inbox and Tasks.",
+    tier: "preference",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
   enableSimplifiedEnglishInteractions: {
     title: "Simplified English Interactions",
     description:
