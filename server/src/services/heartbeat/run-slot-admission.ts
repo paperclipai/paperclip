@@ -34,6 +34,8 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
 }
 
 export function instanceMaxConcurrentRuns(env: NodeJS.ProcessEnv = process.env): number | null {
-  const value = Number.parseInt(env.PAPERCLIP_MAX_CONCURRENT_RUNS ?? "", 10);
-  return Number.isFinite(value) && value > 0 ? value : null;
+  const raw = env.PAPERCLIP_MAX_CONCURRENT_RUNS?.trim() ?? "";
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
