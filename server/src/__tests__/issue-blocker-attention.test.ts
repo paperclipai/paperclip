@@ -1042,6 +1042,33 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await expect(svc.count(companyId, { attention: "blocked", q: "Public context" })).resolves.toBe(1);
   });
 
+  it("detects external_wait blockedInboxAttention on the normal issue list path", async () => {
+    const { companyId } = await createCompany("BIXN");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "BIXN-1",
+      title: "Blocked on vendor normal list",
+      status: "blocked",
+      description: [
+        "Waiting on external review.",
+        "external owner: Vendor Security Team",
+        "external action: Approve the staging certificate",
+      ].join("\n"),
+    });
+
+    const rows = await svc.list(companyId, { includeBlockedInboxAttention: true });
+    const issue = rows.find((row) => row.id === issueId);
+
+    expect(issue?.description).toContain("Waiting on external review.");
+    expect(issue?.blockedInboxAttention).toMatchObject({
+      state: "external_wait",
+      reason: "external_owner_action",
+      owner: { type: "external", label: null },
+      action: { label: "External owner action", detail: null },
+      redaction: { externalDetailsRedacted: true, secretFieldsOmitted: true },
+    });
+  });
+
   it("excludes healthy active blockers from blocked inbox attention", async () => {
     const { companyId, agentId } = await createCompany("BIB");
     const parentId = await insertIssue({ companyId, identifier: "BIB-1", title: "Blocked source", status: "blocked" });

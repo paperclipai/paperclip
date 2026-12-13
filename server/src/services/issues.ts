@@ -3727,6 +3727,7 @@ export type AssembleIssueListRowsInput = {
   includeLiveDescendantSummary: boolean;
   liveDescendantCountByIssueId: Map<string, LiveDescendantCounts>;
   contextUserId?: string;
+  descriptionsDecoded?: boolean;
 };
 
 export function assembleIssueListRows(
@@ -3752,6 +3753,7 @@ export function assembleIssueListRows(
     includeLiveDescendantSummary,
     liveDescendantCountByIssueId,
     contextUserId,
+    descriptionsDecoded = false,
   } = input;
   const catalogTagIndexByCompany = buildCatalogTagIndexByCompany(catalogByCompanyId);
   const result = new Array<IssueWithLabelsAndRun>(pageRows.length);
@@ -3761,10 +3763,12 @@ export function assembleIssueListRows(
     const safeRow = "claimTokenHash" in row
       ? cloneRowWithoutClaimTokenHash(row)
       : row;
-    const description = decodeDatabaseTextPreview(
-      row.description,
-      ISSUE_LIST_DESCRIPTION_MAX_CHARS,
-    );
+    const description = descriptionsDecoded
+      ? (row.description ?? null)
+      : decodeDatabaseTextPreview(
+          row.description,
+          ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+        );
     const { kvLabels, labels, labelIds } = resolveIssueLabelsForRow(
       row,
       labelsByIssueId,
@@ -9258,6 +9262,12 @@ export function issueService(db: Db) {
         ]);
         return [] as IssueWithLabelsAndRun[];
       }
+      for (let i = 0; i < pageRows.length; i++) {
+        pageRows[i]!.description = decodeDatabaseTextPreview(
+          pageRows[i]!.description,
+          ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+        );
+      }
       options?.onPageRows?.(pageRows);
       if (!(overlapPageQueryWithWave3 && candidateSelection?.parentIdByIssueId)) {
         options?.onPageRowRefs?.(pageRows);
@@ -9342,6 +9352,7 @@ export function issueService(db: Db) {
         includeLiveDescendantSummary,
         liveDescendantCountByIssueId,
         contextUserId,
+        descriptionsDecoded: true,
       });
     },
 
