@@ -143,6 +143,61 @@ interface ParsedBulkResponse {
   results: ParsedDomainResult[];
 }
 
+function parseOptionalNullableNumber(value: unknown, field: string): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  throw new HttpError(502, `Open PageRank returned a mistyped ${field} metric.`, {
+    code: "open_pagerank_invalid_response",
+  });
+}
+
+interface ParsedHistoryEntry {
+  date: string;
+  open_page_rank: number | null;
+  estimated?: boolean;
+}
+
+function parseHistory(value: unknown): ParsedHistoryEntry[] {
+  if (!Array.isArray(value)) {
+    throw new HttpError(502, "Open PageRank returned a non-array history field.", {
+      code: "open_pagerank_invalid_response",
+    });
+  }
+  return value.map(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new HttpError(502, "Open PageRank returned a malformed history entry.", {
+        code: "open_pagerank_invalid_response",
+      });
+    }
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.date !== "string" || !entry.date.trim()) {
+      throw new HttpError(502, "Open PageRank returned a history entry missing date.", {
+        code: "open_pagerank_invalid_response",
+      });
+    }
+    const score = parseOptionalNullableNumber(entry.open_page_rank, "history.open_page_rank");
+    if (score === undefined) {
+      throw new HttpError(502, "Open PageRank returned a history entry missing open_page_rank.", {
+        code: "open_pagerank_invalid_response",
+      });
+    }
+    const out: ParsedHistoryEntry = {
+      date: entry.date,
+      open_page_rank: score,
+    };
+    if (entry.estimated !== undefined) {
+      if (typeof entry.estimated !== "boolean") {
+        throw new HttpError(502, "Open PageRank returned a mistyped history.estimated flag.", {
+          code: "open_pagerank_invalid_response",
+        });
+      }
+      out.estimated = entry.estimated;
+    }
+    return out;
+  });
+}
+
 function parseBulkResponse(body: unknown, includeHistory: boolean): ParsedBulkResponse {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new HttpError(502, "Open PageRank returned an invalid response payload.", {
@@ -178,17 +233,14 @@ function parseBulkResponse(body: unknown, includeHistory: boolean): ParsedBulkRe
       domain: entry.domain,
       found: entry.found,
     };
-    if (entry.open_page_rank !== undefined) {
-      out.open_page_rank = typeof entry.open_page_rank === "number" ? entry.open_page_rank : null;
-    }
-    if (entry.rank !== undefined) {
-      out.rank = typeof entry.rank === "number" ? entry.rank : null;
-    }
-    if (entry.referring_domains !== undefined) {
-      out.referring_domains = typeof entry.referring_domains === "number" ? entry.referring_domains : null;
-    }
-    if (includeHistory && Array.isArray(entry.history)) {
-      out.history = entry.history;
+    const openPageRank = parseOptionalNullableNumber(entry.open_page_rank, "open_page_rank");
+    if (openPageRank !== undefined) out.open_page_rank = openPageRank;
+    const rank = parseOptionalNullableNumber(entry.rank, "rank");
+    if (rank !== undefined) out.rank = rank;
+    const referringDomains = parseOptionalNullableNumber(entry.referring_domains, "referring_domains");
+    if (referringDomains !== undefined) out.referring_domains = referringDomains;
+    if (includeHistory && entry.history !== undefined) {
+      out.history = parseHistory(entry.history);
     }
     return out;
   });

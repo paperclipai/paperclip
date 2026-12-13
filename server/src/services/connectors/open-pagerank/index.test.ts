@@ -226,9 +226,20 @@ describe("open-pagerank connector", () => {
       details: { code: "open_pagerank_invalid_response" },
     });
 
-    for (const badBody of [{}, [], { as_of: "2026-11-01", count: 1, results: "bad" }, { as_of: "2026-11-01", count: 1, results: [{}] }]) {
+    for (const badBody of [
+      {},
+      [],
+      { as_of: "2026-11-01", count: 1, results: "bad" },
+      { as_of: "2026-11-01", count: 1, results: [{}] },
+      { as_of: "2026-11-01", count: 1, results: [{ domain: "example.com", found: true, rank: "broken" }] },
+      { as_of: "2026-11-01", count: 1, results: [{ domain: "example.com", found: true, open_page_rank: "high" }] },
+      { as_of: "2026-11-01", count: 1, results: [{ domain: "example.com", found: true, history: [42] }] },
+      { as_of: "2026-11-01", count: 1, results: [{ domain: "example.com", found: true, history: [{ date: "2026-11-01", open_page_rank: "bad" }] }] },
+    ]) {
       const badShapeClient = openPageRankClient({ Authorization: "Bearer ok" }, async () => jsonResponse(badBody));
-      await expect(badShapeClient.invoke("opr_bulk_domain_ranks", { domains: ["example.com"] })).rejects.toMatchObject({
+      await expect(
+        badShapeClient.invoke("opr_bulk_domain_ranks", { domains: ["example.com"], include_history: true }),
+      ).rejects.toMatchObject({
         status: 502,
         details: { code: "open_pagerank_invalid_response" },
       });
