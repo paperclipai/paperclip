@@ -1392,11 +1392,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             timedOut: false,
             errorMessage,
             errorCode: "openclaw_gateway_wait_error",
-            // The gateway's CLI backend was at its live-session cap. That clears
-            // as soon as another session ends, so let the bounded transient
-            // retry pick the run up instead of leaving the issue stuck.
+            // The gateway's CLI backend was at its live-session cap and refused
+            // to start the run, so no provider work happened. That clears as
+            // soon as another session ends, so let the bounded transient retry
+            // pick the run up instead of leaving the issue stuck.
             ...(CLI_LIVE_SESSION_LIMIT_RE.test(errorMessage)
-              ? { errorFamily: "transient_upstream" as const }
+              ? {
+                  errorFamily: "transient_upstream" as const,
+                  executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const },
+                }
               : {}),
             resultJson: waitPayload,
           };
