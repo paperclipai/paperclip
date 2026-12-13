@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { PaperclipAlreadyRunningError, acquireRunLock } from "../run-lock.js";
+import { PaperclipAlreadyRunningError, acquireRunLock, isLivePaperclipProcess } from "../run-lock.js";
 
 const roots: string[] = [];
 
@@ -58,5 +58,40 @@ describe("acquireRunLock", () => {
     lock.release();
 
     expect(fs.readFileSync(file, "utf8").trim()).toBe("424242");
+  });
+
+  it("leaves a lock that another starter took over while this one checked the stale owner", () => {
+    const file = lockPath();
+    fs.writeFileSync(file, "424242\n");
+    const isOwnerAlive = (pid: number) => {
+      if (pid === 424242) {
+        fs.rmSync(file);
+        fs.writeFileSync(file, "515151\n");
+        return false;
+      }
+      return pid === 515151;
+    };
+
+    expect(() => acquireRunLock("default", { lockPath: file, isOwnerAlive })).toThrow(PaperclipAlreadyRunningError);
+    expect(fs.readFileSync(file, "utf8").trim()).toBe("515151");
+    expect(fs.existsSync(`${file}.takeover`)).toBe(false);
+  });
+
+  it("clears a takeover marker left by a starter that died during takeover", () => {
+    const file = lockPath();
+    fs.writeFileSync(file, "424242\n");
+    fs.mkdirSync(`${file}.takeover`);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(`${file}.takeover`, old, old);
+
+    const lock = acquireRunLock("default", { lockPath: file, isOwnerAlive: () => false });
+
+    expect(fs.readFileSync(file, "utf8").trim()).toBe(String(process.pid));
+    expect(fs.existsSync(`${file}.takeover`)).toBe(false);
+    lock.release();
+  });
+
+  it("reads the command line of a live pid to tell a Paperclip owner from a recycled pid", () => {
+    expect(isLivePaperclipProcess(process.pid)).toBe(process.argv.join(" ").includes("paperclip"));
   });
 });
