@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1606,6 +1606,7 @@ describe("AppDefinition catalog", () => {
       "aws:aws-access-key:endpointRegion",
       "aws:aws-role:accessLevel",
       "aws:aws-role:endpointRegion",
+      "bitbucket:rest-api-key:workspaceSlug",
       "clickhouse:mcp-oauth:serviceId",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
@@ -2035,5 +2036,27 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Bitbucket in the app store with reviewed REST adapter and Allowed read/write defaults", () => {
+  const app = getAppStoreDefinition("bitbucket");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/bitbucket.svg");
+  expect(app!.agentInstructions).toMatchObject({
+    id: "bitbucket-default-v1",
+    version: 1,
+  });
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.bitbucket.org" },
+    consoleLinks: {
+      keys: "https://id.atlassian.com/manage-profile/security/api-tokens",
+      docs: "https://developer.atlassian.com/cloud/bitbucket/rest/intro/",
+    },
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
