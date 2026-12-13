@@ -38,7 +38,7 @@ import {
 } from "./google-workspace-rest-dispatch.js";
 import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
 import { composeConnectionInstructions } from "./connection-instructions.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import {
   extractGitHubTarget,
@@ -3846,7 +3846,7 @@ export function createToolGatewayService(
       const connections = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, session.companyId), inArray(toolConnections.id, connectionIds),
       ));
-      for (const connection of connections.filter((item) => item.config.sourceTemplateKey === "google-workspace")) {
+      for (const connection of connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey))) {
         let scopes: string[] = [];
         try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrant(session, connection, false)); }
         catch { /* Missing identity or consent never contributes tools. */ }
@@ -8236,7 +8236,7 @@ export function createToolGatewayService(
       throw error;
     }
     if (grant.id !== row.grantId || grant.status !== "active") return { closed: "access_removed" };
-    const workspaceTarget = connection.config.sourceTemplateKey === "google-workspace" ? googleWorkspaceToolTarget(row.catalogToolName) : null;
+    const workspaceTarget = isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) ? googleWorkspaceToolTarget(row.catalogToolName) : null;
     const endpoint = workspaceTarget?.serverUrl ?? await resolvedRemoteEndpoint(session, connection, grant);
     if (mcpTaskEndpointHash(String(endpoint)) !== row.endpointHash) return { closed: "endpoint_changed" };
     // The allowed forwarded headers the call was made with, so background polls route the same way.
@@ -8462,14 +8462,14 @@ export function createToolGatewayService(
       const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
-    const workspaceTarget = connection.config.sourceTemplateKey === "google-workspace"
+    const workspaceTarget = isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)
       ? googleWorkspaceToolTarget(entry.toolName) : null;
     // One service's call failure is not evidence that every Google endpoint is
     // unhealthy. The invocation still records/returns its error; catalog refresh
     // handles service availability, and grant checks remain authoritative.
     const markCallHealth = (status: Parameters<typeof markRemoteConnectionHealth>[1], message: string) =>
       workspaceTarget && status !== "ok" ? Promise.resolve() : markRemoteConnectionHealth(connection, status, message);
-    if (connection.config.sourceTemplateKey === "google-workspace"
+    if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)
       && (!workspaceTarget || !isGoogleWorkspaceToolGranted(entry.toolName, googleWorkspaceGrantedScopes(grant)))) {
       throw new ToolGatewayHttpError(403, "This Google action needs a permission you have not granted. Reconnect Google Workspace to change access.", "oauth_insufficient_scope");
     }

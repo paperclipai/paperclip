@@ -19,6 +19,7 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableFirstTaskPlanProposal",
   "enableCloudTrialInference",
   "enableGoogleWorkspaceConnector",
+  "enableGoogleWorkspaceSelfManagedConnector",
   "enableAwsConnector",
   "enableGoalsSidebarLink",
   "enableGrokBot",

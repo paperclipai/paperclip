@@ -12,7 +12,7 @@ import { useNavigate } from "@/lib/router";
 
 const noop = () => {};
 
-type GoogleSlug = "google-sheets" | "gmail" | "google-workspace";
+type GoogleSlug = "google-workspace-closed-beta" | "google-workspace" | "google-sheets" | "gmail";
 
 function buildGalleryResponse(slug: GoogleSlug, cloudHosted: boolean) {
   const raw = getAppStoreDefinition(slug)!;
@@ -23,7 +23,7 @@ function buildGalleryResponse(slug: GoogleSlug, cloudHosted: boolean) {
         ...deployed,
         ownershipAvailability: {
           ...deployed.ownershipAvailability,
-          platform_shared: cloudHosted,
+          platform_shared: cloudHosted && slug !== "google-workspace-closed-beta",
           customer: true,
         },
       },
@@ -46,12 +46,17 @@ function SelfHostedGoogleStory({
 
   useEffect(() => {
     const previousHealth = queryClient.getQueryData(queryKeys.health);
+    const previousExperimental = queryClient.getQueryData(queryKeys.instance.experimentalSettings);
     queryClient.setQueryData(
       queryKeys.health,
       cloudHosted
         ? { status: "ok", cloud: { managed: true } }
         : { status: "ok", cloud: null },
     );
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, {
+      enableGoogleWorkspaceConnector: true,
+      enableGoogleWorkspaceSelfManagedConnector: true,
+    });
 
     const originalFetch = window.fetch;
     window.fetch = async (input, init) => {
@@ -61,6 +66,12 @@ function SelfHostedGoogleStory({
       );
       if (url.pathname.endsWith("/tools/gallery")) {
         return Response.json(buildGalleryResponse(slug, cloudHosted));
+      }
+      if (url.pathname.endsWith("/instance/settings/experimental")) {
+        return Response.json({
+          enableGoogleWorkspaceConnector: true,
+          enableGoogleWorkspaceSelfManagedConnector: true,
+        });
       }
       const method = init?.method ?? (input instanceof Request ? input.method : "GET");
       if (url.pathname.startsWith("/api/") && !["GET", "HEAD"].includes(method.toUpperCase())) {
@@ -78,6 +89,7 @@ function SelfHostedGoogleStory({
     return () => {
       window.fetch = originalFetch;
       queryClient.setQueryData(queryKeys.health, previousHealth);
+      queryClient.setQueryData(queryKeys.instance.experimentalSettings, previousExperimental);
     };
   }, [slug, cloudHosted, navigate, queryClient]);
 
@@ -99,7 +111,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Production ConnectionSetupFlow for self-hosted Google connectors using the agent-first setup prompt with manual OAuth client fields tucked under Advanced, plus a Paperclip Cloud managed contrast.",
+        "Production ConnectionSetupFlow for Google Workspace Paperclip Closed Beta (alpha notice, inline service toggles, dynamic agent setup prompt, Advanced manual OAuth fields) and official Google Workspace contrast.",
     },
   },
 } satisfies Meta;
@@ -107,12 +119,16 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const GoogleSheetsSelfHosted: Story = {
-  render: () => <SelfHostedGoogleStory slug="google-sheets" />,
+export const GoogleWorkspaceClosedBeta: Story = {
+  render: () => <SelfHostedGoogleStory slug="google-workspace-closed-beta" />,
 };
 
-export const GoogleSheetsAdvancedOpen: Story = {
-  render: () => <SelfHostedGoogleStory slug="google-sheets" />,
+export const GoogleWorkspaceClosedBetaCloud: Story = {
+  render: () => <SelfHostedGoogleStory slug="google-workspace-closed-beta" cloudHosted />,
+};
+
+export const GoogleWorkspaceClosedBetaAdvancedOpen: Story = {
+  render: () => <SelfHostedGoogleStory slug="google-workspace-closed-beta" />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const advancedButton = await canvas.findByRole("button", { name: /^Advanced$/i });
@@ -123,24 +139,28 @@ export const GoogleSheetsAdvancedOpen: Story = {
   },
 };
 
-export const GmailSelfHosted: Story = {
-  render: () => <SelfHostedGoogleStory slug="gmail" />,
-};
-
 export const GoogleWorkspaceSelfHosted: Story = {
   render: () => <SelfHostedGoogleStory slug="google-workspace" />,
 };
 
-export const GoogleSheetsCloudManaged: Story = {
-  render: () => <SelfHostedGoogleStory slug="google-sheets" cloudHosted />,
+export const GoogleWorkspaceOfficialManaged: Story = {
+  render: () => <SelfHostedGoogleStory slug="google-workspace" cloudHosted />,
+};
+
+export const GoogleSheetsSelfHosted: Story = {
+  render: () => <SelfHostedGoogleStory slug="google-sheets" />,
+};
+
+export const GmailSelfHosted: Story = {
+  render: () => <SelfHostedGoogleStory slug="gmail" />,
 };
 
 export const Light: Story = {
-  ...GoogleSheetsSelfHosted,
+  ...GoogleWorkspaceClosedBeta,
   globals: { theme: "light" },
 };
 
 export const Mobile: Story = {
-  ...GoogleSheetsSelfHosted,
+  ...GoogleWorkspaceClosedBeta,
   globals: { viewport: { value: "mobile", isRotated: false } },
 };

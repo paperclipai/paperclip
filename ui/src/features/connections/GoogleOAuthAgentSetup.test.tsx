@@ -6,9 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import {
+  GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
   appDefinitionForDeployment,
   getConnectableAppDefinition,
   isCloudOnlyConnectionMethod,
+  isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
 import {
   GoogleOAuthAgentSetup,
@@ -152,5 +155,44 @@ describe("GoogleOAuthAgentSetup", () => {
 
     renderWith("Invalid OAuth client ID");
     expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+  });
+
+  it("renders the alpha notice and dynamically scopes the prompt to selected Google Workspace services", () => {
+    const entry = getConnectableAppDefinition(GOOGLE_WORKSPACE_CLOSED_BETA_SLUG)!;
+    const method = entry.methods[0]!;
+    expect(isGoogleWorkspaceUnifiedSlug(entry.slug)).toBe(true);
+
+    const prompt = buildGoogleOAuthAgentSetupPrompt({
+      entry,
+      method,
+      callbackUrl: "https://paperclip.example.com/api/tools/oauth/callback",
+      workspaceServices: { gmail: "read" },
+    });
+    expect(prompt).toContain("Gmail (Read only)");
+    expect(prompt).toContain("Gmail API");
+    expect(prompt).toContain("Gmail MCP API");
+    expect(prompt).toContain("Google Developer Preview access required");
+    expect(prompt).toContain("https://www.googleapis.com/auth/gmail.readonly");
+    expect(prompt).not.toContain("Google Calendar API");
+    expect(prompt).not.toContain("https://www.googleapis.com/auth/spreadsheets");
+
+    document.body.append(host);
+    root = createRoot(host);
+    act(() => {
+      root!.render(
+        <GoogleOAuthAgentSetup
+          entry={entry}
+          method={method}
+          callbackUrl="https://paperclip.example.com/api/tools/oauth/callback"
+          alphaNotice={GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE}
+          workspaceServices={{ gmail: "read" }}
+          onWorkspaceServicesChange={() => {}}
+          manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain(GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE);
+    expect(host.querySelector('[data-testid="google-workspace-inline-services"]')).not.toBeNull();
   });
 });
