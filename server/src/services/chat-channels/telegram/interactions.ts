@@ -122,7 +122,8 @@ export function createTelegramInteractions(
 
   const { claimCallback } = createTelegramCallbackDedupe(persistence);
   const {
-    loadCardState,
+    loadRenderedSelection,
+    isCardCallbackRendered,
     applyCardCallbackCas,
     rollbackCardCallback,
     syncCardMessage,
@@ -137,12 +138,12 @@ export function createTelegramInteractions(
     const payload = input.publication.payload as SafeChatPublicationPayload;
     const selection = payload.card?.selection;
     if (!selection) return [];
-    const { state: saved } = await loadCardState(
+    const rendered = await loadRenderedSelection(
       input.companyId,
       input.endpointId,
       input.publication.id,
     );
-    return saved?.selectedActionIds ?? defaultSelectionTokens(selection);
+    return rendered ?? defaultSelectionTokens(selection);
   }
 
   async function sendTelegramCallbackAlert(
@@ -331,10 +332,19 @@ export function createTelegramInteractions(
             await callbackClaim.complete();
           } catch {
             if (rolledBack === null) await rollback();
-            if (rolledBack) {
-              await callbackClaim.release();
-            } else {
+            const rendered =
+              !rolledBack && casResult.appliedEntry
+                ? await isCardCallbackRendered(
+                    record.endpoint.companyId,
+                    record.endpoint.id,
+                    publication.id,
+                    casResult.appliedEntry,
+                  ).catch(() => false)
+                : false;
+            if (rendered) {
               await callbackClaim.complete();
+            } else {
+              await callbackClaim.release();
             }
             await sendTelegramCallbackAlert(
               record.endpoint,

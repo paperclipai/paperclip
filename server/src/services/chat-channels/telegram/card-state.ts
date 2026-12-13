@@ -244,13 +244,24 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     companyId: string,
     endpointId: string,
     publicationId: string,
-  ): Promise<{ entries: string[]; attempts: string[]; version: number | null }> {
+  ): Promise<{
+    entries: string[];
+    attempts: string[];
+    renderedSelectedActionIds?: string[];
+    renderedVersion?: number;
+    version: number | null;
+  }> {
     const record = await persistence.read(
       { companyId, endpointId },
       cardRenderedStorageKey(publicationId),
     );
     if (!record) return { entries: [], attempts: [], version: null };
-    const raw = record.value as { entries?: unknown; attempts?: unknown } | null;
+    const raw = record.value as {
+      entries?: unknown;
+      attempts?: unknown;
+      renderedSelectedActionIds?: unknown;
+      renderedVersion?: unknown;
+    } | null;
     const live = !record.expiresAt || record.expiresAt.getTime() > Date.now();
     const strings = (value: unknown) =>
       live &&
@@ -258,20 +269,53 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       value.every((item) => typeof item === "string")
         ? (value as string[])
         : [];
+    const renderedSelectedActionIds =
+      live &&
+      Array.isArray(raw?.renderedSelectedActionIds) &&
+      raw.renderedSelectedActionIds.every((item) => typeof item === "string")
+        ? (raw.renderedSelectedActionIds as string[])
+        : undefined;
+    const renderedVersion =
+      live &&
+      typeof raw?.renderedVersion === "number" &&
+      Number.isSafeInteger(raw.renderedVersion) &&
+      raw.renderedVersion >= 0
+        ? raw.renderedVersion
+        : undefined;
     return {
       entries: strings(raw?.entries),
       attempts: strings(raw?.attempts),
+      ...(renderedSelectedActionIds !== undefined
+        ? { renderedSelectedActionIds }
+        : {}),
+      ...(renderedVersion !== undefined ? { renderedVersion } : {}),
       version: record.version,
     };
+  }
+
+  function sameStringArray(
+    left: string[] | undefined,
+    right: string[] | undefined,
+  ): boolean {
+    if (left === right) return true;
+    if (!left || !right || left.length !== right.length) return false;
+    return left.every((value, index) => value === right[index]);
   }
 
   async function updateRenderRecord(
     companyId: string,
     endpointId: string,
     publicationId: string,
-    update: (record: { entries: string[]; attempts: string[] }) => {
+    update: (record: {
       entries: string[];
       attempts: string[];
+      renderedSelectedActionIds?: string[];
+      renderedVersion?: number;
+    }) => {
+      entries: string[];
+      attempts: string[];
+      renderedSelectedActionIds?: string[];
+      renderedVersion?: number;
     } | null,
   ): Promise<boolean> {
     for (
@@ -294,6 +338,12 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
         value: {
           entries: next.entries.slice(-TELEGRAM_CARD_RENDERED_ENTRIES_MAX),
           attempts: next.attempts.slice(-TELEGRAM_CARD_RENDERED_ENTRIES_MAX),
+          ...(next.renderedSelectedActionIds !== undefined
+            ? { renderedSelectedActionIds: next.renderedSelectedActionIds }
+            : {}),
+          ...(next.renderedVersion !== undefined
+            ? { renderedVersion: next.renderedVersion }
+            : {}),
         },
         expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
       });
@@ -348,7 +398,11 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
         (item) => isLiveAttempt(item, now) && !isAttemptBy(item, attemptId),
       );
       const added = pending.map((entry) => `${entry}|${attemptId}|${now}`);
-      return { entries: record.entries, attempts: [...kept, ...added] };
+      return {
+        ...record,
+        entries: record.entries,
+        attempts: [...kept, ...added],
+      };
     });
   }
 
@@ -358,6 +412,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     publicationId: string,
     rendered: string[],
     attemptId: string,
+    renderedSelection?: { version: number; selectedActionIds: string[] },
   ): Promise<void> {
     await updateRenderRecord(companyId, endpointId, publicationId, (record) => {
       const now = Date.now();
@@ -366,11 +421,59 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
       const attempts = record.attempts.filter(
         (item) => isLiveAttempt(item, now) && !isAttemptBy(item, attemptId),
       );
-      if (added.length === 0 && attempts.length === record.attempts.length) {
+      const shouldUpdateSelection =
+        renderedSelection !== undefined &&
+        (record.renderedVersion === undefined ||
+          renderedSelection.version >= record.renderedVersion);
+      const nextRenderedVersion = shouldUpdateSelection
+        ? renderedSelection.version
+        : record.renderedVersion;
+      const nextRenderedSelectedActionIds = shouldUpdateSelection
+        ? [...renderedSelection.selectedActionIds]
+        : record.renderedSelectedActionIds;
+      const selectionChanged =
+        nextRenderedVersion !== record.renderedVersion ||
+        !sameStringArray(
+          nextRenderedSelectedActionIds,
+          record.renderedSelectedActionIds,
+        );
+      if (
+        added.length === 0 &&
+        attempts.length === record.attempts.length &&
+        !selectionChanged
+      ) {
         return null;
       }
-      return { entries: [...record.entries, ...added], attempts };
+      return {
+        entries: [...record.entries, ...added],
+        attempts,
+        ...(nextRenderedSelectedActionIds !== undefined
+          ? { renderedSelectedActionIds: nextRenderedSelectedActionIds }
+          : {}),
+        ...(nextRenderedVersion !== undefined
+          ? { renderedVersion: nextRenderedVersion }
+          : {}),
+      };
     });
+  }
+
+  async function loadRenderedSelection(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+  ): Promise<string[] | null> {
+    const record = await loadRenderRecord(companyId, endpointId, publicationId);
+    return record.renderedSelectedActionIds ?? null;
+  }
+
+  async function isCardCallbackRendered(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    appliedEntry: string,
+  ): Promise<boolean> {
+    const record = await loadRenderRecord(companyId, endpointId, publicationId);
+    return record.entries.includes(appliedEntry);
   }
 
   async function rollbackCardCallback(input: {
@@ -535,6 +638,12 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
           input.publicationId,
           entries,
           attemptId,
+          targetState.selectedActionIds !== undefined
+            ? {
+                version: targetVersion,
+                selectedActionIds: targetState.selectedActionIds,
+              }
+            : undefined,
         ).catch(() => undefined);
 
         const afterEdit = await loadCardState(
@@ -569,6 +678,8 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
 
   return {
     loadCardState,
+    loadRenderedSelection,
+    isCardCallbackRendered,
     updateCardStateCas,
     applyCardCallbackCas,
     rollbackCardState,

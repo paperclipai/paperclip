@@ -17,7 +17,12 @@ import {
   cardStateStorageKey,
 } from "../../services/chat-channels/telegram/card-state.js";
 import { createChatChannelHarness } from "./harness.js";
-import { describeEmbeddedPostgres, type TestDb } from "./providers.js";
+import {
+  describeEmbeddedPostgres,
+  FakeChatSdkRuntime,
+  fakeTelegramFetch,
+  type TestDb,
+} from "./providers.js";
 import {
   createTelegramChaosHarness,
   type TelegramChaosDm,
@@ -90,16 +95,29 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
         card?: { selection?: { options: Array<{ actionId: string; label: string }> } };
       }
     ).card?.selection?.options.find((option) => option.label.includes("US East"));
+    const euOption = (
+      pub!.payload as {
+        card?: { selection?: { options: Array<{ actionId: string; label: string }> } };
+      }
+    ).card?.selection?.options.find((option) => option.label.includes("EU West"));
     expect(usOption).toBeDefined();
+    expect(euOption).toBeDefined();
     const toggleUs = actions.find(
       (a) =>
         a.kind === "telegram_card_control" &&
         a.payload.control === "toggle" &&
         a.payload.optionToken === usOption!.actionId,
     );
+    const toggleEu = actions.find(
+      (a) =>
+        a.kind === "telegram_card_control" &&
+        a.payload.control === "toggle" &&
+        a.payload.optionToken === euOption!.actionId,
+    );
     expect(pub).toBeDefined();
     expect(submitAction).toBeDefined();
     expect(toggleUs).toBeDefined();
+    expect(toggleEu).toBeDefined();
 
     const callbackEvent = (actionId: string, callbackId: string) => ({
       endpointId: ctx.endpoint.id,
@@ -160,8 +178,11 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
             eq(chatSdkState.stateKey, callbackDedupeKey(callbackId)),
           ),
         );
-    const submit = async (callbackId: string) => {
-      await ctx.callbacks.onAction!(
+    const submitOn = async (
+      callbacks: typeof ctx.callbacks,
+      callbackId: string,
+    ) => {
+      await callbacks.onAction!(
         callbackEvent(submitAction!.providerActionId, callbackId),
       );
       const [row] = await db
@@ -170,17 +191,23 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
         .where(eq(issueThreadInteractions.id, question.id));
       return row!;
     };
+    const submit = (callbackId: string) => submitOn(ctx.callbacks, callbackId);
     return {
       pub: pub!,
       toggleUs: toggleUs!,
+      toggleEu: toggleEu!,
       usToken: toggleUs!.payload.optionToken as string,
+      euToken: toggleEu!.payload.optionToken as string,
       tap: (callbackId: string) =>
         callbackEvent(toggleUs!.providerActionId, callbackId),
+      tapEu: (callbackId: string) =>
+        callbackEvent(toggleEu!.providerActionId, callbackId),
       cardVersion: async () => (await cardRow())?.version ?? 0,
       renderRecordVersion,
       savedSelection,
       expireCallbackLease,
       submit,
+      submitOn,
     };
   }
 
@@ -330,5 +357,179 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
     const answered = await card.submit("cb-first-fail-submit-1");
     expect(answered.status).toBe("answered");
     expect(JSON.stringify(answered.result)).toContain('"us"');
+  });
+
+  async function attachPeerInstance(ctx: TelegramChaosDm) {
+    const peer = h.createService(
+      new FakeChatSdkRuntime(),
+      fakeTelegramFetch() as typeof globalThis.fetch,
+    );
+    await peer.service.handleWebhook(
+      ctx.endpoint.publicId,
+      "telegram",
+      new Request("http://localhost/webhook", { method: "POST", body: "{}" }),
+    );
+    const callbacks = peer.runtime.configurations.get(ctx.endpoint.id)!.callbacks;
+    const providerRuntime = peer.runtime.get(ctx.endpoint.id)!;
+    return { callbacks, providerRuntime };
+  }
+
+  async function pauseFirstEdit(ctx: TelegramChaosDm) {
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    ctx.providerRuntime.editHook = async () => {
+      started();
+      await gate;
+    };
+    return {
+      started: startedPromise,
+      release: () => {
+        ctx.providerRuntime.editHook = undefined;
+        release();
+      },
+    };
+  }
+
+  it("does not submit an unseen choice after a failed retry during an abandoned render lease while preserving visible choices", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    const peer = await attachPeerInstance(ctx);
+
+    await ctx.callbacks.onAction!(card.tap("cb-visible-us-1"));
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+
+    const hung = await pauseFirstEdit(ctx);
+    const abandonedDelivery = ctx.callbacks.onAction!(
+      card.tapEu("cb-abandoned-eu-1"),
+    );
+    try {
+      await hung.started;
+      await card.expireCallbackLease("cb-abandoned-eu-1");
+
+      peer.providerRuntime.editError = new Error(
+        "Telegram editMessageText timed out",
+      );
+      try {
+        await peer.callbacks.onAction!(card.tapEu("cb-abandoned-eu-1"));
+      } finally {
+        peer.providerRuntime.editError = null;
+      }
+
+      expect(await card.savedSelection()).toEqual([card.usToken, card.euToken]);
+      const answered = await card.submitOn(
+        peer.callbacks,
+        "cb-abandoned-submit-1",
+      );
+      expect(answered.status).toBe("answered");
+      expect(JSON.stringify(answered.result)).toContain('"us"');
+      expect(JSON.stringify(answered.result)).not.toContain('"eu"');
+    } finally {
+      hung.release();
+      await abandonedDelivery.catch(() => undefined);
+    }
+  });
+
+  it("keeps an unseen choice out of Submit until a slow cross-instance render finishes, then submits it", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    const peer = await attachPeerInstance(ctx);
+    ctx.providerRuntime.edits.length = 0;
+
+    const slow = await pauseFirstEdit(ctx);
+    const firstDelivery = ctx.callbacks.onAction!(card.tap("cb-cross-live-1"));
+    try {
+      await slow.started;
+      await card.expireCallbackLease("cb-cross-live-1");
+
+      peer.providerRuntime.editError = new Error(
+        "Telegram editMessageText timed out",
+      );
+      try {
+        await peer.callbacks.onAction!(card.tap("cb-cross-live-1"));
+      } finally {
+        peer.providerRuntime.editError = null;
+      }
+
+      expect(await card.savedSelection()).toEqual([card.usToken]);
+      ctx.providerRuntime.posts.length = 0;
+      const pending = await card.submitOn(
+        peer.callbacks,
+        "cb-cross-early-submit-1",
+      );
+      expect(pending.status).toBe("pending");
+      expect(
+        ctx.providerRuntime.posts.some((m) =>
+          m.text.includes("Choose at least one option"),
+        ),
+      ).toBe(true);
+
+      slow.release();
+      await firstDelivery;
+      expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ US East",
+      );
+
+      const answered = await card.submitOn(
+        peer.callbacks,
+        "cb-cross-after-render-submit-1",
+      );
+      expect(answered.status).toBe("answered");
+      expect(JSON.stringify(answered.result)).toContain('"us"');
+    } finally {
+      slow.release();
+      await firstDelivery.catch(() => undefined);
+    }
+  });
+
+  it("lets a later healthy retry recover an unrendered choice after a failed retry during an abandoned lease", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    const peer = await attachPeerInstance(ctx);
+
+    const hung = await pauseFirstEdit(ctx);
+    const abandonedDelivery = ctx.callbacks.onAction!(
+      card.tap("cb-retry-recover-1"),
+    );
+    try {
+      await hung.started;
+      await card.expireCallbackLease("cb-retry-recover-1");
+
+      peer.providerRuntime.editError = new Error(
+        "Telegram editMessageText timed out",
+      );
+      try {
+        await peer.callbacks.onAction!(card.tap("cb-retry-recover-1"));
+      } finally {
+        peer.providerRuntime.editError = null;
+      }
+
+      const pending = await card.submitOn(
+        peer.callbacks,
+        "cb-retry-recover-early-submit-1",
+      );
+      expect(pending.status).toBe("pending");
+
+      peer.providerRuntime.edits.length = 0;
+      await peer.callbacks.onAction!(card.tap("cb-retry-recover-1"));
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ US East",
+      );
+
+      const answered = await card.submitOn(
+        peer.callbacks,
+        "cb-retry-recover-submit-1",
+      );
+      expect(answered.status).toBe("answered");
+      expect(JSON.stringify(answered.result)).toContain('"us"');
+    } finally {
+      hung.release();
+      await abandonedDelivery.catch(() => undefined);
+    }
   });
 });

@@ -156,6 +156,10 @@ describe("Telegram card state under overlapping callback delivery", () => {
       selected: async (publicationId: string) =>
         (await cardState.loadCardState("c1", "e1", publicationId)).state
           ?.selectedActionIds ?? [],
+      renderedSelection: (publicationId: string) =>
+        cardState.loadRenderedSelection("c1", "e1", publicationId),
+      wasRendered: (publicationId: string, entry: string) =>
+        cardState.isCardCallbackRendered("c1", "e1", publicationId, entry),
     };
   }
 
@@ -387,6 +391,56 @@ describe("Telegram card state under overlapping callback delivery", () => {
         survivor.render("pub-live", redelivery, failingThread),
       ).rejects.toThrow("timed out");
       expect(await survivor.selected("pub-live")).toEqual(["tok_a"]);
+      expect(await survivor.renderedSelection("pub-live")).toBeNull();
+      expect(
+        await survivor.wasRendered("pub-live", redelivery.appliedEntry!),
+      ).toBe(false);
+    });
+
+    it("preserves prior confirmed selections and empty rendered selections across abandoned attempts", async () => {
+      const persistence = createMemoryPersistence();
+      const first = instance(persistence);
+      const second = instance(persistence);
+
+      const tapA = await first.apply("pub-confirmed", "cb-a", "tok_a");
+      await first.render("pub-confirmed", tapA, okThread);
+      expect(await first.renderedSelection("pub-confirmed")).toEqual(["tok_a"]);
+      expect(await first.wasRendered("pub-confirmed", tapA.appliedEntry!)).toBe(
+        true,
+      );
+
+      const tapB = await first.apply("pub-confirmed", "cb-b", "tok_b");
+      const hungEdit = gatedThread();
+      const slowRender = first.render("pub-confirmed", tapB, hungEdit.thread);
+      await hungEdit.started;
+
+      const redeliveryB = await second.apply("pub-confirmed", "cb-b", "tok_b");
+      await expect(
+        second.render("pub-confirmed", redeliveryB, failingThread),
+      ).rejects.toThrow("timed out");
+      expect(await second.selected("pub-confirmed")).toEqual(["tok_a", "tok_b"]);
+      expect(await second.renderedSelection("pub-confirmed")).toEqual([
+        "tok_a",
+      ]);
+      expect(
+        await second.wasRendered("pub-confirmed", redeliveryB.appliedEntry!),
+      ).toBe(false);
+
+      hungEdit.release();
+      await slowRender;
+      expect(await second.renderedSelection("pub-confirmed")).toEqual([
+        "tok_a",
+        "tok_b",
+      ]);
+      expect(
+        await second.wasRendered("pub-confirmed", redeliveryB.appliedEntry!),
+      ).toBe(true);
+
+      const uncheckA = await first.apply("pub-empty", "cb-e1", "tok_a");
+      await first.render("pub-empty", uncheckA, okThread);
+      const uncheckA2 = await first.apply("pub-empty", "cb-e2", "tok_a");
+      await first.render("pub-empty", uncheckA2, okThread);
+      expect(await first.renderedSelection("pub-empty")).toEqual([]);
     });
   });
 });
