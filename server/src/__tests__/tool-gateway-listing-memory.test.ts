@@ -180,6 +180,30 @@ describeEmbeddedPostgres("tool gateway listing memory", () => {
     }
   });
 
+  it("lists virtual search only for matching candidates with an authorized on-demand target", async () => {
+    const fixture = await createListingFixture(db, 6, { connectionCount: 2 });
+    await db.update(toolConnections)
+      .set({ config: { ...fixture.connection.config, onDemandTools: { enabled: true } } })
+      .where(eq(toolConnections.id, fixture.connection.id));
+    const gateway = createToolGatewayService(db);
+    const auth = { gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: fixture.token.token };
+    const names = async (candidateToolNames?: string[]) => (await gateway.listToolsForNamedGateway({
+      ...auth, candidateToolNames,
+    })).map((tool) => tool.name);
+    const directTool = (await gateway.listToolsForNamedGateway(auth))
+      .find((tool) => tool.catalogEntryId === fixture.entries[5]!.id);
+    expect(directTool).toBeDefined();
+    expect(await names()).toContain("search_tools");
+    expect(await names(["search_tools"])).toEqual(["search_tools"]);
+    expect(await names([directTool!.name])).toEqual([directTool!.name]);
+
+    await db.insert(toolPolicies).values({
+      companyId: fixture.company.id, name: `Block on-demand targets ${randomUUID()}`, policyType: "block",
+      priority: 5, selectors: { connectionId: fixture.connection.id },
+    });
+    expect(await names(["search_tools"])).toEqual([]);
+  });
+
   it("cleans expired named tokens in bounded batches and retains valid tokens", async () => {
     const fixture = await createListingFixture(db, 3);
     const service = createToolGatewayService(db);

@@ -3873,6 +3873,7 @@ export function createToolGatewayService(
     }
     const connectionTools = await connectionToolsForContext(session);
     const virtualTools = VIRTUAL_TOOLS.filter((tool) => !candidateToolNames || candidateToolNames.has(tool.name));
+    // Target policy can only add virtual tools, so skip it when none can appear in the listing.
     const onDemandTargets = virtualTools.length > 0 ? connectionTools.filter(isOnDemandRemoteTool) : [];
     const tools = [
       ...await toolsForAgent(session.companyId, session.agentId),
