@@ -100,13 +100,30 @@ describe("DocuSeal reviewed REST connector", () => {
     await client.invoke("docuseal_get_submission", { submissionId: 42 });
     await client.invoke("docuseal_list_submitters", { submissionId: 42, limit: 5 });
     await client.invoke("docuseal_get_submitter", { submitterId: 99 });
-    await client.invoke("docuseal_create_submission", {
+    const createdArr = (await client.invoke("docuseal_create_submission", {
       templateId: 7480839,
       sendEmail: false,
       order: "preserved",
       submitters: [{ email: "alice@example.com", role: "First Submitter", name: "Alice" }],
+    })) as { submitters: Array<Record<string, unknown>>; count: number };
+    expect(createdArr).toEqual({
+      submitters: [{ id: 99, submission_id: 42, status: "sent" }],
+      count: 1,
     });
-    await client.invoke("docuseal_archive_submission", { submissionId: 42 });
+    const archived = (await client.invoke("docuseal_archive_submission", {
+      submissionId: 42,
+    })) as Record<string, unknown>;
+    expect(archived).toMatchObject({ id: 1, archived_at: "2026-12-13T00:00:00Z" });
+
+    // Also verify object-shaped 2xx create_submission response
+    const objClient = docusealClient(headers, async () =>
+      jsonResponse({ id: 42, status: "pending", submitters: [{ id: 99 }] }, 201),
+    );
+    const createdObj = (await objClient.invoke("docuseal_create_submission", {
+      templateId: 7480839,
+      submitters: [{ email: "alice@example.com" }],
+    })) as Record<string, unknown>;
+    expect(createdObj).toMatchObject({ id: 42, status: "pending" });
 
     expect(calls).toEqual([
       { url: `${DOCUSEAL_API_URL}/templates?q=Sample&limit=10`, method: "GET", body: null },
@@ -133,9 +150,13 @@ describe("DocuSeal reviewed REST connector", () => {
     ]);
   });
 
-  it("returns docuseal_outcome_unknown on empty/null 2xx create_submission and rejects invalid inputs & non-array data", async () => {
+  it("returns docuseal_outcome_unknown on empty/null/missing-id 2xx create_submission and rejects invalid inputs & non-array data", async () => {
     for (const resp of [
       () => jsonResponse([]),
+      () => jsonResponse([{ status: "sent" }]),
+      () => jsonResponse([{ id: "not-a-number" }]),
+      () => jsonResponse({ status: "pending" }),
+      () => jsonResponse({ id: "not-a-number" }),
       () => jsonResponse(null),
       () => new Response("", { status: 200 }),
     ]) {
