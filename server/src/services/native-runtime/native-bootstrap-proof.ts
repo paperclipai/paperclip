@@ -39,16 +39,59 @@ export function runnerdStateIsUnconnectedBootstrap(state: Record<string, unknown
       RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)));
 }
 
-/** Events a runner commits while opening a provider session, before any turn. */
-const SESSION_OPEN_EVENT_TYPES = new Set([
-  "harness.ready",
+const SHARED_PRE_TURN_EVENT_TYPES = [
+  "session.starting",
   "session.started",
-  "session.resumed",
-  "session.updated",
   "session.capabilities.updated",
   "session.goal.snapshot",
+  "harness.starting",
+  "harness.ready",
   "harness.diagnostic",
+  "runner.connected",
+  "runner.disconnected",
+  "runner.reconnected",
+  "runner.diagnostic",
+  "runner.backpressure",
+  "runner.drain",
+  "runner.draining",
+  "runner.suspending",
+  "runner.suspended",
+  "runner.shutdown",
+  "runner.stopped",
+  "auth.credentials.updated",
+  "provider.notice.recorded",
+] as const;
+
+/** Events a runner commits while opening a provider session, before any turn. */
+const SESSION_OPEN_EVENT_TYPES = new Set<string>([
+  ...SHARED_PRE_TURN_EVENT_TYPES,
+  "session.resumed",
+  "session.updated",
 ]);
+
+function nonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function noticePayloadBelongsToTurn(payload: Record<string, unknown>): boolean {
+  return payload.scope === "turn"
+    || nonEmptyString(payload.providerTurnId)
+    || nonEmptyString(payload.turnId)
+    || nonEmptyString(record(payload.provenance).turnId);
+}
+
+function preTurnEventIsSafe(event: Record<string, unknown>, allowedTypes: ReadonlySet<string>): boolean {
+  const eventType = prpEventType(event);
+  if (!allowedTypes.has(eventType)) return false;
+  if (eventType === "provider.notice.recorded") {
+    const inner = record(record(record(event.envelope).payload).payload);
+    const direct = record(event.payload);
+    if (noticePayloadBelongsToTurn(inner) || noticePayloadBelongsToTurn(direct)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function controlPlaneMatchesPreTurnShape(
   state: Record<string, unknown>,
@@ -72,7 +115,7 @@ function controlPlaneMatchesPreTurnShape(
   if (typeof state.ackedSourceSeq !== "number" || !Number.isSafeInteger(state.ackedSourceSeq) ||
       state.ackedSourceSeq < 0 || state.ackedSourceSeq > events.length) return false;
   return events.every((event, index) => event.sourceSeq === index + 1 &&
-    options.allowedEventTypes.has(String(event.eventType)));
+    preTurnEventIsSafe(event, options.allowedEventTypes));
 }
 
 /**
@@ -158,12 +201,7 @@ const PRE_TURN_COMMAND_TYPES = new Set([
 ]);
 
 /** Events a runner emits while opening a fresh session or managing its own process, before any turn. */
-const PRE_TURN_EVENT_TYPES = new Set([
-  "session.starting", "session.started", "session.capabilities.updated", "session.goal.snapshot",
-  "harness.starting", "harness.ready", "harness.diagnostic",
-  "runner.connected", "runner.disconnected", "runner.reconnected", "runner.diagnostic", "runner.backpressure",
-  "runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped",
-]);
+const PRE_TURN_EVENT_TYPES = new Set<string>(SHARED_PRE_TURN_EVENT_TYPES);
 
 const NO_TURN_COMMAND_EVENT_TYPES = new Set([
   ...SESSION_OPEN_EVENT_TYPES,
@@ -297,7 +335,7 @@ export function runnerdStateIsOpenedSessionBeforeTurn(
       !committed.every((event, index) => event.sourceSeq === index + 1)) return false;
   if (!Array.isArray(runnerJournal.outbox)) return false;
   const outbox = runnerJournal.outbox.map(record);
-  if (![...committed, ...outbox].every(event => PRE_TURN_EVENT_TYPES.has(prpEventType(event)))) return false;
+  if (![...committed, ...outbox].every(event => preTurnEventIsSafe(event, PRE_TURN_EVENT_TYPES))) return false;
   const processed = Object.values(record(runnerJournal.processedCommands)).map(record);
   if (!processed.every(command => RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.commandType)) ||
       RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.commandType)))) return false;

@@ -147,3 +147,109 @@ describe("runnerdStateIsUnconnectedAuthority", () => {
     expect(runnerdStateIsUnconnectedAuthority({ ...validState(), commands: [{ type: "turn.start", status: "pending" }] }, expected)).toBe(false);
   });
 });
+
+describe("pre-turn startup notifications and credentials in bootstrap proofs", () => {
+  const baseOpenedState = (events: Array<{ sourceSeq: number; eventType: string; payload?: Record<string, unknown> }>, extraCommands: Array<{ type: string; status: string }> = []) => ({
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    connectionCount: 1,
+    ackedSourceSeq: events.length,
+    commands: [
+      { type: "run.prepare", status: "completed" },
+      { type: "session.open", status: "completed", result: { result: { status: "started", processId: 4242 } } },
+      ...extraCommands,
+    ],
+    committedEvents: events.map((event) => ({
+      sourceSeq: event.sourceSeq,
+      eventType: event.eventType,
+      envelope: { payload: { eventType: event.eventType, payload: event.payload ?? {} } },
+    })),
+  });
+
+  it("allows benign pre-turn startup events before any turn command is issued", () => {
+    const state = baseOpenedState([
+      { sourceSeq: 1, eventType: "session.started" },
+      { sourceSeq: 2, eventType: "session.capabilities.updated" },
+      { sourceSeq: 3, eventType: "session.goal.snapshot" },
+      { sourceSeq: 4, eventType: "provider.notice.recorded", payload: { category: "codex_rate_limits", scope: "account" } },
+      { sourceSeq: 5, eventType: "auth.credentials.updated" },
+      { sourceSeq: 6, eventType: "runner.diagnostic" },
+    ], [
+      { type: "session.goal.get", status: "completed" },
+      { type: "runner.suspend", status: "pending" },
+    ]);
+
+    expect(runnerdStateHasNoProviderTurn(state)).toBe(true);
+    expect(
+      runnerdStateIsOpenedSessionBeforeTurn(
+        state,
+        {
+          outbox: [],
+          processedCommands: {
+            prepare: { commandType: "run.prepare" },
+            open: { commandType: "session.open", result: { status: "started", processId: 4242 } },
+            goal: { commandType: "session.goal.get" },
+          },
+        },
+        { localProcesses: true, processGone: () => true },
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["turn.started", { sourceSeq: 2, eventType: "turn.started" }],
+    ["item.started", { sourceSeq: 2, eventType: "item.started" }],
+    ["semantic_tool.input", { sourceSeq: 2, eventType: "semantic_tool.input" }],
+    ["usage.reported", { sourceSeq: 2, eventType: "usage.reported" }],
+    ["provider.notice.recorded with providerTurnId", { sourceSeq: 2, eventType: "provider.notice.recorded", payload: { providerTurnId: "turn-1" } }],
+    ["provider.notice.recorded with scope=turn", {
+      sourceSeq: 2,
+      eventType: "provider.notice.recorded",
+      payload: {
+        schema: "paperclip.provider.notice.v1",
+        noticeId: "notice-1",
+        severity: "info",
+        category: "acpx_provider_update",
+        scope: "turn",
+        recoverable: true,
+        userActionable: false,
+        summary: "Turn-scoped update",
+      },
+    }],
+    ["provider.notice.recorded with provenance.turnId", {
+      sourceSeq: 2,
+      eventType: "provider.notice.recorded",
+      payload: {
+        schema: "paperclip.provider.notice.v1",
+        noticeId: "notice-2",
+        severity: "warning",
+        category: "codex_rate_limits",
+        scope: "session",
+        recoverable: true,
+        userActionable: false,
+        summary: "Notice with turn provenance",
+        provenance: {
+          method: "notice",
+          eventType: "provider.notice.recorded",
+          sessionId: "session-1",
+          turnId: "turn-1",
+        },
+      },
+    }],
+  ])("stays fail-closed when %s is present", (_label, event) => {
+    const state = baseOpenedState([{ sourceSeq: 1, eventType: "session.started" }, event]);
+    expect(runnerdStateHasNoProviderTurn(state)).toBe(false);
+    expect(
+      runnerdStateIsOpenedSessionBeforeTurn(
+        state,
+        {
+          outbox: [],
+          processedCommands: {
+            prepare: { commandType: "run.prepare" },
+            open: { commandType: "session.open", result: { status: "started", processId: 4242 } },
+          },
+        },
+        { localProcesses: true, processGone: () => true },
+      ),
+    ).toBe(false);
+  });
+});
