@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "short-io",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List Short.io branded domains and links, expand or look up links by URL, and create, update, or archive short links via Short.io REST API (permanent link deletion excluded in v1).",
+      "evidence": [
+        "https://developers.short.io/reference/introduction",
+        "https://api.short.io"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Short.io Secret API key; verified read-only actions (short_io_list_domains, short_io_list_links, short_io_expand_link) live; write actions (short_io_create_link, short_io_update_link, short_io_archive_link), reconnect, revocation, and secret-leak checks not-run live (writes and redaction covered by unit tests).",
+      "keyPermissions": "Create a Secret API key in Short.io Integrations & API -> Create API Key. Paperclip invokes only reviewed domain/link read, create, update, and archive endpoints; permanent deletion is excluded in v1."
     }
   ]
 }
