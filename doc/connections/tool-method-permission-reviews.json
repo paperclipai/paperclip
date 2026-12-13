@@ -3,6 +3,23 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "jotform",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read Jotform user profile, monthly usage, forms, form questions, and submissions, and create form submissions via the reviewed REST adapter against https://api.jotform.com using the APIKEY header.",
+      "evidence": [
+        "https://api.jotform.com/docs/",
+        "https://www.jotform.com/myaccount/api"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create a Jotform API key under My Account -> API. Read Access supports all 7 read tools; Full Access is required for jotform_create_form_submission. Destructive form/submission deletion is excluded in v1.",
+      "evidenceLimit": "Live-verified read-only profile, usage, forms, and form detail calls against https://api.jotform.com; write submission path is unit-tested."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",

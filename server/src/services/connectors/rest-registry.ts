@@ -1,5 +1,6 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import { JOTFORM_TOOLS, isJotformConnection, isCurrentJotformCatalogEntry, jotformClient, jotformRisk } from "./jotform/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "jotform", name: "Jotform",
+    matches: isJotformConnection, tools: JOTFORM_TOOLS,
+    risk: jotformRisk, isCurrent: isCurrentJotformCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      jotformClient(headers, request, signal, deadlineAt),
   },
 ];
 

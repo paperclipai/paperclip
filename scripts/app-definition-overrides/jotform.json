@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "slug": "jotform",
+  "name": "Jotform",
+  "description": "Inspect Jotform accounts, forms, questions, and submissions, and create form submissions via Jotform's REST API.",
+  "categories": [
+    "productivity",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/jotform.png"
+  },
+  "urlPatterns": [
+    "https://www.jotform.com/*",
+    "https://form.jotform.com/*",
+    "https://api.jotform.com/*"
+  ],
+  "docsUrl": "https://api.jotform.com/docs/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Jotform API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Jotform directly with a vaulted Jotform API key (`APIKEY` header).",
+      "defaults": {
+        "serverUrl": "https://api.jotform.com"
+      },
+      "guidanceMd": "Open Jotform Settings -> API (https://www.jotform.com/myaccount/api), create an API key (Read Access for read-only workflows or Full Access to submit form entries), and paste it here. Paperclip stores the key in its encrypted vault and sends it in the `APIKEY` header.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Jotform API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Jotform API key",
+          "secret": true,
+          "helperMd": "Create an API key under My Account -> API on jotform.com. Read Access keys support all read tools; Full Access is required for creating submissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "APIKEY",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://www.jotform.com/myaccount/api",
+        "docs": "https://api.jotform.com/docs/"
+      }
+    }
+  ]
+}

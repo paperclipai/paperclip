@@ -316,6 +316,12 @@
       "localAsset": "/brands/apps/jira.svg"
     },
     {
+      "slug": "jotform",
+      "provider": "Jotform",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/jotform.png"
+    },
+    {
       "slug": "kernel",
       "provider": "Kernel",
       "catalogVisible": false,
