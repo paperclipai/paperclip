@@ -313,4 +313,44 @@ describe("Open Library REST connector", () => {
     expect(dispatched).toBe(true);
     expect(signalAborted).toBe(true);
   });
+
+  it("publishes hyphen-friendly ISBN JSON schema and applies default limits when omitted", async () => {
+    const isbnTool = OPEN_LIBRARY_TOOLS.find((tool) => tool.name === "open_library_lookup_isbn");
+    expect(isbnTool).toBeDefined();
+    const isbnProp = (isbnTool!.inputSchema.properties as Record<string, { pattern?: string }>).isbn;
+    expect(isbnProp?.pattern).toBeDefined();
+    expect(new RegExp(isbnProp!.pattern!).test("978-0-441-01359-3")).toBe(true);
+    expect(new RegExp(isbnProp!.pattern!).test("978 0 441 01359 3")).toBe(true);
+    expect(new RegExp(isbnProp!.pattern!).test("9780441013593")).toBe(true);
+
+    const urls: string[] = [];
+    const client = openLibraryClient({}, async (url) => {
+      urls.push(url);
+      if (url.includes("/search/authors.json")) {
+        return jsonResponse({ numFound: 0, start: 0, docs: [] });
+      }
+      if (url.includes("/search.json")) {
+        return jsonResponse({ numFound: 0, start: 0, docs: [] });
+      }
+      if (url.includes("/works.json")) {
+        return jsonResponse({ size: 0, entries: [] });
+      }
+      if (url.includes("/subjects/")) {
+        return jsonResponse({ key: "/subjects/science_fiction", name: "Science fiction", work_count: 0, works: [] });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await client.invoke("open_library_search_books", { query: "dune" });
+    await client.invoke("open_library_search_authors", { query: "Frank Herbert" });
+    await client.invoke("open_library_list_author_works", { authorId: "OL79034A" });
+    await client.invoke("open_library_get_subject", { subject: "science_fiction" });
+
+    expect(urls).toEqual([
+      "https://openlibrary.org/search.json?q=dune&limit=10",
+      "https://openlibrary.org/search/authors.json?q=Frank+Herbert&limit=10",
+      "https://openlibrary.org/authors/OL79034A/works.json?limit=20",
+      "https://openlibrary.org/subjects/science_fiction.json?limit=12",
+    ]);
+  });
 });

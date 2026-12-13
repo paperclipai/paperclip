@@ -207,7 +207,7 @@ export function openLibraryClient(
         if (args.author) search.set("author", String(args.author));
         if (args.subject) search.set("subject", String(args.subject));
         if (args.page !== undefined) search.set("page", String(args.page));
-        if (args.limit !== undefined) search.set("limit", String(args.limit));
+        search.set("limit", String(args.limit ?? 10));
         if (args.sort) search.set("sort", String(args.sort));
         const data = record(await getJson(`/search.json?${search.toString()}`));
         if (!data || typeof data.numFound !== "number" || !Array.isArray(data.docs)) {
@@ -224,7 +224,7 @@ export function openLibraryClient(
         const search = new URLSearchParams();
         search.set("q", String(args.query));
         if (args.offset !== undefined) search.set("offset", String(args.offset));
-        if (args.limit !== undefined) search.set("limit", String(args.limit));
+        search.set("limit", String(args.limit ?? 10));
         const data = record(await getJson(`/search/authors.json?${search.toString()}`));
         if (!data || typeof data.numFound !== "number" || !Array.isArray(data.docs)) {
           throw failure(502, "open_library_invalid_response", "Open Library returned an unexpected author search payload.");
@@ -257,10 +257,9 @@ export function openLibraryClient(
       case "open_library_list_author_works": {
         const authorId = encodeURIComponent(args.authorId as string);
         const search = new URLSearchParams();
-        if (args.limit !== undefined) search.set("limit", String(args.limit));
+        search.set("limit", String(args.limit ?? 20));
         if (args.offset !== undefined) search.set("offset", String(args.offset));
-        const qs = search.toString();
-        const data = record(await getJson(`/authors/${authorId}/works.json${qs ? `?${qs}` : ""}`));
+        const data = record(await getJson(`/authors/${authorId}/works.json?${search.toString()}`));
         if (!data || !Array.isArray(data.entries)) {
           throw failure(502, "open_library_invalid_response", "Open Library returned an unexpected author works payload.");
         }
@@ -271,7 +270,7 @@ export function openLibraryClient(
       }
 
       case "open_library_lookup_isbn": {
-        const isbn = args.isbn as string;
+        const isbn = (args.isbn as string).replace(/[-\s]/g, "");
         const bibkey = `ISBN:${isbn}`;
         const qs = new URLSearchParams({ bibkeys: bibkey, format: "json", jscmd: "data" }).toString();
         const data = record(await getJson(`/api/books?${qs}`));
@@ -312,10 +311,9 @@ export function openLibraryClient(
       case "open_library_get_subject": {
         const subject = encodeURIComponent(args.subject as string);
         const search = new URLSearchParams();
-        if (args.limit !== undefined) search.set("limit", String(args.limit));
+        search.set("limit", String(args.limit ?? 12));
         if (args.offset !== undefined) search.set("offset", String(args.offset));
-        const qs = search.toString();
-        const data = record(await getJson(`/subjects/${subject}.json${qs ? `?${qs}` : ""}`));
+        const data = record(await getJson(`/subjects/${subject}.json?${search.toString()}`));
         if (!data || typeof data.name !== "string" || !Array.isArray(data.works)) {
           throw failure(502, "open_library_invalid_response", "Open Library returned an unexpected subject payload.");
         }

@@ -8,8 +8,12 @@ const nonEmptyText = z.string().trim().min(1).max(200);
 const workIdSchema = z.string().trim().regex(/^OL[0-9]{1,20}W$/, "Work ID must match OL<digits>W (e.g. OL893414W).");
 const authorIdSchema = z.string().trim().regex(/^OL[0-9]{1,20}A$/, "Author ID must match OL<digits>A (e.g. OL79034A).");
 const subjectSchema = z.string().trim().regex(/^[a-z0-9_]{1,80}$/, "Subject must be lowercase letters, digits, or underscores (e.g. science_fiction).");
-const isbnSchema = z.string().trim().transform((value) => value.replace(/[-\s]/g, "")).pipe(
-  z.string().regex(/^(?:[0-9]{9}[0-9Xx]|[0-9]{13})$/, "ISBN must be a valid 10- or 13-digit ISBN."),
+const isbnSchema = z.string().trim().regex(
+  /^[0-9Xx\s-]{10,20}$/,
+  "ISBN must be a valid 10- or 13-digit ISBN (hyphens or spaces allowed).",
+).refine(
+  (value) => /^(?:[0-9]{9}[0-9Xx]|[0-9]{13})$/.test(value.replace(/[-\s]/g, "")),
+  "ISBN must contain exactly 10 or 13 valid ISBN digits.",
 );
 
 function operation(
