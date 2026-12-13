@@ -3293,6 +3293,35 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "pubmed",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "unauthenticated",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only biomedical literature search, article summary lookup, full abstract retrieval, related/citing paper discovery, and database metadata inspection via NCBI PubMed E-utilities across 5 reviewed REST tools (all read).",
+      "evidence": [
+        "https://www.ncbi.nlm.nih.gov/books/NBK25501/",
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/einfo.fcgi?db=pubmed&retmode=json"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
+    },
+    {
+      "app": "pubmed",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Same 5 read-only PubMed E-utilities REST tools with higher throughput (10 requests/second) using an optional NCBI account API key.",
+      "evidence": [
+        "https://www.ncbi.nlm.nih.gov/books/NBK25501/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run"
     }
   ]
 }

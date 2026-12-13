@@ -843,6 +843,12 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "pubmed",
+      "provider": "PubMed",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pubmed.svg"
     }
   ]
 }
