@@ -8,6 +8,9 @@ const resourceId = z
   .string()
   .trim()
   .regex(/^[A-Za-z0-9._-]{1,256}$/)
+  .refine(value => value !== "." && value !== "..", {
+    message: "Resource ID must not be '.' or '..'.",
+  })
   .describe("Svix resource ID or UID (alphanumeric, dots, underscores, or hyphens).");
 
 const iteratorSchema = z

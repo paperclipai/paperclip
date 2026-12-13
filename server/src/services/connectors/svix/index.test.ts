@@ -91,7 +91,7 @@ describe("Svix reviewed REST connector", () => {
           data: [
             {
               id: "ep_1",
-              url: "https://alice:shortpass@hooks.example.com/svix",
+              url: "https://alice:shortpass@hooks.example.com/svix?code=opaque-callback-value#frag",
               description: `Hook ${SECRET_KEY}`,
               disabled: false,
             },
@@ -141,6 +141,8 @@ describe("Svix reviewed REST connector", () => {
     };
     expect(endpoints.endpoints[0]?.url).toBe("https://hooks.example.com/svix");
     expect(String(endpoints.endpoints[0]?.url)).not.toContain("shortpass");
+    expect(String(endpoints.endpoints[0]?.url)).not.toContain("opaque-callback-value");
+    expect(String(endpoints.endpoints[0]?.url)).not.toContain("frag");
     expect(String(endpoints.endpoints[0]?.description)).not.toContain(SECRET_KEY);
 
     const msgs = await client.invoke("svix_list_messages", {
@@ -259,6 +261,8 @@ describe("Svix reviewed REST connector", () => {
       ["svix_list_apps", { limit: 0 }],
       ["svix_list_apps", { extra: 1 }],
       ["svix_get_app", { appId: "../bad" }],
+      ["svix_get_app", { appId: "." }],
+      ["svix_get_app", { appId: ".." }],
       ["svix_get_app", { appId: "app_1", extra: 1 }],
       ["svix_list_endpoints", { appId: "" }],
       ["svix_list_endpoints", { appId: "app_1", extra: 1 }],

@@ -138,6 +138,8 @@ function sanitizeEndpointUrl(raw: unknown): string | undefined {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
     parsed.username = "";
     parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
     return parsed.toString();
   } catch {
     return undefined;
