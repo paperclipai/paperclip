@@ -133,10 +133,19 @@ describe("MailerLite REST connector", () => {
     await expect(client.invoke("mailerlite_list_subscribers", { limit: 10, cursor: "cur_1", status: "active" })).resolves.toMatchObject({
       subscribers: [{ id: "123" }],
     });
-    expect(calls[0]?.url).toContain("https://connect.mailerlite.com/api/subscribers?");
-    expect(calls[0]?.url).toContain("filter%5Bstatus%5D=active");
+    expect(calls[0]).toEqual({
+      url: "https://connect.mailerlite.com/api/subscribers?limit=10&cursor=cur_1&filter%5Bstatus%5D=active",
+      method: "GET",
+      body: undefined,
+    });
 
     await expect(client.invoke("mailerlite_get_subscriber", { subscriberIdOrEmail: "ada@example.com" })).resolves.toMatchObject({ id: "123" });
+    expect(calls[1]).toEqual({
+      url: "https://connect.mailerlite.com/api/subscribers/ada%40example.com",
+      method: "GET",
+      body: undefined,
+    });
+
     await expect(client.invoke("mailerlite_upsert_subscriber", {
       email: "ada@example.com",
       fields: { name: "Ada" },
@@ -152,16 +161,57 @@ describe("MailerLite REST connector", () => {
     await expect(client.invoke("mailerlite_list_groups", { limit: 5, page: 1, name: "Beta", sort: "name" })).resolves.toMatchObject({
       groups: [{ id: "456" }],
     });
+    expect(calls[3]).toEqual({
+      url: "https://connect.mailerlite.com/api/groups?limit=5&page=1&filter%5Bname%5D=Beta&sort=name",
+      method: "GET",
+      body: undefined,
+    });
+
     await expect(client.invoke("mailerlite_create_group", { name: "Beta" })).resolves.toMatchObject({ id: "456" });
+    expect(calls[4]).toEqual({
+      url: "https://connect.mailerlite.com/api/groups",
+      method: "POST",
+      body: { name: "Beta" },
+    });
+
     await expect(client.invoke("mailerlite_assign_subscriber_to_group", { subscriberId: "123", groupId: "456" })).resolves.toMatchObject({ id: "456" });
+    expect(calls[5]).toEqual({
+      url: "https://connect.mailerlite.com/api/subscribers/123/groups/456",
+      method: "POST",
+      body: undefined,
+    });
+
     await expect(client.invoke("mailerlite_unassign_subscriber_from_group", { subscriberId: "123", groupId: "456" })).resolves.toEqual({
       removed: true,
       subscriberId: "123",
       groupId: "456",
     });
+    expect(calls[6]).toEqual({
+      url: "https://connect.mailerlite.com/api/subscribers/123/groups/456",
+      method: "DELETE",
+      body: undefined,
+    });
+
     await expect(client.invoke("mailerlite_list_campaigns", { status: "draft", type: "regular" })).resolves.toMatchObject({ campaigns: [{ id: "c1" }] });
+    expect(calls[7]).toEqual({
+      url: "https://connect.mailerlite.com/api/campaigns?limit=25&page=1&filter%5Bstatus%5D=draft&filter%5Btype%5D=regular",
+      method: "GET",
+      body: undefined,
+    });
+
     await expect(client.invoke("mailerlite_list_fields", { type: "text", sort: "name" })).resolves.toMatchObject({ fields: [{ id: "5" }] });
+    expect(calls[8]).toEqual({
+      url: "https://connect.mailerlite.com/api/fields?limit=25&page=1&filter%5Btype%5D=text&sort=name",
+      method: "GET",
+      body: undefined,
+    });
+
     await expect(client.invoke("mailerlite_list_automations", { enabled: true, name: "Welcome" })).resolves.toMatchObject({ automations: [{ id: "a1" }] });
+    expect(calls[9]).toEqual({
+      url: "https://connect.mailerlite.com/api/automations?limit=25&page=1&filter%5Benabled%5D=true&filter%5Bname%5D=Welcome",
+      method: "GET",
+      body: undefined,
+    });
   });
 
   it("rejects invalid arguments, unknown keys, and path traversal across all tools", async () => {
@@ -202,6 +252,16 @@ describe("MailerLite REST connector", () => {
     await expect(nonArray.invoke("mailerlite_list_campaigns", {})).rejects.toMatchObject({ status: 502 });
     await expect(nonArray.invoke("mailerlite_list_fields", {})).rejects.toMatchObject({ status: 502 });
     await expect(nonArray.invoke("mailerlite_list_automations", {})).rejects.toMatchObject({ status: 502 });
+
+    const missingWriteId = mailerLiteClient(AUTH_HEADERS, async () => jsonResponse({ data: {} }, 200));
+    await expect(missingWriteId.invoke("mailerlite_create_group", { name: "Test" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "mailerlite_outcome_unknown" },
+    });
+    await expect(missingWriteId.invoke("mailerlite_upsert_subscriber", { email: "ada@example.com" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "mailerlite_outcome_unknown" },
+    });
 
     const huge = mailerLiteClient(AUTH_HEADERS, async () => new Response("x".repeat(4 * 1024 * 1024 + 1), { status: 200 }));
     await expect(huge.invoke("mailerlite_get_subscriber", { subscriberIdOrEmail: "123" })).rejects.toMatchObject({ status: 502 });

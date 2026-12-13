@@ -127,7 +127,11 @@ export function mailerLiteClient(
         const body = record((await transport.send({ path: "/subscribers", method: "POST", jsonBody })).body);
         const subscriber = record(body.data);
         if (typeof subscriber.id !== "string" || !subscriber.id) {
-          throw failure(502, "mailerlite_invalid_response", "MailerLite did not return a valid subscriber record.");
+          throw failure(
+            502,
+            "mailerlite_outcome_unknown",
+            "MailerLite returned an incomplete response after upserting the subscriber. Inspect subscribers before retrying.",
+          );
         }
         result = subscriber;
         break;
@@ -157,7 +161,11 @@ export function mailerLiteClient(
         })).body);
         const group = record(body.data);
         if (typeof group.id !== "string" || !group.id) {
-          throw failure(502, "mailerlite_invalid_response", "MailerLite did not return a valid group record.");
+          throw failure(
+            502,
+            "mailerlite_outcome_unknown",
+            "MailerLite returned an incomplete response after creating the group. Inspect groups before retrying.",
+          );
         }
         result = group;
         break;
