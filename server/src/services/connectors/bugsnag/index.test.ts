@@ -311,4 +311,46 @@ describe("Bugsnag REST connector", () => {
       details: { code: "bugsnag_deadline_exceeded" },
     });
   });
+
+  it("preserves Link rel=next offset pagination across two pages and ignores off-host links", async () => {
+    const urls: string[] = [];
+    const paginated = bugsnagClient(HEADERS, async (url) => {
+      urls.push(url);
+      if (!url.includes("offset=")) {
+        return new Response(JSON.stringify([{ id: "rel1", app_version: "1.0.0" }]), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            Link: `<${BUGSNAG_API_URL}/projects/proj1/releases?offset=cursor_page_2&per_page=10>; rel="next"`,
+          },
+        });
+      }
+      return new Response(JSON.stringify([{ id: "rel2", app_version: "0.9.0" }]), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          Link: `<https://evil.example/projects/proj1/releases?offset=evil_cursor>; rel="next"`,
+        },
+      });
+    });
+
+    const page1 = (await paginated.invoke("bugsnag_list_releases", { projectId: "proj1", perPage: 10 })) as {
+      count: number;
+      hasMore: boolean;
+      nextOffset?: string;
+    };
+    expect(page1).toMatchObject({ count: 1, hasMore: true, nextOffset: "cursor_page_2" });
+
+    const page2 = (await paginated.invoke("bugsnag_list_releases", {
+      projectId: "proj1",
+      perPage: 10,
+      offset: page1.nextOffset,
+    })) as { count: number; hasMore: boolean; nextOffset?: string };
+    expect(page2).toMatchObject({ count: 1, hasMore: false });
+    expect(page2.nextOffset).toBeUndefined();
+    expect(urls).toEqual([
+      `${BUGSNAG_API_URL}/projects/proj1/releases?per_page=10`,
+      `${BUGSNAG_API_URL}/projects/proj1/releases?per_page=10&offset=cursor_page_2`,
+    ]);
+  });
 });

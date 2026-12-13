@@ -13,6 +13,7 @@ const bugsnagIdSchema = z
   .refine((v) => v !== "." && v !== "..", "Must be a valid Bugsnag resource ID.");
 
 const perPageSchema = z.number().int().min(1).max(100).optional();
+const offsetSchema = z.string().trim().min(1).max(256).optional();
 
 function operation<T extends z.ZodType>(
   key: string,
@@ -33,6 +34,7 @@ export const bugsnagOperations = [
     z
       .object({
         perPage: perPageSchema.describe("Maximum organizations to return (1-100)."),
+        offset: offsetSchema.describe("Pagination offset cursor from a previous nextOffset."),
         admin: z.boolean().optional().describe("Filter to organizations where the user is an admin."),
       })
       .strict(),
@@ -46,6 +48,7 @@ export const bugsnagOperations = [
       .object({
         organizationId: bugsnagIdSchema.describe("Bugsnag organization ID."),
         perPage: perPageSchema.describe("Maximum projects to return (1-100)."),
+        offset: offsetSchema.describe("Pagination offset cursor from a previous nextOffset."),
         sort: z.enum(["name", "created_at", "favorite"]).optional().describe("Sort field."),
         direction: z.enum(["asc", "desc"]).optional().describe("Sort direction."),
         query: z.string().trim().min(1).max(200).optional().describe("Optional project name search query."),
@@ -61,6 +64,7 @@ export const bugsnagOperations = [
       .object({
         organizationId: bugsnagIdSchema.describe("Bugsnag organization ID."),
         perPage: perPageSchema.describe("Maximum collaborators to return (1-100)."),
+        offset: offsetSchema.describe("Pagination offset cursor from a previous nextOffset."),
       })
       .strict(),
   ),
@@ -73,6 +77,7 @@ export const bugsnagOperations = [
       .object({
         projectId: bugsnagIdSchema.describe("Bugsnag project ID."),
         perPage: perPageSchema.describe("Maximum errors to return (1-100)."),
+        offset: offsetSchema.describe("Pagination offset cursor from a previous nextOffset."),
         sort: z.enum(["last_seen", "first_seen", "users", "events", "unsorted"]).optional().describe("Sort field."),
         direction: z.enum(["asc", "desc"]).optional().describe("Sort direction."),
       })
@@ -99,6 +104,7 @@ export const bugsnagOperations = [
       .object({
         projectId: bugsnagIdSchema.describe("Bugsnag project ID."),
         perPage: z.number().int().min(1).max(10).optional().describe("Maximum releases to return (1-10)."),
+        offset: offsetSchema.describe("Pagination offset cursor from a previous nextOffset."),
         releaseStage: z.string().trim().min(1).max(100).optional().describe("Optional release stage name filter."),
       })
       .strict(),

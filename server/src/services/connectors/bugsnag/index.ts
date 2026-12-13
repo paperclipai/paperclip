@@ -123,6 +123,24 @@ export function bugsnagClient(
     },
   });
 
+function extractNextOffset(headers: Headers): string | undefined {
+  const link = headers.get("link");
+  if (!link) return undefined;
+  for (const part of link.split(",")) {
+    const m = /<([^>]+)>\s*;\s*[^,]*\brel="?next"?/i.exec(part);
+    if (!m?.[1]) continue;
+    try {
+      const parsed = new URL(m[1], BUGSNAG_API_URL);
+      if (parsed.origin !== BUGSNAG_API_URL) continue;
+      const offset = parsed.searchParams.get("offset")?.trim();
+      if (offset) return offset;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
   async function sendSanitized(
     method: "GET" | "POST" | "PATCH",
     path: string,
@@ -135,7 +153,7 @@ export function bugsnagClient(
       ...(query !== undefined ? { query } : {}),
       ...(jsonBody !== undefined ? { jsonBody } : {}),
     });
-    return { status: res.status, body: transport.sanitize(res.body) };
+    return { status: res.status, headers: res.headers, body: transport.sanitize(res.body) };
   }
 
   function expectArray(body: unknown, label: string): unknown[] {
@@ -188,15 +206,26 @@ export function bugsnagClient(
 
       switch (toolName) {
         case "bugsnag_list_organizations": {
-          const a = args as { perPage?: number; admin?: boolean };
-          const res = await sendSanitized("GET", "/user/organizations", { per_page: a.perPage, admin: a.admin });
+          const a = args as { perPage?: number; offset?: string; admin?: boolean };
+          const res = await sendSanitized("GET", "/user/organizations", {
+            per_page: a.perPage,
+            offset: a.offset,
+            admin: a.admin,
+          });
           const organizations = expectArray(res.body, "organizations");
-          return { count: organizations.length, organizations };
+          const nextOffset = extractNextOffset(res.headers);
+          return {
+            count: organizations.length,
+            organizations,
+            hasMore: Boolean(nextOffset),
+            ...(nextOffset ? { nextOffset } : {}),
+          };
         }
         case "bugsnag_list_projects": {
           const a = args as {
             organizationId: string;
             perPage?: number;
+            offset?: string;
             sort?: string;
             direction?: string;
             query?: string;
@@ -204,30 +233,48 @@ export function bugsnagClient(
           const res = await sendSanitized(
             "GET",
             `/organizations/${encodeURIComponent(a.organizationId)}/projects`,
-            { per_page: a.perPage, sort: a.sort, direction: a.direction, q: a.query },
+            { per_page: a.perPage, offset: a.offset, sort: a.sort, direction: a.direction, q: a.query },
           );
           const projects = expectArray(res.body, "projects").map(stripProjectSecrets);
-          return { count: projects.length, projects };
+          const nextOffset = extractNextOffset(res.headers);
+          return {
+            count: projects.length,
+            projects,
+            hasMore: Boolean(nextOffset),
+            ...(nextOffset ? { nextOffset } : {}),
+          };
         }
         case "bugsnag_list_collaborators": {
-          const a = args as { organizationId: string; perPage?: number };
+          const a = args as { organizationId: string; perPage?: number; offset?: string };
           const res = await sendSanitized(
             "GET",
             `/organizations/${encodeURIComponent(a.organizationId)}/collaborators`,
-            { per_page: a.perPage },
+            { per_page: a.perPage, offset: a.offset },
           );
           const collaborators = expectArray(res.body, "collaborators");
-          return { count: collaborators.length, collaborators };
+          const nextOffset = extractNextOffset(res.headers);
+          return {
+            count: collaborators.length,
+            collaborators,
+            hasMore: Boolean(nextOffset),
+            ...(nextOffset ? { nextOffset } : {}),
+          };
         }
         case "bugsnag_list_errors": {
-          const a = args as { projectId: string; perPage?: number; sort?: string; direction?: string };
+          const a = args as { projectId: string; perPage?: number; offset?: string; sort?: string; direction?: string };
           const res = await sendSanitized(
             "GET",
             `/projects/${encodeURIComponent(a.projectId)}/errors`,
-            { per_page: a.perPage, sort: a.sort, direction: a.direction },
+            { per_page: a.perPage, offset: a.offset, sort: a.sort, direction: a.direction },
           );
           const errors = expectArray(res.body, "errors");
-          return { count: errors.length, errors };
+          const nextOffset = extractNextOffset(res.headers);
+          return {
+            count: errors.length,
+            errors,
+            hasMore: Boolean(nextOffset),
+            ...(nextOffset ? { nextOffset } : {}),
+          };
         }
         case "bugsnag_get_error": {
           const a = args as { projectId: string; errorId: string };
@@ -244,14 +291,20 @@ export function bugsnagClient(
           return { error };
         }
         case "bugsnag_list_releases": {
-          const a = args as { projectId: string; perPage?: number; releaseStage?: string };
+          const a = args as { projectId: string; perPage?: number; offset?: string; releaseStage?: string };
           const res = await sendSanitized(
             "GET",
             `/projects/${encodeURIComponent(a.projectId)}/releases`,
-            { per_page: a.perPage, release_stage_name: a.releaseStage },
+            { per_page: a.perPage, offset: a.offset, release_stage_name: a.releaseStage },
           );
           const releases = expectArray(res.body, "releases");
-          return { count: releases.length, releases };
+          const nextOffset = extractNextOffset(res.headers);
+          return {
+            count: releases.length,
+            releases,
+            hasMore: Boolean(nextOffset),
+            ...(nextOffset ? { nextOffset } : {}),
+          };
         }
         case "bugsnag_update_error": {
           const a = args as { projectId: string; errorId: string; operation: string; severity?: string };
