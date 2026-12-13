@@ -308,6 +308,35 @@ describe("claude remote execution", () => {
     }
   });
 
+  it("loads mounted skills with a managed AI connection", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-managed-skills-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const providerHome = path.join(rootDir, "selected-provider");
+    const skillSource = path.join(rootDir, "skills", "review");
+    await mkdir(workspaceDir);
+    await mkdir(providerHome);
+    await mkdir(skillSource, { recursive: true });
+    await writeFile(path.join(skillSource, "SKILL.md"), "---\nname: review\n---\nUse the review skill.\n");
+    const skill = { key: "company/review", runtimeName: "review", source: skillSource };
+    await execute({
+      runId: "managed-skills", agent: { id: "agent-1", companyId: "company-1", name: "Configured agent", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude", managedAiConnection: { provider: "anthropic", method: "subscription", identity: "selected-account" },
+        env: { HOME: rootDir, CLAUDE_CONFIG_DIR: providerHome, CLAUDE_CODE_OAUTH_TOKEN: "selected-agent-token", ANTHROPIC_API_KEY: "" },
+        paperclipRuntimeSkills: [skill], paperclipSkillSync: { desiredSkills: [skill.key] } },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/remote/workspace",
+        spec: { useHostAuth: false, host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+        workspaceRealization: { mode: "copy", authoritativeRoot: "/remote/workspace", pathAliases: [], outboundRestorePaths: [] } },
+      onLog: async () => {},
+    });
+    const providerCall = runChildProcess.mock.calls.find(call => call[2].includes("--print")) as unknown as [string, string, string[]];
+    const args = providerCall[2];
+    expect(args[args.indexOf("--setting-sources") + 1]).toBe("user,project");
+    expect(args).toContain("--add-dir");
+  });
+
   it("removes the selected account's SSH home when Claude setup fails before launch", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-ssh-failure-"));
     cleanupDirs.push(root);
