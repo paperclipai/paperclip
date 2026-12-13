@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "cloudconvert",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect authenticated CloudConvert user/credits, list and inspect jobs and tasks, list supported conversion formats, create conversion jobs, and cancel tasks via the CloudConvert REST API v2.",
+      "keyPermissions": "Create an API key in CloudConvert Dashboard → Authorization → API Keys (https://cloudconvert.com/dashboard/api/v2/keys) with user.read, task.read, and task.write scopes.",
+      "evidence": [
+        "https://cloudconvert.com/api/v2",
+        "https://api.cloudconvert.com/v2"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted CloudConvert API key against `https://api.cloudconvert.com/v2`, discovered 8 reviewed REST actions (6 read, 2 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only Paperclip Runner agent task (`CON-31`) calling `cloudconvert_get_current_user`, `cloudconvert_list_jobs`, and `cloudconvert_get_job` — returning account ID `77942979` (`9` remaining credits), finished job `f2ad94e6-cc92-4865-802f-e54a19a7c4f7`, and exported output `robots.pdf` (`21968` bytes) with zero mutations. (write actions `cloudconvert_create_job` and `cloudconvert_cancel_task` covered by unit tests rather than consuming live credits)"
     }
   ]
 }

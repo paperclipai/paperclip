@@ -855,6 +855,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "cloudconvert",
+      "provider": "CloudConvert",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/cloudconvert.png"
     }
   ]
 }
