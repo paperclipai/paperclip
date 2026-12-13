@@ -14,11 +14,32 @@ export {
 export type DatadogRequest = GovernedRestRequest;
 
 const MAX_BYTES = 4 * 1024 * 1024;
+const READ_POST_OVERRIDE_HEADER = "x-paperclip-datadog-read-post";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const failure = (status: number, code: string, message: string) => new HttpError(status, message, { code });
 const pick = (value: unknown, fields: string[]) =>
   Object.fromEntries(Object.entries(record(value)).filter(([key]) => fields.includes(key)));
+
+function redactSecretsDeep(value: unknown, secrets: string[]): unknown {
+  const redactString = (text: string): string => {
+    let out = text;
+    for (const secret of secrets) {
+      if (secret) out = out.split(secret).join("[REDACTED]");
+    }
+    return out;
+  };
+  if (typeof value === "string") return redactString(value);
+  if (Array.isArray(value)) return value.map(item => redactSecretsDeep(item, secrets));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[redactString(key)] = redactSecretsDeep(entry, secrets);
+    }
+    return out;
+  }
+  return value;
+}
 
 const dashboardSummaryFields = ["id", "title", "description", "layout_type", "url", "author_handle", "created_at", "modified_at", "is_read_only"];
 const monitorFields = ["id", "name", "type", "query", "message", "tags", "overall_state", "priority", "created", "modified", "options"];
@@ -72,14 +93,21 @@ export function datadogClient(
 
   const datadogRequest: GovernedRestRequest = (url, init) => {
     const outgoingHeaders: Record<string, string> = {};
+    let method = init.method;
     if (init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
       for (const [k, v] of Object.entries(init.headers)) {
-        if (k.toLowerCase() !== "authorization") outgoingHeaders[k] = v;
+        const lower = k.toLowerCase();
+        if (lower === "authorization") continue;
+        if (lower === READ_POST_OVERRIDE_HEADER) {
+          method = v;
+          continue;
+        }
+        outgoingHeaders[k] = v;
       }
     }
     outgoingHeaders["DD-API-KEY"] = apiKey;
     outgoingHeaders["DD-APPLICATION-KEY"] = appKey;
-    return request(url, { ...init, headers: outgoingHeaders });
+    return request(url, { ...init, method, headers: outgoingHeaders });
   };
 
   const transport = createGovernedRestTransport({
@@ -121,15 +149,22 @@ export function datadogClient(
     },
   });
 
-  const { sanitize } = transport;
+  const sanitize = (value: unknown) => redactSecretsDeep(transport.sanitize(value), [apiKey, appKey]);
 
   async function send(
     path: string,
     method: "GET" | "POST" = "GET",
     body?: unknown,
     query: Record<string, unknown> = {},
+    options: { readOnlyPost?: boolean } = {},
   ): Promise<unknown> {
-    const response = await transport.send({ path, method, jsonBody: body, query });
+    const response = await transport.send({
+      path,
+      method: options.readOnlyPost ? "GET" : method,
+      jsonBody: body,
+      query,
+      headers: options.readOnlyPost ? { [READ_POST_OVERRIDE_HEADER]: "POST" } : undefined,
+    });
     return response.body;
   }
 
@@ -258,7 +293,7 @@ export function datadogClient(
             limit: args.limit ?? 25,
           },
         };
-        const data = record(await send("/api/v2/logs/events/search", "POST", payload));
+        const data = record(await send("/api/v2/logs/events/search", "POST", payload, {}, { readOnlyPost: true }));
         const logs = Array.isArray(data.data) ? data.data : [];
         result = { data: logs, count: logs.length, meta: data.meta };
         break;
