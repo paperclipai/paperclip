@@ -91,6 +91,7 @@ function fakeGoogle(options: { confirm?: Confirmation; toolOverrides?: Record<st
   const waiting = new Map<string, (reply: Record<string, any>) => void>();
   const restHosts: string[] = [];
   const toolOverrides = options.toolOverrides ?? {};
+  let failNextEventRead = false;
   let sessions = 0;
   let asks = 0;
   const sse = (message: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(message)}\n\n`);
@@ -137,7 +138,7 @@ function fakeGoogle(options: { confirm?: Confirmation; toolOverrides?: Record<st
       return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } });
     }
     if (body.method !== "tools/call") return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
-    const asksConfirmation = body.params.name === "update_doc" && options.confirm && options.confirm !== "none";
+    const asksConfirmation = ["update_doc", "delete_event"].includes(body.params.name) && options.confirm && options.confirm !== "none";
     if (asksConfirmation && options.confirm === "modern") {
       const answer = body.params.inputResponses?.confirm;
       if (!answer) {
@@ -161,7 +162,10 @@ function fakeGoogle(options: { confirm?: Confirmation; toolOverrides?: Record<st
     }
     if (body.params.name === "get_event") {
       const eventId = String(body.params.arguments?.eventId ?? "");
-      if (eventId === "missing") return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: "Not found" }] } });
+      if (eventId === "missing" || failNextEventRead) {
+        failNextEventRead = false;
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: "Not found" }] } });
+      }
       const event = eventId === "series1" ? { id: eventId, summary: "Standup", recurrence: ["RRULE:FREQ=WEEKLY"] }
         : eventId.startsWith("series1_") ? { id: eventId, summary: "Standup", recurringEventId: "series1" }
           : { id: eventId, summary: "Lunch" };
@@ -174,6 +178,7 @@ function fakeGoogle(options: { confirm?: Confirmation; toolOverrides?: Record<st
   };
   return {
     handle, requests, replies, restHosts,
+    failNextEventRead: () => { failNextEventRead = true; },
     calls: () => requests.filter((request) => request.method === "tools/call").map((request) => `${request.host} ${request.name}`),
     edits: () => replies.filter((reply) => reply.result?.action === "accept").length,
   };
@@ -371,6 +376,21 @@ const support = await getEmbeddedPostgresTestSupport();
       const audit = await f.audit("call_failed");
       expect(audit).toHaveLength(1);
       expect(JSON.stringify(audit[0])).toContain("\"dispatched\":false");
+    });
+
+    it("retries a confirmed deletion immediately after a failed event preflight", async () => {
+      const f = await connectWorkspace({ confirm: "modern" });
+      const remove = () => f.call("calendar__delete_event", { calendarId: "primary", eventId: "lunch1" });
+      await expect(remove()).rejects.toMatchObject({ reasonCode: "elicitation_required" });
+      const [card] = await f.cards();
+      await f.confirm(card!.id);
+
+      f.google.failNextEventRead();
+      await expect(remove()).rejects.toMatchObject({ reasonCode: "tool_error", message: expect.stringContaining("Nothing was deleted.") });
+      await expect(remove()).resolves.toMatchObject({ status: "completed" });
+      const deletes = f.google.requests.filter((request) => request.name === "delete_event");
+      expect(deletes).toHaveLength(2);
+      expect(deletes[1]!.body.params.inputResponses.confirm.action).toBe("accept");
     });
 
     it("reads the event first and refuses to delete a whole recurring series", async () => {
