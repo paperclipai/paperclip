@@ -3293,6 +3293,27 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "launch-darkly",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "reader",
+        "writer",
+        "observability",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect and manage LaunchDarkly feature flags, projects, environments, segments, targeting rules, and observability via LaunchDarkly hosted MCP.",
+      "evidence": [
+        "https://mcp.launchdarkly.com/.well-known/oauth-protected-resource",
+        "https://app.launchdarkly.com/.well-known/oauth-authorization-server",
+        "https://launchdarkly.com/docs/home/getting-started/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.launchdarkly.com/mcp`, discovered all MCP tools with explicit reviewedTools classification and quarantineNewEntries enabled, confirmed all actions default to Allowed, and executed a real Paperclip Runner agent task returning live project and environment metadata. (write mutations and token refresh not separately exercised in automated run)"
     }
   ]
 }
