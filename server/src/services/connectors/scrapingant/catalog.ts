@@ -17,7 +17,9 @@ export function isAllowedPublicTargetUrl(raw: string): boolean {
   if (parsed.username || parsed.password) return false;
   const rawHost = parsed.hostname.toLowerCase();
   if (!rawHost) return false;
-  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  const unbracketed = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  const host = unbracketed.replace(/\.+$/, "");
+  if (!host) return false;
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||

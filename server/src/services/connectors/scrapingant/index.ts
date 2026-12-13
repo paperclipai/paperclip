@@ -260,12 +260,12 @@ export function scrapingantClient(
         }
         const htmlRaw = typeof obj.html === "string" ? obj.html : "";
         const textRaw = typeof obj.text === "string" ? obj.text : "";
-        const truncated = htmlRaw.length > maxHtmlChars;
+        const truncated = htmlRaw.length > maxHtmlChars || textRaw.length > maxHtmlChars;
         return sanitizeOut({
           url: input.url,
           statusCode: optNum(obj.status_code),
           text: textRaw.slice(0, maxHtmlChars),
-          html: truncated ? htmlRaw.slice(0, maxHtmlChars) : htmlRaw,
+          html: htmlRaw.slice(0, maxHtmlChars),
           truncated,
           cookiesCount: Array.isArray(obj.cookies) ? obj.cookies.length : 0,
         });

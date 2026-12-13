@@ -101,8 +101,8 @@ describe("ScrapingAnt Track B REST connector", () => {
       if (u.pathname.endsWith("/extended")) {
         return jsonResponse({
           status_code: 200,
-          html: "<html><body>Example</body></html>",
-          text: "Example",
+          html: "<p>ok</p>",
+          text: "a".repeat(600),
           cookies: [{ name: "session", value: "secret_cookie_val" }],
         });
       }
@@ -128,8 +128,11 @@ describe("ScrapingAnt Track B REST connector", () => {
       url: "https://example.com",
       browser: false,
       maxHtmlChars: 500,
-    }) as Record<string, unknown>;
+    }) as { statusCode: number; html: string; text: string; truncated: boolean; cookiesCount: number };
     expect(ext.statusCode).toBe(200);
+    expect(ext.html).toBe("<p>ok</p>");
+    expect(ext.text.length).toBe(500);
+    expect(ext.truncated).toBe(true);
     expect(ext.cookiesCount).toBe(1);
     expect(JSON.stringify(ext)).not.toContain("secret_cookie_val");
 
@@ -139,6 +142,14 @@ describe("ScrapingAnt Track B REST connector", () => {
       browser: false,
     }) as unknown as { data: { title: string; price: string } };
     expect(extracted.data).toEqual({ title: "Example Domain", price: "$0" });
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET https://api.scrapingant.com/v2/usage",
+      "GET https://api.scrapingant.com/v2/usage",
+      "GET https://api.scrapingant.com/v2/markdown?url=https%3A%2F%2Fexample.com&browser=false&proxy_country=US",
+      "GET https://api.scrapingant.com/v2/extended?url=https%3A%2F%2Fexample.com&browser=false",
+      "GET https://api.scrapingant.com/v2/extract?url=https%3A%2F%2Fexample.com&extract_properties=title%2Cprice&browser=false",
+    ]);
 
     for (const c of calls) {
       expect(c.auth).toBeNull();
@@ -159,7 +170,9 @@ describe("ScrapingAnt Track B REST connector", () => {
       ["scrapingant_scrape_markdown", { url: "http://[::1]/" }],
       ["scrapingant_scrape_markdown", { url: "http://[::ffff:7f00:1]/" }],
       ["scrapingant_scrape_markdown", { url: "http://localhost:3111/" }],
+      ["scrapingant_scrape_markdown", { url: "http://localhost./" }],
       ["scrapingant_scrape_markdown", { url: "http://service.internal/secret" }],
+      ["scrapingant_scrape_markdown", { url: "http://service.internal./secret" }],
       ["scrapingant_scrape_markdown", { url: "https://user:pass@example.com/" }],
       ["scrapingant_scrape_markdown", { url: "file:///etc/passwd" }],
       ["scrapingant_scrape_extended", { url: "https://example.com", maxHtmlChars: 10 }],
@@ -174,7 +187,6 @@ describe("ScrapingAnt Track B REST connector", () => {
     }
     expect(calls).toBe(0);
 
-    // Empty {} payloads -> 502 scrapingant_invalid_response
     await expect(guardClient.probe()).rejects.toMatchObject({ status: 502, details: { code: "scrapingant_invalid_response" } });
     await expect(guardClient.invoke("scrapingant_scrape_markdown", { url: "https://example.com" })).rejects.toMatchObject({
       status: 502,
@@ -185,7 +197,6 @@ describe("ScrapingAnt Track B REST connector", () => {
       details: { code: "scrapingant_invalid_response" },
     });
 
-    // HTTP 401 and 429
     const authClient = scrapingantClient(HEADERS, async () => jsonResponse({ detail: "Invalid key" }, 401));
     await expect(authClient.probe()).rejects.toMatchObject({ status: 401, details: { code: "scrapingant_auth_failed" } });
 
@@ -195,7 +206,6 @@ describe("ScrapingAnt Track B REST connector", () => {
       details: { code: "scrapingant_rate_limited" },
     });
 
-    // 4 MiB cap
     const hugeClient = scrapingantClient(HEADERS, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 128), {
         status: 200,
