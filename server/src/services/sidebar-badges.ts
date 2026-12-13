@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
+import { agents, approvals, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -33,6 +33,7 @@ export function sidebarBadgeService(db: Db) {
         dismissals?: ReadonlyMap<string, number>;
         joinRequests?: Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>;
         unreadTouchedIssues?: number;
+        needsMeIssues?: number;
         approvalReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
       },
@@ -126,11 +127,32 @@ export function sidebarBadgeService(db: Db) {
       ).length;
       const unreadTouchedIssues = extra?.unreadTouchedIssues ?? 0;
       return {
-        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,
+        inbox: extra?.needsMeIssues === undefined
+          ? actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues
+          : actionableApprovals + joinRequests + extra.needsMeIssues,
         approvals: actionableApprovals,
         failedRuns,
         joinRequests,
       };
+    },
+    countIssuesNeedingUser: async (companyId: string, userId: string, readCondition?: SQL<boolean>) => {
+      const [row] = await db.select({ value: sql<number>`count(*)::int` }).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        not(inArray(issues.status, ["done", "cancelled"])),
+        isNull(issues.hiddenAt),
+        readCondition,
+        or(
+          eq(issues.assigneeUserId, userId),
+          sql`exists (select 1 from ${issueThreadInteractions}
+            where ${issueThreadInteractions.companyId} = ${issues.companyId}
+              and ${issueThreadInteractions.issueId} = ${issues.id}
+              and ${issueThreadInteractions.status} = 'pending'
+              and ${issueThreadInteractions.kind} <> 'connection_intent'
+              and ${issueThreadInteractions.dismissedAt} is null
+              and (${issueThreadInteractions.addresseeUserId} is null or ${issueThreadInteractions.addresseeUserId} = ${userId}))`,
+        ),
+      ));
+      return row?.value ?? 0;
     },
   };
 }

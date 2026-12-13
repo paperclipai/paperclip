@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { LiveEvent } from "@paperclipai/shared";
 import { taskToastEligible } from "../realtime/task-toast-eligibility.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -122,5 +123,16 @@ describe.skipIf(!support.supported)("personal task toast eligibility (persisted 
     expect(await taskToastEligible(db, event(id), null)).toBe(false);
     expect(await taskToastEligible(db, { ...event(id), companyId: randomUUID() }, "local-board")).toBe(false);
     expect(await taskToastEligible(db, { ...event(id), type: "agent.status" }, "local-board")).toBe(false);
+  });
+  it("keeps every task quiet while the instance turns task pop-ups off", async () => {
+    const id = await task({ createdByUserId: "alice" });
+    const settings = instanceSettingsService(db);
+    await settings.updateExperimental({ enableTaskToasts: false });
+    try {
+      expect(await taskToastEligible(db, event(id), "alice")).toBe(false);
+    } finally {
+      await settings.updateExperimental({ enableTaskToasts: true });
+    }
+    await onlyAlice(id);
   });
 });

@@ -70,6 +70,14 @@ describe("managed AI project authentication", () => {
     await expect(assertManagedAiProjectAuth({ cwd }, "anthropic")).rejects.toThrow("conflict");
   });
 
+  it.each(["ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"])(
+    "rejects a Claude project setting that reroutes the managed login: %s", async key => {
+      await configFile(".claude/settings.json", JSON.stringify({ env: { [key]: "fixture" } }));
+      await expect(assertManagedAiProjectAuth({ cwd }, "anthropic")).rejects.toThrow("conflict");
+      await expect(remoteCheck("anthropic").check()).rejects.toThrow("conflict");
+    },
+  );
+
   it.each(["--config=fixture", "-c", "--settings", "--setting-sources=fixture", "--api-key=fixture", "--auth-token=fixture"])("preserves argument override rejection for %s", async arg => {
     const execute = vi.spyOn(executionTarget, "runAdapterExecutionTargetProcess");
     await expect(assertManagedAiProjectAuth({ cwd, extraArgs: [arg] }, "openai")).rejects.toThrow("overrides");

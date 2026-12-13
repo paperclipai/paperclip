@@ -8,6 +8,7 @@ import { collapseDuplicatePendingHumanJoinRequests } from "../lib/join-request-d
 import { assertCompanyAccess } from "./authz.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, issueReadSqlCondition } from "../services/authorization.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 
 function buildDismissedAtByKey(
   dismissals: Array<{ itemKey: string; kind: string; dismissedAt: Date | string; snoozedUntil: Date | string | null }>,
@@ -30,6 +31,7 @@ export function sidebarBadgeRoutes(db: Db) {
   const svc = sidebarBadgeService(db);
   const access = accessService(db);
   const issues = issueService(db);
+  const instanceSettings = instanceSettingsService(db);
 
   router.get("/companies/:companyId/sidebar-badges", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -83,9 +85,14 @@ export function sidebarBadgeRoutes(db: Db) {
     // These IDs reconcile optimistic archives in the board UI. An agent's
     // responsible user does not grant it access to that user's task collection.
     const currentUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
-    const unreadIssueIds = currentUserId
-      ? await issues.unreadInboxIssueIds(companyId, currentUserId, await issueReadSqlCondition(db, req.actor))
+    const issueReadCondition = currentUserId ? await issueReadSqlCondition(db, req.actor) : null;
+    const needsMeOnly = Boolean(currentUserId) && (await instanceSettings.getExperimental()).enableInboxNeedsMeOnly;
+    const unreadIssueIds = currentUserId && issueReadCondition && !needsMeOnly
+      ? await issues.unreadInboxIssueIds(companyId, currentUserId, issueReadCondition)
       : [];
+    const needsMeIssues = currentUserId && issueReadCondition && needsMeOnly
+      ? await svc.countIssuesNeedingUser(companyId, currentUserId, issueReadCondition)
+      : undefined;
     const badges = await svc.get(companyId, {
       currentUserId: req.actor.type === "board"
         ? req.actor.userId ?? null
@@ -93,6 +100,7 @@ export function sidebarBadgeRoutes(db: Db) {
       dismissals: dismissedAtByKey,
       joinRequests: visibleJoinRequests,
       unreadTouchedIssues: unreadIssueIds.length,
+      needsMeIssues,
       approvalReadCondition: await approvalReadSqlCondition(db, req.actor),
       actor: req.actor,
     });

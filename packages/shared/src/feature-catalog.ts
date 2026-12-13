@@ -353,6 +353,22 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableTaskToasts: {
+    title: "Task pop-ups",
+    description:
+      "Show a pop-up for changes on tasks you take part in. Turn it off to see task changes only in Inbox and Tasks.",
+    tier: "preference",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
+  enableInboxNeedsMeOnly: {
+    title: "Inbox counts only what needs me",
+    description:
+      "The Inbox badge counts only approvals, join requests, and open tasks that wait on you: tasks assigned to you, or with a question or confirmation for you. The Inbox list does not change.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableSimplifiedEnglishInteractions: {
     title: "Simplified English Interactions",
     description:
