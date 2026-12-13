@@ -192,6 +192,9 @@ describe("UptimeRobot REST connector", () => {
     await expect(
       client.invoke("uptimerobot_create_monitor", { friendlyName: "Bad", url: "ftp://example.com" }),
     ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      client.invoke("uptimerobot_create_monitor", { friendlyName: "Bad Type", url: "https://example.com", type: 2 }),
+    ).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("uptimerobot_edit_monitor", { id: 805009837 })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("uptimerobot_delete_monitor", { id: -5 })).rejects.toMatchObject({ status: 422 });
     expect(calls).toBe(0);

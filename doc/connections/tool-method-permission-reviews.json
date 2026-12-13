@@ -3361,7 +3361,7 @@
         "https://api.uptimerobot.com/v2"
       ],
       "reviewedAt": "2026-12-13",
-      "liveProof": "verified-live: connected on local Paperclip with UptimeRobot Main API key; strictly read-only agent run CON-33 called uptimerobot_get_account_details (userId 4027517, monitorLimit 50, upMonitors 1), uptimerobot_list_monitors (monitor 805009837 example.com status 2 up), uptimerobot_list_alert_contacts (1), and uptimerobot_list_status_pages (0) with zero mutations. Not run live (covered by unit tests): write/delete actions (uptimerobot_create_monitor, uptimerobot_edit_monitor, uptimerobot_delete_monitor), reconnect, revocation, and secret-leak redaction."
+      "liveProof": "verified-live: connected on local Paperclip with UptimeRobot Main API key; strictly read-only agent run CON-33 called uptimerobot_get_account_details (userId 4027517, monitorLimit 50, upMonitors 1), uptimerobot_list_monitors (monitor 805009837 example.com status 2 up), uptimerobot_list_alert_contacts (1), and uptimerobot_list_status_pages (0) with zero mutations. Unit-tested (not run live): write/delete actions (uptimerobot_create_monitor, uptimerobot_edit_monitor, uptimerobot_delete_monitor) and secret-leak redaction. Not run: reconnect and revocation."
     }
   ]
 }

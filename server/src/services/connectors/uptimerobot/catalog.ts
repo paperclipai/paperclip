@@ -89,17 +89,14 @@ export const uptimerobotOperations = [
   ),
   operation(
     "create_monitor",
-    "Create UptimeRobot monitor",
-    "Create a new UptimeRobot monitor (HTTP/HTTPS, Keyword, Ping, Port, or Heartbeat).",
+    "Create UptimeRobot HTTP(s) monitor",
+    "Create a new UptimeRobot HTTP/HTTPS monitor (type 1).",
     "write",
     z
       .object({
         friendlyName: z.string().trim().min(1).max(255).describe("Display name for the monitor."),
         url: httpUrlSchema.describe("Target URL (http:// or https://) to monitor."),
-        type: z
-          .union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)])
-          .default(1)
-          .describe("Monitor type: 1=HTTP(s) (default), 2=Keyword, 3=Ping, 4=Port, 5=Heartbeat."),
+        type: z.literal(1).default(1).describe("Monitor type: 1=HTTP(s) (default)."),
         interval: z.number().int().min(60).max(86400).optional().describe("Check interval in seconds (default: 300)."),
         timeout: z.number().int().min(1).max(60).optional().describe("Request timeout in seconds (1-60)."),
       })
