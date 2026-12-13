@@ -408,6 +408,12 @@
       "localAsset": "/brands/apps/notion.svg"
     },
     {
+      "slug": "olostep",
+      "provider": "Olostep",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/olostep.png"
+    },
+    {
       "slug": "oreilly",
       "provider": "O'Reilly",
       "catalogVisible": false,
