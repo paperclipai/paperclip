@@ -1,5 +1,6 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import { GEOAPIFY_TOOLS, isGeoapifyConnection, isCurrentGeoapifyCatalogEntry, geoapifyClient, geoapifyRisk } from "./geoapify/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "geoapify", name: "Geoapify",
+    matches: isGeoapifyConnection, tools: GEOAPIFY_TOOLS,
+    risk: geoapifyRisk, isCurrent: isCurrentGeoapifyCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      geoapifyClient(headers, request, signal, deadlineAt),
   },
 ];
 
