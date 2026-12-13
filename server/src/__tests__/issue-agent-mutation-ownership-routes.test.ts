@@ -1969,10 +1969,10 @@ describe("agent issue mutation checkout ownership", () => {
     }));
     const db = createRunContextDb();
     const order: string[] = [];
-    const transaction = db.transaction;
+    const tx = Object.create(db) as typeof db;
     db.transaction = async (callback) => {
       order.push("begin");
-      const result = await transaction(callback);
+      const result = await callback(tx);
       order.push("commit");
       return result;
     };
@@ -1981,7 +1981,6 @@ describe("agent issue mutation checkout ownership", () => {
     });
     mockHeartbeatService.wakeup.mockImplementation(async () => {
       order.push("wakeup");
-      return null;
     });
 
     const res = await request(await createApp(ownerActor(), db)).patch(`/api/issues/${issueId}`).send({
@@ -1998,6 +1997,8 @@ describe("agent issue mutation checkout ownership", () => {
       entityId: issueId,
       details: expect.objectContaining({ status: "blocked" }),
     });
+    expect(updatedCalls[0]?.[0]).toBe(tx);
+    expect(mockIssueService.update.mock.calls.at(-1)?.[2]).toBe(tx);
     expect(order.indexOf("activity:issue.updated")).toBeGreaterThan(order.indexOf("begin"));
     expect(order.indexOf("activity:issue.updated")).toBeLessThan(order.indexOf("commit"));
     expect(order.indexOf("wakeup")).toBeGreaterThan(order.indexOf("commit"));
@@ -2013,10 +2014,10 @@ describe("agent issue mutation checkout ownership", () => {
     }));
     const db = createRunContextDb();
     const order: string[] = [];
-    const transaction = db.transaction;
+    const tx = Object.create(db) as typeof db;
     db.transaction = async (callback) => {
       order.push("begin");
-      const result = await transaction(callback);
+      const result = await callback(tx);
       order.push("commit");
       return result;
     };
@@ -2033,6 +2034,8 @@ describe("agent issue mutation checkout ownership", () => {
     const updatedCalls = mockLogActivity.mock.calls.filter(([, input]) => input.action === "issue.updated");
     expect(updatedCalls).toHaveLength(1);
     expect(updatedCalls[0]?.[1]).toMatchObject({ actorType: "user", details: expect.objectContaining({ status: "blocked" }) });
+    expect(updatedCalls[0]?.[0]).toBe(tx);
+    expect(mockIssueService.update.mock.calls.at(-1)?.[2]).toBe(tx);
     expect(order.indexOf("activity:issue.updated")).toBeGreaterThan(order.indexOf("begin"));
     expect(order.indexOf("activity:issue.updated")).toBeLessThan(order.indexOf("commit"));
   });
