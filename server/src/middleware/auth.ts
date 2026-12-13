@@ -47,6 +47,15 @@ import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
 import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
+import {
+  invalidateInstanceAdminReadCache,
+  invalidateMembershipReadCache,
+  invalidatePermissionGrantReadCache,
+  readCachedActiveUserCompanyMemberships,
+  readCachedCloudTenantMembershipsWithStaleAdmin,
+  readCachedInstanceAdmin,
+  readCachedResponsibleUserMemberships,
+} from "../services/membership-read-cache.js";
 import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
@@ -122,14 +131,11 @@ async function loadResponsibleUserMemberships(
   input: { companyId: string; userId: string | null },
 ) {
   if (!input.userId) return [];
-  return responsibleUserMembershipsStatement(db).execute({ companyId: input.companyId, userId: input.userId });
+  const userId = input.userId;
+  return readCachedResponsibleUserMemberships(db, { companyId: input.companyId, userId }, () =>
+    responsibleUserMembershipsStatement(db).execute({ companyId: input.companyId, userId }));
 }
 
-/**
- * The user's own active company memberships — the exact company scope a
- * locally authenticated session actor carries. Shared by the session path
- * and the Cloud trusted-header path so both resolve the same access set.
- */
 function activeUserMembershipFilter(userId: string) {
   return and(
     eq(companyMemberships.principalType, "user"),
@@ -139,26 +145,24 @@ function activeUserMembershipFilter(userId: string) {
 }
 
 async function loadActiveUserCompanyMemberships(db: Db, userId: string) {
-  return db
+  return readCachedActiveUserCompanyMemberships(db, userId, () => db
     .select({
       companyId: companyMemberships.companyId,
       membershipRole: companyMemberships.membershipRole,
       status: companyMemberships.status,
     })
     .from(companyMemberships)
-    .where(activeUserMembershipFilter(userId));
+    .where(activeUserMembershipFilter(userId)));
 }
 
 async function loadCloudTenantMembershipsWithStaleAdmin(db: Db, userId: string) {
-  return db
+  return readCachedCloudTenantMembershipsWithStaleAdmin(db, userId, () => db
     .select({
       companyId: companyMemberships.companyId,
       membershipRole: companyMemberships.membershipRole,
       status: companyMemberships.status,
       staleInstanceAdmin: sql<boolean>`exists (select 1 from ${instanceUserRoles}
         where ${instanceUserRoles.userId} = ${userId} and ${instanceUserRoles.role} = 'instance_admin')`,
-      // Lets a request with an unchanged membership skip the write sync only
-      // when the role's default grants are also present.
       grantedPermissionKeys: sql<string[] | null>`(select array_agg(${principalPermissionGrants.permissionKey})
         from ${principalPermissionGrants}
         where ${principalPermissionGrants.companyId} = ${companyMemberships.companyId}
@@ -166,7 +170,7 @@ async function loadCloudTenantMembershipsWithStaleAdmin(db: Db, userId: string) 
           and ${principalPermissionGrants.principalId} = ${userId})`,
     })
     .from(companyMemberships)
-    .where(activeUserMembershipFilter(userId));
+    .where(activeUserMembershipFilter(userId)));
 }
 
 /** A lock held elsewhere fails the repair quickly instead of holding the request. */
@@ -193,6 +197,11 @@ async function repairCloudTenantDefaultGrants(
       membershipRole: input.membershipRole,
       grantedByUserId: null,
     });
+  });
+  invalidatePermissionGrantReadCache(db, {
+    companyId: input.companyId,
+    principalType: "user",
+    principalId: input.userId,
   });
 }
 
@@ -339,12 +348,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         }
         if (session?.user?.id && session.session?.id) {
           const userId = session.user.id;
-          const [roleRow, memberships] = await Promise.all([
-            db
+          const [isInstanceAdmin, memberships] = await Promise.all([
+            readCachedInstanceAdmin(db, userId, () => db
               .select({ id: instanceUserRoles.id })
               .from(instanceUserRoles)
               .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-              .then((rows) => rows[0] ?? null),
+              .then((rows) => rows.length > 0)),
             loadActiveUserCompanyMemberships(db, userId),
           ]);
           req.actor = {
@@ -355,7 +364,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             userEmail: session.user.email ?? null,
             companyIds: memberships.map((row) => row.companyId),
             memberships,
-            isInstanceAdmin: Boolean(roleRow),
+            isInstanceAdmin,
             runId: runIdHeader ?? undefined,
             source: "session",
           };
@@ -706,6 +715,7 @@ async function resolveCloudTenantActorOnce(
     await db
       .delete(instanceUserRoles)
       .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
+    invalidateInstanceAdminReadCache(db, userId);
   });
   const purge = membershipRowsRead.then(
     (rows) => rows.length === 0 || rows.some((row) => row.staleInstanceAdmin) ? purgeStaleInstanceAdmin() : undefined,
@@ -777,6 +787,7 @@ async function resolveCloudTenantActorOnce(
         // That condition itself proves the existing role/status match the input.
         .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
     }));
+    invalidateMembershipReadCache(db, { companyId, principalType: "user", principalId: userId });
 
     // An unchanged membership can still lack default grants after a partial
     // sync or an older deployment; keep this repair inside every actual sync.
@@ -786,6 +797,7 @@ async function resolveCloudTenantActorOnce(
       membershipRole: effectiveMembership.membershipRole ?? membershipRole,
       grantedByUserId: null,
     }));
+    invalidatePermissionGrantReadCache(db, { companyId, principalType: "user", principalId: userId });
   });
   // Handled at once: the decision below attaches its handler only after the
   // membership read returns.
