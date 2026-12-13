@@ -66,8 +66,24 @@ describe("Clerk reviewed REST connector", () => {
       if (url.endsWith("/instance")) return jsonResponse({ id: "ins_1", environment_type: "development" });
       if (url.endsWith("/domains")) return jsonResponse({ data: [{ id: "dmn_1", name: "a.dev" }], total_count: 1 });
       if (url.includes("/users/count")) return jsonResponse({ total_count: 4 });
-      if (url.includes("/users/user_1")) return jsonResponse({ id: "user_1", username: "alice" });
-      if (url.includes("/users?")) return jsonResponse([{ id: "user_1", username: "alice" }]);
+      if (url.includes("/users/user_1")) {
+        return jsonResponse({
+          id: "user_1",
+          username: "alice",
+          primary_email_address_id: "idn_1",
+          email_addresses: [{ id: "idn_1", email_address: "alice@example.com" }],
+        });
+      }
+      if (url.includes("/users?")) {
+        return jsonResponse([
+          {
+            id: "user_1",
+            username: "alice",
+            primary_email_address_id: "idn_1",
+            email_addresses: [{ id: "idn_1", email_address: "alice@example.com" }],
+          },
+        ]);
+      }
       if (url.includes("/invitations?")) return jsonResponse([{ id: "inv_1", email_address: "a@b.com", status: "pending" }]);
       if (url.includes("/organizations?")) return jsonResponse({ data: [{ id: "org_1", name: "Acme", slug: "acme" }], total_count: 1 });
       if (url.endsWith("/invitations") && init.method === "POST") {
@@ -80,8 +96,15 @@ describe("Clerk reviewed REST connector", () => {
     await client.invoke("clerk_get_instance", {});
     await client.invoke("clerk_list_domains", {});
     await client.invoke("clerk_count_users", { query: "alice" });
-    await client.invoke("clerk_list_users", { limit: 10, offset: 5, query: "alice", orderBy: "-created_at" });
-    await client.invoke("clerk_get_user", { userId: "user_1" });
+    const listedUsers = (await client.invoke("clerk_list_users", {
+      limit: 10,
+      offset: 25000,
+      query: "alice",
+      orderBy: "-created_at",
+    })) as { users: Array<Record<string, unknown>> };
+    expect(listedUsers.users[0]?.primary_email_address).toBe("alice@example.com");
+    const singleUser = (await client.invoke("clerk_get_user", { userId: "user_1" })) as Record<string, unknown>;
+    expect(singleUser.primary_email_address).toBe("alice@example.com");
     await client.invoke("clerk_list_invitations", { limit: 5, offset: 0, status: "pending" });
     await client.invoke("clerk_list_organizations", { limit: 5, offset: 0, query: "acme" });
     await client.invoke("clerk_create_invitation", { emailAddress: "b@c.com", notify: false, ignoreExisting: true });
@@ -90,7 +113,7 @@ describe("Clerk reviewed REST connector", () => {
       { url: "https://api.clerk.com/v1/instance", method: "GET", body: undefined },
       { url: "https://api.clerk.com/v1/domains", method: "GET", body: undefined },
       { url: "https://api.clerk.com/v1/users/count?query=alice", method: "GET", body: undefined },
-      { url: "https://api.clerk.com/v1/users?limit=10&offset=5&query=alice&order_by=-created_at", method: "GET", body: undefined },
+      { url: "https://api.clerk.com/v1/users?limit=10&offset=25000&query=alice&order_by=-created_at", method: "GET", body: undefined },
       { url: "https://api.clerk.com/v1/users/user_1", method: "GET", body: undefined },
       { url: "https://api.clerk.com/v1/invitations?limit=5&offset=0&status=pending", method: "GET", body: undefined },
       { url: "https://api.clerk.com/v1/organizations?limit=5&offset=0&query=acme", method: "GET", body: undefined },
@@ -122,6 +145,7 @@ describe("Clerk reviewed REST connector", () => {
     await expect(client.invoke("clerk_count_users", { query: "" })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("clerk_list_users", { limit: 0 })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("clerk_get_user", { userId: "../secret" })).rejects.toMatchObject({ status: 422 });
+    await expect(client.invoke("clerk_get_user", { userId: "." })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("clerk_list_invitations", { status: "bogus" })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("clerk_list_organizations", { limit: 999 })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("clerk_create_invitation", { emailAddress: "not-an-email" })).rejects.toMatchObject({ status: 422 });

@@ -9,8 +9,14 @@ const safeId = z
   .min(1)
   .max(256)
   .refine(
-    (v) => !v.includes("/") && !v.includes("\\") && !v.includes("..") && !/[\r\n]/.test(v),
-    "Identifier must not contain path separators, '..', or control characters.",
+    (v) =>
+      v !== "." &&
+      v !== ".." &&
+      !v.includes("/") &&
+      !v.includes("\\") &&
+      !v.includes("..") &&
+      !/[\r\n]/.test(v),
+    "Identifier must not be '.' or '..', or contain path separators or control characters.",
   );
 
 function operation(
@@ -57,7 +63,7 @@ export const clerkOperations = [
     z
       .object({
         limit: z.number().int().min(1).max(100).optional().describe("Maximum users to return (1-100, default 20)."),
-        offset: z.number().int().min(0).max(10000).optional().describe("Number of users to skip (default 0)."),
+        offset: z.number().int().min(0).optional().describe("Number of users to skip (default 0)."),
         query: z.string().min(1).max(256).optional().describe("Optional search query."),
         orderBy: z.enum(["-created_at", "+created_at", "-updated_at", "+updated_at"]).optional().describe("Sort order."),
       })
@@ -82,7 +88,7 @@ export const clerkOperations = [
     z
       .object({
         limit: z.number().int().min(1).max(100).optional().describe("Maximum invitations to return (1-100, default 20)."),
-        offset: z.number().int().min(0).max(10000).optional().describe("Number of invitations to skip (default 0)."),
+        offset: z.number().int().min(0).optional().describe("Number of invitations to skip (default 0)."),
         status: z.enum(["pending", "accepted", "revoked", "expired"]).optional().describe("Optional invitation status filter."),
       })
       .strict(),
@@ -95,7 +101,7 @@ export const clerkOperations = [
     z
       .object({
         limit: z.number().int().min(1).max(100).optional().describe("Maximum organizations to return (1-100, default 20)."),
-        offset: z.number().int().min(0).max(10000).optional().describe("Number of organizations to skip (default 0)."),
+        offset: z.number().int().min(0).optional().describe("Number of organizations to skip (default 0)."),
         query: z.string().min(1).max(256).optional().describe("Optional organization name/slug query."),
       })
       .strict(),

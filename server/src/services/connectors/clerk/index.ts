@@ -54,6 +54,23 @@ const userFields = [
   "updated_at",
   "last_sign_in_at",
 ];
+
+function pickUser(value: unknown): Record<string, unknown> {
+  const user = record(value);
+  const picked = pick(user, userFields);
+  const primaryId = typeof user.primary_email_address_id === "string" ? user.primary_email_address_id : null;
+  let primaryEmail: string | null = null;
+  if (primaryId && Array.isArray(user.email_addresses)) {
+    for (const entry of user.email_addresses) {
+      const emailObj = record(entry);
+      if (emailObj.id === primaryId && typeof emailObj.email_address === "string") {
+        primaryEmail = emailObj.email_address;
+        break;
+      }
+    }
+  }
+  return { ...picked, primary_email_address: primaryEmail };
+}
 const invitationFields = [
   "id",
   "object",
@@ -190,7 +207,7 @@ export function clerkClient(
           throw failure(502, "clerk_invalid_response", "Clerk returned a non-array users payload.");
         }
         result = {
-          users: res.body.map((u) => pick(u, userFields)),
+          users: res.body.map((u) => pickUser(u)),
           count: res.body.length,
         };
         break;
@@ -202,7 +219,7 @@ export function clerkClient(
         if (typeof user.id !== "string" || !user.id) {
           throw failure(502, "clerk_invalid_response", "Clerk did not return a valid user object.");
         }
-        result = pick(user, userFields);
+        result = pickUser(user);
         break;
       }
       case "clerk_list_invitations": {
