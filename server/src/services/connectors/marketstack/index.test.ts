@@ -268,4 +268,24 @@ describe("Marketstack reviewed REST connector", () => {
       details: { code: "unknown_tool" },
     });
   });
+
+  it("rejects malformed payloads missing a data array in both probe and invoke", async () => {
+    const emptyClient = marketstackClient(
+      { Authorization: "Bearer test-key" },
+      async () => jsonResponse({}),
+    );
+    await expect(emptyClient.probe()).rejects.toMatchObject({
+      status: 502,
+      details: { code: "marketstack_invalid_response" },
+    });
+
+    const nullDataClient = marketstackClient(
+      { Authorization: "Bearer test-key" },
+      async () => jsonResponse({ data: null }),
+    );
+    await expect(nullDataClient.invoke("marketstack_list_exchanges", { limit: 1 })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "marketstack_invalid_response" },
+    });
+  });
 });

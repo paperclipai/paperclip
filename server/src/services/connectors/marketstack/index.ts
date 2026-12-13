@@ -281,6 +281,13 @@ export function marketstackClient(
       if (apiErr) {
         throw mapApiError(apiErr, accessKey);
       }
+      if (!Array.isArray(rec.data)) {
+        throw connectorError(
+          502,
+          "marketstack_invalid_response",
+          "Marketstack response is missing a valid data array.",
+        );
+      }
       return rec;
     } catch (err) {
       throw redactError(err, accessKey);
