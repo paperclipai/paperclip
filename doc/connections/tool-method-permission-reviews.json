@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "mailchimp",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Mailchimp account details, audiences, audience members, and email campaigns, and upsert members, update member tags, or create and edit draft campaigns through the reviewed Mailchimp Marketing API v3.0 REST adapter.",
+      "evidence": [
+        "https://mailchimp.com/developer/marketing/api/",
+        "https://mailchimp.com/help/about-api-keys/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via vaulted Mailchimp API key against `https://us5.api.mailchimp.com/3.0` (`GET /3.0/` probe verified), discovered 11 reviewed REST tools (7 read, 4 write) all defaulted to Allowed, and executed a real Paperclip agent task (CON-6) invoking `mailchimp_get_account` (`Paperclip Sandbox`, `9ccb237bae88baed2b96ae7c5`), `mailchimp_list_audiences` (`a6d386148a`), and `mailchimp_list_members` (2 subscribed contacts).",
+      "keyPermissions": "Create a Mailchimp API key in Account -> Extras -> API keys (ending with your data-center suffix like -us5). Paperclip stores the key in its encrypted vault and derives the regional Mailchimp API endpoint automatically."
     }
   ]
 }

@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2035,5 +2035,21 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Mailchimp in the app store as a reviewed REST adapter with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "mailchimp");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/mailchimp.png");
+  expect(app!.agentInstructions?.id).toBe("mailchimp-default-v1");
+  expect(getAppDefinitionForUrl("https://us5.api.mailchimp.com/3.0/lists")?.slug).toBe("mailchimp");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.mailchimp.com/3.0" },
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
