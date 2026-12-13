@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "salesflare",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read and create Salesflare CRM accounts, contacts, opportunities, tasks, and pipelines via Salesflare REST API (6 read, 2 write tools).",
+      "evidence": [
+        "https://api.salesflare.com/docs"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via Bearer API key against https://api.salesflare.com, verified all 8 tools (6 read, 2 write) defaulted to Allowed with Track D guidance active, and executed a live read-only Paperclip Runner agent task inspecting accounts, contacts, opportunities, tasks, and pipelines. (write creates, reconnect, and revocation unit-tested only)",
+      "keyPermissions": "Create a Salesflare API key in Settings -> API keys. Inherits the authenticated user's Salesflare team permissions."
     }
   ]
 }
