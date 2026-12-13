@@ -4562,6 +4562,49 @@ describe("remote provider pack manifest", () => {
           manifest: selectedPack.manifest,
         });
         expect(streamSpy).toHaveBeenCalledTimes(1);
+        expect(
+          sshExecute.mock.calls.some(([command]) => command.args?.[2] === "paperclip-ssh-provider-pack-cache-populate"),
+        ).toBe(true);
+        const expectedDigestHex = selectedPack.manifest.digest.replace(/^sha256:/, "");
+        const cachedPackRoot = `/Users/runner/.local/share/paperclip-runner/cache/provider-pack/${expectedDigestHex}`;
+        const secondWorkspaceExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
+          expect(command.timeoutMs).toBeGreaterThan(0);
+          expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+          if (command.args?.[2] === "paperclip-ssh-provider-pack-discover") {
+            return { pid: null, startedAt: null, exitCode: 0, timedOut: false, signal: null, stdout: `${cachedPackRoot}\n`, stderr: "" };
+          }
+          const verification = command.args?.[0] === "-e";
+          const packRoot = command.args?.[2];
+          return {
+            pid: null,
+            startedAt: null,
+            exitCode: verification && packRoot !== cachedPackRoot ? 1 : 0,
+            timedOut: false,
+            signal: null,
+            stdout: command.args?.[0] === "--version" ? "1.18.34\n" : "",
+            stderr: verification && packRoot !== cachedPackRoot ? "manifest mismatch" : "",
+          };
+        });
+        const secondSshRunner = { execute: secondWorkspaceExecute };
+        await expect(
+          prepareRemoteProviderPackOnTarget({
+            target: {
+              kind: "remote",
+              transport: "ssh",
+              remoteCwd: "/Users/runner/workspace-2",
+              spec: { ...sshSpec, remoteWorkspacePath: "/Users/runner/workspace-2" },
+              runner: secondSshRunner,
+            } as never,
+            runner: secondSshRunner,
+            configuredProviderPackRoot: selectedPack.configuredRoot,
+            manifest: selectedPack.manifest,
+          }),
+        ).resolves.toMatchObject({
+          source: "preinstalled",
+          root: "/Users/runner/workspace-2/.paperclip-runtime/paperclip-runner/provider-pack",
+          manifest: selectedPack.manifest,
+        });
+        expect(streamSpy).toHaveBeenCalledTimes(1);
       } finally {
         streamSpy.mockRestore();
       }
