@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2051,5 +2051,56 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Hashnode in the app store with OAuth DCR, reviewed tools, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "hashnode");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/hashnode.svg");
+  expect(app!.agentInstructions?.id).toBe("hashnode-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: {
+      serverUrl: "https://mcp.hashnode.com/mcp",
+    },
+  });
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(21);
+  expect(app!.reviewedTools?.write).toHaveLength(9);
+  expect(app!.reviewedTools?.destructive).toHaveLength(2);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "whoami",
+      "list_publications",
+      "list_posts",
+      "get_post",
+      "get_post_by_slug",
+      "list_drafts",
+      "search_posts",
+    ]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining([
+      "create_draft",
+      "create_post",
+      "publish_draft",
+      "update_post",
+      "confirm_image_upload",
+      "submit_draft_for_review",
+      "reject_draft_submission",
+    ]),
+  );
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining([
+      "delete_draft",
+      "delete_post",
+    ]),
+  );
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
