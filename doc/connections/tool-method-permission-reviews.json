@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "inngest",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Inngest events, function runs, and bulk cancellations, and create or delete cancellations or cancel runs via the Inngest v1 REST API.",
+      "evidence": [
+        "https://api.inngest.com/v1",
+        "https://api-docs.inngest.com/docs/inngest-api"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (read-only): Connected live via vaulted Signing Key against https://api.inngest.com/v1, verified all 8 reviewed REST tools default to Allowed with Track D inngest-default-v1 enabled, and ran real Paperclip Runner agent task CON-23 executing inngest_list_events, inngest_get_event, inngest_list_event_runs, and inngest_list_cancellations returning live event 01M9Q3KRTERJZNJ7M63KRHGS3K (paperclip/connector.test). Not run live: write/destructive actions (inngest_create_cancellation, inngest_cancel_run, inngest_delete_cancellation), reconnect, and revocation (write/delete validation and secret redaction are covered by unit tests).",
+      "keyPermissions": "Copy your Inngest Signing Key from Inngest Cloud -> Manage -> Signing Key for the target environment. The key stays encrypted in the Paperclip vault."
     }
   ]
 }
