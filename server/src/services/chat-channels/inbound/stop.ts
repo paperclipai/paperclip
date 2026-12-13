@@ -1,9 +1,10 @@
-import { and, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
   chatActions,
   chatConversations,
+  chatDeliveries,
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
@@ -22,6 +23,12 @@ export type StopActiveConversationWorkHeartbeat = {
     },
   ) => Promise<unknown>;
 };
+
+function payloadString(payload: unknown, key: string): string | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const value = (payload as Record<string, unknown>)[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
 
 export async function stopActiveConversationWork(
   db: Db,
@@ -91,33 +98,71 @@ export async function stopActiveConversationWork(
       return { authorized: false as const };
     }
 
-    const cancelledInbound = await tx
-      .update(chatActions)
-      .set({
-        status: "expired",
-        result: { code: "stopped_by_user", reason },
-        updatedAt: new Date(),
+    const laterDeliveries = await tx
+      .select({ id: chatDeliveries.id })
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.companyId, input.endpoint.companyId),
+          eq(chatDeliveries.endpointId, input.endpoint.id),
+          eq(chatDeliveries.conversationId, input.conversationId),
+          gt(chatDeliveries.createdAt, cutoff),
+        ),
+      );
+    const laterDeliveryIds = new Set(laterDeliveries.map((row) => row.id));
+
+    const inboundActions = await tx
+      .select({
+        id: chatActions.id,
+        status: chatActions.status,
+        payload: chatActions.payload,
+        createdAt: chatActions.createdAt,
       })
+      .from(chatActions)
       .where(
         and(
           eq(chatActions.companyId, input.endpoint.companyId),
           eq(chatActions.endpointId, input.endpoint.id),
           eq(chatActions.conversationId, input.conversationId),
           eq(chatActions.kind, "inbound_wakeup"),
-          inArray(chatActions.status, ["preparing", "issued", "processing"]),
-          lte(chatActions.createdAt, cutoff),
         ),
-      )
-      .returning({ id: chatActions.id });
+      );
 
-    const cancelledWakeups = await tx
-      .update(agentWakeupRequests)
-      .set({
-        status: "cancelled",
-        error: reason,
-        finishedAt: new Date(),
-        updatedAt: new Date(),
+    const laterCommentIds = new Set<string>();
+    const actionIdsToExpire: string[] = [];
+    for (const action of inboundActions) {
+      const deliveryId = payloadString(action.payload, "deliveryId");
+      const commentId = payloadString(action.payload, "commentId");
+      const isLater = deliveryId
+        ? laterDeliveryIds.has(deliveryId)
+        : action.createdAt.getTime() > cutoff.getTime();
+      if (isLater) {
+        if (commentId) laterCommentIds.add(commentId);
+      } else if (["preparing", "issued", "processing"].includes(action.status)) {
+        actionIdsToExpire.push(action.id);
+      }
+    }
+
+    const cancelledInbound =
+      actionIdsToExpire.length > 0
+        ? await tx
+            .update(chatActions)
+            .set({
+              status: "expired",
+              result: { code: "stopped_by_user", reason },
+              updatedAt: new Date(),
+            })
+            .where(inArray(chatActions.id, actionIdsToExpire))
+            .returning({ id: chatActions.id })
+        : [];
+
+    const candidateWakeups = await tx
+      .select({
+        id: agentWakeupRequests.id,
+        payload: agentWakeupRequests.payload,
+        createdAt: agentWakeupRequests.createdAt,
       })
+      .from(agentWakeupRequests)
       .where(
         and(
           eq(agentWakeupRequests.companyId, input.endpoint.companyId),
@@ -131,13 +176,36 @@ export async function stopActiveConversationWork(
             "claimed",
             "deferred_issue_execution",
           ]),
-          lte(agentWakeupRequests.createdAt, cutoff),
         ),
-      )
-      .returning({ id: agentWakeupRequests.id });
+      );
+    const wakeupIdsToCancel = candidateWakeups
+      .filter((row) => {
+        const commentId = payloadString(row.payload, "commentId");
+        if (commentId) return !laterCommentIds.has(commentId);
+        return laterDeliveryIds.size === 0 || row.createdAt.getTime() <= cutoff.getTime();
+      })
+      .map((row) => row.id);
 
-    const activeRuns = await tx
-      .select({ id: heartbeatRuns.id })
+    const cancelledWakeups =
+      wakeupIdsToCancel.length > 0
+        ? await tx
+            .update(agentWakeupRequests)
+            .set({
+              status: "cancelled",
+              error: reason,
+              finishedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(inArray(agentWakeupRequests.id, wakeupIdsToCancel))
+            .returning({ id: agentWakeupRequests.id })
+        : [];
+
+    const candidateRuns = await tx
+      .select({
+        id: heartbeatRuns.id,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+        createdAt: heartbeatRuns.createdAt,
+      })
       .from(heartbeatRuns)
       .where(
         and(
@@ -148,9 +216,13 @@ export async function stopActiveConversationWork(
             input.issueId,
           ),
           inArray(heartbeatRuns.status, ["queued", "running"]),
-          lte(heartbeatRuns.createdAt, cutoff),
         ),
       );
+    const activeRuns = candidateRuns.filter((row) => {
+      const wakeCommentId = payloadString(row.contextSnapshot, "wakeCommentId");
+      if (wakeCommentId) return !laterCommentIds.has(wakeCommentId);
+      return laterDeliveryIds.size === 0 || row.createdAt.getTime() <= cutoff.getTime();
+    });
 
     return {
       authorized: true as const,
