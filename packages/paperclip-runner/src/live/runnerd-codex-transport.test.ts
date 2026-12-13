@@ -1659,16 +1659,12 @@ it("settles a restored turn from the runner's reconciled result terminal", () =>
 it("recovers a persisted active turn that turn.stop explicitly ended before suspension", () => {
   const { runnerdStoppedTurnTerminal: stoppedTerminal } = runnerdRecoveryInternals;
   const stopCommand = (
-    overrides: Partial<{
-      type: string;
-      status: string;
-      result: Record<string, unknown> | null;
-    }> = {},
-  ) => ({
+    overrides: Partial<Parameters<typeof stoppedTerminal>[0][number]> = {},
+  ): Parameters<typeof stoppedTerminal>[0][number] => ({
     type: overrides.type ?? "turn.stop",
     status: overrides.status ?? "completed",
     result:
-      "result" in overrides
+      overrides.result !== undefined
         ? overrides.result
         : {
             result: {
