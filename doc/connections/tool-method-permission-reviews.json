@@ -3376,6 +3376,23 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "dataforseo",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Check DataForSEO account balance and limits, query live Google organic SERPs, look up Google Ads keyword search volumes, and inspect domain technology stacks via the DataForSEO v3 REST API.",
+      "evidence": [
+        "https://docs.dataforseo.com/v3/appendix/user_data/",
+        "https://docs.dataforseo.com/v3/serp/google/organic/live/advanced/",
+        "https://docs.dataforseo.com/v3/keywords_data/google_ads/search_volume/live/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted DataForSEO Basic Auth token against https://api.dataforseo.com/v3/appendix/user_data (zero-cost probe), verified all 4 read-only REST tools defaulted to Allowed with Track D dataforseo-default-v1 enabled, and executed a live read-only Paperclip agent task calling dataforseo_get_account_info returning live balance ($1) and daily spend limit. Not run: dataforseo_google_serp_live, dataforseo_google_ads_search_volume, dataforseo_domain_technologies (trial sandbox requires account verification 40104), reconnect, and revocation flows.",
+      "keyPermissions": "Copy your Base64 Basic Auth token (or login:password) from https://app.dataforseo.com/api-access."
     }
   ]
 }
