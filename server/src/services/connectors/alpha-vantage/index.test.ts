@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ToolGatewayHttpError } from "../../tool-gateway.js";
 import { restConnectorFor } from "../rest-registry.js";
 import {
   ALPHA_VANTAGE_API_URL,
@@ -167,10 +168,22 @@ describe("Alpha Vantage REST connector", () => {
     const rateLimited200 = alphaVantageClient(HEADERS, async () =>
       jsonResponse({ Information: "Thank you for using Alpha Vantage! Our standard API rate limit is 25 requests per day." }),
     );
-    await expect(rateLimited200.probe()).rejects.toMatchObject({
-      status: 429,
-      details: { code: "alpha_vantage_rate_limited" },
-    });
+    await expect(rateLimited200.probe()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ToolGatewayHttpError &&
+        err.status === 429 &&
+        err.reasonCode === "rate_limited" &&
+        err.details.code === "alpha_vantage_rate_limited",
+    );
+
+    const rateLimited429 = alphaVantageClient(HEADERS, async () => jsonResponse({ error: "too many" }, 429));
+    await expect(rateLimited429.probe()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ToolGatewayHttpError &&
+        err.status === 429 &&
+        err.reasonCode === "rate_limited" &&
+        err.details.code === "alpha_vantage_rate_limited",
+    );
 
     let burstAttempts = 0;
     const burstRecover = alphaVantageClient(
