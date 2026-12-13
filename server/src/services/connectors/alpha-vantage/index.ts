@@ -1,5 +1,4 @@
 import { HttpError, notFound, unprocessable } from "../../../errors.js";
-import { ToolGatewayHttpError } from "../../tool-gateway.js";
 import { createGovernedRestTransport, extractBearerAuthorization } from "../rest-transport.js";
 import { ALPHA_VANTAGE_API_URL, ALPHA_VANTAGE_METHOD, alphaVantageOperations } from "./catalog.js";
 
@@ -83,7 +82,7 @@ function checkAlphaVantageEnvelope(obj: Record<string, unknown>): void {
     typeof obj.Note === "string" ? obj.Note : typeof obj.Information === "string" ? obj.Information : null;
   if (notice && Object.keys(obj).length <= 2) {
     if (/rate limit|requests per|call frequency|thank you for using alpha vantage/i.test(notice)) {
-      throw new ToolGatewayHttpError(429, `Alpha Vantage rate limit reached: ${notice}`, "rate_limited", {
+      throw new HttpError(429, `Alpha Vantage rate limit reached: ${notice}`, {
         code: "alpha_vantage_rate_limited",
       });
     }
@@ -188,21 +187,11 @@ export function alphaVantageClient(
 
   async function queryAlphaVantage(params: Record<string, string | number>, label: string) {
     for (let attempt = 0; attempt < 2; attempt++) {
-      let response;
-      try {
-        response = await transport.send({
-          method: "GET",
-          path: "/query",
-          query: params,
-        });
-      } catch (err) {
-        if (err instanceof HttpError && err.status === 429) {
-          throw new ToolGatewayHttpError(429, err.message, "rate_limited", {
-            code: "alpha_vantage_rate_limited",
-          });
-        }
-        throw err;
-      }
+      const response = await transport.send({
+        method: "GET",
+        path: "/query",
+        query: params,
+      });
       const obj = asObject(transport.sanitize(response.body), label);
       if (attempt === 0 && isPerSecondBurstNotice(obj)) {
         const remaining = deadlineAt !== undefined ? deadlineAt - Date.now() : Infinity;
@@ -214,12 +203,9 @@ export function alphaVantageClient(
       checkAlphaVantageEnvelope(obj);
       return obj;
     }
-    throw new ToolGatewayHttpError(
-      429,
-      "Alpha Vantage per-second rate limit persisted after retry.",
-      "rate_limited",
-      { code: "alpha_vantage_rate_limited" },
-    );
+    throw new HttpError(429, "Alpha Vantage per-second rate limit persisted after retry.", {
+      code: "alpha_vantage_rate_limited",
+    });
   }
 
   async function probe() {

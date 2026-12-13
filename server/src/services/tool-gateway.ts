@@ -8441,7 +8441,19 @@ export function createToolGatewayService(
       const client = restConnector.client(connection, await resolveCredentialHeaders(session, connection, grant),
         (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()), signal, deadlineAt);
-      const data = await client.invoke(entry.toolName, parameters);
+      let data: unknown;
+      try {
+        data = await client.invoke(entry.toolName, parameters);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          const details =
+            err.details && typeof err.details === "object" && !Array.isArray(err.details)
+              ? (err.details as Record<string, unknown>)
+              : {};
+          throw new ToolGatewayHttpError(429, err.message, "rate_limited", details);
+        }
+        throw err;
+      }
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     const nativeProvider = nativeProviderCatalogFor(connection);
