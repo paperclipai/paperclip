@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "unsplash",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search Unsplash photos and collections, fetch single or random photos, list editorial photos and topics, and list public photographer photos via Unsplash REST API.",
+      "evidence": [
+        "https://api.unsplash.com",
+        "https://unsplash.com/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Access Key (rewritten to Authorization: Client-ID header) against https://api.unsplash.com, verified all 7 read-only REST tools defaulted to Allowed, and executed a real Paperclip agent task calling unsplash_search_photos, unsplash_list_topics, and unsplash_search_collections returning live results. Not run: unsplash_get_photo, unsplash_get_random_photo, unsplash_get_user_photos, reconnect, and revocation flows.",
+      "keyPermissions": "Copy the Access Key from your application in https://unsplash.com/oauth/applications."
     }
   ]
 }

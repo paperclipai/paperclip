@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "unsplash",
+      "provider": "Unsplash",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/unsplash.png",
+      "darkAsset": "/brands/apps/unsplash-dark.png"
     }
   ]
 }
