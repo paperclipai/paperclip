@@ -675,26 +675,24 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         }
         return;
       }
-      if (database) {
-        applyResolvedView(
-          database.id,
-          { kind: "fallback", layout: nextLayout, token: nextLayout },
-          { replaceUrl: false },
-        );
-      } else {
-        setFallbackLayout(nextLayout);
-      }
+      setActiveViewId(`__${nextLayout}__`);
+      setFallbackLayout(nextLayout);
       if (nextLayout === "board" && groupId) {
         setBoardGroupColOverride(groupId);
+      }
+      if (database) {
+        lastAppliedViewRef.current = { databaseId: database.id, viewToken: nextLayout };
+        persistLastRecordDatabaseView(database.id, nextLayout);
+        syncViewInUrl(nextLayout, false);
       }
     },
     [
       activeBoardGroupColumn?.id,
       activeSavedView,
-      applyResolvedView,
       canManageSchema,
       database,
       groupableColumns,
+      syncViewInUrl,
       updateViewMutation,
     ],
   );

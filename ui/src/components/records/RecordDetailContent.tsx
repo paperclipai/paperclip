@@ -592,13 +592,38 @@ export interface RecordDetailDrawerProps {
 }
 
 const RECORD_DRAWER_WIDTH_STORAGE_KEY = DEVICE_STORAGE_KEYS.recordDetailDrawerWidth;
-const DEFAULT_RECORD_DRAWER_WIDTH = 672;
-const MIN_RECORD_DRAWER_WIDTH = 400;
-const RECORD_DRAWER_VIEWPORT_MARGIN = 48;
+const RECORD_DRAWER_DEFAULT_WIDTH_TOKEN = "--sz-record-drawer-default";
+const RECORD_DRAWER_MIN_WIDTH_TOKEN = "--sz-record-drawer-min";
+const RECORD_DRAWER_VIEWPORT_MARGIN_TOKEN = "--sz-record-drawer-viewport-margin";
+const DEFAULT_RECORD_DRAWER_WIDTH_FALLBACK = 672;
+const MIN_RECORD_DRAWER_WIDTH_FALLBACK = 400;
+const RECORD_DRAWER_VIEWPORT_MARGIN_FALLBACK = 48;
 const KEYBOARD_RESIZE_STEP = 24;
 const KEYBOARD_RESIZE_LARGE_STEP = 64;
 
 let fallbackDrawerWidth: number | null = null;
+
+function readCssPxToken(tokenName: string, fallback: number): number {
+  if (typeof window === "undefined") return fallback;
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function getDefaultRecordDrawerWidth(): number {
+  return readCssPxToken(RECORD_DRAWER_DEFAULT_WIDTH_TOKEN, DEFAULT_RECORD_DRAWER_WIDTH_FALLBACK);
+}
+
+function getMinRecordDrawerWidth(): number {
+  return readCssPxToken(RECORD_DRAWER_MIN_WIDTH_TOKEN, MIN_RECORD_DRAWER_WIDTH_FALLBACK);
+}
+
+function getRecordDrawerViewportMargin(): number {
+  return readCssPxToken(
+    RECORD_DRAWER_VIEWPORT_MARGIN_TOKEN,
+    RECORD_DRAWER_VIEWPORT_MARGIN_FALLBACK,
+  );
+}
 
 function readViewportWidth(): number {
   if (typeof window === "undefined") return 1440;
@@ -606,24 +631,28 @@ function readViewportWidth(): number {
 }
 
 function getMaxRecordDrawerWidth(viewportWidth: number): number {
-  return Math.max(MIN_RECORD_DRAWER_WIDTH, Math.floor(viewportWidth - RECORD_DRAWER_VIEWPORT_MARGIN));
+  const minWidth = getMinRecordDrawerWidth();
+  const margin = getRecordDrawerViewportMargin();
+  return Math.max(minWidth, Math.floor(viewportWidth - margin));
 }
 
 function clampRecordDrawerWidth(width: number, viewportWidth: number): number {
+  const minWidth = getMinRecordDrawerWidth();
   const max = getMaxRecordDrawerWidth(viewportWidth);
-  return Math.min(Math.max(Math.round(width), MIN_RECORD_DRAWER_WIDTH), max);
+  return Math.min(Math.max(Math.round(width), minWidth), max);
 }
 
 function readStoredRecordDrawerWidth(): number {
   if (fallbackDrawerWidth !== null) return fallbackDrawerWidth;
-  if (typeof window === "undefined") return DEFAULT_RECORD_DRAWER_WIDTH;
+  const defaultWidth = getDefaultRecordDrawerWidth();
+  if (typeof window === "undefined") return defaultWidth;
   try {
     const raw = window.localStorage.getItem(RECORD_DRAWER_WIDTH_STORAGE_KEY);
-    if (raw === null) return DEFAULT_RECORD_DRAWER_WIDTH;
+    if (raw === null) return defaultWidth;
     const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : DEFAULT_RECORD_DRAWER_WIDTH;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : defaultWidth;
   } catch {
-    return DEFAULT_RECORD_DRAWER_WIDTH;
+    return defaultWidth;
   }
 }
 
@@ -663,6 +692,7 @@ export function RecordDetailDrawer({
   const [viewportWidth, setViewportWidth] = useState<number>(() => readViewportWidth());
   const [dragging, setDragging] = useState(false);
 
+  const minDrawerWidth = getMinRecordDrawerWidth();
   const maxDrawerWidth = getMaxRecordDrawerWidth(viewportWidth);
   const displayedWidth = clampRecordDrawerWidth(preferredWidth, viewportWidth);
   const displayedWidthRef = useRef(displayedWidth);
@@ -773,8 +803,9 @@ export function RecordDetailDrawer({
   }, [endResizeDrag]);
 
   const handleResizeDoubleClick = useCallback(() => {
-    preferredWidthRef.current = DEFAULT_RECORD_DRAWER_WIDTH;
-    setPreferredWidth(DEFAULT_RECORD_DRAWER_WIDTH);
+    const defaultWidth = getDefaultRecordDrawerWidth();
+    preferredWidthRef.current = defaultWidth;
+    setPreferredWidth(defaultWidth);
     clearStoredRecordDrawerWidth();
   }, []);
 
@@ -786,7 +817,7 @@ export function RecordDetailDrawer({
     } else if (event.key === "ArrowRight") {
       next = clampRecordDrawerWidth(displayedWidthRef.current - step, viewportWidthRef.current);
     } else if (event.key === "Home") {
-      next = MIN_RECORD_DRAWER_WIDTH;
+      next = getMinRecordDrawerWidth();
     } else if (event.key === "End") {
       next = getMaxRecordDrawerWidth(viewportWidthRef.current);
     }
@@ -832,7 +863,7 @@ export function RecordDetailDrawer({
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize record drawer"
-          aria-valuemin={MIN_RECORD_DRAWER_WIDTH}
+          aria-valuemin={minDrawerWidth}
           aria-valuemax={maxDrawerWidth}
           aria-valuenow={displayedWidth}
           tabIndex={0}
