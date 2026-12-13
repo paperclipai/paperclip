@@ -745,14 +745,26 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (Buffer.byteLength(attemptPrompt.userPrompt, "utf8") > PI_LOCAL_PROMPT_ARG_MAX_BYTES) {
           const fixedBytes = Buffer.byteLength(attemptPrompt.userPrompt, "utf8")
             - Buffer.byteLength(attemptPrompt.attemptWakePrompt, "utf8");
-          const maxBytes = Math.max(
+          // The bound caps only the continuation inside the wake prompt;
+          // connector instructions and other wake text stay. Re-measure the
+          // rendered prompt and tighten the bound until it fits, or the
+          // continuation reaches its floor.
+          let maxBytes = Math.max(
             PI_LOCAL_PROMPT_HISTORY_MIN_BYTES,
             PI_LOCAL_PROMPT_ARG_MAX_BYTES - fixedBytes,
           );
-          attemptPrompt = buildAttemptPrompt(selectPaperclipPromptSections(context, {
-            ...sectionOptions,
-            boundContinuationForRunnerTurn: { maxBytes },
-          }));
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            attemptPrompt = buildAttemptPrompt(selectPaperclipPromptSections(context, {
+              ...sectionOptions,
+              boundContinuationForRunnerTurn: { maxBytes },
+            }));
+            const renderedBytes = Buffer.byteLength(attemptPrompt.userPrompt, "utf8");
+            if (renderedBytes <= PI_LOCAL_PROMPT_ARG_MAX_BYTES || maxBytes <= PI_LOCAL_PROMPT_HISTORY_MIN_BYTES) break;
+            maxBytes = Math.max(
+              PI_LOCAL_PROMPT_HISTORY_MIN_BYTES,
+              maxBytes - (renderedBytes - PI_LOCAL_PROMPT_ARG_MAX_BYTES),
+            );
+          }
         }
         const { userPrompt } = attemptPrompt;
         const promptMetrics = {
