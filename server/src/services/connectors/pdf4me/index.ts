@@ -66,6 +66,11 @@ function confirmDocumentOutput(body: unknown, action: string): Record<string, un
     body && typeof body === "object" && !Array.isArray(body)
       ? (body as Record<string, unknown>)
       : null;
+  if (obj?.__pdf4meOutputLimit === true) {
+    throw new HttpError(502, "PDF4me response exceeded the 4 MiB safety limit.", {
+      code: "pdf4me_output_limit",
+    });
+  }
   const hasDoc =
     obj !== null &&
     ((typeof obj.docContent === "string" && obj.docContent.length > 0) ||
@@ -80,6 +85,52 @@ function confirmDocumentOutput(body: unknown, action: string): Record<string, un
     );
   }
   return obj;
+}
+
+async function readBoundedBinary(
+  raw: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ exceeded: true } | { exceeded: false; buf: Buffer }> {
+  const clHeader = raw.headers.get("content-length");
+  if (clHeader !== null) {
+    const parsedLength = Number(clHeader);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      await raw.body?.cancel().catch(() => {});
+      return { exceeded: true };
+    }
+  }
+  if (!raw.body) {
+    return { exceeded: false, buf: Buffer.alloc(0) };
+  }
+  const reader = raw.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const { done, value } = await reader.read();
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { exceeded: true };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { exceeded: false, buf: Buffer.concat(chunks, totalBytes) };
 }
 
 export function pdf4meClient(
@@ -114,12 +165,14 @@ export function pdf4meClient(
     }
     const ct = (raw.headers.get("content-type") ?? "").toLowerCase();
     if (raw.ok && (ct.startsWith("application/pdf") || ct.startsWith("application/octet-stream"))) {
-      const buf = Buffer.from(await raw.arrayBuffer());
-      if (buf.byteLength > MAX_RESPONSE_BYTES) {
-        throw new HttpError(502, "PDF4me response exceeded the 4 MiB safety limit.", {
-          code: "pdf4me_output_limit",
+      const read = await readBoundedBinary(raw, MAX_RESPONSE_BYTES, signal);
+      if (read.exceeded) {
+        return new Response(JSON.stringify({ __pdf4meOutputLimit: true }), {
+          status: raw.status,
+          headers: { "content-type": "application/json" },
         });
       }
+      const { buf } = read;
       if (buf.byteLength === 0) {
         return new Response(JSON.stringify({}), {
           status: raw.status,

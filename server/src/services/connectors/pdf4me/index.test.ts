@@ -220,6 +220,29 @@ describe("PDF4me reviewed REST connector", () => {
     controller.abort();
     await expect(pending).rejects.toMatchObject({ status: 504 });
 
+    let streamCancelled = false;
+    let chunksPulled = 0;
+    const oversizedClient = pdf4meClient(headers, async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          chunksPulled += 1;
+          ctrl.enqueue(new Uint8Array(1024 * 1024));
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/pdf" },
+      });
+    });
+    await expect(
+      oversizedClient.invoke("pdf4me_convert_to_pdf", { docContent: "SGVsbG8=", docName: "big.txt" }),
+    ).rejects.toMatchObject({ status: 502, details: { code: "pdf4me_output_limit" } });
+    expect(streamCancelled).toBe(true);
+    expect(chunksPulled).toBeLessThanOrEqual(6);
+
     const client = pdf4meClient(headers, async () => jsonResponse({}));
     await expect(
       client.invoke("pdf4me_get_pdf_metadata", { docContent: "JVBERi0=", docName: "../etc/passwd" }),
