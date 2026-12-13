@@ -77,6 +77,10 @@ test.describe("Onboarding wizard", () => {
     const organizationName = page.getByRole("textbox", { name: "Name", exact: true });
     await organizationName.fill(COMPANY_NAME);
     delayCompanyListRefetch = true;
+    // Plain-HTTP origins have no crypto.randomUUID; the setup ID must still be a UUID.
+    await page.evaluate(() => {
+      Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+    });
     const firstSetupResponse = page.waitForResponse(response =>
       response.request().method() === "POST" && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname),
       { timeout: 30_000 });
@@ -128,6 +132,8 @@ test.describe("Onboarding wizard", () => {
     ).toBeFalsy();
 
     const firstSetup = await (await firstSetupResponse).json();
+    await page.evaluate(() => { Reflect.deleteProperty(crypto, "randomUUID"); });
+    expect(firstSetup.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(firstSetup).toMatchObject({ companyId: company.id, pauseReason: "setup", metadata: { setupAdapterPending: true } });
     await page.locator("#onboarding-agent-name").fill("Ada");
     await page.getByRole("button", { name: "Next", exact: true }).click();
