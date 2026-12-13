@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { WEATHERAPI_TOOLS, isWeatherApiConnection, isCurrentWeatherApiCatalogEntry, weatherapiClient, weatherapiRisk } from "./weatherapi/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -44,6 +45,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: vercelRisk, isCurrent: isCurrentVercelCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       vercelClient(headers, request, settings(connection).teamId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "weatherapi", name: "WeatherAPI",
+    matches: isWeatherApiConnection, tools: WEATHERAPI_TOOLS,
+    risk: weatherapiRisk, isCurrent: isCurrentWeatherApiCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      weatherapiClient(headers, request, signal, deadlineAt),
   },
   {
     sourceTemplateKey: "linkedin", name: "LinkedIn",
