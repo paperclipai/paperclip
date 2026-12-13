@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { HttpError } from "../../../errors.js";
+import { isPublicIpAddress } from "../../../lib/ip-address.js";
 import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-transport.js";
 import { DIFFBOT_EXTRACT_API_URL, DIFFBOT_KG_API_URL } from "./catalog.js";
 export {
@@ -48,33 +49,6 @@ function redactToken(text: string, token: string): string {
   return out.replace(/([?&]token=)[^&\s"']+/gi, "$1[REDACTED]");
 }
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((segment) => Number(segment));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function isPrivateIpv6(rawIp: string): boolean {
-  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip === "::" || ip === "::1") return true;
-  if (ip.startsWith("::ffff:")) {
-    const mapped = ip.slice("::ffff:".length);
-    if (isIP(mapped) === 4) return isPrivateIpv4(mapped);
-  }
-  if (/^(fc|fd)/i.test(ip)) return true;
-  if (/^fe[89ab]/i.test(ip)) return true;
-  if (ip.startsWith("ff")) return true;
-  return false;
-}
-
 function validatePublicHttpUrl(rawUrl: unknown): string {
   if (typeof rawUrl !== "string" || !rawUrl.trim() || rawUrl.trim().length > 2000) {
     throw failure(400, "diffbot_invalid_input", "url must be a non-empty public http:// or https:// URL.");
@@ -102,11 +76,7 @@ function validatePublicHttpUrl(rawUrl: unknown): string {
     throw failure(400, "diffbot_invalid_input", "url host must be a public internet domain.");
   }
   const bareHost = host.replace(/^\[|\]$/g, "");
-  const ipVersion = isIP(bareHost);
-  if (ipVersion === 4 && isPrivateIpv4(bareHost)) {
-    throw failure(400, "diffbot_invalid_input", "url host must not target a private or loopback IP address.");
-  }
-  if (ipVersion === 6 && isPrivateIpv6(bareHost)) {
+  if (isIP(bareHost) !== 0 && !isPublicIpAddress(bareHost)) {
     throw failure(400, "diffbot_invalid_input", "url host must not target a private or loopback IP address.");
   }
   return parsed.toString();
@@ -365,14 +335,18 @@ export function diffbotClient(
           const rawData = Array.isArray(payload.data) ? payload.data : [];
           const entities = rawData.map(summarizeEntity);
           const hits = typeof payload.hits === "number" ? payload.hits : null;
-          const hasMore = hits !== null && entities.length > 0 && from + entities.length < hits;
+          const nextOffset = from + entities.length;
+          const moreUpstream = hits !== null && entities.length > 0 && nextOffset < hits;
+          const truncatedByOffsetLimit = moreUpstream && nextOffset > 10_000;
+          const hasMore = moreUpstream && !truncatedByOffsetLimit;
           return kgTransport.sanitize({
             hits,
             returned: entities.length,
             from,
             size,
             hasMore,
-            nextFrom: hasMore ? from + entities.length : null,
+            nextFrom: hasMore ? nextOffset : null,
+            truncatedByOffsetLimit,
             kgVersion: asNonEmptyString(payload.kgversion) ?? null,
             entities,
           });

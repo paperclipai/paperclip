@@ -206,12 +206,31 @@ describe("Diffbot REST connector", () => {
     await expect(client.invoke("diffbot_analyze_url", { url: "http://127.0.0.1/admin" })).rejects.toMatchObject({
       status: 400,
     });
+    await expect(client.invoke("diffbot_analyze_url", { url: "http://[::ffff:7f00:1]/" })).rejects.toMatchObject({
+      status: 400,
+    });
     await expect(
       client.invoke("diffbot_extract_article", { url: "http://169.254.169.254/latest/meta-data" }),
     ).rejects.toMatchObject({ status: 400 });
     await expect(client.invoke("diffbot_search_knowledge_graph", { query: "" })).rejects.toMatchObject({
       status: 400,
     });
+
+    const boundaryClient = diffbotClient({ Authorization: `Bearer ${SECRET_TOKEN}` }, async () =>
+      jsonResponse({
+        hits: 20_000,
+        kgversion: "496",
+        data: [{ score: 1, entity: { id: "E1", name: "Acme", type: "Organization" } }],
+      }),
+    );
+    const boundaryRes = (await boundaryClient.invoke("diffbot_search_knowledge_graph", {
+      query: "type:Organization",
+      size: 1,
+      from: 10_000,
+    })) as Record<string, unknown>;
+    expect(boundaryRes.hasMore).toBe(false);
+    expect(boundaryRes.nextFrom).toBeNull();
+    expect(boundaryRes.truncatedByOffsetLimit).toBe(true);
   });
 
   it("handles HTTP errors, HTTP-200 errorCode payloads, redacts token, and enforces 4 MiB response cap", async () => {
