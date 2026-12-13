@@ -2771,6 +2771,42 @@ it("requires a remote OpenCode executable before resolving controller dependenci
   })).toBe("/provider-pack/opencode");
 });
 
+it("allows macOS remote provider paths inside the admitted pack root while rejecting leaked controller paths", () => {
+  const macRuntimeRoot = "/Users/remote-user/Paperclip/.paperclip-workspaces/ws/.paperclip-runtime/paperclip-runner";
+  const macPackRoot = `${macRuntimeRoot}/provider-pack`;
+  const macSessionFilesystemRoot = `${macRuntimeRoot}/sessions/${"a".repeat(64)}/filesystem`;
+  const macPreinstalledPackRoot = "/Users/remote-user/.local/share/paperclip-runner/provider-pack";
+  const macPackPaths = [
+    ["provider Node", `${macPackRoot}/node_modules/node/bin/node`],
+    ["OpenCode proxy", `${macPackRoot}/dist/cli/opencode-app-server-proxy.cjs`],
+    ["OpenCode executable", `${macPackRoot}/node_modules/opencode-ai/bin/opencode`],
+  ] as const;
+  expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+    macPackRoot,
+    macPackPaths,
+  )).not.toThrow();
+  expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+    macPreinstalledPackRoot,
+    [["provider Node", `${macPreinstalledPackRoot}/node_modules/node/bin/node`]],
+  )).not.toThrow();
+
+  for (const [admittedPackRoot, badPath] of [
+    [undefined, "/Users/controller/node"],
+    ["/workspace/.paperclip-runtime/paperclip-runner/provider-pack", "/Users/controller/node"],
+    [macSessionFilesystemRoot, `${macPackRoot}/node_modules/node/bin/node`],
+    [macPackRoot, "/Users/controller/node"],
+    [macPackRoot, `${macPackRoot}-other/node`],
+    [macPackRoot, `${macPackRoot}/../../other/node`],
+    ["/", "/Users/controller/node"],
+    ["Users/remote-user/provider-pack", "/Users/remote-user/provider-pack/node"],
+  ] as const) {
+    expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+      admittedPackRoot,
+      [["provider Node", badPath]],
+    )).toThrow("runner_remote_provider_artifact_incompatible: provider Node path belongs to the controller host");
+  }
+});
+
 it("derives the ACPX package authority only from the verified dist/cli layout", () => {
   const runnerPackageRoot = fileURLToPath(new URL("../..", import.meta.url));
   expect(
