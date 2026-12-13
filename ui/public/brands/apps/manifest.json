@@ -301,6 +301,13 @@
       ]
     },
     {
+      "slug": "granola",
+      "provider": "Granola",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/granola.svg",
+      "darkAsset": "/brands/apps/granola-dark.svg"
+    },
+    {
       "slug": "hugging-face",
       "provider": "Hugging Face",
       "catalogVisible": true,

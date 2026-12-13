@@ -3267,6 +3267,23 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "granola",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Search, read, organize, and update Granola meeting notes, AI summaries, folders, and transcripts for the signed-in user via Granola hosted MCP (19 reviewed tools: 9 read, 9 write, 1 destructive).",
+      "evidence": [
+        "https://docs.granola.ai/help-center/sharing/integrations/mcp",
+        "https://mcp.granola.ai/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via OAuth DCR against https://mcp.granola.ai/mcp (HTTP 201 registration on https://mcp-auth.granola.ai/oauth2/register), discovered 19 MCP tools (9 read, 9 write, 1 destructive) all defaulted to Allowed, and executed real Paperclip agent task CON-1 returning live Granola account metadata (dotta@paperclip.ing, free MCP plan). (write mutations and paid-tier transcript reads not exercised on free test account)"
     }
   ]
 }
