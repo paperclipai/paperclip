@@ -166,6 +166,7 @@ describe("instance settings service", () => {
       enableFastResponses: false,
       enableGoalsSidebarLink: true,
       enableTaskToasts: true,
+      enableInboxNeedsMeOnly: false,
       enableServerInfoDebugView: true,
       enablePaperclipDeveloperMode: true,
       enableSimplifiedEnglishInteractions: false,

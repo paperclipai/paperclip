@@ -361,6 +361,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
+  enableInboxNeedsMeOnly: {
+    title: "Inbox counts only what needs me",
+    description:
+      "The Inbox badge counts only approvals, join requests, and open tasks that wait on you: tasks assigned to you, or with a question or confirmation for you. The Inbox list does not change.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableSimplifiedEnglishInteractions: {
     title: "Simplified English Interactions",
     description:

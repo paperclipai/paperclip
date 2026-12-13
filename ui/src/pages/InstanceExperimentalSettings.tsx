@@ -501,6 +501,17 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Inbox counts only what needs me"
+          description="The Inbox badge counts only approvals, join requests, and open tasks that wait on you: tasks assigned to you, or with a question or confirmation for you. The Inbox list does not change."
+          checked={experimentalQuery.data?.enableInboxNeedsMeOnly ?? false}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableInboxNeedsMeOnly: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableInboxNeedsMeOnly"
+          managed={managedKeys.enableInboxNeedsMeOnly}
+          ariaLabel="Toggle inbox counts only what needs me setting"
+        />
+
+        <ExperimentalToggleCard
           title="Experimental File Viewer"
           description="Show task detail controls for browsing and previewing workspace files relative to a task."
           checked={enableExperimentalFileViewer}

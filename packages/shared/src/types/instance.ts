@@ -119,6 +119,7 @@ export interface InstanceExperimentalSettings {
   enableFastResponses: boolean;
   enableGoalsSidebarLink: boolean;
   enableTaskToasts: boolean;
+  enableInboxNeedsMeOnly: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
   enablePaperclipDeveloperMode: boolean;

@@ -91,6 +91,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableFastResponses: z.boolean().default(false),
   enableGoalsSidebarLink: z.boolean().default(false),
   enableTaskToasts: z.boolean().default(true),
+  enableInboxNeedsMeOnly: z.boolean().default(false),
   enableServerInfoDebugView: z.boolean().default(false),
   enablePaperclipDeveloperMode: z.boolean().default(false),
   enableSimplifiedEnglishInteractions: z.boolean().default(false),
