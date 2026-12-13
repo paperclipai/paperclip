@@ -3360,7 +3360,7 @@
         "https://api.turso.tech/v1/organizations"
       ],
       "reviewedAt": "2026-12-13",
-      "liveProof": "verified",
+      "liveProof": "verified-live: Connected live via vaulted Platform API Bearer token against `https://api.turso.tech/v1`, synced 8 REST tools (6 read, 1 write, 1 destructive) all defaulted to Allowed, and executed a strictly read-only Paperclip agent task calling `turso_list_organizations`, `turso_list_groups`, `turso_list_databases`, and `turso_get_database_usage` (returning live org `dotta-paperclip`, group `default`, database `paperclip-sandbox`, and usage metrics). Not run live: `turso_create_database`, `turso_delete_database`, reconnect, revocation, and secret-leak checks (covered by unit tests).",
       "keyPermissions": "Turso Platform API tokens grant organization, group, and database management access scoped to the authenticated Turso account."
     }
   ]
