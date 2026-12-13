@@ -1,15 +1,25 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
+import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { queryKeys } from "@/lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "@/lib/query-placeholder-data";
 
 /** Saved rows stay authoritative while GitHub enriches matching PR versions. */
 export function useIssueWorkProducts(issueId: string | null | undefined) {
+  const queryClient = useQueryClient();
+  const storedKey = queryKeys.issues.workProducts(issueId ?? "__none__");
   const stored = useQuery({
-    queryKey: queryKeys.issues.workProducts(issueId ?? "__none__"),
-    queryFn: ({ signal }) => issuesApi.listWorkProducts(issueId!, { signal, fresh: true }),
+    queryKey: storedKey,
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        storedKey,
+        issueId!,
+        (item) => item.issue.workProducts,
+        () => issuesApi.listWorkProducts(issueId!, { signal, fresh: true }),
+      ),
     enabled: Boolean(issueId),
     refetchOnMount: "always",
     placeholderData: keepPreviousDataForSameQueryTail<IssueWorkProduct[]>(issueId ?? "__none__"),

@@ -2,7 +2,7 @@ import pino from "pino";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
-import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
+import { HTTP_LOG_REDACT_PATHS, redactCredentialHeaders } from "./http-log-redaction.js";
 import {
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
@@ -10,6 +10,7 @@ import {
   isPrivateAgentObservabilityHttpRequest,
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
+  isPrivateToolCallHttpRequest,
   shouldSilenceHttpSuccessLog,
 } from "./http-log-policy.js";
 import {
@@ -24,6 +25,49 @@ const sharedOpts = {
 };
 
 const isProduction = process.env.NODE_ENV === "production";
+
+// One pretty-print transport per process, even when this module is evaluated
+// more than once.
+//
+// `pino.transport` spawns a worker thread (thread-stream) and hands back no
+// handle this module could close, so every extra evaluation leaks one worker
+// thread, one MessagePort and that worker's whole V8 isolate for the life of
+// the process. A server process evaluates this module once, so the cache is
+// inert in production. The server test suites do not: 46 files under
+// `server/src/__tests__` call `vi.resetModules()` in `beforeEach` and then
+// re-import a module that reaches this one, so the module is evaluated once
+// per test and a 50-test suite ends holding 50 live worker threads.
+//
+// Measured cost of the leak: 400 transports in one process reach 407 threads
+// and 1.68 GB RSS, so a 50-test suite carries roughly 280 MB of dead workers.
+// `server/vitest.config.ts` pins `maxWorkers: 1`, so those suites run one at a
+// time on one runner and each pays the whole cost.
+//
+// The cache lives on `globalThis` on purpose: a module-scoped variable is
+// discarded by the very module-registry reset this guards against.
+const PRETTY_TRANSPORT_KEY = "__paperclipPinoPrettyTransport";
+type PrettyTransportCache = {
+  [PRETTY_TRANSPORT_KEY]?: ReturnType<typeof pino.transport>;
+};
+
+/**
+ * The process's one pretty-print transport, created on first use. See the note
+ * above for why it is cached rather than built per module evaluation.
+ */
+function prettyTransport() {
+  const cache = globalThis as typeof globalThis & PrettyTransportCache;
+  cache[PRETTY_TRANSPORT_KEY] ??= pino.transport({
+    target: "pino-pretty",
+    options: {
+      ...sharedOpts,
+      ignore: "pid,hostname,req,res,responseTime",
+      colorize: true,
+      destination: 1,
+    },
+  });
+  return cache[PRETTY_TRANSPORT_KEY];
+}
+
 export const logger = isProduction
   ? pino({
       level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "info",
@@ -34,15 +78,7 @@ export const logger = isProduction
         level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "debug",
         redact: [...HTTP_LOG_REDACT_PATHS],
       },
-      pino.transport({
-        target: "pino-pretty",
-        options: {
-          ...sharedOpts,
-          ignore: "pid,hostname,req,res,responseTime",
-          colorize: true,
-          destination: 1,
-        },
-      }),
+      prettyTransport(),
     );
 
 function requestClassificationUrl(req: {
@@ -123,7 +159,7 @@ export function createHttpLogger(baseLogger: Logger) {
         return {
           ...req,
           ...(headers ? { headers: {
-            ...headers,
+            ...redactCredentialHeaders(headers),
             ...Object.fromEntries(["referer", "referrer"].filter(key => typeof headers[key] === "string")
               .map(key => [key, stripSecretBearingUrlParts(headers[key] as string)])),
           } } : {}),
@@ -148,7 +184,9 @@ export function createHttpLogger(baseLogger: Logger) {
         // same content-free contract on both sides of a webhook request.
         return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
-          : res;
+          : res.headers && typeof res.headers === "object"
+            ? { ...res, headers: redactCredentialHeaders(res.headers as Record<string, unknown>) }
+            : res;
       },
     },
     customLogLevel(_req, res, err) {
@@ -213,6 +251,7 @@ export function createHttpLogger(baseLogger: Logger) {
               : {}),
           };
         }
+        const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
         if (ctx) {
           const secretSensitiveRoute = isSecretSensitiveHttpRequest(
             req.method,
@@ -225,13 +264,16 @@ export function createHttpLogger(baseLogger: Logger) {
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
               : redactSensitive(ctx.error),
-            reqBody: redactSensitive(ctx.reqBody),
+            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
             reqParams: redactSensitive(ctx.reqParams),
+            ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
         }
         const props: Record<string, unknown> = {};
         const { body, params } = req as any;
-        if (body && typeof body === "object" && Object.keys(body).length > 0) {
+        if (toolCall) {
+          props.reqBody = "[REDACTED]";
+        } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
           props.reqBody = redactSensitive(body);
         }
         if (

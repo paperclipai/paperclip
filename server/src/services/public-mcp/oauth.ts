@@ -1,5 +1,5 @@
 import { consumeMcpDeviceMintContext,assertCurrentMcpDeviceMint,type McpDeviceMintContext } from "./device-mint-authority.js";
-import { requiresMcpDeviceBroker } from "./device-cutover.js";
+import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cutover.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { authorizeExternalBotOperator, externalBotEnabled } from "../external-bot-authority.js";
@@ -29,7 +29,7 @@ export const hashMcpSecret = (value: string) => createHash("sha256").update(valu
 const secret = (prefix: string) => prefix + randomBytes(32).toString("base64url");
 
 export class McpOAuthError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 400) { super(message); }
+  constructor(readonly code: string, message: string, readonly status = 400, readonly reason?: string) { super(message); }
 }
 export class PublicMcpDisabledError extends McpOAuthError {
   constructor() { super("temporarily_unavailable", "This agent connection is disabled. Enable its provider in Settings > Experimental.", 503); }
@@ -56,6 +56,13 @@ export function publicMcpConfig(env: NodeJS.ProcessEnv = process.env, authPublic
   return { origin: publicOrigin, resource: publicOrigin + PUBLIC_MCP_PATH, ...(authorizationOrigin ? { authorizationOrigin } : {}) };
 }
 export type PublicMcpConfig = NonNullable<ReturnType<typeof publicMcpConfig>>;
+export function livePublicMcpConfig(origin: () => string, resourcePath: string, authorizationOrigin?: string): PublicMcpConfig {
+  return {
+    get origin() { return origin(); },
+    get resource() { return origin() + resourcePath; },
+    ...(authorizationOrigin ? { authorizationOrigin } : {}),
+  };
+}
 export type McpPrincipal = {
   grant: typeof mcpOauthGrants.$inferSelect;
   actor: Request["actor"];
@@ -91,13 +98,15 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   if (museAgentConnection && config.resource !== config.origin + MUSE_RESOURCE_PATH) throw new McpOAuthError("invalid_target", "Muse has one fixed agent resource.");
   const scopesSupported = museAgentConnection ? MUSE_OAUTH_SCOPES : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES : PUBLIC_MCP_SCOPES;
   const requiredScope = agentConnection ? "paperclip:agent" : "paperclip:read";
-  const defaultScope = museAgentConnection ? MUSE_OAUTH_SCOPES.join(" ") : requiredScope;
-  const issuer = museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection ? config.origin + DOT_RUNNER_MCP_PATH + "/oauth" : config.origin;
+  // Agent connections are paired once and must renew past the 15-minute access
+  // token, so an omitted scope means agent access with a refresh token.
+  const defaultScope = museAgentConnection ? MUSE_OAUTH_SCOPES.join(" ") : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : requiredScope;
+  const issuer = () => museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection ? config.origin + DOT_RUNNER_MCP_PATH + "/oauth" : config.origin;
   function withResource(input: unknown) {
     return museAgentConnection && input && typeof input === "object" && !Array.isArray(input) && !("resource" in input)
       ? { ...input, resource: config.resource } : input;
   }
-  const authorizationOrigin = config.authorizationOrigin ?? config.origin;
+  const authorizationOrigin = () => config.authorizationOrigin ?? config.origin;
   const resolveMetadata = createClientMetadataResolver(options.metadataFetch);
   const settings = instanceSettingsService(db);
   const isEnabled = async (queryDb: Db = db) => {
@@ -422,7 +431,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   const authenticateAccess=(token:string)=>authenticateToken(token);
 
   return {
-    config, mode, issuer, isEnabled, assertEnabled,
+    config, mode, get issuer() { return issuer(); }, isEnabled, assertEnabled,
     async ownsRequest(id: string) {
       const [row] = await db.select({ resource: mcpOauthRequests.resource }).from(mcpOauthRequests).where(eq(mcpOauthRequests.id, id));
       return row?.resource === config.resource;
@@ -434,7 +443,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     async deviceAuthorize(input: unknown, source = "unknown", context?:McpDeviceMintContext) {
       if (museAgentConnection) throw new McpOAuthError("unsupported_grant_type", "Muse requires public-client PKCE authorization.");
       await assertEnabled();
-      const p = z.object({ client_id: z.string().min(1).max(2048), resource: z.literal(config.resource), scope: z.string().max(200).default(requiredScope), company_id: z.uuid().optional() }).safeParse(input);
+      const p = z.object({ client_id: z.string().min(1).max(2048), resource: z.literal(config.resource), scope: z.string().max(200).default(defaultScope), company_id: z.uuid().optional() }).safeParse(input);
       if (!p.success) throw new McpOAuthError("invalid_request", "Supply a registered client and the exact Paperclip resource.");
       const scopes = [...new Set(p.data.scope.split(/\s+/).filter(Boolean))];
       if (!scopes.includes(requiredScope) || scopes.some(s => !(scopesSupported as readonly string[]).includes(s))) throw new McpOAuthError("invalid_scope", "Unsupported Paperclip scope.");
@@ -448,7 +457,16 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       const sourceHash = hashMcpSecret(config.resource + ":" + source);
       await db.transaction(async tx => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
-        if(mintAuthority)assertCurrentMcpDeviceMint(mintAuthority,config.resource);
+        if(mintAuthority){
+          assertCurrentMcpDeviceMint(mintAuthority,config.resource);
+          if(dotAgentConnection){
+            try{await assertDotDeviceProfileAck(tx,config.resource,mintAuthority.instanceId);}
+            catch(error){
+              if(error instanceof HttpError&&error.status===503)throw new McpOAuthError("temporarily_unavailable","The hosted Dot connection is being reconciled.",503);
+              throw error;
+            }
+          }
+        }
         if(await requiresMcpDeviceBroker(tx as unknown as Db,config.resource)&&!mintAuthority)throw new McpOAuthError("invalid_request","Use the canonical Paperclip device authorization endpoint.");
         await prepareMcpClientMutation(tx as unknown as Db);
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721043)`);
@@ -457,10 +475,11 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         const [count] = await tx.select({ total: sql<number>`count(*)::int`, source: sql<number>`(count(*) FILTER (WHERE ${mcpOauthDeviceRequests.sourceHash} = ${sourceHash}))::int` }).from(mcpOauthDeviceRequests);
         if (!count || count.total >= 1000 || count.source >= 10) throw new McpOAuthError("temporarily_unavailable", "Too many device connection attempts. Try again later.", 429);
         await retainMetadataClient(tx as unknown as Db, client, source);
+        if(mintAuthority)assertCurrentMcpDeviceMint(mintAuthority,config.resource);
         await tx.insert(mcpOauthDeviceRequests).values({ clientId: client.id, ingressOwner:mintAuthority?"cloud":"tenant",deviceCodeHash: hashMcpSecret(deviceCode), userCodeHash: deviceHash(userCode),
           resource: config.resource, scopes, requestedCompanyId: p.data.company_id ?? null, sourceHash, expiresAt: new Date(now.getTime() + 10 * minute) });
       });
-      return { device_code: deviceCode, user_code: userCode, verification_uri: authorizationOrigin + "/mcp-device", verification_uri_complete: authorizationOrigin + "/mcp-device?user_code=" + userCode, expires_in: 600, interval: 5 };
+      return { device_code: deviceCode, user_code: userCode, verification_uri: authorizationOrigin() + "/mcp-device", verification_uri_complete: authorizationOrigin() + "/mcp-device?user_code=" + userCode, expires_in: 600, interval: 5 };
     },
     async describeDevice(userCode: string, actor: Request["actor"]): Promise<McpConnectionRequest> {
       await assertEnabled();
@@ -541,7 +560,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           await logActivity(tx as unknown as Db, { companyId: binding.companyId, actorType: "user", actorId: binding.operatorId,
             action: "muse.paired", entityType: "agent", entityId: binding.agentId,
             details: { bindingId: binding.id, generation: binding.generation, grantId: grant.id, via: "oauth_pkce_ticket" } });
-          const redirect = new URL(p.redirect_uri); redirect.searchParams.set("iss", issuer);
+          const redirect = new URL(p.redirect_uri); redirect.searchParams.set("iss", issuer());
           if (p.state !== undefined) redirect.searchParams.set("state", p.state);
           redirect.searchParams.set("code", code); return redirect.toString();
         }));
@@ -563,7 +582,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           state: p.state ?? null, challenge: p.code_challenge, expiresAt: new Date(now.getTime() + 10 * minute),
         });
       });
-      return authorizationOrigin + (agentConnection ? "/dot-connect/" : "/mcp-connect/") + id;
+      return authorizationOrigin() + (agentConnection ? "/dot-connect/" : "/mcp-connect/") + id;
     },
     async describeRequest(id: string, actor: Request["actor"], setupUrl: string | null): Promise<McpConnectionRequest> {
       await assertEnabled();
@@ -594,7 +613,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         const [row] = await tx.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.id, id)).for("update");
         if (!row || row.resource !== config.resource || row.decidedAt || row.expiresAt <= new Date()) throw invalidGrant();
         const redirect = new URL(row.redirectUri);
-        redirect.searchParams.set("iss", issuer);
+        redirect.searchParams.set("iss", issuer());
         if (row.state !== null) redirect.searchParams.set("state", row.state);
         if (input.decision === "deny") {
           await tx.update(mcpOauthRequests).set({ decidedAt: new Date() }).where(eq(mcpOauthRequests.id, id));
@@ -616,7 +635,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     },
     async describeDotPairing(id: string, pairingCode: string): Promise<McpDotPairingPreview> {
       return db.transaction(async tx => {
-        const { binding, agent } = await dotPairingContext(tx as unknown as Db, id, pairingCode);
+        const { request, binding, agent } = await dotPairingContext(tx as unknown as Db, id, pairingCode);
         const access = await boardAuthService(tx as unknown as Db).resolveBoardAccess(binding.operatorId);
         const membership = access.memberships.find(m => m.companyId === binding.companyId && m.status === "active");
         const [company] = await tx.select().from(companies).where(eq(companies.id, binding.companyId));
@@ -624,7 +643,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         return { providerKind: binding.providerKind, authorizingPerson: access.user.name,
           company: { id: company.id, name: company.name }, agent: { id: agent.id, name: agent.name },
           permissions: binding.providerKind === "grok_bot" ? "Work as this agent: find and create permitted tasks, claim admitted work sessions, report progress, ask questions, save documents and deliverables, and submit completion for normal review. Execution requires a current task-bound session. No board account or other-company access. Grok plugins are account-wide; linking this Bot does not isolate credentials from other Bots on your Grok account. Grok retains its own connected apps. Usage and spending are not reported." : "Start and accept work as this agent, coordinate permitted tasks and people, read assigned skills, and use assigned app tools. Reading assigned task attachment contents sends those contents to OpenAI and requires the agent’s separate attachment setting. Workspace files and sandboxed commands require the agent’s separate workspace setting. No board account or other-company access.",
-          accessDuration: "Ongoing until revoked. This connection does not expire from inactivity.",
+          accessDuration: request.scopes.includes("offline_access")
+            ? "Ongoing until revoked. This connection does not expire from inactivity."
+            : `${accessLifetime / minute} minutes. This client did not ask for ongoing access, so Paperclip cannot renew it. Reconnect it from the Dot setup prompt.`,
           pairingExpiresAt: binding.pairingExpiresAt!.toISOString() };
       });
     },
@@ -651,7 +672,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         await tx.update(mcpOauthRequests).set({ grantId: grant.id, codeHash: hashMcpSecret(code), decidedAt: new Date(),
           expiresAt: new Date(Date.now() + minute) }).where(eq(mcpOauthRequests.id, id));
         const redirect = new URL(request.redirectUri);
-        redirect.searchParams.set("iss", issuer);
+        redirect.searchParams.set("iss", issuer());
         if (request.state !== null) redirect.searchParams.set("state", request.state);
         redirect.searchParams.set("code", code);
         return { redirectUrl: redirect.toString() };

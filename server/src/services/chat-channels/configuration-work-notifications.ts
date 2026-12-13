@@ -2,10 +2,13 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import { notifyGitHubWebhookRecovery } from "./github/webhook-recovery-notifications.js";
 import { notifyVoiceChange } from "../voice/voice-recovery-notifications.js";
 import { notifyChatReceiver, notifyChatConnectionReceiver, notifyChatCompanyReceivers } from "./runtime/receiver-work-notifications.js";
-import type { ChatProvider, ToolConnectionTransport } from "@paperclipai/shared";
+import type { ChatEndpointSetupState, ChatProvider, ToolConnectionTransport } from "@paperclipai/shared";
 import { notifyDiscordCommandRegistration } from "./discord/command-work-notifications.js";
 
-export async function notifyChatEndpointConfiguration(transaction: object, endpoint: { id: string; provider: ChatProvider }) {
+export async function notifyChatEndpointConfiguration(
+  transaction: object,
+  endpoint: { id: string; provider: ChatProvider; setup?: Pick<ChatEndpointSetupState, "telegramTransport"> | null },
+) {
   if (endpoint.provider === "speko") await notifyVoiceChange(transaction, { kind: "endpoint", id: endpoint.id });
   await notifyChatReceiver(transaction, endpoint);
   if (endpoint.provider === "github") {

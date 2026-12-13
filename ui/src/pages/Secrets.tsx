@@ -56,7 +56,7 @@ import type {
   UserSecretCoverageSummary,
   UserSecretDefinition,
 } from "@paperclipai/shared";
-import { hidesCompanySection } from "@paperclipai/shared";
+import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -1173,6 +1173,11 @@ export function Secrets() {
     queryFn: () => secretsApi.usage(selectedSecret!.id),
     enabled: Boolean(selectedSecret),
   });
+  const deleteUsageQuery = useQuery({
+    queryKey: deleteConfirm ? queryKeys.secrets.usage(deleteConfirm.id) : ["secrets", "usage", "__disabled__"],
+    queryFn: () => secretsApi.usage(deleteConfirm!.id),
+    enabled: Boolean(deleteConfirm),
+  });
   const eventsQuery = useQuery({
     queryKey: selectedSecret
       ? queryKeys.secrets.accessEvents(selectedSecret.id)
@@ -1430,6 +1435,17 @@ export function Secrets() {
       setDeleteConfirm(null);
       if (selectedSecretId === id) setDetailSelection(null);
       invalidateAll([id]);
+      if (selectedCompanyId) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: ["routines", selectedCompanyId] });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.environments.list(selectedCompanyId) });
+      }
+      for (const { target } of deleteUsageQuery.data?.bindings ?? []) {
+        if (target.type === "agent") void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
+        if (target.type === "project") void queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(target.id) });
+        if (target.type === "routine") void queryClient.invalidateQueries({ queryKey: queryKeys.routines.detail(target.id) });
+      }
     },
     onError: (error) => {
       pushToast({
@@ -2197,7 +2213,7 @@ export function Secrets() {
 
   return (
     <TooltipProvider>
-    <div className="flex max-w-6xl flex-col gap-4">
+    <div className="empty-state-page flex max-w-6xl flex-col gap-4 has-[.empty-state]:max-w-none">
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -2241,7 +2257,7 @@ export function Secrets() {
       <Tabs
         value={activeTab}
         onValueChange={(value) => setActiveTab(value as SecretsTab)}
-        className="flex flex-col gap-4"
+        className="flex flex-1 flex-col gap-4"
       >
         <PageTabBar
           items={[
@@ -2276,7 +2292,7 @@ export function Secrets() {
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
           <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            <div className="relative w-48 sm:w-64 md:w-80">
+            <div className="relative w-full sm:w-64 md:w-80">
               <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}
@@ -2342,7 +2358,7 @@ export function Secrets() {
               </Button>
             </div>
           ) : null}
-          <div>
+          <div className="flex flex-1 flex-col">
             {secretsView.kind === "error" || userDefinitionsView.kind === "error" ? (
               <div className="py-4">
                 <QueryErrorState
@@ -2358,15 +2374,15 @@ export function Secrets() {
             ) : unifiedRows.length === 0 &&
               !secretsListLoading &&
               !(showFolderView && folderPath) ? (
-              <EmptyState
+              <EmptyState placement="upper"
                 icon={KeyRound}
                 title="No secrets yet"
-                message="Add an API key or token once, then choose which agents can use it."
+                message={"Add an API key or token once,\nthen choose which agents can use it."}
                 action="New secret"
                 onAction={openCreateSecret}
               />
             ) : (
-              <div className="@container min-w-0 overflow-x-hidden text-sm" data-testid="secrets-list-container">
+              <div className="@container min-w-0 overflow-x-hidden text-sm has-[.empty-state]:flex has-[.empty-state]:flex-1 has-[.empty-state]:flex-col" data-testid="secrets-list-container">
                 {showFolderView && folderPath ? (
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
                     {renderSecretsBreadcrumb()}
@@ -2387,7 +2403,7 @@ export function Secrets() {
                       ))}
                     </div>
                   ) : showFolderView && folderPath && activeSecretFilterCount === 0 ? (
-                    <EmptyState
+                    <EmptyState placement="upper"
                       icon={FolderOpen}
                       message="No secrets in this folder yet."
                       action="New secret here"
@@ -2400,7 +2416,7 @@ export function Secrets() {
                         : "Your team hasn't added a secret yet."}
                     </p>
                   ) : (
-                    <EmptyState
+                    <EmptyState placement="upper"
                       icon={Search}
                       message={searching ? "No secrets match your search." : "No secrets match your filters."}
                     />
@@ -2528,7 +2544,7 @@ export function Secrets() {
         </TabsContent>
         )}
         {!hideProposalsTab && (
-        <TabsContent value="proposals">
+        <TabsContent value="proposals" className="flex flex-col">
           {selectedCompanyId ? (
             <ProposalsTab companyId={selectedCompanyId} providerConfigs={providerConfigs} />
           ) : null}
@@ -3514,15 +3530,22 @@ export function Secrets() {
           <DialogHeader>
             <DialogTitle>Delete secret</DialogTitle>
             <DialogDescription>
-              Permanently removes <strong>{deleteConfirm?.name}</strong>. Agents and projects that use it will fail until you give them another secret.
+              Permanently delete <strong>{deleteConfirm?.name}</strong>? New runs start without the deleted credential.
             </DialogDescription>
           </DialogHeader>
+          {deleteUsageQuery.data && <SecretDeleteUsage bindings={deleteUsageQuery.data.bindings} />}
+          {deleteUsageQuery.error ? (
+            <QueryErrorState error={deleteUsageQuery.error} action="check where this secret is used"
+              onRetry={() => void deleteUsageQuery.refetch()} retrying={deleteUsageQuery.isFetching} />
+          ) : deleteUsageQuery.isFetching || deleteUsageQuery.isPending ? (
+            <p role="status" className="text-sm text-muted-foreground">Checking where this secret is used…</p>
+          ) : null}
           <DialogFooter>
             <Button variant="ghost" className="sm:mr-auto" onClick={() => setDeleteConfirm(null)}>Cancel</Button>
             <Button
               variant="destructive"
               onClick={() => deleteConfirm && deleteMutation.mutate(deleteConfirm.id)}
-              disabled={deleteMutation.isPending}
+              disabled={deleteMutation.isPending || deleteUsageQuery.fetchStatus !== "idle" || !deleteUsageQuery.isSuccess}
             >
               {deleteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
               Delete secret
@@ -4836,6 +4859,34 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
     <div className="grid grid-cols-(--gtc-55) gap-3 py-1.5">
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 text-foreground">{children}</dd>
+    </div>
+  );
+}
+
+function SecretDeleteUsage({ bindings }: { bindings: CompanySecretUsageBinding[] }) {
+  if (bindings.length === 0) return <p className="text-sm text-muted-foreground">This secret is not used by any settings.</p>;
+  const runtimeBindings = bindings.filter(({ target, configPath }) =>
+    secretRuntimeBindingPath(target.type, configPath));
+  const runtimeBindingIds = new Set(runtimeBindings.map((binding) => binding.id));
+  const otherBindings = bindings.filter((binding) => !runtimeBindingIds.has(binding.id));
+  return (
+    <div className="max-h-64 space-y-3 overflow-y-auto">
+      {runtimeBindings.length > 0 && (
+        <section>
+          <h3 className="text-sm font-medium">
+            {runtimeBindings.some(({ configPath }) => !configPath.startsWith("env."))
+              ? "Runtime settings that will be cleared"
+              : "Environment variables that will be removed"}
+          </h3>
+          <SecretUsageTab loading={false} bindings={runtimeBindings} />
+        </section>
+      )}
+      {otherBindings.length > 0 && (
+        <section>
+          <h3 className="text-sm font-medium">Other uses of this secret</h3>
+          <SecretUsageTab loading={false} bindings={otherBindings} />
+        </section>
+      )}
     </div>
   );
 }

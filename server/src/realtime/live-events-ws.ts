@@ -11,7 +11,7 @@ import { agentApiKeys, companyMemberships, instanceUserRoles, heartbeatRuns, iss
 import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
-import { activityToastIdentity } from "./activity-toast-identity.js";
+import { createActivityToastIdentity } from "./activity-toast-identity.js";
 import { recentSubtaskParents } from "./recent-subtask-parents.js";
 import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -53,7 +53,6 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
-import { canActorReadCase } from "../services/case-access.js";
 
 interface UpgradeContext {
   actor: AuthorizationActor;
@@ -264,6 +263,7 @@ export function setupLiveEventsWebSocketServer(
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const redactRunEvent = createLiveRunEventRedactor(db);
+  const readActivityIdentity = createActivityToastIdentity(db);
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -287,13 +287,30 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
-      if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
-        || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
+      if (event.payload.entityType === "case") return null;
+      if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
+        // Recents receipts are personal: only the owner's connections receive
+        // them, with no details, so the owner's other clients refetch the list.
+        const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+          ? event.payload.details as Record<string, unknown> : {};
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        if (!viewerId || details.userId !== viewerId) return null;
+        return { ...event, payload: {
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+        } };
+      }
       if (context!.actor.source === "local_implicit") {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
+          const identity = await readActivityIdentity(event);
+          const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+            ? event.payload.details as Record<string, unknown> : {};
           return { ...event, payload: { ...event.payload,
+            ...(event.payload.action === "issue.comment_added" ? { details: { ...details,
+              changes: undefined,
+              issueTitle: "issueTitle" in identity ? identity.issueTitle : undefined,
+              bodySnippet: "notificationDetails" in identity ? identity.notificationDetails?.bodySnippet : undefined } } : {}),
             taskIdentityChanged: issueActivityChangesTaskIdentity(event.payload.action, event.payload.details),
-            ...await activityToastIdentity(db, event.companyId, event.payload),
+            ...identity,
             ...await recentSubtaskParents(db, context!.actor, event.companyId, event.payload, reads) } };
         }
         if (event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued") {
@@ -367,25 +384,37 @@ export function setupLiveEventsWebSocketServer(
           : event;
       }
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
-      // Company-wide invalidations carry no task-derived content. Authorized
-      // clients obtain details through viewer-filtered HTTP reads.
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
-        // A handoff can attach the first case to a task. Its already-authorized
-        // task identity lets an empty cases panel refresh without exposing content.
-        ...(payload.entityType === "case" && String(payload.action).startsWith("case.handoff_") && issueId ? { issueId } : {}),
         // A closed boolean derived from details, so task pickers can tell a
         // created, deleted, hidden or renamed task from routine progress.
         ...(payload.entityType === "issue"
           ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
           : {}),
-        // The task read check above authorizes attribution, but not arbitrary details.
-        ...(issueId ? await activityToastIdentity(db, event.companyId, payload) : {}),
+        ...(issueId ? await readActivityIdentity(event) : {}),
         ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
       } };
       if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };
       if (event.type === "agent.runtime_state.updated") return { ...event, payload: { agentId: payload.agentId } };
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
+      // Only the id: reading the checklist itself goes through the board-only API.
+      if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free gate status notification (no private issue titles/ids);
+      // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
+      if (event.type === "cloud_trial.status.updated") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+            ...(payload.gateReason === null || typeof payload.gateReason === "string"
+              ? { gateReason: payload.gateReason }
+              : {}),
+            ...(typeof payload.llmBlocked === "boolean" ? { llmBlocked: payload.llmBlocked } : {}),
+            ...(typeof payload.heldIssueCount === "number" ? { heldIssueCount: payload.heldIssueCount } : {}),
+            ...(typeof payload.migratedCount === "number" ? { migratedCount: payload.migratedCount } : {}),
+          },
+        };
+      }
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }

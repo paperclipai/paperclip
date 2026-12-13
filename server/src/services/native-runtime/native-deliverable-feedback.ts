@@ -3,6 +3,9 @@ import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
+import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
+import { workProductReferenceForms } from "../work-product-references.js";
+import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 
 export class NativeDeliverableEvidenceError extends Error {}
 
@@ -42,7 +45,7 @@ async function hasCurrentPublicationReceipt(db: Db, companyId: string, receipts:
     const receipt = record(value);
     const input = record(receipt.input);
     const result = record(receipt.result);
-    if ((result.disposition !== "applied" && result.disposition !== "duplicate") ||
+    if (!isCommittedToolReceiptResult(result) ||
         !Array.isArray(result.entityRefs) || result.entityRefs[0] !== attachment.id) continue;
     if (receipt.operationId === "publish_external_deliverable" && result.source === "authenticated_upload"
       && result.commandId === `deliverable-uploaded:${attachment.id}` && typeof input.uploadId === "string"
@@ -324,7 +327,7 @@ export async function publishedTaskDocuments(db: Db, binding: { companyId: strin
   const saved = await (binding.lockSources ? query.for("share", { of: [issueDocuments, documents, documentRevisions, heartbeatRuns], noWait: true }) : query);
   return saved.filter(document => Object.values(record(document.resultJson?.semanticToolReceipts)).some(value => {
     const receipt = record(value), result = record(receipt.result), published = record(result.document);
-    return receipt.operationId === "write_document" && ["applied", "duplicate"].includes(String(result.disposition))
+    return receipt.operationId === "write_document" && isCommittedToolReceiptResult(result)
       && published.id === document.id && published.latestRevisionId === document.revisionId;
   })).map(({ id, revisionId, key, issuePrefix, issueIdentifier }) => ({ id, revisionId, key,
     href: `/${encodeURIComponent(issuePrefix)}/issues/${encodeURIComponent(issueIdentifier ?? binding.issueId)}#document-${encodeURIComponent(key)}` }));
@@ -434,9 +437,15 @@ export async function validateNativeDeliverableEvidence(
       // its current bytes nor keeps them alive after workspace cleanup. Requested
       // files need a published URL or the verified attachment receipt above.
       const accessible = typeof product.url === "string" && /^https?:\/\//iu.test(product.url);
-      return accessible && [product.url, `work_product:${product.id}`, `work-product:${product.id}`, `artifact:${product.id}`]
+      return accessible && [product.url, ...workProductReferenceForms(product.id)]
         .some(ref => typeof ref === "string" && refs.has(ref));
     });
     if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. Continue publishing or report a concrete blocker; no human completion approval was created.");
   }
+  await assertNativeResultSchemaSatisfied(
+    db,
+    binding,
+    result,
+    (message) => new NativeDeliverableEvidenceError(message),
+  );
 }

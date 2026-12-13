@@ -1,4 +1,9 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
+import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
+import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
+import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
 
@@ -39,6 +44,41 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: vercelRisk, isCurrent: isCurrentVercelCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       vercelClient(headers, request, settings(connection).teamId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "linkedin", name: "LinkedIn",
+    matches: isLinkedInConnection, tools: LINKEDIN_TOOLS,
+    risk: linkedInRisk, isCurrent: isCurrentLinkedInCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      linkedInClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "trello", name: "Trello",
+    matches: isTrelloConnection, tools: TRELLO_TOOLS,
+    risk: trelloRisk, isCurrent: isCurrentTrelloCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      trelloClient(headers, request, settings(connection).consumerKey, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "figma", name: "Figma",
+    matches: isFigmaConnection, tools: FIGMA_TOOLS,
+    risk: figmaRisk, isCurrent: isCurrentFigmaCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      figmaClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "hubspot", name: "HubSpot",
+    matches: isHubspotConnection, tools: HUBSPOT_TOOLS,
+    risk: hubspotRisk, isCurrent: isCurrentHubspotCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      hubspotClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "dropbox", name: "Dropbox",
+    matches: isDropboxConnection, tools: DROPBOX_TOOLS,
+    risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      dropboxClient(headers, request, signal, deadlineAt),
   },
 ];
 

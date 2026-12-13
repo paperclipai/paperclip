@@ -56,4 +56,91 @@ describe("GitHub link preview boundary", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher).toHaveBeenCalledWith("https://api.github.com/repos/acme/web", expect.any(Object));
   });
+  it("reports queued when an authenticated open pull request is in the merge queue", async () => {
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: { state: "QUEUED" } } } } });
+      }
+      return Response.json({ title: "Queued change", state: "open", draft: false, mergeable: true, updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" } });
+    });
+    const provider = createGitHubLinkPreviewProvider(db, {
+      fetch: fetcher,
+      credentialProvider: () => ({ token: "gho_user", source: "managed_connection", secretName: null }),
+    });
+    const result = await provider.resolve(target, scope, new AbortController().signal);
+    expect(result.preview).toMatchObject({ title: "Queued change", state: "queued", author: "alice", target });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenNthCalledWith(2, "https://api.github.com/graphql", expect.objectContaining({ method: "POST" }));
+  });
+  it("stays open when GraphQL reports no merge queue entry or fails", async () => {
+    for (const graphqlResponse of [
+      () => Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } }),
+      () => new Response(null, { status: 500 }),
+    ]) {
+      const fetcher = vi.fn(async (url: string) => {
+        if (url === "https://api.github.com/graphql") return graphqlResponse();
+        return Response.json({ title: "Open change", state: "open", draft: false, updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" } });
+      });
+      const provider = createGitHubLinkPreviewProvider(db, {
+        fetch: fetcher,
+        credentialProvider: () => ({ token: "gho_user", source: "managed_connection", secretName: null }),
+      });
+      const result = await provider.resolve(target, scope, new AbortController().signal);
+      expect(result.preview).toMatchObject({ title: "Open change", state: "open", author: "alice", target });
+    }
+  });
+  it.each([
+    { state: "open", draft: true },
+    { state: "closed", merged: true },
+    { state: "closed", merged: false },
+  ])("skips the merge-queue GraphQL lookup for non-queueable state %j", async (fields) => {
+    const fetcher = vi.fn(async () => Response.json({ title: "A change", updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" }, ...fields }));
+    const provider = createGitHubLinkPreviewProvider(db, {
+      fetch: fetcher,
+      credentialProvider: () => ({ token: "gho_user", source: "managed_connection", secretName: null }),
+    });
+    await provider.resolve(target, scope, new AbortController().signal);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it("falls back to open when the optional merge-queue GraphQL lookup exceeds its own timeout", async () => {
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://api.github.com/graphql") {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+        });
+      }
+      return Response.json({ title: "Slow queue check", state: "open", draft: false, updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" } });
+    });
+    const provider = createGitHubLinkPreviewProvider(db, {
+      fetch: fetcher,
+      mergeQueueTimeoutMs: 25,
+      credentialProvider: () => ({ token: "gho_user", source: "managed_connection", secretName: null }),
+    });
+    const result = await provider.resolve(target, scope, new AbortController().signal);
+    expect(result.preview).toMatchObject({ title: "Slow queue check", state: "open", author: "alice", target });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it("caches merge-queue GraphQL lookups per credential within the short TTL", async () => {
+    let token = "gho_user_a";
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: { state: "QUEUED" } } } } });
+      }
+      return Response.json({ title: "Queued change", state: "open", draft: false, updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" } });
+    });
+    const provider = createGitHubLinkPreviewProvider(db, {
+      fetch: fetcher,
+      mergeQueueCacheTtlMs: 30_000,
+      credentialProvider: () => ({ token, source: "managed_connection", secretName: null }),
+    });
+    const first = await provider.resolve(target, scope, new AbortController().signal);
+    const second = await provider.resolve(target, scope, new AbortController().signal);
+    expect(first.preview?.state).toBe("queued");
+    expect(second.preview?.state).toBe("queued");
+    expect(fetcher.mock.calls.filter(([url]) => url === "https://api.github.com/graphql")).toHaveLength(1);
+
+    token = "gho_user_b";
+    await provider.resolve(target, scope, new AbortController().signal);
+    expect(fetcher.mock.calls.filter(([url]) => url === "https://api.github.com/graphql")).toHaveLength(2);
+  });
 });

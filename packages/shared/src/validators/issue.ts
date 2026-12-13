@@ -27,6 +27,7 @@ import {
   ISSUE_RECOVERY_ACTION_OWNER_TYPES,
   ISSUE_RECOVERY_ACTION_STATUSES,
   ISSUE_REVIEW_POLICIES,
+  ISSUE_SCOPES,
   ISSUE_WORK_MODES,
   clampIssueRequestDepth,
   ISSUE_STATUSES,
@@ -48,6 +49,16 @@ import {
 } from "./trust-policy.js";
 import { objectWithoutDefaults } from "./partial.js";
 import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
+import {
+  kvLabelValueSchema,
+  writableKvLabelKeySchema,
+} from "../headless/labels.js";
+import { resolveLabelColorHex } from "../unified-labels.js";
+import {
+  SCHEMA_REF_REGEX,
+  normalizeChannelPath,
+} from "../headless/pure.js";
+import { schemaBlockSchema } from "../headless/schemas.js";
 
 export const issueSummariesQuerySchema = z.object({
   navigation: z.literal("true").optional(),
@@ -57,6 +68,62 @@ export const issueSummariesQuerySchema = z.object({
 }).strict();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const MAX_ISSUE_KV_LABELS = 64;
+const MAX_ISSUE_SCHEMA_BLOCKS = 32;
+
+export const issueKvLabelsSchema = z
+  .record(writableKvLabelKeySchema, kvLabelValueSchema)
+  .refine((labels) => Object.keys(labels).length <= MAX_ISSUE_KV_LABELS, {
+    message: `kvLabels may contain at most ${MAX_ISSUE_KV_LABELS} entries`,
+  });
+
+export const issueKvLabelsPatchSchema = z
+  .record(writableKvLabelKeySchema, kvLabelValueSchema.nullable())
+  .refine(
+    (labels) =>
+      Object.keys(labels).length <= MAX_ISSUE_KV_LABELS * 2 &&
+      Object.values(labels).filter((value) => value !== null).length <=
+        MAX_ISSUE_KV_LABELS,
+    {
+      message: `kvLabels may contain at most ${MAX_ISSUE_KV_LABELS} non-null entries`,
+    },
+  );
+
+export const issueResultSchemaRefSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    SCHEMA_REF_REGEX,
+    "resultSchemaRef must match <name>@<positive-integer> (e.g. finding@1)",
+  );
+
+function isValidIssueChannelInput(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 140) return false;
+  if (UUID_RE.test(trimmed)) return true;
+  try {
+    normalizeChannelPath(trimmed, { allowSubtreePrefix: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const issueChannelInputSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(140)
+  .refine(isValidIssueChannelInput, {
+    message:
+      "channel must be a channel UUID or path like 'build/auth' or '#build/auth'",
+  });
+
+export const issueSchemaBlocksSchema = z
+  .array(schemaBlockSchema)
+  .max(MAX_ISSUE_SCHEMA_BLOCKS);
 
 /** A task reference as the UI routes use it: a UUID or an identifier such as `ABC-12`. */
 function normalizeIssueRef(value: string): string | null {
@@ -555,6 +622,7 @@ export const issueReviewRequestSchema = z
 export const issueExecutionStateSchema = z.object({
   status: z.enum(ISSUE_EXECUTION_STATE_STATUSES),
   currentStageId: z.string().guid().nullable(),
+  currentStageAttemptId: z.string().guid().nullable().optional(),
   currentStageIndex: z.number().int().nonnegative().nullable(),
   currentStageType: z.enum(ISSUE_EXECUTION_STAGE_TYPES).nullable(),
   currentParticipant: issueExecutionStagePrincipalSchema.nullable(),
@@ -839,6 +907,7 @@ const createIssueBaseSchema = z.object({
   title: z.string().min(1),
   description: multilineTextSchema.optional().nullable(),
   status: z.enum(ISSUE_STATUSES),
+  scope: z.enum(ISSUE_SCOPES).optional(),
   workMode: z.enum(ISSUE_WORK_MODES).optional().default("standard"),
   harnessKind: z.enum(ISSUE_HARNESS_KINDS).optional().nullable(),
   priority: z.enum(ISSUE_PRIORITIES).optional().default("medium"),
@@ -863,6 +932,10 @@ const createIssueBaseSchema = z.object({
     .optional()
     .nullable(),
   labelIds: z.array(z.string().guid()).optional(),
+  kvLabels: issueKvLabelsSchema.optional(),
+  resultSchemaRef: issueResultSchemaRefSchema.optional().nullable(),
+  channel: issueChannelInputSchema.optional().nullable(),
+  schemaBlocks: issueSchemaBlocksSchema.optional(),
   watchdogDiscovery: z
     .object({
       kind: z.enum(ISSUE_WATCHDOG_DISCOVERY_KINDS),
@@ -988,14 +1061,45 @@ export type CreateAcceptedPlanDecomposition = z.infer<
   typeof createAcceptedPlanDecompositionSchema
 >;
 
-export const createIssueLabelSchema = z.object({
-  name: z.string().trim().min(1).max(48),
-  color: z
-    .string()
-    .regex(/^#(?:[0-9a-fA-F]{6})$/, "Color must be a 6-digit hex value"),
-});
+export const issueLabelColorSchema = z
+  .string()
+  .trim()
+  .transform((value, ctx) => {
+    const resolved = resolveLabelColorHex(value);
+    if (!resolved) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Color must be a 6-digit hex value or valid swatch id",
+      });
+      return z.NEVER;
+    }
+    return resolved;
+  });
+
+export const createIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    labelKey: writableKvLabelKeySchema.optional(),
+    labelValue: kvLabelValueSchema.nullable().optional(),
+    color: issueLabelColorSchema,
+  })
+  .refine((data) => Boolean(data.name || data.labelKey), {
+    message: "Provide either name or labelKey",
+    path: ["name"],
+  });
 
 export type CreateIssueLabel = z.infer<typeof createIssueLabelSchema>;
+
+export const updateIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    color: issueLabelColorSchema.optional(),
+  })
+  .refine((data) => data.name !== undefined || data.color !== undefined, {
+    message: "Provide name or color to update",
+  });
+
+export type UpdateIssueLabel = z.infer<typeof updateIssueLabelSchema>;
 
 const issueCommentAttachmentIdsSchema = z
   .array(z.string().uuid())
@@ -1017,10 +1121,17 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
+    expectedExecutionStageId: z.string().guid().optional(),
+    /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */
+    expectedExecutionStageAttemptId: z.string().guid().nullable().optional(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
+    kvLabels: issueKvLabelsPatchSchema.optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
     commentClientRequestId: z.string().uuid().optional(),
+    commentKvLabels: issueKvLabelsSchema.optional(),
+    commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */
     attachmentIds: issueCommentAttachmentIdsSchema.optional(),
     onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
@@ -1035,6 +1146,15 @@ export const updateIssueSchema = objectWithoutDefaults(
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;
+
+export const updateIssueRequestSchema = z.union([
+  updateIssueSchema.omit({ expectedStatusVersion: true }).strict(),
+  z.strictObject({
+    status: z.literal("todo"),
+    expectedStatusVersion: updateIssueSchema.shape.expectedStatusVersion.unwrap(),
+  }),
+]);
+
 export type IssueExecutionWorkspaceSettings = z.infer<
   typeof issueExecutionWorkspaceSettingsSchema
 >;
@@ -1173,6 +1293,7 @@ export const issueCommentMetadataSchema = z
       contentHash: z.string().regex(/^[a-f0-9]{64}$/),
     }).strict().optional(),
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
+    onboardingWelcomeAgentId: z.uuid().optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     sourceRunId: z.string().guid().nullable().optional(),
@@ -1191,9 +1312,13 @@ export const issueCommentMetadataSchema = z
       reason: z.string().trim().min(1).max(160),
       assigneeAgentId: z.string().guid().nullable(),
     }).strict().optional(),
-    sections: z.array(issueCommentMetadataSectionSchema).min(1).max(20),
+    sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
-  .strict();
+  .strict()
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
+    path: ["sections"],
+    message: "Comment metadata requires at least one section",
+  });
 
 export type IssueCommentMetadata = z.infer<typeof issueCommentMetadataSchema>;
 
@@ -1208,6 +1333,8 @@ export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
+  kvLabels: issueKvLabelsSchema.optional(),
+  schemaBlocks: issueSchemaBlocksSchema.optional(),
   onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
@@ -1215,9 +1342,25 @@ export const addIssueCommentSchema = z.object({
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
+  /**
+   * A native command the signed-in user started with the composer's leading
+   * `/name` (parseLeadingUserCommand). Only "swarm" (Google Antigravity) exists.
+   */
+  nativeCommand: z.literal("swarm").optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;
+
+/**
+ * A comment request that carries `nativeCommand: "swarm"`. Its body is the swarm's
+ * request, and an empty one passes validation so the route answers every request
+ * without one with the same documented refusal (422 `antigravity_swarm_unavailable`).
+ * Ordinary comments keep `addIssueCommentSchema` and its non-empty body.
+ */
+export const addIssueSwarmCommentSchema = addIssueCommentSchema.extend({
+  body: multilineTextSchema.pipe(z.string()),
+  nativeCommand: z.literal("swarm"),
+});
 
 export const issueThreadInteractionStatusSchema = z.enum(
   ISSUE_THREAD_INTERACTION_STATUSES,
@@ -1462,7 +1605,7 @@ const paperclipQuestionSchema = z
     options: z.array(paperclipQuestionOptionSchema).max(128).optional(),
     customAnswer: z
       .object({
-        enabled: z.literal(true),
+        enabled: z.boolean(),
         label: maxStringLength(z.string(), 1000).optional(),
         placeholder: maxStringLength(z.string(), 1000).optional(),
       })
@@ -1640,6 +1783,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
@@ -1741,6 +1889,7 @@ const qualityReviewBindingSchema = z.object({
 }).strict();
 
 export const requestConfirmationPayloadSchema = z.object({
+  projectGitAuthorization: z.object({ version: z.literal(1), projectId: z.string().uuid() }).strict().optional(),
   qualityReview: qualityReviewBindingSchema.optional(),
   version: z.literal(1),
   prompt: z.string().trim().min(1).max(1000),
@@ -2340,7 +2489,7 @@ export type WithdrawIssueThreadInteraction = z.infer<
 >;
 
 export const respondIssueThreadInteractionSchema = z.object({
-  answers: z.array(askUserQuestionsAnswerSchema).max(20),
+  answers: z.array(askUserQuestionsAnswerSchema).max(64),
   summaryMarkdown: multilineTextSchema
     .pipe(z.string().max(20000))
     .nullable()
@@ -2388,6 +2537,11 @@ export type LinkIssueApproval = z.infer<typeof linkIssueApprovalSchema>;
 
 export const createIssueAttachmentMetadataSchema = z.object({
   issueCommentId: z.string().guid().optional().nullable(),
+  // A file attached to the task itself, not a comment-composer upload. Sent as
+  // a multipart field, so the string forms are accepted.
+  issueLevel: z
+    .union([z.boolean(), z.enum(["true", "false"]).transform((value) => value === "true")])
+    .optional(),
 });
 
 export type CreateIssueAttachmentMetadata = z.infer<

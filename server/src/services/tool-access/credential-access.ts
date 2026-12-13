@@ -12,6 +12,7 @@ import { parseRemoteHttpEndpoint } from "../remote-http-endpoint-guard.js";
 import { REMOTE_URL_SECRET_CONFIG_PATH, remoteUrlCredentialMatchesPublicUrl } from "../remote-url-credentials.js";
 import { secretService } from "../secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, connectionGrantCredentialRef } from "../connection-credentials.js";
+import { agentGrantScope } from "./connections/agent-grant.js";
 
 import type { ToolAccessAudit } from "./audit.js";
 import type { VercelCredentialService } from "./vercel-credentials.js";
@@ -60,7 +61,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         eq(connectionGrants.connectionId, connection.id),
         eq(connectionGrants.kind, "agent"),
         eq(connectionGrants.status, "active"),
-        ...(agentId ? [eq(connectionGrants.subjectAgentId, agentId)] : []),
+        ...(agentId ? [agentGrantScope(db, agentId)] : []),
       )).limit(2);
       if (grants.length !== 1) {
         throw unprocessable(grants.length > 1
@@ -167,7 +168,10 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         // A grant's keys may be user-owned (personal connections); read them the way other grant credentials are read.
         readRef: async (ref) => grant
           ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
-          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest"),
+          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
+            accessContext: { consumerType: "tool_connection", consumerId: connection.id, configPath: ref.configPath,
+              actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? null },
+          }),
       });
     } catch (error) {
       if (!(error instanceof AwsMcpCredentialError)) throw error;

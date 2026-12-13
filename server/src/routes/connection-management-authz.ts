@@ -1,12 +1,13 @@
 import { isUuidLike, type ConnectionRequiredUserAction } from "@paperclipai/shared";
 import type { Request, RequestHandler } from "express";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { type Db, toolConnections, toolApplications, toolProfiles, toolProfileEntries, toolProfileBindings,
   toolMcpGateways, toolMcpGatewayTokens, chatEndpoints, chatConversations, connectionGrants, connectionGrantDelegations, agents, issues,
   toolConnectionInstalls, heartbeatRuns, toolPolicies, toolRuntimeSlots, toolCatalogEntries, chatSlackManagerGrants, adapterAuthSessions, companySecrets, companies, companyMemberships } from "@paperclipai/db";
 import { badRequest, forbidden, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess, getActorInfo } from "./authz.js";
 import { connectionManagementService, responsibleConnectionUser, type ConnectionManagementContext } from "../services/connection-management.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "../services/connection-management-policy.js";
 
 const contexts = new WeakMap<Request, ConnectionManagementContext>();
@@ -78,7 +79,7 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
   const management = connectionManagementService(db);
   return (action: ConnectionManagementAction, operation: string, options: { personal?: boolean; slackManagerGrant?: boolean } = {}): RequestHandler => async (req, _res, next) => {
     const rawBody = req.body ?? {};
-    const authorizeRequest = async (afterHumanAction?: boolean): Promise<ConnectionManagementContext> => {
+    const authorizeRequest = async (afterHumanAction?: boolean): Promise<ConnectionManagementContext> => withFreshAuthorizationReads(async () => {
       const authorize: typeof management.authorize = (actor, requestedAction, resolved, checkOptions) =>
         management.authorize(actor, requestedAction, resolved, { ...checkOptions, afterHumanAction });
       assertAuthenticated(req);
@@ -316,6 +317,22 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
         companyAgents.forEach(agent => targets.add(agent.id));
       }
+      // Saved profiles often repeat one account across many catalog entries.
+      // Resolve their references together; bindCompany below still checks each row.
+      const catalogIds = [...new Set(selectors.flatMap(selected => [
+        ...(selected.catalogEntryId ? [uuid(selected.catalogEntryId)] : []),
+        ...(Array.isArray(selected.catalogEntryIds) ? selected.catalogEntryIds.map(uuid) : []),
+      ]))];
+      if (catalogIds.length) {
+        const entries = await db.select({ id: toolCatalogEntries.id, companyId: toolCatalogEntries.companyId,
+          connectionId: toolCatalogEntries.connectionId, applicationId: toolCatalogEntries.applicationId,
+        }).from(toolCatalogEntries).where(inArray(toolCatalogEntries.id, catalogIds));
+        const byId = new Map(entries.map(entry => [entry.id, entry]));
+        for (const id of catalogIds) {
+          const entry = byId.get(id.toLowerCase());
+          lookupCache.set(`catalog:${id}`, Promise.resolve(entry ? [entry] : []));
+        }
+      }
       for (let index = 0; index < selectors.length; index++) {
         const selected = selectors[index];
         const profileOperation = operation.includes("profile");
@@ -394,7 +411,12 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
       const authorizeReferenced = async (afterHumanAction?: boolean) => {
         for (const referenced of uniqueResources.values()) {
           const resolved = { ...referenced, companyId: resource.companyId };
-          const checkOptions = { targetAgentIds: [...targets], mutation: req.method !== "GET", afterHumanAction };
+          const checkOptions = { targetAgentIds: [...targets], mutation: req.method !== "GET", afterHumanAction,
+            // The root authorization already expanded this profile, including
+            // its linked gateways and sibling accounts. Keep the profile in
+            // the permission scope without expanding it again for each account.
+            expandedProfile: Boolean(resource.profileId) && resolved.profileId === resource.profileId && resolved.gatewayId === resource.gatewayId,
+          };
           await authorize(req.actor, action, resolved, checkOptions);
           if (changesGatewayBindings || changesAudience) await authorize(req.actor, "connections:profiles", resolved, checkOptions);
           if (action === "connections:profiles" && resolved.connectionId && req.method !== "GET" && (req.actor.type === "agent" || !resolved.selfServiceAgentInstalls)) {
@@ -413,7 +435,7 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         contexts.set(req, current);
       };
       return context;
-    };
+    });
     try {
       contexts.set(req, await authorizeRequest());
       next();

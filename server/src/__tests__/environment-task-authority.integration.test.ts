@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, plugins, sandboxCreationOperations } from "@paperclipai/db";
-import { resolvePluginTaskResume } from "../services/environment-task-runtime.js";
+import { isConfirmedStoppedUnavailablePluginCheckpoint, resolvePluginTaskResume } from "../services/environment-task-runtime.js";
 import type { PluginTaskResumeRefusal } from "../services/plugin-task-resume.js";
 import { hasBoundRemoteStopReceipt, hasRemoteTerminationReceipt, remoteExecutionHasReleased, remoteExecutionHasStopped,
   remoteTerminationReceipt } from "../services/remote-execution-termination.js";
@@ -170,8 +170,7 @@ databaseSuite("environment task lease authority", () => {
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId,
       provider: "plugin:fixture:tasks", providerLeaseId: "tombstoned-task", status: "active", leasePolicy: "reuse_by_environment",
       metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", runnerTaskLease: true, runnerTaskReused: false,
-        runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: retained,
-        runnerTaskSourceRecovery: { schema: "fixture" } } });
+        runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: retained } });
     const calls: string[] = [];
     const workers = { getWorker: () => ({ supportedMethods: ["environmentTask", "environmentAcquireLease"] }),
       call: async (_plugin: string, method: string, params: any, _timeout?: number, _sink?: unknown, settled?: () => void) => {
@@ -196,7 +195,7 @@ databaseSuite("environment task lease authority", () => {
         expect(calls).toEqual(["status:tombstoned-task", "complete:tombstoned-task", "environmentAcquireLease", "describe:replacement-task"]);
         expect(lease.providerLeaseId).toBe("replacement-task");
         expect(lease.metadata).toMatchObject({ runnerTaskExecutionStopped: false, runnerTaskDispatched: false,
-          runnerTaskSessionRetained: false, runnerTaskSourceRecovery: { schema: "fixture" } });
+          runnerTaskSessionRetained: false });
       } else {
         expect(calls).toEqual(["describe:tombstoned-task"]);
         expect(lease.providerLeaseId).toBe("tombstoned-task");
@@ -255,13 +254,16 @@ databaseSuite("environment task lease authority", () => {
     await db.update(environmentLeases).set({ cleanupStatus: "failed" }).where(eq(environmentLeases.id, oldLeaseId));
     await expect(authorize()).rejects.toThrow(refused("predecessor_not_stopped"));
     await db.update(environmentLeases).set({ cleanupStatus: "success" }).where(eq(environmentLeases.id, oldLeaseId));
-    let sessionStateAvailable = false;
+    let sessionStateAvailable: boolean | undefined = false;
     const operations: string[] = [];
     const call = vi.fn(async (_id: string, _method: string, params: any) => ["read_state", "archive_state"].includes(params.operation.kind)
         ? { kind: "state", taskId: params.taskId, state: { schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended",
             ...(params.operation.identity ?? params.operation.priorIdentity) } }
         : params.operation.kind === "status"
-          ? (operations.push("status"), { kind: "status", taskId: params.taskId, phase: "completed", executionStopped: true, sessionStateAvailable })
+          ? (operations.push("status"), {
+              kind: "status", taskId: params.taskId, phase: "completed", executionStopped: true,
+              ...(sessionStateAvailable !== undefined ? { sessionStateAvailable } : {}),
+            })
         : { kind: "accepted", taskId: params.taskId });
     const workers = { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as unknown as PluginWorkerManager;
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
@@ -290,7 +292,18 @@ databaseSuite("environment task lease authority", () => {
     const inspect = () => runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
     } });
-    await expect(inspect()).rejects.toThrow(refused("checkpoint_status_unconfirmed"));
+    const unconfirmed = await inspect().catch(caught => caught);
+    expect(unconfirmed).toBeInstanceOf(Error);
+    expect(unconfirmed.message).toContain(refused("checkpoint_status_unconfirmed"));
+    expect(unconfirmed.pluginTaskCheckpointStatus).toEqual({ executionStopped: true, sessionStateAvailable: false });
+    expect(isConfirmedStoppedUnavailablePluginCheckpoint(unconfirmed)).toBe(true);
+    sessionStateAvailable = undefined;
+    const unknownAvailability = await inspect().catch(caught => caught);
+    expect(unknownAvailability).toBeInstanceOf(Error);
+    expect(unknownAvailability.message).toContain(refused("checkpoint_status_unconfirmed"));
+    expect(unknownAvailability.pluginTaskCheckpointStatus).toEqual({ executionStopped: true });
+    expect(isConfirmedStoppedUnavailablePluginCheckpoint(unknownAvailability)).toBe(false);
+    sessionStateAvailable = false;
     await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
     // Discovery cannot launch, and cannot bypass the original termination receipt.
     await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
@@ -298,11 +311,11 @@ databaseSuite("environment task lease authority", () => {
     } })).rejects.toThrow("resume identity mismatch");
     await db.update(environmentLeases).set({ cleanupStatus: "failed" }).where(eq(environmentLeases.id, oldLeaseId));
     await expect(inspect()).rejects.toThrow(refused("predecessor_not_stopped"));
-    expect(operations).toEqual(["status"]);
+    expect(operations).toEqual(["status", "status"]);
     await db.update(environmentLeases).set({ cleanupStatus: "success" }).where(eq(environmentLeases.id, oldLeaseId));
     sessionStateAvailable = true;
     await expect(inspect()).resolves.toMatchObject({ kind: "state" });
-    expect(operations).toEqual(["status", "status"]);
+    expect(operations).toEqual(["status", "status", "status"]);
     await expect(authorize()).resolves.toBe("old-task");
     for (const operation of [
       { kind: "read_state" as const, identity: checkpointIdentity, resumeFrom: "old-task" },
@@ -575,6 +588,82 @@ databaseSuite("environment task lease authority", () => {
     expect(await remoteExecutionHasStopped(db, companyId, priorRunId)).toBe(true);
     expect(await remoteExecutionHasStopped(db, companyId, currentRunId)).toBe(true);
     expect(await remoteExecutionHasReleased(db, companyId, currentRunId)).toBe(false);
+  });
+
+  it("clears runnerTaskResumeFrom on admission_rejected so a later retry still resolves the original predecessor lease", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("admission-rejected-resume-from");
+    const runId = randomUUID(), lease1Id = randomUUID(), lease2Id = randomUUID(), lease3Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    const priorIdentity = { runnerInstanceId: "runner", normalizedSessionId: "session", environmentLeaseId: lease1Id, runId };
+    const runner = { runnerId: "runner", leaseId: lease1Id, runId, sessionId: "session", turnId: "turn-1", itemId: "item-1", harness: "codex" as const, protocolMin: 1, protocolMax: 1 };
+    const lease1 = { id: lease1Id, companyId, environmentId, heartbeatRunId: runId, provider: "plugin:fixture:tasks", providerLeaseId: "task-1" };
+    await db.insert(environmentLeases).values([
+      {
+        ...lease1,
+        status: "released",
+        cleanupStatus: "success",
+        releasedAt: new Date(),
+        metadata: {
+          ...pin,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: true,
+          runnerTaskSessionRetained: true,
+          runnerTaskIdentity: runner,
+          remoteExecutionTermination: remoteTerminationReceipt(lease1, { providerLeaseId: "task-1", state: "stopped" }),
+        },
+      },
+      {
+        id: lease2Id, companyId, environmentId, heartbeatRunId: runId, provider: lease1.provider, providerLeaseId: "task-2",
+        status: "active", metadata: pin,
+      },
+    ]);
+
+    const call = vi.fn(async (_id: string, _method: string, params: any) => params.operation.kind === "submit"
+      ? { kind: "admission_rejected", taskId: params.taskId, reason: "session_state_unavailable" }
+      : { kind: "accepted", taskId: params.taskId });
+    const runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as unknown as PluginWorkerManager,
+    });
+
+    await expect(runtime.task({
+      companyId,
+      leaseId: lease2Id,
+      operation: {
+        kind: "submit",
+        preparedLaunchId: "fixture",
+        projectIds: [],
+        bootstrapTicket: "fixture",
+        runner,
+        resumeFrom: "task-1",
+      },
+    })).resolves.toMatchObject({ kind: "admission_rejected", reason: "session_state_unavailable" });
+
+    const [rejectedLease2] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease2Id));
+    expect(rejectedLease2?.metadata?.runnerTaskIdentity).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskResumeFrom).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskAdmissionRejection).toEqual({
+      taskId: "task-2",
+      reason: "session_state_unavailable",
+      resumeFrom: "task-1",
+    });
+
+    // Mark lease2 released with a stop receipt so lease3 can retry resuming from lease1.
+    await db.update(environmentLeases).set({
+      status: "released",
+      cleanupStatus: "success",
+      releasedAt: new Date(),
+      metadata: {
+        ...rejectedLease2!.metadata,
+        remoteExecutionTermination: remoteTerminationReceipt(rejectedLease2!, { providerLeaseId: "task-2", state: "stopped" }),
+      },
+    }).where(eq(environmentLeases.id, lease2Id));
+
+    await db.insert(environmentLeases).values({
+      id: lease3Id, companyId, environmentId, heartbeatRunId: runId, provider: lease1.provider, providerLeaseId: "task-3",
+      status: "active", metadata: pin,
+    });
+
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: lease3Id, priorIdentity })).resolves.toBe("task-1");
   });
 
 });

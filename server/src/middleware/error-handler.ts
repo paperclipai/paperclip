@@ -20,9 +20,12 @@ import {
 import { recordResponsibleUserDenialOnActiveRun } from "../services/responsible-user-denial-run-outcomes.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
+import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 
 export interface ErrorContext {
   error: {
@@ -217,7 +220,13 @@ export function errorHandler(
       );
       // An unreachable public provider catalog still answers 503 with its
       // retry guidance, but it is the provider's outage, not a server fault.
-      reportCrash(reportableError, req, !isExpectedMcpConnectionFailure(err) && !isOpenRouterCatalogUnavailable(err));
+      reportCrash(
+        reportableError,
+        req,
+        !isExpectedMcpConnectionFailure(err)
+          && !isOpenRouterCatalogUnavailable(err)
+          && !isExpectedOAuthProviderFailure(err),
+      );
     }
     const secretSensitiveServerError =
       err.status >= 500 &&
@@ -296,12 +305,40 @@ export function errorHandler(
   // mobile network, cancelled upload): Node surfaces it as `Error: aborted`
   // with ECONNRESET. There is no server fault to report and nobody left to
   // answer, so skip the error sinks and just close out the response.
+  const errorCode = (rootError as NodeJS.ErrnoException).code;
+  const isAbortedBodyRead =
+    errorCode === "ECONNABORTED" &&
+    "type" in rootError && rootError.type === "request.aborted" &&
+    "status" in rootError && rootError.status === 400;
   if (
-    rootError.message === "aborted" &&
-    (rootError as NodeJS.ErrnoException).code === "ECONNRESET"
+    (isAbortedBodyRead || (rootError.message === "aborted" && errorCode === "ECONNRESET")) &&
+    !isStorageUnavailableError(rootError)
   ) {
     if (!res.headersSent) res.status(499);
     res.end();
+    return;
+  }
+
+  // multer (multipart uploads) rejects with a plain `Error: Request aborted` or
+  // `Error: Request closed` when the client drops the connection before the
+  // body ends. Treat it as a disconnect only when the request stream really
+  // stopped early, so the same text from a connected request is still reported.
+  if (isMultipartClientDisconnect(rootError, req)) {
+    if (!res.headersSent) res.status(499);
+    res.end();
+    return;
+  }
+
+  if (isMalformedMultipartBody(rootError, req)) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, contentLength: req.headers["content-length"], reason: rootError.message },
+      "Rejected a malformed multipart request body",
+    );
+    if (!res.headersSent) {
+      res.status(400).json({ error: "Malformed multipart body" });
+    } else {
+      res.end();
+    }
     return;
   }
 
@@ -340,6 +377,32 @@ export function errorHandler(
     return;
   }
 
+  // A sandbox provider outage during a sandbox creation that this request
+  // started is not a server fault. The answer is fixed text: provider text and
+  // provisional sandbox names stay out, and cleanup stays with its own record.
+  const providerRefusal = readTransientSandboxCreationRefusal(rootError);
+  if (providerRefusal) {
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: providerRefusal.message, code: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
+  if (isStorageUnavailableError(rootError) && !isStorageCredentialRejection(rootError)) {
+    logger.warn({ method: req.method, route: req.route?.path, storageFailure: recordedStorageFailureDiagnostics(rootError) },
+      "File storage was unavailable for a request");
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
   const reportableError = sanitizeSecretSensitiveError(req, rootError);
   attachErrorContext(
     req,
@@ -365,6 +428,34 @@ export function errorHandler(
       ? { message: rootError.message }
       : {}),
   });
+}
+
+const MULTIPART_CLIENT_DISCONNECT_MESSAGES = new Set(["Request aborted", "Request closed"]);
+
+function isMultipartClientDisconnect(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    req.readableAborted === true
+  );
+}
+
+const MALFORMED_MULTIPART_BODY_MESSAGES = new Set([
+  "Unexpected end of form",
+  "Unexpected end of file",
+  "Malformed part header",
+  "Multipart: Boundary not found",
+  "Malformed content type",
+]);
+
+function isMalformedMultipartBody(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MALFORMED_MULTIPART_BODY_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    /^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")
+  );
 }
 
 function shouldExposeTrustedCloudTenantImportError(req: Request) {
