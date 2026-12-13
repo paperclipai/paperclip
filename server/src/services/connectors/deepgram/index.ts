@@ -167,7 +167,7 @@ export function deepgramClient(
         result = {
           sttCount: stt.length,
           ttsCount: tts.length,
-          stt: stt.slice(0, 50).map((m) => {
+          stt: stt.map((m) => {
             const item = record(m);
             return {
               name: item.name ?? null,
@@ -178,7 +178,7 @@ export function deepgramClient(
               streaming: typeof item.streaming === "boolean" ? item.streaming : null,
             };
           }),
-          tts: tts.slice(0, 50).map((m) => {
+          tts: tts.map((m) => {
             const item = record(m);
             return {
               name: item.name ?? null,
@@ -316,12 +316,27 @@ export function deepgramClient(
         const firstChannel = record(channels[0]);
         const alts = Array.isArray(firstChannel.alternatives) ? firstChannel.alternatives : [];
         const firstAlt = record(alts[0]);
+        const words = Array.isArray(firstAlt.words)
+          ? firstAlt.words.map((w) => {
+              const item = record(w);
+              return {
+                word: item.punctuated_word ?? item.word ?? null,
+                speaker: typeof item.speaker === "number" ? item.speaker : null,
+                start: typeof item.start === "number" ? item.start : null,
+                end: typeof item.end === "number" ? item.end : null,
+                confidence: typeof item.confidence === "number" ? item.confidence : null,
+              };
+            })
+          : [];
+        const paragraphs = firstAlt.paragraphs ?? null;
         result = {
           requestId: metadata.request_id ?? null,
           duration: typeof metadata.duration === "number" ? metadata.duration : null,
           transcript: typeof firstAlt.transcript === "string" ? firstAlt.transcript : "",
           confidence: typeof firstAlt.confidence === "number" ? firstAlt.confidence : null,
           summary: record(results.summary).short ?? null,
+          words,
+          paragraphs,
         };
         break;
       }

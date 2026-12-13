@@ -67,7 +67,26 @@ describe("Deepgram REST connector", () => {
         return jsonResponse({ metadata: { request_id: "r1", language: "en" }, results: { summary: { text: "Short summary." }, sentiments: { average: { sentiment: "positive" } } } });
       }
       if (url.startsWith("https://api.deepgram.com/v1/listen")) {
-        return jsonResponse({ metadata: { request_id: "l1", duration: 4.2 }, results: { channels: [{ alternatives: [{ transcript: "Hello world", confidence: 0.99 }] }] } });
+        return jsonResponse({
+          metadata: { request_id: "l1", duration: 4.2 },
+          results: {
+            channels: [
+              {
+                alternatives: [
+                  {
+                    transcript: "Hello world",
+                    confidence: 0.99,
+                    words: [
+                      { word: "hello", punctuated_word: "Hello", speaker: 0, start: 0.1, end: 0.4, confidence: 0.99 },
+                      { word: "world", punctuated_word: "world", speaker: 1, start: 0.5, end: 0.9, confidence: 0.98 },
+                    ],
+                    paragraphs: { transcript: "Speaker 0: Hello\nSpeaker 1: world" },
+                  },
+                ],
+              },
+            ],
+          },
+        });
       }
       if (url === "https://api.deepgram.com/v1/projects/proj-1" && init.method === "PATCH") {
         return jsonResponse({ message: "Updated" });
@@ -93,7 +112,17 @@ describe("Deepgram REST connector", () => {
     expect(usage).toMatchObject({ projectId: "proj-1", start: "2026-12-01", end: "2026-12-12" });
     expect(requests).toMatchObject({ projectId: "proj-1", requests: [expect.objectContaining({ requestId: "req-1", code: 200 })] });
     expect(analyzed).toMatchObject({ requestId: "r1", language: "en", summary: "Short summary." });
-    expect(transcribed).toMatchObject({ requestId: "l1", duration: 4.2, transcript: "Hello world", confidence: 0.99 });
+    expect(transcribed).toMatchObject({
+      requestId: "l1",
+      duration: 4.2,
+      transcript: "Hello world",
+      confidence: 0.99,
+      words: [
+        { word: "Hello", speaker: 0, start: 0.1, end: 0.4, confidence: 0.99 },
+        { word: "world", speaker: 1, start: 0.5, end: 0.9, confidence: 0.98 },
+      ],
+      paragraphs: { transcript: "Speaker 0: Hello\nSpeaker 1: world" },
+    });
     expect(updated).toEqual({ projectId: "proj-1", message: "Updated", updated: true });
 
     for (const call of seen) {
@@ -161,5 +190,16 @@ describe("Deepgram REST connector", () => {
     const leaked = JSON.stringify(await leakClient.invoke("deepgram_list_projects", {}));
     expect(leaked).not.toContain(token);
     expect(leaked).toContain("[REDACTED]");
+  });
+
+  it("returns all STT and TTS models without truncating at 50", async () => {
+    const stt = Array.from({ length: 60 }, (_, i) => ({ name: `stt-${i}`, canonical_name: `stt-${i}`, architecture: "nova-3", languages: ["en"], batch: true, streaming: true }));
+    const tts = Array.from({ length: 55 }, (_, i) => ({ name: `tts-${i}`, canonical_name: `tts-${i}`, architecture: "aura-2", languages: ["en"] }));
+    const client = deepgramClient({ Authorization: `Token ${token}` }, vi.fn(async () => jsonResponse({ stt, tts })));
+    const result = (await client.invoke("deepgram_list_models", {})) as { sttCount: number; ttsCount: number; stt: unknown[]; tts: unknown[] };
+    expect(result.sttCount).toBe(60);
+    expect(result.ttsCount).toBe(55);
+    expect(result.stt).toHaveLength(60);
+    expect(result.tts).toHaveLength(55);
   });
 });
