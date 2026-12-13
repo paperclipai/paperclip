@@ -1661,6 +1661,21 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       queued.id, expect.stringContaining("not invokable"));
   });
 
+  it("refuses a Slack board comment wake queued on an errored agent", async () => {
+    const { queued, wake, deps, queue } = await erroredAgentRecoveryFixture("healthy");
+    // A Slack board comment marks resumeIntent to reopen the issue — message
+    // continuation, not a person-requested recovery — so it stays refused.
+    await db.update(agentWakeupRequests)
+      .set({ reason: "issue_commented",
+        payload: { issueId: "issue-1", commentId: randomUUID(),
+          resumeIntent: true, followUpRequested: true, slackBoardComment: true } })
+      .where(eq(agentWakeupRequests.id, wake.id));
+    expect(await queue.claimQueuedRun(queued)).toBeNull();
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(deps.cancelRunInternal).toHaveBeenCalledExactlyOnceWith(
+      queued.id, expect.stringContaining("not invokable"));
+  });
+
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {
     // A claim commits a 60 s legacy controller lease that only the run's own
     // execution renews. A batch whose later claims are slow must not hold the

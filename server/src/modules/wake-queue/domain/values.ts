@@ -64,6 +64,12 @@ export function isPersonRecoveryWakeup(request: {
   if (request.requestedByActorType !== "user") return false;
   const payload = parseObject(request.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+  // A Slack board comment is a person's message, not a recovery action: the
+  // board path marks resumeIntent to reopen the issue, which is continuation
+  // semantics, so its markers must not lift the errored-agent block.
+  if (payload.slackBoardComment === true || context.slackBoardComment === true) {
+    return false;
+  }
   return (
     PERSON_RECOVERY_WAKE_REASONS.has(request.reason ?? "") ||
     PERSON_RECOVERY_WAKE_MARKERS.some(
