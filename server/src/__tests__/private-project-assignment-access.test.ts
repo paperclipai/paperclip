@@ -314,6 +314,20 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     await expectNoRunSideEffects(fixture);
   }, 30_000);
 
+  it("rejects binding an assigned task to a private project's workspace its assignee cannot access", async () => {
+    const fixture = await seedFixture();
+    const [privateSource] = await db.select().from(projectWorkspaces)
+      .where(eq(projectWorkspaces.projectId, fixture.privateProject.id));
+    const task = await seedIssue(fixture, { projectId: fixture.openProject.id, assigneeAgentId: fixture.outsiderAgent.id });
+    const response = await request(fixture.app).patch(`/api/issues/${task.id}`)
+      .send({ projectWorkspaceId: privateSource!.id });
+    expectAssignmentRejected(response, fixture);
+    const [after] = await db.select().from(issues).where(eq(issues.id, task.id));
+    expect(after).toMatchObject({ assigneeAgentId: fixture.outsiderAgent.id, projectId: fixture.openProject.id,
+      projectWorkspaceId: null });
+    await expectNoRunSideEffects(fixture);
+  }, 30_000);
+
   it("still assigns access members, open projects, and private projects that supply no workspace files", async () => {
     const fixture = await seedFixture();
     const member = await request(fixture.app).post(`/api/companies/${fixture.companyId}/issues`).send({

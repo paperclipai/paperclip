@@ -13269,6 +13269,8 @@ export function issueService(db: Db) {
         const nextAssignment = { ...receiptExisting, ...patch } as typeof issues.$inferSelect;
         if (nextAssignment.assigneeAgentId && (nextAssignment.assigneeAgentId !== receiptExisting.assigneeAgentId
           || nextAssignment.projectId !== receiptExisting.projectId
+          || nextAssignment.projectWorkspaceId !== receiptExisting.projectWorkspaceId
+          || nextAssignment.executionWorkspaceId !== receiptExisting.executionWorkspaceId
           || nextAssignment.workspaceSelection?.selection.kind !== receiptExisting.workspaceSelection?.selection.kind)) {
           await assertAssigneeCanAccessTaskProject(tx, nextAssignment, workspaceSelectionActor);
         }
