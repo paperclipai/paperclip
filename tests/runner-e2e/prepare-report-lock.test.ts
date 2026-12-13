@@ -15,6 +15,7 @@ async function checkFrozenWorkspace(
   reviewed?: {
     patchedDependencies?: Record<string, { path?: string }>;
     overrides?: Record<string, string>;
+    snapshots?: Record<string, Record<string, Record<string, string>> | null>;
     importers?: Record<string, Record<string, Record<string, { specifier?: string }>>>;
   },
 ) {
@@ -32,7 +33,7 @@ async function checkFrozenWorkspace(
   // from source while aligning non-UI importers, overrides and patchedDependencies
   // in the isolated copy to the reviewed lockfile.
   if (reviewed) {
-    const touchesUi = await uiSelectorTest(source);
+    const touchesUi = await uiSelectorTest(source, reviewed);
     await alignNonUiOverrides(root, reviewed.overrides ?? {}, touchesUi);
     if (reviewed.patchedDependencies) {
       const lockPath = path.join(root, 'pnpm-lock.yaml');
@@ -102,10 +103,27 @@ function overridePackageNames(selector: string) {
   return selector.split('>').map(part => part.replace(/(?<=.)@.*$/, ''));
 }
 
-async function uiSelectorTest(source: string) {
+async function uiSelectorTest(source: string, reviewed: {
+  snapshots?: Record<string, Record<string, Record<string, string>> | null>;
+  importers?: Record<string, Record<string, Record<string, { version?: string }>>>;
+}) {
   const ui = JSON.parse(await readFile(path.join(source, 'ui/package.json'), 'utf8'));
-  const uiNames = new Set(['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
-    .flatMap(section => Object.keys(ui[section] ?? {})));
+  const sections = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+  const uiNames = new Set(sections.flatMap(section => Object.keys(ui[section] ?? {})));
+  const pending = sections.flatMap(section => Object.entries(reviewed.importers?.ui?.[section] ?? {})
+    .map(([name, entry]) => [name, entry?.version ?? ''] as const));
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const [name, version] = pending.pop()!;
+    uiNames.add(name);
+    const key = `${name}@${version}`;
+    if (version.startsWith('link:') || visited.has(key)) continue;
+    visited.add(key);
+    const snapshot = reviewed.snapshots?.[key];
+    for (const section of ['dependencies', 'optionalDependencies']) {
+      for (const [dep, depVersion] of Object.entries(snapshot?.[section] ?? {})) pending.push([dep, depVersion]);
+    }
+  }
   return (selector: string) => overridePackageNames(selector).some(name => uiNames.has(name));
 }
 
@@ -158,8 +176,8 @@ it('requires frozen workspace validation when a reviewed UI specifier is rewritt
   const directory = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-override-'));
   const source = path.join(directory, 'source');
   const report = path.join(directory, 'report');
-  const manifest = (override: string, runtime = '1.0.0') => JSON.stringify({
-    pnpm: { overrides: { 'is-number': override, 'bridge@1.0.0>runtime': runtime } },
+  const manifest = (override: string, runtime = '1.0.0', transitive = '6.0.3') => JSON.stringify({
+    pnpm: { overrides: { 'is-number': override, 'bridge@1.0.0>runtime': runtime, 'kind-of': transitive } },
   });
   const lock = `lockfileVersion: '9.0'
 settings:
@@ -168,6 +186,7 @@ settings:
 overrides:
   is-number: 7.0.0
   bridge@1.0.0>runtime: 1.0.0
+  kind-of: 6.0.3
 importers:
   .: {}
   ui:
@@ -177,8 +196,12 @@ importers:
         version: 7.0.0
 packages:
   is-number@7.0.0: {resolution: {integrity: fixture}}
+  kind-of@6.0.3: {resolution: {integrity: fixture-kind-of}}
 snapshots:
-  is-number@7.0.0: {}
+  is-number@7.0.0:
+    dependencies:
+      kind-of: 6.0.3
+  kind-of@6.0.3: {}
 `;
   try {
     await mkdir(path.join(source, 'ui'), { recursive: true });
@@ -194,6 +217,9 @@ snapshots:
     await checkReviewedUiDependencies(source, report, lock);
     await writeFile(path.join(source, 'package.json'), manifest('7.0.0', '2.0.0'));
     await checkReviewedUiDependencies(source, report, lock);
+    await writeFile(path.join(source, 'package.json'), manifest('7.0.0', '2.0.0', '6.0.2'));
+    await expect(checkReviewedUiDependencies(source, report, lock))
+      .rejects.toThrow('ERR_PNPM_LOCKFILE_CONFIG_MISMATCH');
     await writeFile(path.join(source, 'package.json'), manifest('6.0.0', '2.0.0'));
     await expect(checkReviewedUiDependencies(source, report, lock))
       .rejects.toThrow('ERR_PNPM_LOCKFILE_CONFIG_MISMATCH');
