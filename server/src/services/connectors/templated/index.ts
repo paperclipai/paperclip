@@ -239,9 +239,8 @@ export function templatedClient(
             res.body && typeof res.body === "object" && !Array.isArray(res.body)
               ? (res.body as Record<string, unknown>)
               : null;
-          const confirmed =
-            obj !== null &&
-            (obj.deleted === true || templatedSafeId.safeParse(obj.id).success);
+          const idMatches = obj?.id === undefined || obj.id === input.templateId;
+          const confirmed = obj !== null && obj.deleted === true && idMatches;
           if (!confirmed) {
             throw new HttpError(
               502,

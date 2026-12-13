@@ -168,6 +168,17 @@ describe("Templated reviewed REST connector", () => {
       ).rejects.toMatchObject({ status: 502, details: { code: "templated_outcome_unknown" } });
     }
 
+    for (const conflict of [
+      { deleted: false, id: "tpl_1" },
+      { id: "tpl_1" },
+      { deleted: true, id: "tpl_other" },
+    ]) {
+      const conflictClient = templatedClient(headers, async () => jsonResponse(conflict));
+      await expect(
+        conflictClient.invoke("templated_delete_template", { templateId: "tpl_1" }),
+      ).rejects.toMatchObject({ status: 502, details: { code: "templated_outcome_unknown" } });
+    }
+
     const controller = new AbortController();
     const abortClient = templatedClient(
       headers,
