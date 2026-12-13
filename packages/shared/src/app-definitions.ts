@@ -54,6 +54,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "telegram",
   "imessage-photon",
   "trello",
+  "typebot",
   "customer-io",
   "figma",
   "hubspot",

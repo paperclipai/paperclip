@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { TYPEBOT_TOOLS, isTypebotConnection, isCurrentTypebotCatalogEntry, typebotClient, typebotRisk } from "./typebot/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -44,6 +45,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: vercelRisk, isCurrent: isCurrentVercelCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       vercelClient(headers, request, settings(connection).teamId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "typebot", name: "Typebot",
+    matches: isTypebotConnection, tools: TYPEBOT_TOOLS,
+    risk: typebotRisk, isCurrent: isCurrentTypebotCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      typebotClient(headers, request, signal, deadlineAt),
   },
   {
     sourceTemplateKey: "linkedin", name: "LinkedIn",
