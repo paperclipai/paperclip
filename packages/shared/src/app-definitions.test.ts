@@ -959,7 +959,6 @@ describe("AppDefinition catalog", () => {
       "brex",
       "candid",
       "clickup",
-      "coda",
       "egnyte",
       "embat",
       "kernel",
@@ -976,7 +975,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2035,35 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Coda in the app store with MCP-scoped API token, reviewed tools, and Allowed defaults", () => {
+  const coda = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "coda");
+  expect(coda).toBeDefined();
+  expect(coda!.branding?.logoUrl).toBe("/brands/apps/coda.svg");
+  expect(coda!.methods.map((m) => m.key)).toEqual(["mcp-api-key"]);
+  expect(coda!.methods[0]?.defaults).toEqual({
+    serverUrl: "https://coda.io/apis/mcp",
+  });
+  expect(coda!.methods[0]?.consoleLinks?.keys).toBe(
+    "https://coda.io/account?openDialog=CREATE_API_TOKEN&scopeType=mcp#apiSettings",
+  );
+  expect(recommendedDefaultsForApp(coda!, "mcp-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(coda!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(coda!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["whoami", "search", "document_outline", "content_read"]),
+  );
+  expect(coda!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["page_create", "content_modify", "table_rows_manage"]),
+  );
+  expect(coda!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["document_delete", "page_delete", "table_delete"]),
+  );
+  expect(coda!.agentInstructions).toMatchObject({
+    id: "coda-default-v1",
+    version: 1,
+  });
 });

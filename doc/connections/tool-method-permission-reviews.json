@@ -433,36 +433,19 @@
     },
     {
       "app": "coda",
-      "method": "mcp-oauth",
-      "auth": "oauth",
-      "policy": "explicit",
-      "requestedScopes": [
-        "mcp:all"
-      ],
-      "capability": "write",
-      "supportedActions": "Modify documents/tables permitted by the account.",
-      "evidence": [
-        "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP",
-        "https://coda.io/.well-known/oauth-protected-resource/apis/mcp"
-      ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
-    },
-    {
-      "app": "coda",
       "method": "mcp-api-key",
       "auth": "api_key",
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Modify documents/tables permitted by the account.",
+      "supportedActions": "Search, read, and modify Coda docs, pages, tables, databases, and comments permitted by the MCP-scoped API token.",
       "evidence": [
         "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP",
         "https://coda.io/.well-known/oauth-protected-resource/apis/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
-      "keyPermissions": "Modify documents/tables permitted by the account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (MCP-scoped Bearer API token against https://coda.io/apis/mcp discovered 51 tools; live Paperclip Runner verification via whoami, search, and document_outline)",
+      "keyPermissions": "Modify documents and tables permitted by the account using a Coda API token created with the MCP scope enabled; Paperclip cannot increase an existing key's permissions."
     },
     {
       "app": "cognee",

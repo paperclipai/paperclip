@@ -140,7 +140,7 @@
     {
       "slug": "coda",
       "provider": "Coda",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/coda.svg"
     },
     {

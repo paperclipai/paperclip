@@ -75,7 +75,6 @@ export const APP_STORE_HIDDEN_SLUGS = new Set([
   "brex",
   "candid",
   "clickup",
-  "coda",
   "egnyte",
   "embat",
   "kernel",
