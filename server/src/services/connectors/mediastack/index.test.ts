@@ -398,5 +398,40 @@ describe("mediastack reviewed REST connector", () => {
       details: { totalAvailableArticles: 42 },
     });
     expect(probeAttempts).toBe(2);
+
+    const zeroCountClient = mediastackClient({ Authorization: `Bearer ${SECRET_KEY}` }, async () =>
+      jsonResponse({
+        pagination: { limit: 25, offset: 50, count: 0, total: 100 },
+        data: [],
+      }),
+    );
+    const zeroPage = (await zeroCountClient.invoke("mediastack_search_news", { offset: 50 })) as {
+      pagination: Record<string, unknown>;
+      articles: unknown[];
+    };
+    expect(zeroPage.pagination).toEqual({
+      limit: 25,
+      offset: 50,
+      count: 0,
+      total: 100,
+      hasMore: false,
+      nextOffset: null,
+    });
+    expect(zeroPage.articles).toEqual([]);
+
+    for (const badPagination of [
+      { limit: -1, offset: 0, count: 0, total: 10 },
+      { limit: 10, offset: 1.5, count: 0, total: 10 },
+      { limit: 10, offset: 0, count: 2, total: 10 },
+      { limit: 10, offset: 0, count: 0, total: -5 },
+    ]) {
+      const badPageClient = mediastackClient({ Authorization: `Bearer ${SECRET_KEY}` }, async () =>
+        jsonResponse({ pagination: badPagination, data: [] }),
+      );
+      await expect(badPageClient.invoke("mediastack_search_news", {})).rejects.toMatchObject({
+        status: 502,
+        details: { code: "mediastack_invalid_response" },
+      });
+    }
   });
 });

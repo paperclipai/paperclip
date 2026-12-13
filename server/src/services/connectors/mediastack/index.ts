@@ -145,10 +145,6 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-function asNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
 function extractApiKey(headers: Record<string, string>): string {
   for (const [k, v] of Object.entries(headers)) {
     if (k.toLowerCase() === "authorization" && typeof v === "string") {
@@ -214,23 +210,32 @@ function throwIfMediastackError(raw: unknown): void {
   throw new HttpError(502, message, { code: "mediastack_upstream_failed" });
 }
 
-function parsePagination(rawPagination: unknown, fallbackLimit: number, fallbackOffset: number, itemCount: number) {
+function asNonNegativeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function parsePagination(
+  rawPagination: unknown,
+  fallbackLimit: number,
+  fallbackOffset: number,
+  itemCount: number,
+) {
   const p = asRecord(rawPagination);
   if (!p) {
     throw new HttpError(502, "Mediastack response is missing pagination metadata.", {
       code: "mediastack_invalid_response",
     });
   }
-  const limit = asNumber(p.limit) ?? fallbackLimit;
-  const offset = asNumber(p.offset) ?? fallbackOffset;
-  const count = asNumber(p.count) ?? itemCount;
-  const total = asNumber(p.total);
-  if (total === null) {
-    throw new HttpError(502, "Mediastack pagination metadata is missing total.", {
+  const limit = p.limit === undefined ? fallbackLimit : asNonNegativeInt(p.limit);
+  const offset = p.offset === undefined ? fallbackOffset : asNonNegativeInt(p.offset);
+  const count = p.count === undefined ? itemCount : asNonNegativeInt(p.count);
+  const total = asNonNegativeInt(p.total);
+  if (limit === null || offset === null || count === null || total === null || count !== itemCount) {
+    throw new HttpError(502, "Mediastack pagination metadata is invalid.", {
       code: "mediastack_invalid_response",
     });
   }
-  const hasMore = offset + count < total;
+  const hasMore = count > 0 && offset + count < total;
   return {
     limit,
     offset,
