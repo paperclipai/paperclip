@@ -1880,6 +1880,23 @@
       "providerDefaultReason": "PlanetScale documents choosing organizations, databases and read/write permission at authorization. Its general authorization server advertises unrelated organization administration too; retain the provider consent selection, and the separate insights-only endpoint."
     },
     {
+      "app": "polygon-io",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Reviewed read-only Polygon.io REST API adapter (7 tools: get_market_status, list_upcoming_holidays, get_previous_close, get_aggregates, list_tickers, get_ticker_details, list_news).",
+      "evidence": [
+        "https://polygon.io/docs/rest/quickstart",
+        "https://massive.com/dashboard",
+        "https://api.polygon.io"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against https://api.polygon.io (probe GET /v1/marketstatus/now HTTP 200), verified 7 read-only tools defaulted to Allowed in UI with Track D polygon-io-default-v1 enabled, and ran real Paperclip Runner task CON-44 returning live US market status (equities closed, crypto open), AAPL previous-day close ($338.65, volume 41,328,814), and Apple Inc. reference details (XNAS, CIK 0000320193).",
+      "evidenceLimit": "Read-only live proof only; reconnect and API key revocation were not run live."
+    },
+    {
       "app": "posthog",
       "method": "mcp-oauth",
       "auth": "oauth",

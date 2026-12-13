@@ -437,6 +437,12 @@
       "darkAsset": "/brands/apps/planetscale-dark.svg"
     },
     {
+      "slug": "polygon-io",
+      "provider": "Polygon.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/polygon-io.png"
+    },
+    {
       "slug": "posthog",
       "provider": "PostHog",
       "catalogVisible": true,
