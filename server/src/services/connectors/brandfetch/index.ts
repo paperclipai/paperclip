@@ -224,10 +224,15 @@ export function brandfetchClient(
   return {
     async probe() {
       const body = expectObject(await sendRead("/v2/brands/brandfetch.com"), "brand");
+      const sampleDomain = optionalString(body.domain);
+      const sampleId = optionalString(body.id);
+      if (!sampleDomain && !sampleId) {
+        throw failure(502, "brandfetch_invalid_response", "Brandfetch probe response is missing brand identity fields.");
+      }
       return transport.sanitize({
         ok: true,
         sampleBrand: optionalString(body.name),
-        sampleDomain: optionalString(body.domain),
+        sampleDomain,
       });
     },
 

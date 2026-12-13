@@ -165,6 +165,8 @@ describe("brandfetch REST connector", () => {
       ["brandfetch_search_brands", { query: "stripe", unexpected: true }],
       ["brandfetch_get_brand_by_domain", { domain: "not_a_domain" }],
       ["brandfetch_get_brand_by_domain", { domain: "nike.com", unexpected: true }],
+      ["brandfetch_get_brand_by_ticker", { ticker: "." }],
+      ["brandfetch_get_brand_by_ticker", { ticker: ".." }],
       ["brandfetch_get_brand_by_ticker", { ticker: "../AAPL" }],
       ["brandfetch_get_brand_by_ticker", { ticker: "AAPL", unexpected: true }],
       ["brandfetch_get_brand_assets", { domain: "bad domain" }],
@@ -192,6 +194,15 @@ describe("brandfetch REST connector", () => {
         return !msg.includes(TEST_SECRET);
       });
     }
+
+    const emptyProbeClient = brandfetchClient(
+      { Authorization: `Bearer ${TEST_SECRET}` },
+      async () => jsonResponse({}),
+    );
+    await expect(emptyProbeClient.probe()).rejects.toMatchObject({
+      status: 502,
+      details: { code: "brandfetch_invalid_response" },
+    });
 
     const malformedSearchClient = brandfetchClient(
       { Authorization: `Bearer ${TEST_SECRET}` },

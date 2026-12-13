@@ -19,7 +19,8 @@ const tickerSchema = z
   .trim()
   .min(1)
   .max(12)
-  .regex(/^[A-Za-z0-9.-]{1,12}$/, "Ticker must be 1 to 12 alphanumeric characters");
+  .regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,11}$/, "Ticker must start with an alphanumeric character and be 1 to 12 characters")
+  .refine((v) => v !== "." && v !== ".." && !v.includes(".."), "Ticker cannot contain path traversal segments");
 
 const searchQuerySchema = z
   .string()
