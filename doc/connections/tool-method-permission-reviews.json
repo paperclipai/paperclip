@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "auth0",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-write",
+      "supportedActions": "Search and inspect Auth0 users (auth0_list_users, auth0_get_user), list RBAC roles (auth0_list_roles), list applications with client secrets redacted (auth0_list_clients), query tenant audit logs (auth0_list_logs), and update users or create RBAC roles (auth0_update_user, auth0_create_role) via Auth0 Management API v2 M2M client_credentials.",
+      "evidence": [
+        "https://auth0.com/docs/api/management/v2",
+        "https://manage.auth0.com/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Auth0 M2M Management URL (M2M `client_credentials` token exchange against `https://dev-a5yno0zj0c06boz1.us.auth0.com/oauth/token`), verified all 7 tools (5 read, 2 write) default to Allowed, and executed strictly read-only live Paperclip Runner task CON-58 (`auth0_list_users`: 2 users, `auth0_get_user`: `paperclip.test.user1@example.com` verified, `auth0_list_clients`: 3 apps with zero `client_secret` exposed, `auth0_list_logs`: `seccft` M2M token exchange logs). (write tools, `auth0_list_roles`, reconnect, and revocation not exercised live; unit tests cover all 7 tools, secret/token redaction, path traversal rejection, and write `outcome_unknown`)",
+      "keyPermissions": "Create an Auth0 M2M application authorized for the Management API and format as https://<client_id>:<client_secret>@<tenant>.auth0.com."
     }
   ]
 }

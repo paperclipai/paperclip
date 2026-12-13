@@ -1,5 +1,12 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
+import {
+  AUTH0_TOOLS,
+  auth0Client,
+  auth0Risk,
+  isAuth0Connection,
+  isCurrentAuth0CatalogEntry,
+} from "./auth0/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
 import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloClient, trelloRisk } from "./trello/index.js";
@@ -79,6 +86,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "auth0", name: "Auth0",
+    matches: isAuth0Connection, tools: AUTH0_TOOLS,
+    risk: auth0Risk, isCurrent: isCurrentAuth0CatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      auth0Client(headers, request, signal, deadlineAt),
   },
 ];
 
