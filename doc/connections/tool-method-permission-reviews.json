@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "render",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Render workspaces, services, deploys, logs, metrics, Postgres databases, Key Value stores, blueprints, and workflows, and create, deploy, update, or suspend Render resources through Render's official hosted MCP server.",
+      "evidence": [
+        "https://render.com/docs/mcp-server",
+        "https://render.com/docs/api"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via Bearer API key against `https://mcp.render.com/mcp` (`mcpSessionRequired: true`), discovered 59 MCP tools (35 read, 20 write, 4 destructive) all defaulted to Allowed, and executed a real Paperclip agent task (CON-4) invoking `list_workspaces` (`tea-dcevd43l550s73fdvvt0`), `select_workspace`, and `list_services` (`[]`).",
+      "keyPermissions": "Create a Render API key in Dashboard -> Account Settings -> API Keys (https://dashboard.render.com/u/settings#api-keys). Paperclip stores it in its encrypted vault and sends it as a Bearer token to https://mcp.render.com/mcp."
     }
   ]
 }

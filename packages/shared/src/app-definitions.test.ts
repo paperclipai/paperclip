@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2035,5 +2035,27 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Render in the app store with light/dark branding, Bearer MCP API key, reviewed tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "render");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/render.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/render-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("render-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("list_workspaces");
+  expect(app!.reviewedTools?.write).toContain("trigger_deploy");
+  expect(app!.reviewedTools?.destructive).toContain("suspend_service");
+  expect(getAppDefinitionForUrl("https://mcp.render.com/mcp")?.slug).toBe("render");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+    defaults: { serverUrl: "https://mcp.render.com/mcp", mcpSessionRequired: true },
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

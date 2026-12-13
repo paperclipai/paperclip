@@ -837,6 +837,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/attio.svg",
       "darkAsset": "/brands/apps/attio-dark.svg"
+    },
+    {
+      "slug": "render",
+      "provider": "Render",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/render.svg",
+      "darkAsset": "/brands/apps/render-dark.svg"
     }
   ]
 }
