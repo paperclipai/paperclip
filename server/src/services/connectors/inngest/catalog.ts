@@ -112,7 +112,7 @@ export const inngestOperations = [
     "create_cancellation",
     "Create Inngest bulk cancellation",
     "Cancel queued or running function runs matching an app, function ID, UTC start window, and optional CEL expression.",
-    "write",
+    "destructive",
     z
       .object({
         appId: z.string().min(1).max(200).describe("Inngest application ID (slug)."),

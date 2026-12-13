@@ -45,8 +45,9 @@ describe("Inngest reviewed REST connector", () => {
 
     expect(INNGEST_TOOLS).toHaveLength(8);
     expect(INNGEST_TOOLS.filter((t) => inngestRisk(t.name) === "read")).toHaveLength(5);
-    expect(INNGEST_TOOLS.filter((t) => inngestRisk(t.name) === "write")).toHaveLength(1);
-    expect(INNGEST_TOOLS.filter((t) => inngestRisk(t.name) === "destructive")).toHaveLength(2);
+    expect(INNGEST_TOOLS.filter((t) => inngestRisk(t.name) === "write")).toHaveLength(0);
+    expect(INNGEST_TOOLS.filter((t) => inngestRisk(t.name) === "destructive")).toHaveLength(3);
+    expect(inngestRisk("inngest_create_cancellation")).toBe("destructive");
     expect(inngestRisk("inngest_unknown")).toBe("destructive");
 
     for (const tool of INNGEST_TOOLS) {
