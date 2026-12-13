@@ -26,6 +26,7 @@
   "reviewedTools": {
     "reviewedAt": "2026-12-12",
     "unlisted": "write",
+    "quarantineNewEntries": true,
     "read": [
       "you-balance",
       "you-contents",

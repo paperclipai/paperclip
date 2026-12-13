@@ -2069,6 +2069,7 @@ it("exposes You.com with reviewed read-only tools, Track D instructions, and All
     keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
   });
   expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.reviewedTools?.read).toHaveLength(5);
   expect(app!.reviewedTools?.write).toHaveLength(0);
   expect(app!.reviewedTools?.destructive).toHaveLength(0);
