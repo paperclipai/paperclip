@@ -4,6 +4,7 @@ import { restConnectorFor } from "../rest-registry.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 import {
   IMGBB_API_BASE_URL,
+  IMGBB_MAX_BASE64_CHARS,
   IMGBB_MAX_RESPONSE_BYTES,
   IMGBB_METHOD,
   IMGBB_TOOLS,
@@ -196,6 +197,7 @@ describe("imgbb reviewed REST connector", () => {
 
     const invalidCases: Array<[string, unknown]> = [
       ["imgbb_upload_image_base64", { imageBase64: "not!base64$$$" }],
+      ["imgbb_upload_image_base64", { imageBase64: "A".repeat(IMGBB_MAX_BASE64_CHARS + 1) }],
       ["imgbb_upload_image_base64", { imageBase64: TINY_PNG_B64, expiration: 30 }],
       ["imgbb_upload_image_base64", { imageBase64: TINY_PNG_B64, name: "../bad" }],
       ["imgbb_upload_image_base64", { imageBase64: TINY_PNG_B64, extra: true }],

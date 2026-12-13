@@ -11,6 +11,7 @@ export { IMGBB_TOOLS, imgBbRisk };
 export const IMGBB_API_BASE_URL = "https://api.imgbb.com/1";
 export const IMGBB_METHOD = "imgbb-api-key";
 export const IMGBB_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+export const IMGBB_MAX_BASE64_CHARS = 1_300_000;
 const PROBE_MAX_BYTES = 16 * 1024;
 
 type RequestFn = (url: string, init: RequestInit) => Promise<Response>;
@@ -30,7 +31,7 @@ const expirationSchema = z.number().int().min(60).max(15552000);
 function normalizeBase64(raw: string): string | null {
   const trimmed = raw.trim();
   const stripped = trimmed.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
-  if (stripped.length < 8 || stripped.length > 4_000_000) return null;
+  if (stripped.length < 8 || stripped.length > IMGBB_MAX_BASE64_CHARS) return null;
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) return null;
   return stripped;
 }
@@ -67,7 +68,7 @@ const uploadBase64InputSchema = z
     imageBase64: z
       .string()
       .min(8)
-      .max(4_000_000)
+      .max(IMGBB_MAX_BASE64_CHARS + 128)
       .transform((v) => normalizeBase64(v))
       .refine((v): v is string => v !== null, { message: "Invalid base64 image payload" }),
     name: imageNameSchema.optional(),

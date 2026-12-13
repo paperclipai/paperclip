@@ -34,9 +34,9 @@ export const IMGBB_OPERATIONS: readonly ImgBbOperation[] = [
           imageBase64: {
             type: "string",
             minLength: 8,
-            maxLength: 4000000,
+            maxLength: 1300000,
             description:
-              "Base64-encoded image payload (optional data:image/...;base64, prefix is stripped automatically).",
+              "Base64-encoded image payload up to 1,300,000 characters so worst-case form-encoded requests stay within the 4 MiB transport limit (optional data:image/...;base64, prefix is stripped automatically).",
           },
           name: {
             type: "string",
