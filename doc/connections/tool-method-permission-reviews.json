@@ -3293,6 +3293,27 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "axiom",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "offline_access"
+      ],
+      "capability": "provider-controlled",
+      "supportedActions": "Query datasets with APL, inspect dataset fields, monitors, and dashboards in authorized Axiom organizations via Axiom hosted MCP.",
+      "evidence": [
+        "https://mcp.axiom.co/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.axiom.co/.well-known/oauth-authorization-server",
+        "https://axiom.co/docs/ai-engineering/mcp"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (2026-12-13, https://mcp.axiom.co/mcp via OAuth DCR, 48 tools discovered: 29 read / 7 write / 12 destructive)"
     }
   ]
 }

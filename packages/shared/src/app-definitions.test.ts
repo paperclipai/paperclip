@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2044,4 +2044,36 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/canva.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Axiom in the app store with OAuth DCR, light/dark branding, 48 reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "axiom");
+  expect(app).toBeDefined();
+  expect(app!.branding).toEqual({
+    logoUrl: "/brands/apps/axiom.svg",
+    darkLogoUrl: "/brands/apps/axiom-dark.svg",
+  });
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    auth: "oauth",
+    transport: "mcp_remote",
+    ownershipModes: ["dcr"],
+    defaults: {
+      serverUrl: "https://mcp.axiom.co/mcp",
+      oauthClientRegistration: "dcr",
+      scopesHint: ["openid", "profile", "email", "offline_access"],
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(29);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["listOrganizations", "listDatasets", "getDatasetFields", "checkMonitors"]));
+  expect(app!.reviewedTools?.write).toHaveLength(7);
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["queryDataset", "queryMetrics", "createMonitor"]));
+  expect(app!.reviewedTools?.destructive).toHaveLength(12);
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["deleteMonitor", "deleteDashboard", "replaceDashboard"]));
+  expect(app!.agentInstructions?.id).toBe("axiom-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
 });
