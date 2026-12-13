@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { AgentCharacter } from "../AgentCharacter";
 import { useState } from "react";
 import { MotionConfig } from "motion/react";
@@ -48,12 +49,12 @@ const MODEL_SOURCES: ModelSource[] = [
   {
     id: "claude_local",
     label: "Claude Code",
-    icon: <img src="/brands/claude-color.svg" alt="" className="size-full" />,
+    icon: <img src={appPath("/brands/claude-color.svg")} alt="" className="size-full" />,
   },
   {
     id: "codex_local",
     label: "Codex",
-    icon: <img src="/brands/codex-color.svg" alt="" className="size-full" />,
+    icon: <img src={appPath("/brands/codex-color.svg")} alt="" className="size-full" />,
   },
 ];
 

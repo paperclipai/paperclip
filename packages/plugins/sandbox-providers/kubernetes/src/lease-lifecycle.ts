@@ -16,7 +16,8 @@
  * half-deleted leases.
  */
 
-import type { KubeClients } from "./kube-client.js";
+import type { SandboxApiVersion } from "./sandbox-cr-api.js";
+import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
 import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
 import {
   deleteSandboxCr,
@@ -26,9 +27,7 @@ import {
 
 /** True when a Kubernetes API error means "resource not found" (HTTP 404). */
 export function isKubeNotFoundError(err: unknown): boolean {
-  const code = (err as { code?: number; statusCode?: number }).code
-    ?? (err as { code?: number; statusCode?: number }).statusCode;
-  return code === 404;
+  return kubernetesErrorStatus(err) === 404;
 }
 
 async function ignoreNotFound(promise: Promise<unknown>): Promise<void> {
@@ -48,6 +47,7 @@ export interface ResumeCheckInput {
   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
   name: string;
   backend: "sandbox-cr" | "job";
+  sandboxApiVersion?: SandboxApiVersion;
   /** Bounded wait for an existing Sandbox pod to report Ready. */
   readyTimeoutMs?: number;
   pollMs?: number;
@@ -72,7 +72,7 @@ export async function checkLeaseResumable(
       await waitForSandboxReady(clients, input.namespace, input.name, {
         timeoutMs: input.readyTimeoutMs ?? 30_000,
         pollMs: input.pollMs ?? 1_000,
-      });
+      }, input.sandboxApiVersion);
     } catch (err) {
       if (isKubeNotFoundError(err)) {
         return { resumable: false, reason: "Sandbox CR no longer exists" };
@@ -85,7 +85,7 @@ export async function checkLeaseResumable(
 
     let podName: string | null;
     try {
-      podName = await findPodForSandbox(clients, input.namespace, input.name);
+      podName = await findPodForSandbox(clients, input.namespace, input.name, input.sandboxApiVersion);
     } catch (err) {
       // CR deleted between the readiness check and the pod lookup.
       if (isKubeNotFoundError(err)) {
@@ -154,6 +154,7 @@ export interface DestroyLeaseInput {
   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
   name: string;
   backend: "sandbox-cr" | "job";
+  sandboxApiVersion?: SandboxApiVersion;
   podName: string | null;
   secretName: string | null;
 }
@@ -170,7 +171,7 @@ export async function destroyLeaseResources(
   input: DestroyLeaseInput,
 ): Promise<void> {
   if (input.backend === "sandbox-cr") {
-    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
+    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name, input.sandboxApiVersion));
   } else {
     await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
   }

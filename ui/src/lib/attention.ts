@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type {
   AttentionDetailImage,
   AttentionFeed,
@@ -267,7 +268,7 @@ export function attentionDetailImages(item: AttentionItem): AttentionDetailImage
  */
 export function attentionImageUrl(assetId: string): string {
   if (assetId.startsWith("data:") || assetId.startsWith("http")) return assetId;
-  return `/api/assets/${assetId}/content`;
+  return appPath(`/api/assets/${assetId}/content`);
 }
 
 /**

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { Copy } from "lucide-react";
 import { useToast } from "@/context/ToastContext";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -6,7 +7,7 @@ import { cn } from "@/lib/utils";
 export function gatewayEndpointUrl(endpointPath: string): string {
   if (typeof window === "undefined") return endpointPath;
   try {
-    return new URL(endpointPath, window.location.origin).toString();
+    return new URL(appPath(endpointPath), window.location.origin).toString();
   } catch {
     return endpointPath;
   }

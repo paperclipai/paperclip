@@ -6,6 +6,7 @@ import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 function createApp(
   actorType: "board" | "agent",
   boardSource: "session" | "local_implicit" | "board_key" | "cloud_tenant" = "session",
+  authPublicBaseUrl?: string,
 ) {
   const app = express();
   app.use(express.json());
@@ -15,7 +16,7 @@ function createApp(
       : { type: "agent", agentId: "agent-1" };
     next();
   });
-  app.use(boardMutationGuard());
+  app.use(boardMutationGuard(authPublicBaseUrl));
   app.post("/mutate", (_req, res) => {
     res.status(204).end();
   });
@@ -101,6 +102,21 @@ describe("boardMutationGuard", () => {
       .set("Origin", "https://branch-runner.tail123.ts.net:42000")
       .send({ ok: true });
     expect([200, 204]).toContain(res.status);
+  });
+
+  it("allows the configured public auth origin behind a proxy that rewrites Host", async () => {
+    const app = createApp("board", "session", "https://board.example.test/tools/paperclip");
+    const trusted = await request(app)
+      .post("/mutate")
+      .set("Host", "paperclip:3100")
+      .set("Origin", "https://board.example.test");
+    expect(trusted.status).toBe(204);
+
+    const untrusted = await request(app)
+      .post("/mutate")
+      .set("Host", "paperclip:3100")
+      .set("Origin", "https://other.example.test");
+    expect(untrusted.status).toBe(403);
   });
 
   it("ignores x-forwarded-host from an untrusted direct client", async () => {

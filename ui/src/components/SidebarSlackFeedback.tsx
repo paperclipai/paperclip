@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type { CloudStackPortfolio } from "@/api/cloud";
 import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
@@ -11,7 +12,7 @@ export function SidebarSlackFeedback({ feedback, className }: {
   className: string;
 }) {
   const triggerClass = cn("group flex size-8 shrink-0 items-center justify-center rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", className);
-  const logo = <img src="/brands/apps/slack.svg" alt="" className="size-4 grayscale group-hover:grayscale-0 group-focus-visible:grayscale-0" />;
+  const logo = <img src={appPath("/brands/apps/slack.svg")} alt="" className="size-4 grayscale group-hover:grayscale-0 group-focus-visible:grayscale-0" />;
   return (
     <Dialog>
       <Tooltip>

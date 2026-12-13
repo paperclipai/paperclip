@@ -1,0 +1,130 @@
+# syntax=docker/dockerfile:1.4
+FROM node:24.22.3-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496 AS build
+ENV PATH=/root/.cargo/bin:$PATH \
+    CARGO_PROFILE_RELEASE_STRIP=symbols \
+    NODE_OPTIONS=--max-old-space-size=4096
+RUN <<'SH'
+set -eu
+case "$(dpkg --print-architecture)" in
+  amd64) target=x86_64-unknown-linux-gnu; sha=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10 ;;
+  arm64) target=aarch64-unknown-linux-gnu; sha=9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792 ;;
+  *) echo 'Supported architectures are amd64 and arm64' >&2; exit 1 ;;
+esac
+curl -fsSLo /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/1.29.0/$target/rustup-init"
+printf '%s  /tmp/rustup-init\n' "$sha" | sha256sum -c -
+chmod +x /tmp/rustup-init
+/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+rm /tmp/rustup-init
+corepack enable
+SH
+
+WORKDIR /app
+COPY . .
+RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile \
+  && pnpm install --frozen-lockfile
+
+# The server build expects a current vendored Runner tree. Its build-only
+# daemon is removed below along with the other bundled executables.
+RUN <<'SH'
+set -eu
+cd packages/paperclip-runner
+node scripts/record-build-inputs.mjs --begin
+pnpm run build:typescript
+pnpm run build:binary
+node scripts/record-build-inputs.mjs --finish
+SH
+
+ARG PAPERCLIP_BUILD_COMMIT
+RUN pnpm --filter @paperclipai/ui build \
+  && pnpm --filter @paperclipai/plugin-sdk build \
+  && PAPERCLIP_RUNNER_VENDOR_REQUIRE_CURRENT=1 PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build \
+  && pnpm --filter @paperclipai/server build:runtime \
+  && test -f server/dist-runtime/index.mjs \
+  && test -f ui/dist/index.html
+
+# Sandbox plugins install outside the root pnpm workspace.
+ARG PAPERCLIP_BUNDLED_PLUGINS="kubernetes"
+RUN <<'SH'
+set -eu
+for name in $PAPERCLIP_BUNDLED_PLUGINS; do
+  case "$name" in
+    ""|*[!a-z0-9-]*) echo "Invalid sandbox plugin: $name" >&2; exit 1 ;;
+  esac
+  dir="packages/plugins/sandbox-providers/$name"
+  test -f "$dir/package.json" || { echo "Unknown sandbox plugin: $name" >&2; exit 1; }
+  pnpm -C "$dir" install --ignore-workspace --no-lockfile
+  node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
+  pnpm -C "$dir" build
+  test -f "$dir/dist/manifest.js"
+  test -f "$dir/dist/worker.js"
+done
+SH
+
+RUN <<'SH'
+set -eu
+find /app -type d -name node_modules -prune -exec rm -rf {} +
+pnpm install --prod --offline --frozen-lockfile --ignore-scripts
+for name in $PAPERCLIP_BUNDLED_PLUGINS; do
+  dir="packages/plugins/sandbox-providers/$name"
+  pnpm -C "$dir" install --ignore-workspace --no-lockfile --prod --prefer-offline --ignore-scripts
+  node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
+  test -f "$dir/node_modules/@paperclipai/plugin-sdk/dist/index.js"
+done
+# pnpm may use a workspace-local store when the workspace and cache are on
+# different filesystems. All runtime dependencies are installed at this point.
+rm -rf .pnpm-store cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
+  packages/paperclip-runner/provider-assets packages/paperclip-runner/dist/bin \
+  packages/paperclip-runner/runner/target docker/remote-runtimes
+node --input-type=module <<'JS'
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const executables = new Set(["acpx", "claude", "claude-agent-acp", "codex", "codex-acp", "copilot", "gemini", "kimi", "opencode"]);
+const bundledPackages = /^(?:embedded-postgres|@embedded-postgres\/.+|@agentclientprotocol\/(?:claude-agent-acp|codex-acp)|@anthropic-ai\/(?:claude-code|claude-agent-sdk(?:-.+)?)|@openai\/codex(?:-.+)?|@github\/copilot(?:-.+)?|@google\/gemini-cli|@moonshot-ai\/kimi-code|opencode-(?:ai|darwin-.+|linux-.+|windows-.+))$/;
+
+async function strip(directory, parent = "") {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    const name = parent.startsWith("@") ? `${parent}/${entry.name}` : entry.name;
+    if ((parent === ".bin" && executables.has(entry.name)) ||
+        ((parent === "node_modules" || parent.startsWith("@")) && bundledPackages.test(name))) {
+      await rm(path, { recursive: true, force: true });
+      continue;
+    }
+    if (parent === "node_modules" && name === "acpx" && entry.isDirectory()) {
+      const { bin } = JSON.parse(await readFile(join(path, "package.json"), "utf8"));
+      await rm(join(path, typeof bin === "string" ? bin : bin.acpx), { force: true });
+    }
+    if (entry.isDirectory()) await strip(path, entry.name);
+  }
+}
+// Workers run plain Node. Use the same compiled exports as the published
+// shared package instead of the TypeScript entry points used in development.
+const sharedManifestPath = "/app/packages/shared/package.json";
+const sharedManifest = JSON.parse(await readFile(sharedManifestPath, "utf8"));
+sharedManifest.exports = sharedManifest.publishConfig.exports;
+await writeFile(sharedManifestPath, JSON.stringify(sharedManifest, null, 2) + "\n");
+await strip("/app");
+JS
+SH
+
+FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
+WORKDIR /app
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl git tini \
+  && rm -rf /var/lib/apt/lists/* \
+  && install -d -o node -g node /paperclip
+COPY --from=build --chown=node:node /app /app
+ENV NODE_ENV=production \
+    HOME=/paperclip \
+    PAPERCLIP_HOME=/paperclip \
+    PAPERCLIP_INSTANCE_ID=default \
+    PAPERCLIP_DEPLOYMENT_MODE=authenticated \
+    PAPERCLIP_DEPLOYMENT_EXPOSURE=private \
+    HOST=0.0.0.0 \
+    PORT=3100 \
+    SERVE_UI=true
+USER node
+EXPOSE 3100
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["sh", "-ec", ": \"${DATABASE_URL:?Set DATABASE_URL to the external PostgreSQL connection string}\"; exec node server/dist-runtime/index.mjs"]

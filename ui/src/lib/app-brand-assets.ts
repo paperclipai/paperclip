@@ -1,3 +1,5 @@
+import { appPath } from "./deployment-base-path";
+
 export type AppBrandManifestProvider = {
   slug: string;
   provider: string;
@@ -46,7 +48,7 @@ function isLocalAssetPath(value: unknown): value is string {
 
 async function loadManifest(): Promise<AppBrandManifest> {
   if (!manifestPromise) {
-    manifestPromise = fetch("/brands/apps/manifest.json", { credentials: "same-origin" })
+    manifestPromise = fetch(appPath("/brands/apps/manifest.json"), { credentials: "same-origin" })
       .then(async (response) => {
         if (!response.ok) throw new Error(`App brand manifest request failed (${response.status})`);
         const value: unknown = await response.json();

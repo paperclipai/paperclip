@@ -2,6 +2,8 @@ import { z } from "zod";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
 
+import { SANDBOX_API_VERSIONS, type SandboxApiVersion } from "./sandbox-cr-api.js";
+
 const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 
 export const kubernetesProviderConfigSchema = z
@@ -56,8 +58,8 @@ export const kubernetesProviderConfigSchema = z
     /**
      * The sandbox backend to use.
      *
-     * - `"sandbox-cr"` (default, alpha) — uses the kubernetes-sigs/agent-sandbox
-     *   Sandbox CRD (agents.x-k8s.io/v1alpha1). Creates a long-lived pod that
+     * - `"sandbox-cr"` (default) — uses the kubernetes-sigs/agent-sandbox
+     *   Sandbox CRD (agents.x-k8s.io). Creates a long-lived pod that
      *   paperclip-server can exec into for multi-command adapter-install workflows.
      *   Requires the agent-sandbox controller to be installed in the cluster.
      *
@@ -66,6 +68,7 @@ export const kubernetesProviderConfigSchema = z
      *   installed, or when you need stable (non-alpha) k8s APIs.
      */
     backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
+    sandboxApiVersion: z.enum(SANDBOX_API_VERSIONS).optional(),
   })
   .refine(
     (cfg) => cfg.inCluster || cfg.kubeconfig,
@@ -90,6 +93,7 @@ export interface KubernetesLeaseMetadata {
   phase: "Pending" | "Running" | "Succeeded" | "Failed";
   /** Which backend provisioned this lease. */
   backend: "sandbox-cr" | "job";
+  sandboxApiVersion?: SandboxApiVersion;
   scopedNetworkPolicyName: string | null;
   scopedNetworkEgress: {
     allowFqdns: string[];

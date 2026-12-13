@@ -45,15 +45,17 @@ export function preloadIssueDetail(): Plugin {
         tag: "script",
         injectTo: "head-prepend",
         children: `(() => {
+          const basePath = document.querySelector('meta[name="paperclip-base-path"]')?.content ?? "";
+          const routePath = pathname => basePath && pathname.startsWith(basePath + "/") ? pathname.slice(basePath.length) : pathname;
           const detailRoute = pathname => {
-            const parts = pathname.split("/").filter(Boolean);
+            const parts = routePath(pathname).split("/").filter(Boolean);
             const route = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : null;
             if (route === "chats") return "chats";
             if (route === "issues" && !["all", "active", "backlog", "done", "recent"].includes(parts[parts.length - 1])) return "issues";
             return null;
           };
           const collectionRoute = pathname => {
-            const parts = pathname.split("/").filter(Boolean);
+            const parts = routePath(pathname).split("/").filter(Boolean);
             const second = parts.length >= 2 ? parts[1] : null;
             const first = parts[0] ?? null;
             if (first === "inbox" || second === "inbox") return "inbox";
@@ -63,7 +65,7 @@ export function preloadIssueDetail(): Plugin {
           };
           const orgScopedParams = ${JSON.stringify(ORGANIZATION_SCOPED_PARAMS)};
           const minePrefix = (pathname, search) => {
-            const parts = pathname.split("/").filter(Boolean);
+            const parts = routePath(pathname).split("/").filter(Boolean);
             if (parts.length < 2) return null;
             const prefix = parts[0];
             const second = parts[1];
@@ -86,7 +88,7 @@ export function preloadIssueDetail(): Plugin {
           const append = href => {
             const link = document.createElement("link");
             link.rel = "modulepreload";
-            link.href = href;
+            link.href = basePath + href;
             link.crossOrigin = "";
             document.head.appendChild(link);
           };
@@ -95,7 +97,7 @@ export function preloadIssueDetail(): Plugin {
             if (requested) return;
             requested = true;
             if (speculative) {
-              void fetch(${JSON.stringify(`/${issueDetail.fileName}`)}, { credentials: "same-origin", cache: "force-cache", priority: "low" }).then(async response => {
+              void fetch(basePath + ${JSON.stringify(`/${issueDetail.fileName}`)}, { credentials: "same-origin", cache: "force-cache", priority: "low" }).then(async response => {
                 await response.arrayBuffer();
                 if (response.ok && response.headers.get("cache-control")?.split(",").some(value => value.trim().toLowerCase() === "immutable")) append(${JSON.stringify(`/${issueDetail.fileName}`)});
               }).catch(() => {});
@@ -108,13 +110,13 @@ export function preloadIssueDetail(): Plugin {
             preload(false, currentRoute);
             // A hard load of a task starts the chat's first-frame data now, in
             // parallel with the app's JavaScript; the page adopts this answer.
-            const parts = location.pathname.split("/").filter(Boolean);
+            const parts = routePath(location.pathname).split("/").filter(Boolean);
             const ref = parts[parts.length - 1];
             if (parts[parts.length - 2] === "issues" && ref) {
               window[${JSON.stringify(EARLY_CHAT_BOOTSTRAP_GLOBAL)}] = {
                 ref: decodeURIComponent(ref),
                 startedAt: Date.now(),
-                promise: fetch("/api/issues/" + ref + "/chat-bootstrap", { credentials: "include", headers: { Accept: "application/json" } })
+                promise: fetch(basePath + "/api/issues/" + ref + "/chat-bootstrap", { credentials: "include", headers: { Accept: "application/json" } })
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
@@ -136,7 +138,7 @@ export function preloadIssueDetail(): Plugin {
                   window[${JSON.stringify(EARLY_MINE_BOOTSTRAP_GLOBAL)}] = {
                     prefix: decodedPrefix.toUpperCase(),
                     startedAt: Date.now(),
-                    promise: fetch("/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/inbox/mine", {
+                    promise: fetch(basePath + "/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/inbox/mine", {
                       credentials: "include",
                       headers: { Accept: "application/json" },
                     })

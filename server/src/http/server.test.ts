@@ -60,6 +60,45 @@ describe("Paperclip HTTP server runner transport", () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
   });
 
+  it("preserves internal HTTP and WebSocket API routes when the deployment path is /api", async () => {
+    vi.stubEnv("PAPERCLIP_BASE_PATH", "/api");
+    const app = express();
+    app.get("/api/health", (_req, res) => res.status(200).send("healthy"));
+    const server = createPaperclipHttpServer(app, { apiUrl: "http://127.0.0.1:3210" });
+    const handleUpgrade = vi.fn((_request: unknown, socket: { end: (data: string) => void }) => {
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    });
+    const runId = "00000000-0000-4000-8000-000000000781";
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = resolveLocalRuntimeApiUrl();
+    let authority: Awaited<ReturnType<typeof registerRunnerPrpAuthority>> | undefined;
+    try {
+      const runApiPath = `${origin}/api/api/health`;
+      expect(await (await fetch(runApiPath)).text()).toBe("healthy");
+      authority = await registerRunnerPrpAuthority({
+        companyId: "company-1", runId,
+        authority: { handleUpgrade } as unknown as DurablePrpControlPlane,
+      });
+      expect(authority.connectUrl).toBe(`${origin.replace("http:", "ws:")}/api/api/runner/v1/connect/${runId}`);
+      const connectUrl = authority.connectUrl.replace("ws:", "http:");
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        const req = request(connectUrl, {
+          headers: { connection: "Upgrade", upgrade: "websocket" },
+        }, res => { res.resume(); resolve(res.statusCode); });
+        req.on("error", reject);
+        req.setTimeout(1000, () => req.destroy(new Error("Runner upgrade was not handled")));
+        req.end();
+      });
+      expect(status).toBe(404);
+      expect(handleUpgrade).toHaveBeenCalledWith(expect.anything(), expect.anything(), `/api/runner/v1/connect/${runId}`, expect.anything());
+    } finally {
+      await authority?.release();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it("serves HTTP and rejects an unregistered runner over the real listener", async () => {
     const server = createPaperclipHttpServer((_req, res) => res.end("ready"), {
       apiUrl: "http://127.0.0.1:3210",

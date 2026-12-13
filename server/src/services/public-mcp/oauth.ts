@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { consumeMcpDeviceMintContext,assertCurrentMcpDeviceMint,type McpDeviceMintContext } from "./device-mint-authority.js";
 import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cutover.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
@@ -37,31 +38,39 @@ export class PublicMcpDisabledError extends McpOAuthError {
 const invalidGrant = () => new McpOAuthError("invalid_grant", "Authorization is expired, revoked, or invalid.");
 
 export function publicMcpConfig(env: NodeJS.ProcessEnv = process.env, authPublicBaseUrl?: string) {
+  if (env.PAPERCLIP_PUBLIC_MCP_ENABLED === "false") return null;
   const origin = env.PAPERCLIP_PUBLIC_URL ?? authPublicBaseUrl;
   if (!origin) return null;
-  const normalizeOrigin = (value: string, setting: string) => {
+  const basePath = normalizeDeploymentBasePath(env.PAPERCLIP_BASE_PATH);
+  const normalizeOrigin = (value: string, setting: string, allowedPath = "") => {
     const url = new URL(value);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
     if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
-      || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+      || url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname.replace(/\/$/, "") !== allowedPath)) {
       throw new Error(`Public MCP requires ${setting} to be an HTTPS origin (HTTP loopback is allowed for development).`);
     }
     return url.origin;
   };
-  const publicOrigin = normalizeOrigin(origin, "PAPERCLIP_PUBLIC_URL");
+  const publicOrigin = normalizeOrigin(origin, "PAPERCLIP_PUBLIC_URL", basePath);
   // Optional browser ingress for the same instance. Protocol issuer, resource,
   // token exchange and callback delivery remain on the public MCP origin.
   const authorizationOrigin = env.PAPERCLIP_MCP_AUTHORIZATION_ORIGIN
     ? normalizeOrigin(env.PAPERCLIP_MCP_AUTHORIZATION_ORIGIN, "PAPERCLIP_MCP_AUTHORIZATION_ORIGIN") : undefined;
-  return { origin: publicOrigin, resource: publicOrigin + PUBLIC_MCP_PATH, ...(authorizationOrigin ? { authorizationOrigin } : {}) };
+  return { origin: publicOrigin, resource: publicOrigin + basePath + PUBLIC_MCP_PATH, basePath, ...(authorizationOrigin ? { authorizationOrigin } : {}) };
 }
-export type PublicMcpConfig = NonNullable<ReturnType<typeof publicMcpConfig>>;
-export function livePublicMcpConfig(origin: () => string, resourcePath: string, authorizationOrigin?: string): PublicMcpConfig {
+export type PublicMcpConfig = Omit<NonNullable<ReturnType<typeof publicMcpConfig>>, "basePath"> & { basePath?: string };
+export function livePublicMcpConfig(origin: () => string, resourcePath: string, authorizationOrigin?: string, basePath = ""): PublicMcpConfig {
   return {
     get origin() { return origin(); },
-    get resource() { return origin() + resourcePath; },
+    get resource() { return origin() + basePath + resourcePath; },
+    basePath,
     ...(authorizationOrigin ? { authorizationOrigin } : {}),
   };
+}
+export function liveDotPublicMcpConfig(
+  config: Pick<PublicMcpConfig, "origin" | "authorizationOrigin" | "basePath">,
+): PublicMcpConfig {
+  return livePublicMcpConfig(() => config.origin, DOT_RUNNER_MCP_PATH, config.authorizationOrigin, config.basePath ?? "");
 }
 export type McpPrincipal = {
   grant: typeof mcpOauthGrants.$inferSelect;
@@ -92,7 +101,8 @@ const authorizeSchema = z.object({
 
 export type McpOAuthMode = "personal" | "openai_dot_agent" | "muse_agent";
 export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: { metadataFetch?: MetadataFetch; mode?: McpOAuthMode } = {}) {
-  const mode = options.mode ?? (new URL(config.resource).pathname === DOT_RUNNER_MCP_PATH ? "openai_dot_agent" : "personal");
+  const resourcePath = stripDeploymentBasePath(new URL(config.resource).pathname, config.basePath ?? "");
+  const mode = options.mode ?? (resourcePath === DOT_RUNNER_MCP_PATH ? "openai_dot_agent" : "personal");
   const museAgentConnection = mode === "muse_agent", dotAgentConnection = mode === "openai_dot_agent";
   const agentConnection = museAgentConnection || dotAgentConnection;
   if (museAgentConnection && config.resource !== config.origin + MUSE_RESOURCE_PATH) throw new McpOAuthError("invalid_target", "Muse has one fixed agent resource.");
@@ -101,12 +111,14 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   // Agent connections are paired once and must renew past the 15-minute access
   // token, so an omitted scope means agent access with a refresh token.
   const defaultScope = museAgentConnection ? MUSE_OAUTH_SCOPES.join(" ") : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : requiredScope;
-  const issuer = () => museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection ? config.origin + DOT_RUNNER_MCP_PATH + "/oauth" : config.origin;
+  const issuer = () => museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection
+    ? config.origin + (config.basePath ?? "") + DOT_RUNNER_MCP_PATH + "/oauth"
+    : config.origin + (config.basePath ?? "");
   function withResource(input: unknown) {
     return museAgentConnection && input && typeof input === "object" && !Array.isArray(input) && !("resource" in input)
       ? { ...input, resource: config.resource } : input;
   }
-  const authorizationOrigin = () => config.authorizationOrigin ?? config.origin;
+  const authorizationOrigin = () => (config.authorizationOrigin ?? config.origin) + (config.basePath ?? "");
   const resolveMetadata = createClientMetadataResolver(options.metadataFetch);
   const settings = instanceSettingsService(db);
   const isEnabled = async (queryDb: Db = db) => {

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiErrorFromResponse, apiFetch } from "./client";
@@ -76,7 +77,7 @@ export const healthApi = {
     return payload;
   },
   requestDevServerRestart: async (): Promise<void> => {
-    const res = await fetch("/api/health/dev-server/restart", {
+    const res = await fetch(appPath("/api/health/dev-server/restart"), {
       method: "POST",
       credentials: "include",
       headers: { Accept: "application/json" },

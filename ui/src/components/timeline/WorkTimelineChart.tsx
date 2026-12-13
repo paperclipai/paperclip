@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
 import { resolveAgentAppearance } from "@paperclipai/shared";
 /**
@@ -185,7 +186,7 @@ function ActorGlyph({
   if (actor.type === "agent") {
     const size = r > 10 ? 24 : 16;
     const appearance = resolveAgentAppearance(actor.appearance, actor.id.replace(/^agent:/, ""));
-    return <image data-testid="timeline-agent-icon" href={agentAvatarUrl(appearance, size, 2)}
+    return <image data-testid="timeline-agent-icon" href={appPath(agentAvatarUrl(appearance, size, 2))}
       x={cx - size / 2} y={cy - size / 2} width={size} height={size} preserveAspectRatio="xMidYMid meet" />;
   }
 

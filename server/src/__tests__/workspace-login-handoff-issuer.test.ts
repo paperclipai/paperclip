@@ -89,6 +89,30 @@ afterEach(() => {
 });
 
 describe("issueWorkspaceLoginHandoff", () => {
+  it("keeps the target workspace URLs independent of the control-plane subpath", async () => {
+    const previousBasePath = process.env.PAPERCLIP_BASE_PATH;
+    process.env.PAPERCLIP_BASE_PATH = "/paperclip";
+    try {
+      const cwd = createWorkspaceCwd(INSTANCE_ID);
+      const probe = readyProbe();
+      const result = await issueWorkspaceLoginHandoff({
+        db: stubDb({ runtimeRows: [{ id: "runtime-1", url: RUNTIME_URL, updatedAt: new Date() }] }),
+        companyId: COMPANY_ID,
+        executionWorkspace: { id: EXECUTION_WORKSPACE_ID, cwd },
+        actor: { userId: "user-1", userEmail: "operator@example.com", source: "session" },
+        probe,
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(new URL(result.issuance.url).pathname).toBe("/api/auth/workspace-handoff/exchange");
+      expect(probe.mock.calls[0]![0]!.healthUrl).toBe(`${RUNTIME_URL.replace(/\/$/, "")}/api/health`);
+    } finally {
+      if (previousBasePath === undefined) delete process.env.PAPERCLIP_BASE_PATH;
+      else process.env.PAPERCLIP_BASE_PATH = previousBasePath;
+    }
+  });
+
   it("mints a ticket the target workspace accepts, bound to the live runtime origin", async () => {
     const cwd = createWorkspaceCwd(INSTANCE_ID);
     const probe = readyProbe();

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, X, ZoomIn, ZoomOut } from "lucide-react";
+import { appPath } from "@/lib/deployment-base-path";
 import { attachmentDownloadPath, attachmentFilename, attachmentOpenPath } from "@/lib/issue-attachments";
 import { isVideoLikeOutput } from "@/lib/issue-output";
 import { cn } from "@/lib/utils";
@@ -305,7 +306,7 @@ export function ImageGalleryModal({
   const mediaNode = content ?? (isVideo ? (
     <video
       ref={setMediaRef}
-      src={current.contentPath}
+      src={appPath(current.contentPath)}
       className="max-w-full max-h-full rounded-lg"
       controls
       playsInline
@@ -313,7 +314,7 @@ export function ImageGalleryModal({
   ) : (
     <img
       ref={setMediaRef}
-      src={current.contentPath}
+      src={appPath(current.contentPath)}
       alt={filename}
       className="max-w-full max-h-full object-contain select-none rounded-lg"
       draggable={false}

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 /**
  * Dynamic UI parser loading for external adapters — sandboxed execution.
  *
@@ -234,7 +235,7 @@ export async function loadDynamicParser(adapterType: string): Promise<DynamicPar
 
   const loadPromise = (async (): Promise<DynamicParserModule | null> => {
     try {
-      const response = await fetch(`/api/adapters/${encodeURIComponent(adapterType)}/ui-parser.js`);
+      const response = await fetch(appPath(`/api/adapters/${encodeURIComponent(adapterType)}/ui-parser.js`));
       if (!response.ok) {
         failedLoads.add(adapterType);
         return null;

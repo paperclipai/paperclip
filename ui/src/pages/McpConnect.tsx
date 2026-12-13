@@ -1,3 +1,5 @@
+import { usePublicMcpStatus } from "@/hooks/usePublicMcpStatus";
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Paperclip } from "lucide-react";
@@ -30,7 +32,7 @@ function ClientOrigin({ origin }: { origin: string }) {
     else if (["https://chatgpt.com", "https://chat.openai.com", "https://openai.com"].includes(url.origin)) favicon = "/brands/codex-color.svg";
   } catch { /* An unavailable origin keeps the neutral site icon. */ }
   return <div className="flex items-center gap-2 text-sm text-muted-foreground">
-    {favicon && !failed ? <img src={favicon} alt="" className="size-4 shrink-0 object-contain" referrerPolicy="no-referrer" crossOrigin="anonymous" onError={() => setFailed(true)} /> : <Globe className="size-4 shrink-0" aria-hidden="true" />}
+    {favicon && !failed ? <img src={appPath(favicon)} alt="" className="size-4 shrink-0 object-contain" referrerPolicy="no-referrer" crossOrigin="anonymous" onError={() => setFailed(true)} /> : <Globe className="size-4 shrink-0" aria-hidden="true" />}
     <bdi className="min-w-0 break-all">{origin}</bdi>
   </div>;
 }
@@ -164,13 +166,18 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
 
 export function AssistantConnectionsPage() {
   const client = useQueryClient();
-  const connections = useQuery({ queryKey: ["mcp-connections"], queryFn: () => api.get<McpConnection[]>("/mcp/connections") });
+  const publicMcpStatus = usePublicMcpStatus();
+  const publicMcpEnabled = publicMcpStatus.data?.enabled;
+  const publicMcpStatusView = useQueryView(publicMcpStatus);
+  const connections = useQuery({ enabled: publicMcpEnabled === true, queryKey: ["mcp-connections"], queryFn: () => api.get<McpConnection[]>("/mcp/connections") });
   const connectionsView = useQueryView(connections);
   const active = connections.data?.filter(connection => !connection.revokedAt);
   const revoke = useMutation({ mutationFn: (id: string) => api.delete(`/mcp/connections/${id}`), onSuccess: (_, id) => {
     client.setQueryData<McpConnection[]>(["mcp-connections"], rows => rows?.filter(row => row.id !== id));
     return client.invalidateQueries({ queryKey: ["mcp-connections"] });
   } });
+  if (publicMcpStatusView.kind === "error") return <div className="mx-auto max-w-xl space-y-4 py-10"><h1 className="text-xl font-semibold">Assistant connections</h1><QueryErrorState error={publicMcpStatus.error} action="load Public MCP status" onRetry={publicMcpStatusView.retry} retrying={publicMcpStatusView.isFetching} /></div>;
+  if (publicMcpEnabled === false) return <p className="text-sm text-muted-foreground">Public MCP is disabled on this instance.</p>;
   return <div className="mx-auto max-w-xl space-y-4 py-10">
     <h1 className="text-xl font-semibold">Assistant connections</h1>
     <p className="text-sm text-muted-foreground">Revoking a connection stops its future tool calls. Work already delegated continues under your organization’s normal controls.</p>

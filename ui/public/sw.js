@@ -105,15 +105,17 @@ self.addEventListener("fetch", (event) => {
   if (BUILD_ID.startsWith("__")) return;
   const { request } = event;
   const url = new URL(request.url);
+  const scopePath = new URL(self.registration?.scope ?? self.location.origin).pathname;
+  const pathname = url.pathname.startsWith(scopePath) ? url.pathname.slice(scopePath.length - 1) : url.pathname;
   // Only immutable Vite build assets have a public offline-cache contract.
   // Never infer that application/extension responses are public from absent
   // headers, or from an in-memory classification lost when this worker restarts.
   const publicAsset = url.origin === self.location.origin && !url.search &&
-    /^\/assets\/[^/]+-[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9.]+$/.test(url.pathname);
+    /^\/assets\/[^/]+-[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9.]+$/.test(pathname);
 
   // Explicitly private requests must bypass BOTH cache writes and offline
   // fallback, including extension endpoints outside the host /api namespace.
-  if (request.method !== "GET" || url.pathname.startsWith("/api")) {
+  if (request.method !== "GET" || pathname.startsWith("/api")) {
     return;
   }
   if (request.cache === "no-store") {
@@ -127,7 +129,7 @@ self.addEventListener("fetch", (event) => {
   // to the module loader on reload and leave the app root empty. They are not
   // build assets and have no offline contract, so leave them to the browser.
   if (url.origin === self.location.origin &&
-      /^\/(?:@fs|@vite|@id|src|node_modules)\//.test(url.pathname)) {
+      /^\/(?:@fs|@vite|@id|src|node_modules)\//.test(pathname)) {
     return;
   }
 

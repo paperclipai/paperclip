@@ -16,9 +16,12 @@
  * release path is explicit delete via sandboxCrOrchestrator.release().
  */
 
+import { DEFAULT_SANDBOX_API_VERSION, sandboxApiGroupVersion, type SandboxApiVersion } from "./sandbox-cr-api.js";
+
 export interface BuildSandboxCrManifestInput {
   namespace: string;
   sandboxName: string;
+  sandboxApiVersion?: SandboxApiVersion;
   adapterType: string;
   image: string;
   envSecretName: string;
@@ -40,7 +43,7 @@ export function buildSandboxCrManifest(
     "paperclip.io/role": "agent",
   };
   return {
-    apiVersion: "agents.x-k8s.io/v1alpha1",
+    apiVersion: sandboxApiGroupVersion(input.sandboxApiVersion ?? DEFAULT_SANDBOX_API_VERSION),
     kind: "Sandbox",
     metadata: {
       name: input.sandboxName,

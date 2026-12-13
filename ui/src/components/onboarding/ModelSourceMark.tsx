@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type { ComponentType } from "react";
 
 /**
@@ -41,7 +42,8 @@ function GrokMark({ className }: { className?: string }) {
   return (
     <span
       aria-hidden
-      className={`block bg-current mask-[url('/brands/adapters/grok.svg')] mask-contain mask-center mask-no-repeat ${className ?? ""}`}
+      style={{ maskImage: `url(${appPath("/brands/adapters/grok.svg")})` }}
+      className={`block bg-current mask-contain mask-center mask-no-repeat ${className ?? ""}`}
     />
   );
 }
@@ -62,5 +64,5 @@ export function ModelSourceMark({
   if (Inline) return <Inline className="size-full" />;
   const brand = MODEL_SOURCE_BRAND_MARKS[type];
   if (!brand) return <Fallback className="size-full" />;
-  return <img src={brand} alt="" className="size-full" />;
+  return <img src={appPath(brand)} alt="" className="size-full" />;
 }

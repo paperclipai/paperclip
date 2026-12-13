@@ -290,6 +290,7 @@ export function issueWorkspaceHandoffTicket(input: {
 export function buildWorkspaceHandoffExchangeUrl(input: { origin: string; ticket: string }): string {
   const origin = normalizeWorkspaceHandoffOrigin(input.origin);
   if (!origin) throw new Error("Workspace login handoff needs an absolute http(s) target origin");
+  // This endpoint is served by the target workspace, not the control plane.
   const url = new URL(`/api/auth${WORKSPACE_HANDOFF_EXCHANGE_PATH}`, origin);
   url.searchParams.set(WORKSPACE_HANDOFF_TICKET_QUERY_PARAM, input.ticket);
   return url.toString();

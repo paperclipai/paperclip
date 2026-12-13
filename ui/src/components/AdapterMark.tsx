@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import { cn } from "@/lib/utils";
 
@@ -50,7 +51,7 @@ export function AdapterMark({
   return (
     <>
       <img
-        src={mark.src}
+        src={appPath(mark.src)}
         className={cn(
           "shrink-0 object-contain",
           mark.dark && "dark:hidden",
@@ -60,7 +61,7 @@ export function AdapterMark({
       />
       {mark.dark && (
         <img
-          src={mark.dark}
+          src={appPath(mark.dark)}
           className={cn("hidden shrink-0 object-contain dark:block", className)}
           alt=""
         />

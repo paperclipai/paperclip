@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
+  PluginConfigClient,
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
   PluginEnvironmentExecuteParams,
@@ -23,17 +24,18 @@ import {
   type KubernetesProviderConfig,
   type KubernetesLeaseMetadata,
 } from "./types.js";
-import { createKubeConfig, makeKubeClients } from "./kube-client.js";
+import { createKubeConfig, makeKubeClients, kubernetesErrorStatus, kubernetesErrorMessage } from "./kube-client.js";
 import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./adapter-defaults.js";
 import { resolveImage } from "./image-allowlist.js";
 import { buildJobManifest } from "./pod-spec-builder.js";
+import { DEFAULT_SANDBOX_API_VERSION, SANDBOX_GROUP, SANDBOX_PLURAL, sandboxApiGroupVersion, sandboxApiVersionOf, type SandboxApiVersion } from "./sandbox-cr-api.js";
 import { buildSandboxCrManifest } from "./sandbox-cr-builder.js";
 import { ensureTenant } from "./tenant-orchestrator.js";
 import { createPerRunSecret } from "./secret-manager.js";
 import { FastUploadInterceptor } from "./upload-interceptor.js";
 import { jobOrchestrator, JobTimeoutError } from "./job-orchestrator.js";
 import {
-  sandboxCrOrchestrator,
+  createSandboxCrOrchestrator,
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
 import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
@@ -69,6 +71,20 @@ const DEFAULT_RESOURCE_QUOTA = {
   limitsCpu: "20",
   limitsMemory: "40Gi",
 };
+
+let pluginConfig: PluginConfigClient | undefined;
+
+async function versionForEnvironment(config: KubernetesProviderConfig, companyId: string): Promise<SandboxApiVersion> {
+  if (config.sandboxApiVersion) return config.sandboxApiVersion;
+  const defaults = await pluginConfig?.get(companyId);
+  return sandboxApiVersionOf(defaults?.sandboxApiVersion) ?? DEFAULT_SANDBOX_API_VERSION;
+}
+
+function versionForLease(config: KubernetesProviderConfig, metadata?: Record<string, unknown> | null): SandboxApiVersion {
+  return sandboxApiVersionOf(metadata?.sandboxApiVersion)
+    ?? config.sandboxApiVersion
+    ?? DEFAULT_SANDBOX_API_VERSION;
+}
 
 function deriveTenantNamespace(config: KubernetesProviderConfig, companyId: string): string {
   // TODO: future versions could thread companyName through AcquireLeaseParams
@@ -170,6 +186,7 @@ async function resolveSyncPodExec(
   });
   const clients = makeKubeClients(kc);
   const timeoutMs = config.podActivityDeadlineSec * 1000;
+  const sandboxCrOrchestrator = createSandboxCrOrchestrator(versionForLease(config, lease.metadata));
 
   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
@@ -203,6 +220,7 @@ async function resolveSyncPodExec(
 
 const plugin = definePlugin({
   async setup(ctx) {
+    pluginConfig = ctx.config;
     ctx.logger.info("Kubernetes sandbox provider plugin ready");
   },
 
@@ -260,21 +278,27 @@ const plugin = definePlugin({
         kubeconfig: config.kubeconfig,
       });
       const clients = makeKubeClients(kc);
+      const sandboxApiVersion = config.backend === "sandbox-cr" ? await versionForEnvironment(config, params.companyId) : undefined;
+      if (sandboxApiVersion) {
+        const { resources } = await clients.custom.getAPIResources({ group: SANDBOX_GROUP, version: sandboxApiVersion });
+        if (!resources.some((resource) => resource.name === SANDBOX_PLURAL && resource.namespaced)) {
+          throw new Error(`The cluster does not serve Sandbox resources at ${sandboxApiGroupVersion(sandboxApiVersion)}.`);
+        }
+      }
       // Reachability check: list pods in the tenant namespace. If the namespace
       // doesn't exist yet this will throw a 404 which we treat as "reachable
       // but namespace not provisioned" — still a successful probe.
       try {
         await clients.core.listNamespacedPod({ namespace });
       } catch (err) {
-        const code = (err as { code?: number; statusCode?: number }).code
-          ?? (err as { code?: number; statusCode?: number }).statusCode;
+        const code = kubernetesErrorStatus(err);
         if (code !== 404) throw err;
         // 404 means namespace doesn't exist yet — cluster is reachable.
       }
       return {
         ok: true,
         summary: `Kubernetes cluster reachable. Tenant namespace: ${namespace}.`,
-        metadata: { namespace, provider: "kubernetes" },
+        metadata: { namespace, provider: "kubernetes", ...(sandboxApiVersion ? { sandboxApiVersion } : {}) },
       };
     } catch (err) {
       return {
@@ -283,7 +307,7 @@ const plugin = definePlugin({
         metadata: {
           namespace,
           provider: "kubernetes",
-          error: err instanceof Error ? err.message : String(err),
+          error: kubernetesErrorMessage(err),
         },
       };
     }
@@ -367,12 +391,16 @@ const plugin = definePlugin({
 
     // Pick the orchestrator and build the appropriate manifest based on backend.
     const isSandboxCrBackend = config.backend === "sandbox-cr";
-    const orchestrator = isSandboxCrBackend ? sandboxCrOrchestrator : jobOrchestrator;
+    const sandboxApiVersion = isSandboxCrBackend
+      ? await versionForEnvironment(config, params.companyId)
+      : DEFAULT_SANDBOX_API_VERSION;
+    const orchestrator = isSandboxCrBackend ? createSandboxCrOrchestrator(sandboxApiVersion) : jobOrchestrator;
 
     const manifest = isSandboxCrBackend
       ? buildSandboxCrManifest({
           namespace,
           sandboxName: jobName,
+          sandboxApiVersion,
           adapterType: effectiveAdapterType,
           image,
           envSecretName: secretName,
@@ -407,7 +435,7 @@ const plugin = definePlugin({
         runId: params.runId,
         workloadName: jobName,
         ownerReference: {
-          apiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
+          apiVersion: isSandboxCrBackend ? sandboxApiGroupVersion(sandboxApiVersion) : "batch/v1",
           kind: isSandboxCrBackend ? "Sandbox" : "Job",
           name: jobName,
           uid: ownerUid,
@@ -438,7 +466,7 @@ const plugin = definePlugin({
       secretName,
       runId: params.runId,
       ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
-      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
+      ownerApiVersion: isSandboxCrBackend ? sandboxApiGroupVersion(sandboxApiVersion) : "batch/v1",
       ownerName: jobName,
       ownerUid,
       bootstrapToken,
@@ -454,6 +482,7 @@ const plugin = definePlugin({
       secretName,
       phase: "Pending",
       backend: config.backend,
+      ...(isSandboxCrBackend ? { sandboxApiVersion } : {}),
       scopedNetworkPolicyName,
       scopedNetworkEgress,
       // Native file sync streams over a pod exec; only the sandbox-cr backend
@@ -493,10 +522,12 @@ const plugin = definePlugin({
     });
     const clients = makeKubeClients(kc);
 
+    const sandboxApiVersion = versionForLease(config, params.leaseMetadata);
     const check = await checkLeaseResumable(clients, {
       namespace,
       name: params.providerLeaseId,
       backend: leaseBackend,
+      sandboxApiVersion,
       readyTimeoutMs: RESUME_READY_TIMEOUT_MS,
       pollMs: RESUME_READY_POLL_MS,
     });
@@ -529,6 +560,7 @@ const plugin = definePlugin({
       secretName,
       phase: check.phase,
       backend: leaseBackend,
+      ...(leaseBackend === "sandbox-cr" ? { sandboxApiVersion } : {}),
       scopedNetworkPolicyName:
         typeof params.leaseMetadata?.scopedNetworkPolicyName === "string"
           ? params.leaseMetadata.scopedNetworkPolicyName
@@ -590,7 +622,9 @@ const plugin = definePlugin({
         ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
         : config.backend;
     const releaseOrchestrator =
-      leaseBackend === "sandbox-cr" ? sandboxCrOrchestrator : jobOrchestrator;
+      leaseBackend === "sandbox-cr"
+        ? createSandboxCrOrchestrator(versionForLease(config, params.leaseMetadata))
+        : jobOrchestrator;
 
     // Drop the FastUploadInterceptor associated with THIS lease (only).
     // Each lease has its own interceptor instance via uploadInterceptorsByLease,
@@ -602,8 +636,7 @@ const plugin = definePlugin({
       await releaseOrchestrator.release(clients, namespace, params.providerLeaseId);
     } catch (err) {
       // If the resource is already gone (404), that's fine.
-      const code = (err as { code?: number; statusCode?: number }).code
-        ?? (err as { code?: number; statusCode?: number }).statusCode;
+      const code = kubernetesErrorStatus(err);
       if (code !== 404) throw err;
     }
   },
@@ -648,6 +681,7 @@ const plugin = definePlugin({
       namespace,
       name: params.providerLeaseId,
       backend: leaseBackend,
+      sandboxApiVersion: versionForLease(config, params.leaseMetadata),
       podName,
       secretName,
     });
@@ -694,6 +728,7 @@ const plugin = definePlugin({
         : config.podActivityDeadlineSec * 1000;
 
     if (leaseBackend === "sandbox-cr") {
+      const sandboxCrOrchestrator = createSandboxCrOrchestrator(versionForLease(config, lease.metadata));
       // ── Sandbox-CR backend ──────────────────────────────────────────────────
       // 1. Ensure the Sandbox pod is Ready (wait only on first exec for this lease).
       // 2. Exec the command into the running pod.
@@ -836,7 +871,7 @@ const plugin = definePlugin({
               exitCode: null,
               timedOut: true,
               stdout: "",
-              stderr: `fast-upload flush failed: ${err instanceof Error ? err.message : String(err)}`,
+              stderr: `fast-upload flush failed: ${kubernetesErrorMessage(err)}`,
               metadata: {
                 provider: "kubernetes",
                 backend: "sandbox-cr",
@@ -906,7 +941,7 @@ const plugin = definePlugin({
           exitCode: null,
           timedOut: true,
           stdout: "",
-          stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress),
+          stderr: appendNetworkEgressDenyHint(kubernetesErrorMessage(err), scopedNetworkEgress),
           metadata: {
             provider: "kubernetes",
             backend: "sandbox-cr",

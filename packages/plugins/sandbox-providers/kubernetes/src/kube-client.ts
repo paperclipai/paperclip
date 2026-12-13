@@ -42,3 +42,31 @@ export function makeKubeClients(kc: KubeConfig): KubeClients {
     rbac: kc.makeApiClient(RbacAuthorizationV1Api),
   };
 }
+
+function readStatusBody(error: unknown): { code?: number; message?: string } | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const response = error as { body?: unknown; response?: { body?: unknown } };
+  let body = response.body ?? response.response?.body;
+  if (typeof body === "string") {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      return undefined;
+    }
+  }
+  return body && typeof body === "object" ? body as { code?: number; message?: string } : undefined;
+}
+
+export function kubernetesErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const response = error as { code?: unknown; statusCode?: number; response?: { statusCode?: number } };
+  return (typeof response.code === "number" ? response.code : undefined)
+    ?? response.statusCode ?? response.response?.statusCode ?? readStatusBody(error)?.code;
+}
+
+export function kubernetesErrorMessage(error: unknown): string {
+  const message = readStatusBody(error)?.message;
+  return typeof message === "string" && message
+    ? message
+    : error instanceof Error ? error.message : String(error);
+}

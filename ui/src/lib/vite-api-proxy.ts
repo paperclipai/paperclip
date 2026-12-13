@@ -5,9 +5,9 @@ import type { ProxyOptions } from "vite";
 // x-forwarded-host so the paperclip server's board mutation guard treats
 // the browser's Origin as trusted when the SPA is served from a different
 // port than the API (e.g. `pnpm dev:mobile` on :3101 → API on :3100).
-export function createApiProxy(target = "http://localhost:3100"): Record<string, ProxyOptions> {
+export function createApiProxy(target = "http://localhost:3100", basePath = ""): Record<string, ProxyOptions> {
   return {
-    "/api": {
+    [`${basePath}/api`]: {
       target,
       ws: true,
       configure: (proxy) => {

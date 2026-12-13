@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import {
   checkMcpRemoteHeaderName,
   checkMcpRemoteHeaderValue,
@@ -53,7 +54,7 @@ export function oauthCallbackUrlForBrowser(
   serverCallbackUrl?: string,
 ): string {
   if (serverCallbackUrl) return serverCallbackUrl;
-  const callbackUrl = new URL("/api/tools/oauth/callback", origin);
+  const callbackUrl = new URL(appPath("/api/tools/oauth/callback"), origin);
   const hostname = callbackUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
     callbackUrl.protocol === "http:"

@@ -168,9 +168,14 @@ test.describe("native chat adapter UI", () => {
     const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
     await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
     let available = false;
+    let retries = 0;
     await page.route("**/chat-slack/setup-options", async route => {
-      if (available) return route.fallback();
-      await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+      if (!available) {
+        await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
+        return;
+      }
+      retries++;
+      await route.fulfill({ json: { managedAvailable: true, defaultMethod: "managed", workspaces: [{ grantId: "11111111-1111-4111-8111-111111111111", workspaceId: "TE2E", workspaceName: "Paperclip", userId: "UINSTALLER" }] } });
     });
     await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
     await expect(page.getByText("Managed Slack setup is unavailable. Try again later.")).toBeVisible();
@@ -178,6 +183,7 @@ test.describe("native chat adapter UI", () => {
     await expect(retryButton).toBeEnabled();
     available = true;
     await retryButton.click();
+    await expect.poll(() => retries).toBe(1);
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();

@@ -13152,16 +13152,18 @@ describeEmbeddedPostgres("tool access service", () => {
     // The provider's redirect is a cross-site navigation: Paperclip commits a
     // page at once (Railway's consent page otherwise replaces itself after ~2s)
     // and leaves the state unconsumed for the same-origin repeat.
+    vi.stubEnv("PAPERCLIP_BASE_PATH", "/tools/paperclip");
     const interstitialRes = await request(app)
       .get("/api/tools/oauth/callback")
       .set("Accept", "text/html")
       .set("Sec-Fetch-Site", "cross-site")
       .set("Sec-Fetch-Mode", "navigate")
       .query({ state, code: "notion-choice-code" });
+    vi.unstubAllEnvs();
     expect(interstitialRes.status).toBe(200);
     expect(interstitialRes.headers["cache-control"]).toBe("no-store");
     expect(interstitialRes.text).toContain(
-      `<meta http-equiv="refresh" content="0;url=/api/tools/oauth/callback?state=${state}&amp;code=notion-choice-code">`,
+      `<meta http-equiv="refresh" content="0;url=/tools/paperclip/api/tools/oauth/callback?state=${state}&amp;code=notion-choice-code">`,
     );
     const [pendingConnection] = await db
       .select()

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { isMarkdownAttachmentContent } from "@paperclipai/shared";
 import { isImageLikeOutput, isVideoLikeOutput } from "./issue-output";
@@ -19,11 +20,11 @@ export function attachmentFilename(attachment: Pick<IssueAttachment, "id" | "ori
 }
 
 export function attachmentOpenPath(attachment: AttachmentPathLike) {
-  return attachment.openPath ?? attachment.contentPath;
+  return appPath(attachment.openPath ?? attachment.contentPath);
 }
 
 export function attachmentDownloadPath(attachment: AttachmentPathLike) {
-  return attachment.downloadPath ?? `${attachment.contentPath}?download=1`;
+  return appPath(attachment.downloadPath ?? `${attachment.contentPath}?download=1`);
 }
 
 export function isImageAttachment(attachment: Pick<IssueAttachment, "contentType"> & Partial<Pick<IssueAttachment, "originalFilename">>) {

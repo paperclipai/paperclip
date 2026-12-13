@@ -20,6 +20,7 @@ import { LoadingState, RelativeTime, ToolsPageHeader } from "./shared";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { appPath } from "@/lib/deployment-base-path";
 
 type CreateGatewayDraft = {
   name: string;
@@ -356,7 +357,7 @@ export function GatewaysTab({ companyId }: { companyId: string }) {
       ) : (
         <div className="divide-y divide-border rounded-md border border-border">
           {gateways.map((gateway) => {
-            const endpoint = `${origin}${gateway.endpointPath}`;
+            const endpoint = `${origin}${appPath(gateway.endpointPath)}`;
             const snippets = gateway.clientSnippets ?? [];
             const profile = profileById.get(gateway.profileId);
             const lastActivity = latestTokenActivity(gateway);

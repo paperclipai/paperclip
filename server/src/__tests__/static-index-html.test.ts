@@ -31,6 +31,26 @@ describe("static SPA fallback HTML", () => {
     expect(readBrandedStaticIndexHtml(dir)).not.toContain("legacy.js");
   });
 
+  it("serves the same built entry from the root or a configured deployment path", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-runtime-index-"));
+    tempDirs.push(dir);
+    fs.writeFileSync(path.join(dir, "index.html"), `<html><head>
+      <script type="module" src="./assets/app.js"></script>
+      <link rel="stylesheet" href="./assets/app.css">
+      <link rel="manifest" href="./site.webmanifest">
+      <link rel="preconnect" href="//example.test">
+    </head></html>`);
+    for (const prefix of ["", "/paperclip"]) {
+      vi.stubEnv("PAPERCLIP_BASE_PATH", prefix);
+      const html = readBrandedStaticIndexHtml(dir);
+      expect(html).toContain(`name="paperclip-base-path" content="${prefix}"`);
+      expect(html).toContain(`src="${prefix}/assets/app.js"`);
+      expect(html).toContain(`href="${prefix}/assets/app.css"`);
+      expect(html).toContain(`href="${prefix}/site.webmanifest"`);
+      expect(html).toContain('href="//example.test"');
+    }
+  });
+
   it("serves the current index.html instead of reusing stale asset hashes", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-static-index-"));
     tempDirs.push(tempDir);

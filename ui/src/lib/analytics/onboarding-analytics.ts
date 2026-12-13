@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useCallback, useEffect, useRef } from "react";
 import {
   ONBOARDING_TELEMETRY_EVENTS,
@@ -63,7 +64,7 @@ function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): voi
 function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
   if (typeof fetch !== "function") return;
   try {
-    void fetch("/api/onboarding/telemetry", {
+    void fetch(appPath("/api/onboarding/telemetry"), {
       method: "POST",
       credentials: "include",
       keepalive: true,
