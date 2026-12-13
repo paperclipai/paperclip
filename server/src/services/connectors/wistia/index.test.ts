@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 import { restConnectorFor } from "../rest-registry.js";
 import {
   WISTIA_API_URL,
@@ -48,8 +49,30 @@ describe("Wistia REST connector", () => {
       "wistia_create_project",
       "wistia_update_media",
     ]);
-    expect(wistiaRisk("wistia_get_account")).toBe("read");
-    expect(wistiaRisk("wistia_create_project")).toBe("write");
+    const expectedRisks: Record<string, "read" | "write"> = {
+      wistia_get_account: "read",
+      wistia_list_projects: "read",
+      wistia_get_project: "read",
+      wistia_list_medias: "read",
+      wistia_get_media: "read",
+      wistia_get_account_stats: "read",
+      wistia_create_project: "write",
+      wistia_update_media: "write",
+    };
+    for (const tool of WISTIA_TOOLS) {
+      const riskLevel = expectedRisks[tool.name];
+      expect(riskLevel).toBeDefined();
+      expect(wistiaRisk(tool.name)).toBe(riskLevel);
+      expect(registered?.risk(tool.name)).toBe(riskLevel);
+      expect(
+        isCurrentWistiaCatalogEntry({
+          toolName: tool.name,
+          versionHash: descriptorHash(tool, riskLevel),
+          schemaHash: stableHash(tool.inputSchema),
+          riskLevel,
+        }),
+      ).toBe(true);
+    }
     expect(wistiaRisk("wistia_unknown")).toBe("write");
     expect(
       isCurrentWistiaCatalogEntry({
