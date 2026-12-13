@@ -205,7 +205,9 @@ export type ProviderLimitWaitRelease =
   /** An account was revoked or removed, so limits reported on it no longer apply. */
   | "ai_connection_revoked"
   /** Someone replied on the task; the reply rechecks the wait now. */
-  | "user_reply";
+  | "user_reply"
+  /** A later run of the agent got a provider answer, so its allowance may be back. */
+  | "provider_recovered";
 
 /**
  * Makes waiting provider limit retries due now, so each rechecks availability
@@ -307,6 +309,32 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   });
   if (!input.publications) publications.forEach(publishActivity);
   return releasedIds;
+}
+
+const PROVIDER_LIMIT_RUN_ERROR_CODES = ["native_provider_usage_limit", "provider_quota", "provider_limit_wait"];
+
+export function runShowsProviderRecovered(run: Pick<HeartbeatRun, "status" | "errorCode" | "usageJson" | "resultJson">): boolean {
+  if (run.status === "succeeded") return true;
+  const outputTokens = parseObject(run.usageJson).outputTokens;
+  if (typeof outputTokens !== "number" || outputTokens <= 0) return false;
+  if (parseObject(run.resultJson).providerFailure != null) return false;
+  return !PROVIDER_LIMIT_RUN_ERROR_CODES.includes(run.errorCode ?? "");
+}
+
+export async function releaseProviderLimitWaitsAfterRecovery(
+  db: Db,
+  run: Pick<HeartbeatRun, "companyId" | "agentId" | "status" | "errorCode" | "usageJson" | "resultJson" | "contextSnapshot">,
+  now?: Date,
+): Promise<string[]> {
+  if (!runShowsProviderRecovered(run)) return [];
+  const credential = runProviderLimitCredential(run.contextSnapshot);
+  return releaseProviderLimitWaits(db, {
+    companyId: run.companyId,
+    agentId: run.agentId,
+    reason: "provider_recovered",
+    ...(credential.kind === "grants" ? { grantIds: credential.grantIds } : {}),
+    now,
+  });
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

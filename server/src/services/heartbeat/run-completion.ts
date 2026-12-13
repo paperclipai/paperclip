@@ -65,6 +65,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { releaseProviderLimitWaitsAfterRecovery } from "./provider-limit-wait.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
@@ -850,6 +851,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
 
     const finalizedRun = persistedRun ?? (await getRun(run.id));
+    if (finalizedRun) {
+      await releaseProviderLimitWaitsAfterRecovery(db, finalizedRun).catch((err) => {
+        logger.warn({ err, runId: run.id }, "failed to release provider limit waits after a recovered run");
+      });
+    }
     const settleAgent = () => finalizeAgentStatus(agent.id, outcome, runErrorMessage, {
       keepIdleOnFailure:
         outcome === "failed" &&

@@ -14,6 +14,8 @@ const PROVIDER_LIMIT_ERROR_CODES = ["native_provider_usage_limit", "provider_quo
 /** Limit evidence older than this is ignored, and no limit holds a retry longer. */
 const NATIVE_PROVIDER_LIMIT_WINDOW_MS = 24 * 60 * 60_000;
 const LIMIT_EVIDENCE_ROWS = 20;
+const providerRespondedSql = sql<boolean>`case when jsonb_typeof(${heartbeatRuns.usageJson} -> 'outputTokens') = 'number'
+  then (${heartbeatRuns.usageJson} ->> 'outputTokens')::numeric > 0 else false end`;
 
 type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null; grantId?: string | null };
 
@@ -148,7 +150,8 @@ export type AgentProviderLimitCooldown = {
 /**
  * The latest known provider limit for this agent's credential, from the
  * current failure or from the agent's recent runs on that same credential. A
- * later successful run on the credential clears older evidence. Evidence from
+ * later successful run on the credential, or a later run with provider output
+ * and no limit failure, clears older evidence. Evidence from
  * another credential, or from a revoked or removed one, never applies.
  */
 export async function agentProviderLimitCooldown(db: Db, input: {
@@ -175,6 +178,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`,
       retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`,
       contextSnapshot: sql<unknown>`jsonb_build_object('aiConnection', ${heartbeatRuns.contextSnapshot} -> 'aiConnection')`,
+      providerResponded: providerRespondedSql,
     })
     .from(heartbeatRuns)
     .where(and(
@@ -187,6 +191,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       quotaScopeEvidenceFilter(input.quotaScope ?? null),
       or(
         eq(heartbeatRuns.status, "succeeded"),
+        providerRespondedSql,
         inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
         inArray(sql<string>`${heartbeatRuns.resultJson} #>> '{providerFailure,category}'`, PROVIDER_LIMIT_CATEGORIES),
       ),
@@ -225,6 +230,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     // A newer billing refusal supersedes an older estimate or reported reset.
     if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
     let recorded = limitEvidence(failure, row.observedAt, row.id);
+    if (recorded === null && row.providerResponded === true && !PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) break;
     if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
       const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
       recorded = Number.isFinite(reset)
