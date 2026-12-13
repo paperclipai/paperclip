@@ -111,6 +111,7 @@ export const worldBankOperations: readonly WorldBankOperation[] = [
             description: "Optional exact World Bank indicator code to fetch directly (for example: NY.GDP.MKTP.CD).",
             minLength: 1,
             maxLength: 100,
+            pattern: "^(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$",
           },
           source: {
             type: "integer",
@@ -162,6 +163,7 @@ export const worldBankOperations: readonly WorldBankOperation[] = [
             description: "World Bank indicator code (for example: NY.GDP.MKTP.CD, SP.POP.TOTL, FP.CPI.TOTL.ZG).",
             minLength: 1,
             maxLength: 100,
+            pattern: "^(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$",
           },
           date: {
             type: "string",

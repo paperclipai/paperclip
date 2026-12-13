@@ -50,13 +50,13 @@ describe("World Bank REST connector", () => {
   });
 
   it("probes /country/US and invokes all 4 tools without sending Authorization header", async () => {
-    const seen: Array<{ url: string; method: string; authHeader: string | undefined }> = [];
+    const seen: Array<{ url: string; method: string; hasAnyAuthHeader: boolean }> = [];
     const request: WorldBankRequest = async (url, init) => {
       const headers = (init.headers ?? {}) as Record<string, string>;
       seen.push({
         url,
         method: init.method ?? "GET",
-        authHeader: headers.Authorization ?? headers.authorization,
+        hasAnyAuthHeader: Object.keys(headers).some((k) => k.toLowerCase() === "authorization"),
       });
       const parsed = new URL(url);
       if (parsed.pathname === "/v2/country/US") {
@@ -121,7 +121,10 @@ describe("World Bank REST connector", () => {
       return jsonResponse([{ message: [{ id: "120", key: "Invalid value", value: "Not valid" }] }], 200);
     };
 
-    const client = worldBankClient({}, request);
+    const client = worldBankClient(
+      { Authorization: "Bearer caller-secret", authorization: "Bearer lower-secret" },
+      request,
+    );
     expect(await client.probe()).toEqual({ ok: true, sampleCountry: "United States" });
 
     const countriesRes = (await client.invoke("world_bank_list_countries", {
@@ -155,7 +158,7 @@ describe("World Bank REST connector", () => {
     expect(seen).toHaveLength(5);
     for (const req of seen) {
       expect(req.method).toBe("GET");
-      expect(req.authHeader).toBeUndefined();
+      expect(req.hasAnyAuthHeader).toBe(false);
       expect(new URL(req.url).searchParams.get("format")).toBe("json");
     }
     expect(new URL(seen[1]!.url).pathname).toBe("/v2/country");
@@ -165,11 +168,27 @@ describe("World Bank REST connector", () => {
   });
 
   it("rejects unknown tools and invalid country/indicator/date inputs", async () => {
-    const client = worldBankClient({}, async () => jsonResponse([]));
+    let calls = 0;
+    const client = worldBankClient({}, async () => {
+      calls += 1;
+      return jsonResponse([]);
+    });
     await expect(client.invoke("world_bank_unknown", {})).rejects.toMatchObject({ status: 404 });
     await expect(client.invoke("world_bank_get_country", { countryCode: "INVALID" })).rejects.toMatchObject({
       status: 400,
     });
+    await expect(client.invoke("world_bank_list_indicators", { indicatorId: "." })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(client.invoke("world_bank_list_indicators", { indicatorId: ".." })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(
+      client.invoke("world_bank_get_indicator_data", {
+        countryCode: "US",
+        indicatorId: "..",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
     await expect(
       client.invoke("world_bank_get_indicator_data", {
         countryCode: "US",
@@ -183,6 +202,7 @@ describe("World Bank REST connector", () => {
         indicatorId: "../etc/passwd",
       }),
     ).rejects.toMatchObject({ status: 400 });
+    expect(calls).toBe(0);
   });
 
   it("maps HTTP-200 World Bank error envelopes, HTTP errors, and 4 MiB response cap", async () => {

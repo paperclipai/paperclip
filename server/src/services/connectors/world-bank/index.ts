@@ -16,7 +16,7 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const COUNTRY_CODE_RE = /^[A-Za-z0-9]{2,3}$/;
 const MULTI_COUNTRY_RE = /^(?:all|[A-Za-z0-9]{2,3}(?:;[A-Za-z0-9]{2,3})*)$/i;
 const CODE_FILTER_RE = /^[A-Za-z0-9]{2,10}$/;
-const INDICATOR_ID_RE = /^[A-Za-z0-9._-]{1,100}$/;
+const INDICATOR_ID_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 const DATE_RANGE_RE = /^\d{4}(?::\d{4})?$/;
 
 const record = (value: unknown): Record<string, unknown> =>
