@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "statsig",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "credential-scoped",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List and inspect Statsig feature gates, experiments, dynamic configs, and segments, and create or update feature gates via the reviewed Statsig Console v1 REST API.",
+      "evidence": [
+        "https://docs.statsig.com/console-api/introduction",
+        "https://statsigapi.net/console/v1",
+        "server/src/services/connectors/statsig/index.ts"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via vaulted Statsig Console API key (`STATSIG-API-KEY` header against `https://statsigapi.net/console/v1`), verified all 8 reviewed REST tools (6 read, 2 write) defaulted to Allowed, and executed a real Paperclip agent task (CON-27) calling `statsig_list_gates`, `statsig_get_gate`, and `statsig_list_experiments`, returning gate `paperclip_test_gate` (`Paperclip sandbox test gate`, `idType: userID`, `isEnabled: true`) and `0` experiments read-only. (write mutations verified via unit tests and not separately mutated in automated read-only run)"
     }
   ]
 }
