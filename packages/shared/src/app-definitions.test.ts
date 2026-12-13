@@ -2038,6 +2038,34 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
+it("exposes Postman in the app store with reviewed tools, agent instructions, and Allowed defaults", () => {
+  const pm = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "postman");
+  expect(pm).toBeDefined();
+  expect(pm!.branding?.logoUrl).toBe("/brands/apps/postman.svg");
+  expect(pm!.methods.map((m) => m.key)).toEqual(
+    expect.arrayContaining(["mcp-oauth-minimal", "mcp-oauth-code", "mcp-oauth-full"]),
+  );
+  expect(recommendedDefaultsForApp(pm!, "mcp-oauth-full")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(pm!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(pm!.reviewedTools?.unlisted).toBe("write");
+  expect(pm!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["getAuthenticatedUser", "getWorkspaces", "getCollections", "getEnvironments"]),
+  );
+  expect(pm!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["createCollection", "createEnvironment", "createWorkspace"]),
+  );
+  expect(pm!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["deleteCollection", "deleteEnvironment", "deleteWorkspace"]),
+  );
+  expect(pm!.agentInstructions).toMatchObject({
+    id: "postman-default-v1",
+    version: 1,
+  });
+});
+
 it("exposes Canva in the app store with Allowed read/write defaults", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "canva");
   expect(app).toBeDefined();
