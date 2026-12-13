@@ -3311,6 +3311,38 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "fillout",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Fillout/Zite workspaces, tables, schemas, records, read-only SQL queries, apps, and automations via Fillout's official hosted MCP server using a vaulted Bearer developer API key.",
+      "evidence": [
+        "https://mcp.fillout.com/mcp",
+        "https://www.fillout.com/help/fillout-rest-api"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
+      "keyPermissions": "Create a developer API key in Fillout Settings -> Developer settings. The key inherits the account's workspace permissions; Paperclip cannot elevate key permissions."
+    },
+    {
+      "app": "fillout",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "Fillout's OAuth authorization server metadata at https://server.fillout.com/.well-known/oauth-authorization-server does not advertise granular OAuth scopes; Paperclip relies on Fillout's OAuth consent screen.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Fillout/Zite workspaces, tables, schemas, records, read-only SQL queries, apps, and automations via Fillout's official hosted MCP server using browser OAuth 2.0 DCR.",
+      "evidence": [
+        "https://mcp.fillout.com/.well-known/oauth-protected-resource/mcp",
+        "https://server.fillout.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run"
     }
   ]
 }
