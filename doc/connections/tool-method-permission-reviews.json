@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "nhost",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Hasura GraphQL schemas, tracked Postgres tables, and server version, run governed GraphQL queries and mutations, and reload Hasura metadata via Nhost REST/GraphQL APIs (4 read, 2 write tools).",
+      "evidence": [
+        "https://docs.nhost.io/products/graphql/overview"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via Hasura Admin Secret + project subdomain/region, verified all 6 tools (4 read, 2 write) defaulted to Allowed with Track D guidance active, and executed a live read-only Paperclip Runner agent task inspecting version, schema, tracked tables, and GraphQL query data. (write mutations, reconnect, and token revocation not exercised live)",
+      "keyPermissions": "Copy the Hasura Admin Secret from Project Settings -> Secrets in the Nhost dashboard. Grants full admin access to the configured Nhost project's GraphQL and Hasura metadata endpoints."
     }
   ]
 }
