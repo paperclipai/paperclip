@@ -3376,6 +3376,27 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "activepieces",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp",
+        "openid",
+        "email",
+        "profile"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect and run Activepieces workflow automations and connected app tools via Activepieces hosted MCP.",
+      "evidence": [
+        "https://mcp.activepieces.com/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.activepieces.com/.well-known/oauth-authorization-server",
+        "https://www.activepieces.com/docs/ai/mcp"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected Activepieces Hosted MCP (https://mcp.activepieces.com/mcp) live in Chrome via OAuth DCR (dotta@paperclip.ing, Paperclip's Project), discovered 51 MCP actions (Read 22, Write 29) all defaulted to Allowed with Track D activepieces-default-v1 ON, and executed a real Paperclip Runner task (CON-50) invoking ap_list_flows, ap_flow_structure, ap_list_folders, and ap_list_tables against live workspace data (Paperclip Test Flow 9H8jc22M4UpjjPU1UWcT6, DISABLED draft, 1 EMPTY trigger step, 0 folders, 0 tables, zero mutations). (Write tools and OAuth token refresh not separately exercised live.)"
     }
   ]
 }
