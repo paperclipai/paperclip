@@ -194,8 +194,8 @@ export function ipinfoClient(
         }
 
         case "ipinfo_batch_lookup": {
-          const ips = args.ips as string[];
-          const serialized = JSON.stringify(ips);
+          const uniqueIps = [...new Set(args.ips as string[])];
+          const serialized = JSON.stringify(uniqueIps);
           if (Buffer.byteLength(serialized, "utf8") > MAX_BYTES) {
             throw failure(413, "ipinfo_input_limit", "The IPinfo request exceeds 4 MiB.");
           }
@@ -209,17 +209,16 @@ export function ipinfoClient(
             });
             const body = expectObject(res.body);
             const results: Record<string, Record<string, unknown>> = {};
-            let matchedCount = 0;
-            for (const ip of ips) {
+            for (const ip of uniqueIps) {
               if (ip in body && isPlainObject(body[ip])) {
                 results[ip] = summarizeIpRecord(body[ip]);
-                matchedCount += 1;
               }
             }
-            if (matchedCount === 0) {
+            const count = Object.keys(results).length;
+            if (count === 0) {
               throw failure(502, "ipinfo_invalid_response", "IPinfo batch response did not contain any requested IP records.");
             }
-            return transport.sanitize({ count: matchedCount, results });
+            return transport.sanitize({ count, results });
           } finally {
             pendingReadPosts.delete(postId);
           }

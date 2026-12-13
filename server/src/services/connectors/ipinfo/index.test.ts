@@ -126,11 +126,12 @@ describe("ipinfo REST connector", () => {
     expect(current.ip).toBe("203.0.113.10");
     expect(current.city).toBe("Austin");
 
-    const batch = (await client.invoke("ipinfo_batch_lookup", { ips: ["8.8.8.8", "1.1.1.1"] })) as {
+    const batch = (await client.invoke("ipinfo_batch_lookup", { ips: ["8.8.8.8", "8.8.8.8", "1.1.1.1"] })) as {
       count: number;
       results: Record<string, { org: string }>;
     };
     expect(batch.count).toBe(2);
+    expect(Object.keys(batch.results)).toEqual(["8.8.8.8", "1.1.1.1"]);
     expect(batch.results["1.1.1.1"]?.org).toBe("AS13335 Cloudflare, Inc.");
     expect(calls).toHaveLength(5);
   });
@@ -185,23 +186,36 @@ describe("ipinfo REST connector", () => {
     });
 
     const controller = new AbortController();
+    let dispatched = false;
+    let signalAborted = false;
+    let markDispatched!: () => void;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      markDispatched = resolve;
+    });
     const abortable = ipinfoClient(
       AUTH_HEADERS,
-      async (_url, init) =>
-        await new Promise<Response>((_resolve, reject) => {
+      async (_url, init) => {
+        dispatched = true;
+        markDispatched();
+        return await new Promise<Response>((_resolve, reject) => {
           init.signal?.addEventListener("abort", () => {
+            signalAborted = true;
             const err = new Error("Aborted");
             err.name = "AbortError";
             reject(err);
           });
-        }),
+        });
+      },
       controller.signal,
     );
     const pending = abortable.invoke("ipinfo_batch_lookup", { ips: ["8.8.8.8"] });
+    await dispatchedPromise;
     controller.abort();
     await expect(pending).rejects.toMatchObject({
       status: 504,
       details: { code: "ipinfo_deadline_exceeded" },
     });
+    expect(dispatched).toBe(true);
+    expect(signalAborted).toBe(true);
   });
 });
