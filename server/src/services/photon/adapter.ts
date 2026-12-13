@@ -700,10 +700,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
           text: parts[index],
           replyTo: options.replyTo,
           replaceMessageId: options.replaceMessageId,
-          ...(singleStandaloneLink ? { enableLinkPreview: true } : {}),
         },
         undefined,
-        options,
+        singleStandaloneLink
+          ? { ...options, enableLinkPreview: true }
+          : options,
       );
       messageIds.push(lastId);
     }
@@ -718,10 +719,9 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
           chatGuid: chat.guid,
           text: previewUrls[index],
           replyTo: options.replyTo,
-          enableLinkPreview: true,
         },
         undefined,
-        options,
+        { ...options, enableLinkPreview: true },
       );
       messageIds.push(lastId);
     }
@@ -761,10 +761,13 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       sha256?: string;
       replyTo?: string;
       replaceMessageId?: string;
-      enableLinkPreview?: boolean;
     },
     file: FileUpload | undefined,
-    options: { retryUnknown?: boolean; assertCurrent(): Promise<void> },
+    options: {
+      retryUnknown?: boolean;
+      enableLinkPreview?: boolean;
+      assertCurrent(): Promise<void>;
+    },
   ): Promise<string> {
     const key = `send:${publicationId}:${part}`;
     const digest = createHash("sha256")
@@ -855,7 +858,7 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
               {
                 clientMessageId,
                 replyTo: payload.replyTo,
-                ...(payload.enableLinkPreview ? { enableLinkPreview: true } : {}),
+                ...(options.enableLinkPreview ? { enableLinkPreview: true } : {}),
               },
             ));
       if (!result.guid || !result.chatGuids.includes(payload.chatGuid))

@@ -34,7 +34,9 @@ export function resolveConfiguredPublicOrigin(
   return (
     normalizeConfiguredOrigin(env.PAPERCLIP_PUBLIC_URL) ??
     normalizeConfiguredOrigin(env.PAPERCLIP_AUTH_PUBLIC_BASE_URL) ??
-    normalizeConfiguredOrigin(env.BETTER_AUTH_URL)
+    normalizeConfiguredOrigin(env.BETTER_AUTH_URL) ??
+    normalizeConfiguredOrigin(env.BETTER_AUTH_BASE_URL) ??
+    normalizeConfiguredOrigin(env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL)
   );
 }
 

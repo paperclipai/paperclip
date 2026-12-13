@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { createHttpClient } from "@photon-ai/advanced-imessage";
 import { describe, expect, it, vi } from "vitest";
 import {
   extractPhotonLinkPreviewUrls,
@@ -18,6 +22,7 @@ import { PhotonState } from "../../services/photon/state.js";
 import type { ChatSdkStatePersistence } from "../../services/chat-sdk-state.js";
 import {
   applyRouteOpenGraph,
+  resolveConfiguredPublicOrigin,
   resolveRouteOpenGraph,
 } from "../../open-graph.js";
 
@@ -235,6 +240,118 @@ describe("Photon Tier 1 rich link preview bubbles", () => {
     expect(f.edit).toHaveBeenCalledTimes(1);
     expect(f.sendText).toHaveBeenCalledTimes(1);
   });
+
+  it("preserves legacy digest compatibility when retrying a pre-upgrade standalone URL record", async () => {
+    const f = createPhotonAdapterFixture();
+    const url = "https://paperclip.staging.paperclip.app/PAP/issues/PAP-8997";
+    const legacyDigest = createHash("sha256")
+      .update(
+        JSON.stringify({
+          chatGuid: f.chatGuid,
+          text: url,
+          replyTo: undefined,
+          replaceMessageId: undefined,
+        }),
+      )
+      .digest("hex");
+    await f.state.update("send:pub-legacy-url:text-0", () => ({
+      schema: 1,
+      digest: legacyDigest,
+      phase: "sending",
+    }));
+
+    const result = await f.adapter.publish(f.threadId, "pub-legacy-url", url, {
+      assertCurrent: async () => {},
+      retryUnknown: true,
+    });
+    expect(result.id).toBe("msg-1");
+    expect(f.sendText).toHaveBeenCalledTimes(1);
+    expect(f.sendText.mock.calls[0]?.[2]).toMatchObject({ enableLinkPreview: true });
+  });
+
+  it("serializes enableLinkPreview through the real @photon-ai/advanced-imessage SDK client", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const chatGuid = "any;-;+15555550199";
+    let seq = 1;
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.includes("/v1/chats:get")) {
+        res.end(
+          JSON.stringify({
+            chat: {
+              guid: chatGuid,
+              displayName: "DM",
+              isGroup: false,
+              isArchived: false,
+              service: "CHAT_SERVICE_TYPE_IMESSAGE",
+              participants: [],
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url?.toLowerCase().includes("typing")) {
+        res.end(JSON.stringify({}));
+        return;
+      }
+      capturedBodies.push(parsed);
+      res.end(
+        JSON.stringify({
+          message: {
+            guid: `real-msg-${seq++}`,
+            chatGuids: [chatGuid],
+            isFromMe: true,
+            dateCreated: new Date().toISOString(),
+            appliedReactions: [],
+            placedStickers: [],
+            content: {
+              attachments: [],
+              formatting: [],
+              mentions: [],
+              text: typeof parsed.text === "string" ? parsed.text : "",
+            },
+          },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const realClient = createHttpClient({
+        address: `http://127.0.0.1:${port}`,
+        tls: false,
+        token: "test-token",
+        retry: false,
+      });
+      const persistence = createTestPersistence();
+      const state = new PhotonState({ companyId: "co-1", endpointId: "ep-1" }, persistence);
+      const auth = new PhotonLineAuthentication(
+        { projectId: "proj-1", lineId: "line-1", phoneNumber: "+15555550100" },
+        "key-1",
+      );
+      const adapter = new PhotonChatAdapter("Codie", auth, state, realClient as never);
+      const threadId = photonThreadId({ lineId: "line-1", chatGuid, isGroup: false });
+
+      const result = await adapter.publish(
+        threadId,
+        "pub-real-sdk",
+        "Check https://nonexistent.invalid/unavailable-preview",
+        { assertCurrent: async () => {} },
+      );
+
+      expect(result.messageIds).toEqual(["real-msg-1", "real-msg-2"]);
+      expect(capturedBodies).toHaveLength(2);
+      expect(capturedBodies[0]?.enableLinkPreview).toBeUndefined();
+      expect(capturedBodies[1]?.enableLinkPreview).toBe(true);
+      expect(capturedBodies[1]?.text).toBe("https://nonexistent.invalid/unavailable-preview");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe("Tier 2A route-aware Open Graph metadata", () => {
@@ -278,6 +395,17 @@ describe("Tier 2A route-aware Open Graph metadata", () => {
       imageUrl: "/og-card.png",
       canonicalUrl: null,
     });
+
+    expect(
+      resolveConfiguredPublicOrigin({
+        BETTER_AUTH_BASE_URL: "https://selfhosted.example.com/app",
+      }),
+    ).toBe("https://selfhosted.example.com");
+    expect(
+      resolveConfiguredPublicOrigin({
+        PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL: "https://runtime.example.com",
+      }),
+    ).toBe("https://runtime.example.com");
   });
 
   it("injects route OG tags into ui/index.html and ships ui/public/og-card.png", () => {
