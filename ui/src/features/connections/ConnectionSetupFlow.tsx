@@ -3260,6 +3260,7 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
+          companyId={selectedCompanyId}
           settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
@@ -3965,6 +3966,7 @@ function normalizeAppLink(value: string): string | null {
 }
 
 function KeyStep({
+  companyId,
   settingsValid = true,
   entry,
   selfHostedGoogleApp = false,
@@ -3999,6 +4001,7 @@ function KeyStep({
   onBack,
   onConnect,
 }: {
+  companyId?: string | null;
   settingsValid?: boolean;
   entry: AppDefinition;
   selfHostedGoogleApp?: boolean;
@@ -4305,6 +4308,25 @@ function KeyStep({
 
   const managedAsana = method?.connectorProfile === "asana.mcp";
   const requirementsUrl = managedAsana ? null : method?.consoleLinks?.docs ?? entry.docsUrl;
+  const [oauthClientEditedByUser, setOauthClientEditedByUser] = useState(false);
+  const [oauthClientFromAgent, setOauthClientFromAgent] = useState(false);
+  useEffect(() => {
+    setOauthClientEditedByUser(false);
+    setOauthClientFromAgent(false);
+  }, [entry.slug]);
+
+  const handleAgentOAuthClientReceived = useCallback(
+    (client: { clientId: string; clientSecret: string | null }) => {
+      if (oauthClientEditedByUser) return;
+      setOauthClientFromAgent(true);
+      onOAuthClientIdChange(client.clientId);
+      if (client.clientSecret !== null) {
+        onOAuthClientSecretChange(client.clientSecret);
+      }
+    },
+    [oauthClientEditedByUser, onOAuthClientIdChange, onOAuthClientSecretChange],
+  );
+
   const closedBetaGoogleWorkspace = entry.slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
   const selfHostedGoogleClient = selfHostedGoogleApp && connectionMethodAcceptsCustomerOAuthClient(method);
   const googleAgentSetupClient = (selfHostedGoogleClient || closedBetaGoogleWorkspace)
@@ -4437,12 +4459,14 @@ function KeyStep({
                 entry={entry}
                 method={method}
                 callbackUrl={oauthCallbackUrl}
+                companyId={companyId}
+                onAgentOAuthClientReceived={handleAgentOAuthClientReceived}
                 alphaNotice={closedBetaGoogleWorkspace ? GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE : null}
                 workspaceServices={inlineWorkspaceServices}
                 onWorkspaceServicesChange={inlineWorkspaceServices ? onWorkspaceServicesChange : undefined}
                 hasCredentials={
-                  oauthClientId.trim().length > 0
-                  || oauthClientSecret.trim().length > 0
+                  !oauthClientFromAgent
+                  && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0)
                 }
                 error={error}
                 manualFields={
@@ -4451,9 +4475,17 @@ function KeyStep({
                     method={method}
                     callbackUrl={oauthCallbackUrl}
                     clientId={oauthClientId}
-                    onClientIdChange={onOAuthClientIdChange}
+                    onClientIdChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientIdChange(next);
+                    }}
                     clientSecret={oauthClientSecret}
-                    onClientSecretChange={onOAuthClientSecretChange}
+                    onClientSecretChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientSecretChange(next);
+                    }}
                     required
                   />
                 }
