@@ -12,6 +12,7 @@ import {
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
+  isPersonRecoveryWakeup,
   isWorkspaceValidationFailedRun,
   readNonEmptyString,
 } from "../domain/values.js";
@@ -311,7 +312,20 @@ async function runReleaseDrain(
 
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
-      agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
+      agent: {
+        agentFound: deferredAgent !== null,
+        invokable: deferredAgent?.invokable ?? false,
+        paused: deferredAgent?.paused === true,
+        errored: deferredAgent?.errored === true,
+        errorRecoveryInvokable: deferredAgent?.errorRecoveryInvokable === true,
+      },
+      wake: {
+        personRequestedRecovery: isPersonRecoveryWakeup({
+          requestedByActorType: workingCandidate.requestedByActorType,
+          reason: workingCandidate.reason,
+          payload: workingCandidate.payload,
+        }),
+      },
       pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake },
     });
 
@@ -320,7 +334,7 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (wakeOutcome.kind === "defer_agent_pause") {
+    if (wakeOutcome.kind === "defer_agent_pause" || wakeOutcome.kind === "defer_agent_error") {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }
@@ -335,8 +349,10 @@ async function runReleaseDrain(
       continue;
     }
 
-    // Unreachable: decideWakeOutcome only returns "promote" when agentFound and invokable are both true.
-    if (!deferredAgent) throw new Error("wake-queue: promoted a deferred wake with no invokable agent");
+    // decideWakeOutcome only returns "promote" when the agent is found and
+    // runnable — invokable, or an errored agent the person-recovery waiver
+    // still admits; the promote path only needs its identity fields.
+    if (!deferredAgent) throw new Error("wake-queue: promoted a deferred wake with no runnable agent");
 
     const promoted = await promoteDeferredWake(ports, run, issue, workingCandidate, deferredAgent, pauseHold, postCommitEffects, input,
       bindingOnlyCommentIds);

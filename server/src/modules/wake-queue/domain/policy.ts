@@ -146,6 +146,10 @@ export type DeferredWakeAgentFacts = {
   /** True when the agent is invokable (status, org chain). Meaningless when agentFound is false. */
   invokable: boolean;
   paused?: boolean;
+  /** True when the agent is non-invokable for the `error` reason specifically. */
+  errored?: boolean;
+  /** True when an errored agent still passes the recovery evaluation — the claim gate's person-recovery waiver. */
+  errorRecoveryInvokable?: boolean;
 };
 
 export type DeferredWakePauseHoldFacts = {
@@ -157,12 +161,17 @@ export type DeferredWakePauseHoldFacts = {
 
 export type DeferredWakeOutcomeFacts = {
   agent: DeferredWakeAgentFacts;
+  /** Facts about the deferred wake itself; absent means ordinary (not person-requested recovery) work. */
+  wake?: {
+    personRequestedRecovery?: boolean;
+  };
   pauseHold: DeferredWakePauseHoldFacts;
 };
 
 export type DeferredWakeOutcomeDecision =
   | { kind: "fail_not_invokable" }
   | { kind: "defer_agent_pause" }
+  | { kind: "defer_agent_error" }
   | { kind: "cancel_pause_hold" }
   | { kind: "promote" };
 
@@ -188,8 +197,25 @@ export function decideQueuedCommentAction(
 export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWakeOutcomeDecision {
   const { agent, pauseHold } = facts;
 
-  if (!agent.agentFound || (!agent.invokable && !agent.paused)) {
+  if (!agent.agentFound) {
     return { kind: "fail_not_invokable" };
+  }
+
+  if (!agent.invokable && !agent.paused) {
+    if (!agent.errored) {
+      return { kind: "fail_not_invokable" };
+    }
+    // An errored agent still runs the recovery a person asked for; every
+    // other wake waits deferred until the agent's error clears, the same
+    // way a paused agent's wake waits, instead of dying here.
+    if (
+      agent.errorRecoveryInvokable === true &&
+      facts.wake?.personRequestedRecovery === true &&
+      !(pauseHold.activePauseHold && !pauseHold.treeHoldInteractionWake)
+    ) {
+      return { kind: "promote" };
+    }
+    return { kind: "defer_agent_error" };
   }
 
   if (pauseHold.activePauseHold && !pauseHold.treeHoldInteractionWake) {

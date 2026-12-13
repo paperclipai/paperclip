@@ -275,6 +275,42 @@ describe("decideWakeOutcome", () => {
       expected: { kind: "fail_not_invokable" },
     },
     {
+      name: "promote: an errored agent runs the recovery a person asked for",
+      facts: {
+        ...baseWakeOutcomeFacts,
+        agent: { agentFound: true, invokable: false, errored: true, errorRecoveryInvokable: true },
+        wake: { personRequestedRecovery: true },
+      },
+      expected: { kind: "promote" },
+    },
+    {
+      name: "defer_agent_error: a person-requested recovery wake still waits on a broken reporting chain",
+      facts: {
+        ...baseWakeOutcomeFacts,
+        agent: { agentFound: true, invokable: false, errored: true, errorRecoveryInvokable: false },
+        wake: { personRequestedRecovery: true },
+      },
+      expected: { kind: "defer_agent_error" },
+    },
+    {
+      name: "defer_agent_error: an ordinary wake waits out the agent's error instead of failing",
+      facts: {
+        ...baseWakeOutcomeFacts,
+        agent: { agentFound: true, invokable: false, errored: true, errorRecoveryInvokable: true },
+        wake: { personRequestedRecovery: false },
+      },
+      expected: { kind: "defer_agent_error" },
+    },
+    {
+      name: "defer_agent_error: an active pause hold still suppresses a person-requested recovery",
+      facts: {
+        agent: { agentFound: true, invokable: false, errored: true, errorRecoveryInvokable: true },
+        wake: { personRequestedRecovery: true },
+        pauseHold: { activePauseHold: true, treeHoldInteractionWake: false },
+      },
+      expected: { kind: "defer_agent_error" },
+    },
+    {
       name: "cancel_pause_hold: an active pause hold with no verified tree-hold interaction",
       facts: { ...baseWakeOutcomeFacts, pauseHold: { activePauseHold: true, treeHoldInteractionWake: false } },
       expected: { kind: "cancel_pause_hold" },
