@@ -2434,8 +2434,8 @@
         "https://www.wix.com/studio/developers/mcp-server",
         "https://mcp.wix.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (2026-12-13, https://mcp.wix.com/mcp via OAuth DCR, 35 tools discovered: 25 read / 6 write / 4 destructive)"
     },
     {
       "app": "xero",
