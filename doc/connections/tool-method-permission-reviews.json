@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "cron-job-org",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List scheduled HTTP cron jobs, inspect job configuration and execution history, and create, update, or delete jobs via the cron-job.org REST API.",
+      "keyPermissions": "Create an API key in the cron-job.org console under Settings → API.",
+      "evidence": [
+        "https://docs.cron-job.org/rest-api.html",
+        "https://api.cron-job.org"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live on 2026-12-13 via vaulted cron-job.org Bearer API key (CON-48): connected in Paperclip UI (6 actions available: 3 read + 3 write, all Allowed, Track D cron-job-org-default-v1 enabled) and executed all 3 read tools (cron_job_org_list_jobs, cron_job_org_get_job, cron_job_org_get_job_history) via Paperclip Runner returning job 9071689 (Paperclip Test Job, https://example.com/, enabled=false, America/Chicago), 0 history entries, and 0 predictions with zero mutations. Write tools (cron_job_org_create_job, cron_job_org_update_job, cron_job_org_delete_job) verified via unit tests only (not run live). Not run: reconnect and revocation."
     }
   ]
 }

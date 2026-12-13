@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { CRON_JOB_ORG_TOOLS, isCronJobOrgConnection, isCurrentCronJobOrgCatalogEntry, cronJobOrgClient, cronJobOrgRisk } from "./cron-job-org/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -44,6 +45,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: vercelRisk, isCurrent: isCurrentVercelCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       vercelClient(headers, request, settings(connection).teamId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "cron-job-org", name: "cron-job.org",
+    matches: isCronJobOrgConnection, tools: CRON_JOB_ORG_TOOLS,
+    risk: cronJobOrgRisk, isCurrent: isCurrentCronJobOrgCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      cronJobOrgClient(headers, request, signal, deadlineAt),
   },
   {
     sourceTemplateKey: "linkedin", name: "LinkedIn",
