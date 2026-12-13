@@ -3102,7 +3102,80 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
-function toCompactIssue(issue: any): CompactIssue {
+export async function redactIssueRelationEdgesRows<T extends {
+  id: string;
+  blockedBy?: IssueRelationIssueSummary[];
+  blocks?: IssueRelationIssueSummary[];
+}>(
+  rows: T[],
+  resolveReadableIds: (edgeIds: string[]) => Promise<Set<string>>,
+): Promise<T[]> {
+  const pending: IssueRelationIssueSummary[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.blockedBy && row.blockedBy.length > 0) {
+      for (let j = 0; j < row.blockedBy.length; j++) {
+        pending.push(row.blockedBy[j]!);
+      }
+    }
+    if (row.blocks && row.blocks.length > 0) {
+      for (let j = 0; j < row.blocks.length; j++) {
+        pending.push(row.blocks[j]!);
+      }
+    }
+  }
+  if (pending.length === 0) return rows;
+
+  const edgeIds = new Set<string>();
+  while (pending.length > 0) {
+    const issue = pending.pop()!;
+    if (edgeIds.has(issue.id)) continue;
+    edgeIds.add(issue.id);
+    if (issue.terminalBlockers && issue.terminalBlockers.length > 0) {
+      for (let j = 0; j < issue.terminalBlockers.length; j++) {
+        pending.push(issue.terminalBlockers[j]!);
+      }
+    }
+  }
+  const readableIds = await resolveReadableIds([...edgeIds]);
+  const redact = (
+    issue: IssueRelationIssueSummary,
+    ancestors = new Set<string>(),
+  ): IssueRelationIssueSummary | IssueLockedStub => {
+    if (!readableIds.has(issue.id)) {
+      return { id: issue.id, identifier: issue.identifier, locked: true };
+    }
+    const { terminalBlockers, ...visibleFields } = issue;
+    if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
+    const nextAncestors = new Set(ancestors).add(issue.id);
+    return {
+      ...visibleFields,
+      ...(terminalBlockers
+        ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
+        : {}),
+    };
+  };
+  return rows.map((row) => {
+    const hasBlockedBy = row.blockedBy !== undefined && row.blockedBy.length > 0;
+    const hasBlocks = row.blocks !== undefined && row.blocks.length > 0;
+    if (!hasBlockedBy && !hasBlocks) return row;
+    return {
+      ...row,
+      ...(hasBlockedBy ? { blockedBy: row.blockedBy!.map((issue) => redact(issue)) } : {}),
+      ...(hasBlocks ? { blocks: row.blocks!.map((issue) => redact(issue)) } : {}),
+    };
+  }) as T[];
+}
+
+function toCompactIssue(
+  issue: any,
+  overrides?: {
+    activeRecoveryAction?: unknown;
+    interruption?: unknown;
+    successfulRunHandoff?: unknown;
+    listProjection?: "index" | "rows";
+  },
+): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
     id: issue.id,
@@ -3175,10 +3248,20 @@ function toCompactIssue(issue: any): CompactIssue {
     ...(issue.isArchivedForMe !== undefined
       ? { isArchivedForMe: issue.isArchivedForMe }
       : {}),
-    activeRecoveryAction: issue.activeRecoveryAction ?? null,
-    interruption: issue.interruption ?? null,
-    successfulRunHandoff: issue.successfulRunHandoff ?? null,
-  };
+    activeRecoveryAction:
+      overrides && "activeRecoveryAction" in overrides
+        ? (overrides.activeRecoveryAction ?? null)
+        : (issue.activeRecoveryAction ?? null),
+    interruption:
+      overrides && "interruption" in overrides
+        ? (overrides.interruption ?? null)
+        : (issue.interruption ?? null),
+    successfulRunHandoff:
+      overrides && "successfulRunHandoff" in overrides
+        ? (overrides.successfulRunHandoff ?? null)
+        : (issue.successfulRunHandoff ?? null),
+    ...(overrides?.listProjection ? { listProjection: overrides.listProjection } : {}),
+  } as CompactIssue;
 }
 
 function compactIssueListEtag(issues: CompactIssue[]): string {
@@ -5874,7 +5957,10 @@ export function issueRoutes(
       pending.push(...(issue.terminalBlockers ?? []));
     }
     const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
-    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
+    const redact = (
+    issue: IssueRelationIssueSummary,
+    ancestors = new Set<string>(),
+  ): IssueRelationIssueSummary | IssueLockedStub => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
       if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
@@ -5913,33 +5999,9 @@ export function issueRoutes(
     blockedBy?: IssueRelationIssueSummary[];
     blocks?: IssueRelationIssueSummary[];
   }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
-    const related = rows.flatMap((row) => [...(row.blockedBy ?? []), ...(row.blocks ?? [])]);
-    const edgeIds = new Set<string>();
-    const pending = [...related];
-    while (pending.length > 0) {
-      const issue = pending.pop()!;
-      if (edgeIds.has(issue.id)) continue;
-      edgeIds.add(issue.id);
-      pending.push(...(issue.terminalBlockers ?? []));
-    }
-    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
-    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
-      if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
-      const { terminalBlockers, ...visibleFields } = issue;
-      if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
-      const nextAncestors = new Set(ancestors).add(issue.id);
-      return {
-        ...visibleFields,
-        ...(terminalBlockers
-          ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
-          : {}),
-      };
-    };
-    return rows.map((row) => ({
-      ...row,
-      ...(row.blockedBy ? { blockedBy: row.blockedBy.map((issue) => redact(issue)) } : {}),
-      ...(row.blocks ? { blocks: row.blocks.map((issue) => redact(issue)) } : {}),
-    })) as T[];
+    return redactIssueRelationEdgesRows(rows, (edgeIds) =>
+      readableIssueIds(req, companyId, edgeIds),
+    );
   }
 
   async function assertIssueWriteInfluenceAllowed(
@@ -9016,7 +9078,9 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
+      const body = result.map((issue) =>
+        toCompactIssue(issue, { listProjection: "index" }),
+      );
       return {
         kind: "compact",
         body,
@@ -9054,12 +9118,12 @@ export function issueRoutes(
     }
     if (compactView) {
       const compactResult = result.map((issue) =>
-        ({ ...toCompactIssue({
-          ...issue,
+        toCompactIssue(issue, {
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+          ...(view === "rows" ? { listProjection: "rows" as const } : {}),
+        }),
       );
       return {
         kind: "compact",
