@@ -64,6 +64,22 @@ describe("isPersonRecoveryWakeup", () => {
     expect(isPersonRecoveryWakeup({ requestedByActorType: "user" })).toBe(false);
   });
 
+  it("refuses a Slack board comment even though it carries resume markers", () => {
+    // The board path marks every message resumeIntent to reopen the issue, so
+    // an ordinary Slack reply is continuation work, not a recovery request.
+    const payload = {
+      issueId: "issue-1",
+      commentId: "comment-1",
+      resumeIntent: true,
+      followUpRequested: true,
+      slackBoardComment: true,
+      [DEFERRED_WAKE_CONTEXT_KEY]: { resumeIntent: true, followUpRequested: true, slackBoardComment: true },
+    };
+    expect(
+      isPersonRecoveryWakeup({ requestedByActorType: "user", reason: "issue_commented", payload }),
+    ).toBe(false);
+  });
+
   it("never treats a non-person wake as recovery", () => {
     expect(
       isPersonRecoveryWakeup({
