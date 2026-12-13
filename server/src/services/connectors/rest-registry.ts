@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { OPEN_METEO_TOOLS, isOpenMeteoConnection, isCurrentOpenMeteoCatalogEntry, openMeteoClient, openMeteoRisk } from "./open-meteo/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "open-meteo", name: "Open-Meteo",
+    matches: isOpenMeteoConnection, tools: OPEN_METEO_TOOLS,
+    risk: openMeteoRisk, isCurrent: isCurrentOpenMeteoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      openMeteoClient(headers, request, signal, deadlineAt),
   },
 ];
 
