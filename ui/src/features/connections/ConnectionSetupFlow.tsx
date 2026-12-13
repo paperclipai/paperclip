@@ -3294,8 +3294,8 @@ function StandardConnectionSetupFlow({
             setGoogleSheetsLinks(next);
             setGoogleSheetsError(null);
           }}
-          workspaceServices={isGoogleWorkspaceUnifiedSlug(entry.slug) ? (workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION) : undefined}
-          onWorkspaceServicesChange={isGoogleWorkspaceUnifiedSlug(entry.slug) ? (next) => {
+          workspaceServices={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION) : undefined}
+          onWorkspaceServicesChange={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (next) => {
             setWorkspaceDraft(next);
             workspaceSelectionRef.current = next;
           } : undefined}
@@ -3305,7 +3305,7 @@ function StandardConnectionSetupFlow({
           // reconnected accounts. Cancel is the separate exit to the app list.
           onBack={backToGallery}
           onConnect={() => {
-            if (isGoogleWorkspaceUnifiedSlug(entry.slug) && !workspaceSelectionRef.current) {
+            if (isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection && !workspaceSelectionRef.current) {
               const selected = workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION;
               workspaceSelectionRef.current = selected;
             }

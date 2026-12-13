@@ -14,7 +14,15 @@
   "branding": {
     "logoUrl": "/brands/apps/google-people.svg"
   },
-  "urlPatterns": [],
+  "urlPatterns": [
+    "https://console.cloud.google.com/auth/clients/*"
+  ],
+  "setupPrerequisite": {
+    "title": "Google Developer Preview access required",
+    "description": "Google must register the Workspace email and the Cloud project that owns the OAuth client before Google Workspace MCP services can be used.",
+    "actionLabel": "Check preview enrollment",
+    "actionUrl": "https://developers.google.com/workspace/preview"
+  },
   "redirectConstraints": "https-or-loopback-http",
   "methods": [
     {

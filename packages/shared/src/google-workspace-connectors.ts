@@ -13,9 +13,18 @@ export const GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE =
   "This connector is in alpha, you will have to reconnect when the official Paperclip Google Connector is released.";
 
 const WORKSPACE_GROUP_APIS: Record<keyof GoogleWorkspaceServiceSelection, readonly string[]> = {
-  gmail: ["Gmail API"],
-  drive: ["Google Drive API", "Google Docs API", "Google Sheets API", "Google Slides API"],
-  calendar: ["Google Calendar API"],
+  gmail: ["Gmail API", "Gmail MCP API"],
+  drive: [
+    "Google Drive API",
+    "Drive MCP API",
+    "Google Docs API",
+    "Docs MCP API",
+    "Google Sheets API",
+    "Sheets MCP API",
+    "Google Slides API",
+    "Slides MCP API",
+  ],
+  calendar: ["Google Calendar API", "Calendar MCP API"],
 };
 
 export function googleWorkspaceApisForSelection(selection: GoogleWorkspaceServiceSelection): string[] {
@@ -273,7 +282,10 @@ export function isGoogleWorkspaceConnectorProfileId(value: string): value is Goo
 }
 
 export const GOOGLE_WORKSPACE_APP_SLUGS: readonly string[] = Object.freeze([
-  ...new Set(Object.values(GOOGLE_WORKSPACE_CONNECTOR_PROFILES).map((profile) => profile.appSlug)),
+  ...new Set([
+    ...Object.values(GOOGLE_WORKSPACE_CONNECTOR_PROFILES).map((profile) => profile.appSlug),
+    GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  ]),
 ]);
 
 export function isGoogleWorkspaceSourceTemplateKey(key: unknown): boolean {
