@@ -1,6 +1,6 @@
 import { and, eq, gte, lte, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, companies, costEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, costEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
 import { executionIssueCondition } from "./issue-visibility.js";
@@ -131,16 +131,27 @@ export function dashboardService(db: Db) {
           run.status AS status,
           run.error_code AS error_code,
           (run.id IN (SELECT id FROM recovered_runs)) AS recovered,
+          (
+            run.status = 'cancelled'
+            AND run.error_code = 'issue_reassigned'
+            AND EXISTS (
+              SELECT 1 FROM ${activityLog} AS log
+              WHERE log.run_id = run.id
+                AND log.action = 'issue.updated'
+                AND log.details->>'interruptedRunId' = run.id::text
+            )
+          ) AS handed_off,
           count(*)::double precision AS count
         FROM ${heartbeatRuns} AS run
         WHERE run.company_id = ${companyId}
           AND run.created_at >= ${runActivityStart.toISOString()}::timestamptz
-        GROUP BY date, run.status, run.error_code, recovered
+        GROUP BY date, run.status, run.error_code, recovered, handed_off
       `))) as unknown as Iterable<{
         date: string;
         status: string;
         error_code: string | null;
         recovered: boolean | string;
+        handed_off: boolean | string;
         count: number | string;
       }>;
 
@@ -165,7 +176,8 @@ export function dashboardService(db: Db) {
         const status = String(row.status);
         // Postgres booleans can arrive as JS boolean or "t"/"true" depending on driver.
         const recovered = row.recovered === true || row.recovered === "t" || row.recovered === "true";
-        if (status === "succeeded") {
+        const handedOff = row.handed_off === true || row.handed_off === "t" || row.handed_off === "true";
+        if (status === "succeeded" || handedOff) {
           bucket.succeeded += count;
         } else if (
           status === "failed" ||
