@@ -1811,6 +1811,14 @@ function StandardConnectionSetupFlow({
     fixedGrantKind ?? permittedGrantKindFor(method, grantKind, Boolean(requestedAgentId));
   const effectiveGrantKind = grantKindForMethod(selectedSetupMethod);
   const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
+  // With no group picked, a fresh OAuth connection would finish with no saved
+  // access and fall back to the all-agents default.
+  const agentGroupSelectionMissing = installChoice === "groups"
+    && effectiveGrantKind !== "agent"
+    && installGroupIds.size === 0
+    && !connectionIntentId
+    && !resumeConnectionId
+    && !reconnectConnectionId;
   // A dedicated agent identity is never "all agents": keep the picker on so
   // the connect request can name its one agent.
   useEffect(() => {
@@ -1839,6 +1847,9 @@ function StandardConnectionSetupFlow({
       if (requiredAgentId && !resumeConnectionId && !reconnectConnectionId
         && installChoice !== "all" && !installAgentIds.has(requiredAgentId)) {
         throw new Error("Include the requesting agent or choose all agents to continue this task.");
+      }
+      if (agentGroupSelectionMissing && !customerClientResumeRef.current) {
+        throw new Error("Choose at least one agent group to continue.");
       }
       const connectEntry = entryOverride ?? entry;
       let result: ConnectToolAppResult;
@@ -2755,13 +2766,14 @@ function StandardConnectionSetupFlow({
   // agent identity must name exactly one agent before it can connect.
   const preservesAgentAccess = Boolean((automaticOAuthEntry && (resumableOAuthConnection || reconnectConnection)) || reconnectConnection?.connectionPurpose === "ai");
   const dedicatedAgentMissing = effectiveGrantKind === "agent" && !requestedAgentId && !preservesAgentAccess && installAgentIds.size !== 1;
+  const accessSelectionMissing = dedicatedAgentMissing || (agentGroupSelectionMissing && !preservesAgentAccess);
   const renderConnectionDefaults = step === "key" ? (
     (extra?: ReactNode, forceOpen?: boolean) => (
     <>
     <ConnectionAccessDefaults
       key="connection-defaults"
       extra={extra}
-      forceOpen={forceOpen || dedicatedAgentMissing}
+      forceOpen={forceOpen || accessSelectionMissing}
       companyId={selectedCompanyId}
       sentence={connectionDefaultSummarySentence({
         grantKind: effectiveGrantKind,
@@ -2978,7 +2990,8 @@ function StandardConnectionSetupFlow({
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
         && !isGoogleWorkspaceUnifiedSlug(entry.slug)
-        && additionalSettingsValid,
+        && additionalSettingsValid
+        && !accessSelectionMissing,
       ),
       begin: () => void beginDirectOAuth(),
     };
@@ -3007,7 +3020,7 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid}
+        settingsValid={additionalSettingsValid && !accessSelectionMissing}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={beginDirectOAuth}
@@ -3301,7 +3314,7 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
-          settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
+          settingsValid={additionalSettingsValid && !accessSelectionMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}

@@ -182,6 +182,20 @@ describe("AppsConnect — GitHub for agent groups", () => {
     expect(assignConnectionMock).toHaveBeenCalledWith("conn-github", ["group-1"]);
   });
 
+  it("keeps a member from connecting GitHub before choosing an agent group", async () => {
+    boardAccessMock.role = "member";
+    await render();
+    await openAccessAdvanced();
+
+    const continueButton = buttonByText("Continue to GitHub");
+    expect(continueButton?.disabled).toBe(true);
+    await click(continueButton);
+    expect(connectAppMock).not.toHaveBeenCalled();
+
+    await chooseReleaseBotsGroup();
+    expect(buttonByText("Continue to GitHub")?.disabled).toBe(false);
+  });
+
   it("keeps the agent choices of a Copilot AI connection for a member", async () => {
     boardAccessMock.role = "member";
     mockParams.appKey = "github-copilot";
