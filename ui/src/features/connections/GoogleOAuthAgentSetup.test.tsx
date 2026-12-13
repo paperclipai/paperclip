@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import {
   appDefinitionForDeployment,
   getConnectableAppDefinition,
@@ -110,9 +113,44 @@ describe("GoogleOAuthAgentSetup", () => {
     expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
   });
 
-  it("opens Advanced automatically when defaultAdvancedOpen is true", () => {
-    renderSetup({ defaultAdvancedOpen: true });
+  it("opens Advanced automatically when credentials are already filled", () => {
+    renderSetup({ hasCredentials: true });
 
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+  });
+
+  it("reopens Advanced when an error occurs after the user closes it with filled credentials", () => {
+    const entry = getConnectableAppDefinition("google-sheets")!;
+    const method = entry.methods.find((candidate) => candidate.key === "customer-write-oauth")!;
+    document.body.append(host);
+    root = createRoot(host);
+
+    const renderWith = (error: string | null) => {
+      act(() => {
+        root!.render(
+          <GoogleOAuthAgentSetup
+            entry={entry}
+            method={method}
+            callbackUrl="http://localhost:3101/api/tools/oauth/callback"
+            hasCredentials
+            error={error}
+            manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+          />,
+        );
+      });
+    };
+
+    renderWith(null);
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+
+    const advancedTrigger = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Advanced",
+    );
+    expect(advancedTrigger).toBeDefined();
+    flushSync(() => advancedTrigger!.click());
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).toBeNull();
+
+    renderWith("Invalid OAuth client ID");
     expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
   });
 });

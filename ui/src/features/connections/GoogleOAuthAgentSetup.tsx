@@ -65,8 +65,10 @@ export interface GoogleOAuthAgentSetupProps {
   entry: AppDefinition;
   method: ConnectionMethodDef;
   callbackUrl: string | null;
-  /** Opens Advanced automatically when credentials are already filled or an error needs fixing. */
-  defaultAdvancedOpen?: boolean;
+  /** Opens Advanced automatically when credentials are already filled (e.g. reconnect/resume). */
+  hasCredentials?: boolean;
+  /** Reopens Advanced whenever a connection or OAuth error needs attention. */
+  error?: string | null;
   /** Manual OAuth client form rendered inside the Advanced disclosure. */
   manualFields: ReactNode;
 }
@@ -80,14 +82,19 @@ export function GoogleOAuthAgentSetup({
   entry,
   method,
   callbackUrl,
-  defaultAdvancedOpen = false,
+  hasCredentials = false,
+  error = null,
   manualFields,
 }: GoogleOAuthAgentSetupProps) {
-  const [advancedOpen, setAdvancedOpen] = useState(defaultAdvancedOpen);
+  const [advancedOpen, setAdvancedOpen] = useState(hasCredentials || Boolean(error));
 
   useEffect(() => {
-    if (defaultAdvancedOpen) setAdvancedOpen(true);
-  }, [defaultAdvancedOpen]);
+    if (hasCredentials) setAdvancedOpen(true);
+  }, [hasCredentials]);
+
+  useEffect(() => {
+    if (error) setAdvancedOpen(true);
+  }, [error]);
 
   const prompt = useMemo(
     () => buildGoogleOAuthAgentSetupPrompt({ entry, method, callbackUrl }),

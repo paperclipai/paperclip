@@ -4413,11 +4413,11 @@ function KeyStep({
                 entry={entry}
                 method={method}
                 callbackUrl={oauthCallbackUrl}
-                defaultAdvancedOpen={
-                  Boolean(error)
-                  || oauthClientId.trim().length > 0
+                hasCredentials={
+                  oauthClientId.trim().length > 0
                   || oauthClientSecret.trim().length > 0
                 }
+                error={error}
                 manualFields={
                   <OAuthClientFields
                     entry={entry}
