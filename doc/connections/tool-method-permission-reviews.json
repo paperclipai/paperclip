@@ -3311,6 +3311,45 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "mapbox",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "key-scoped",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Search and geocode places, compute routes, isochrones, travel matrices, elevations, spatial geometry, render maps, and submit user feedback via Mapbox hosted MCP.",
+      "evidence": [
+        "https://mcp.mapbox.com/mcp",
+        "https://mcp.mapbox.com/docs/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via vaulted Mapbox Bearer access token against `https://mcp.mapbox.com/mcp`, discovered all 35 MCP tools (33 read, 2 write) with explicit reviewedTools and quarantineNewEntries enabled, confirmed all actions default to Allowed, and executed a real Paperclip Runner agent task returning live geocoding, routing, and elevation results. (feedback/report writes not separately exercised in automated run)"
+    },
+    {
+      "app": "mapbox",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "styles:tiles",
+        "styles:read",
+        "fonts:read",
+        "datasets:read",
+        "tokens:read",
+        "user-feedback:read",
+        "user-feedback:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and geocode places, compute routes, isochrones, travel matrices, elevations, spatial geometry, render maps, and submit user feedback via Mapbox hosted MCP.",
+      "evidence": [
+        "https://mcp.mapbox.com/.well-known/oauth-protected-resource",
+        "https://mcp.mapbox.com/.well-known/oauth-authorization-server",
+        "https://mcp.mapbox.com/docs/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run"
     }
   ]
 }
