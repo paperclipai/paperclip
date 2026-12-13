@@ -99,12 +99,14 @@ export function orshotClient(
         code: "orshot_outcome_unknown",
         transportMessage: (isWrite: boolean) =>
           isWrite
-            ? "Orshot write failed due to a network error; inspect existing assets or credit balance before retrying."
+            ? "Orshot write failed due to a network error; the write or render may have completed and consumed credits. Inspect existing brand assets or account credits before retrying."
             : "Orshot request failed due to a network error.",
-        serverErrorMessage: "Orshot returned an upstream server error.",
-        interruptedMessage: "Orshot response stream was interrupted.",
+        serverErrorMessage:
+          "Orshot returned an upstream server error; the write or render may have completed and consumed credits. Inspect existing brand assets or account credits before retrying.",
+        interruptedMessage:
+          "Orshot response stream was interrupted; the write or render may have completed and consumed credits. Inspect existing brand assets or account credits before retrying.",
         unparseableWriteMessage:
-          "Orshot returned an unparseable write response; inspect existing assets or credit balance before retrying.",
+          "Orshot returned an unparseable write response; the write or render may have completed and consumed credits. Inspect existing brand assets or account credits before retrying.",
       },
       invalidResponse: {
         code: "orshot_invalid_response",
@@ -187,7 +189,19 @@ export function orshotClient(
           type: "hex",
         };
         if (args.tags !== undefined) jsonBody.tags = args.tags;
-        const res = await transport.send({ path: "/brand-assets/colors/create", method: "POST", jsonBody });
+        let res;
+        try {
+          res = await transport.send({ path: "/brand-assets/colors/create", method: "POST", jsonBody });
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 504) {
+            throw failure(
+              504,
+              "orshot_outcome_unknown",
+              "Orshot create brand color timed out; the write may have completed. Inspect existing brand colors before retrying.",
+            );
+          }
+          throw err;
+        }
         const rec = expectObject(res.body, "create brand color", true);
         const data = asRecord(rec.data) ?? rec;
         const id = data.id;
@@ -212,7 +226,19 @@ export function orshotClient(
           },
         };
         if (args.modifications !== undefined) jsonBody.modifications = args.modifications;
-        const res = await transport.send({ path: "/studio/render", method: "POST", jsonBody });
+        let res;
+        try {
+          res = await transport.send({ path: "/studio/render", method: "POST", jsonBody });
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 504) {
+            throw failure(
+              504,
+              "orshot_outcome_unknown",
+              "Orshot studio render timed out; the render may have completed and consumed credits. Check account credit balance before retrying.",
+            );
+          }
+          throw err;
+        }
         const rec = expectObject(res.body, "studio render", true);
         const data = asRecord(rec.data) ?? rec;
         const content = data.content ?? data.url;

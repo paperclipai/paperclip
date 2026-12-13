@@ -191,6 +191,38 @@ describe("Orshot REST connector", () => {
       details: { code: "orshot_outcome_unknown" },
     });
 
+    const writeServerError = orshotClient({ Authorization: `Bearer ${secret}` }, async () =>
+      new Response("upstream error", { status: 500 }),
+    );
+    await expect(
+      writeServerError.invoke("orshot_render_studio_template", { templateId: "tpl_1" }),
+    ).rejects.toSatisfy((err: { status?: number; message?: string; details?: { code?: string } }) => {
+      return (
+        err.status === 502 &&
+        err.details?.code === "orshot_outcome_unknown" &&
+        /before retrying/i.test(String(err.message))
+      );
+    });
+
+    const writeTimeout = orshotClient(
+      { Authorization: `Bearer ${secret}` },
+      async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+      undefined,
+      Date.now() + 20,
+    );
+    await expect(
+      writeTimeout.invoke("orshot_render_studio_template", { templateId: "tpl_1" }),
+    ).rejects.toSatisfy((err: { status?: number; message?: string; details?: { code?: string } }) => {
+      return (
+        err.status === 504 &&
+        err.details?.code === "orshot_outcome_unknown" &&
+        /before retrying/i.test(String(err.message))
+      );
+    });
+
     const overLimit = orshotClient({ Authorization: `Bearer ${secret}` }, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 10), { status: 200 }),
     );
