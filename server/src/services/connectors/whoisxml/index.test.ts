@@ -168,6 +168,119 @@ describe("WhoisXML REST connector", () => {
       `${WHOISXML_AVAILABILITY_URL}/api/v1?domainName=example.com&outputFormat=JSON&apiKey=${encodedKey}`,
       `${WHOISXML_USER_API_URL}/service/account-balance?apiKey=${encodedKey}`,
     ]);
+
+    const specialClient = whoisXmlClient({ Authorization: `Bearer ${TEST_KEY}` }, async (url) => {
+      if (url.startsWith(`${WHOISXML_API_URL}/whoisserver/DNSService?`)) {
+        const parsed = new URL(url);
+        return jsonResponse({
+          DNSData: {
+            domainName: parsed.searchParams.get("domainName"),
+            dnsTypes: "SOA,CAA,SRV",
+            dnsRecords: [
+              {
+                dnsType: "SOA",
+                name: "example.xn--p1ai.",
+                ttl: 3600,
+                admin: "hostmaster.example.xn--p1ai.",
+                host: "ns1.example.xn--p1ai.",
+                serial: 2026121301,
+                refresh: 7200,
+                retry: 900,
+                expire: 1209600,
+                minimum: 86400,
+              },
+              {
+                dnsType: "CAA",
+                name: "example.xn--p1ai.",
+                ttl: 300,
+                flags: 0,
+                tag: "issue",
+                value: "letsencrypt.org",
+              },
+              {
+                dnsType: "SRV",
+                name: "_sip._tcp.example.com.",
+                ttl: 600,
+                priority: 10,
+                weight: 60,
+                port: 5060,
+                target: "sipserver.example.com.",
+              },
+            ],
+          },
+        });
+      }
+      if (url.startsWith(`${WHOISXML_API_URL}/whoisserver/WhoisService?`)) {
+        return jsonResponse({ WhoisRecord: { domainName: "example.xn--p1ai", registrarName: "RU-CENTER" } });
+      }
+      if (url.startsWith(`${WHOISXML_AVAILABILITY_URL}/api/v1?`)) {
+        return jsonResponse({ DomainInfo: { domainName: "example.xn--p1ai", domainAvailability: "AVAILABLE" } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    expect(await specialClient.invoke("whoisxml_lookup_whois", { domainName: "example.xn--p1ai" })).toMatchObject({
+      domainName: "example.xn--p1ai",
+      registrarName: "RU-CENTER",
+    });
+    expect(await specialClient.invoke("whoisxml_check_availability", { domainName: "example.xn--p1ai" })).toEqual({
+      domainName: "example.xn--p1ai",
+      domainAvailability: "AVAILABLE",
+      available: true,
+    });
+    expect(
+      await specialClient.invoke("whoisxml_lookup_dns", { domainName: "_sip._tcp.example.com", types: "SOA,CAA,SRV" }),
+    ).toEqual({
+      domainName: "_sip._tcp.example.com",
+      dnsTypes: "SOA,CAA,SRV",
+      totalCount: 3,
+      hasMore: false,
+      nextOffset: null,
+      records: [
+        {
+          dnsType: "SOA",
+          name: "example.xn--p1ai.",
+          ttl: 3600,
+          address: null,
+          target: null,
+          priority: null,
+          strings: null,
+          admin: "hostmaster.example.xn--p1ai.",
+          host: "ns1.example.xn--p1ai.",
+          serial: 2026121301,
+          refresh: 7200,
+          retry: 900,
+          expire: 1209600,
+          minimum: 86400,
+        },
+        {
+          dnsType: "CAA",
+          name: "example.xn--p1ai.",
+          ttl: 300,
+          address: null,
+          target: null,
+          priority: null,
+          strings: null,
+          flags: 0,
+          tag: "issue",
+          value: "letsencrypt.org",
+        },
+        {
+          dnsType: "SRV",
+          name: "_sip._tcp.example.com.",
+          ttl: 600,
+          address: null,
+          target: "sipserver.example.com.",
+          priority: 10,
+          strings: null,
+          port: 5060,
+          weight: 60,
+        },
+      ],
+    });
+    expect(
+      await specialClient.invoke("whoisxml_lookup_dns", { domainName: "_dmarc.example.com", types: "TXT" }),
+    ).toMatchObject({ domainName: "_dmarc.example.com" });
   });
 
   it("rejects invalid and unknown-key arguments across all 4 tools with zero upstream calls", async () => {

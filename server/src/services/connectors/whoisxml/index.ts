@@ -275,7 +275,7 @@ export function whoisXmlClient(
           if (!obj || typeof obj.dnsType !== "string") {
             throw failure(502, "whoisxml_invalid_response", "WhoisXML returned a malformed DNS record entry.");
           }
-          validated.push({
+          const summary: Record<string, unknown> = {
             dnsType: obj.dnsType,
             name: typeof obj.name === "string" ? obj.name : null,
             ttl: typeof obj.ttl === "number" ? obj.ttl : null,
@@ -283,7 +283,20 @@ export function whoisXmlClient(
             target: typeof obj.target === "string" ? obj.target : null,
             priority: typeof obj.priority === "number" ? obj.priority : null,
             strings: Array.isArray(obj.strings) ? obj.strings.filter((s): s is string => typeof s === "string") : null,
-          });
+          };
+          if (typeof obj.admin === "string") summary.admin = obj.admin;
+          if (typeof obj.host === "string") summary.host = obj.host;
+          if (typeof obj.serial === "number") summary.serial = obj.serial;
+          if (typeof obj.refresh === "number") summary.refresh = obj.refresh;
+          if (typeof obj.retry === "number") summary.retry = obj.retry;
+          if (typeof obj.expire === "number") summary.expire = obj.expire;
+          if (typeof obj.minimum === "number") summary.minimum = obj.minimum;
+          if (typeof obj.flags === "number") summary.flags = obj.flags;
+          if (typeof obj.tag === "string") summary.tag = obj.tag;
+          if (typeof obj.value === "string") summary.value = obj.value;
+          if (typeof obj.port === "number") summary.port = obj.port;
+          if (typeof obj.weight === "number") summary.weight = obj.weight;
+          validated.push(summary);
         }
         const sliced = validated.slice(offset, offset + limit);
         const hasMore = offset + sliced.length < validated.length;

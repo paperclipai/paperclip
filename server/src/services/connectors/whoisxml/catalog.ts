@@ -12,7 +12,15 @@ const domainSchema = z
   .toLowerCase()
   .min(3)
   .max(253)
-  .regex(/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/);
+  .regex(/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9]{1,59}(?:-[a-z0-9]+)*)$/);
+
+const dnsDomainSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(3)
+  .max(253)
+  .regex(/^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9]{1,59}(?:-[a-z0-9]+)*)$/);
 
 const dnsTypeSchema = z
   .string()
@@ -52,7 +60,7 @@ export const whoisXmlOperations: WhoisXmlOperation[] = [
     risk: "read",
     schema: z
       .object({
-        domainName: domainSchema,
+        domainName: dnsDomainSchema,
         types: dnsTypeSchema.optional(),
         limit: z.number().int().min(1).max(100).optional(),
         offset: z.number().int().min(0).optional(),
