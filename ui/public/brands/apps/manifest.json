@@ -301,6 +301,12 @@
       ]
     },
     {
+      "slug": "harvest",
+      "provider": "Harvest",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/harvest.svg"
+    },
+    {
       "slug": "hugging-face",
       "provider": "Hugging Face",
       "catalogVisible": true,
