@@ -102,24 +102,40 @@ function extractDateParts(value: unknown): string | null {
   return nums.map((n, idx) => (idx === 0 ? String(n) : String(n).padStart(2, "0"))).join("-");
 }
 
-function extractAuthors(value: unknown, maxAuthors = 10): string[] {
-  if (!Array.isArray(value)) return [];
+function extractAuthors(
+  value: unknown,
+  maxAuthors = 10,
+): { authors: string[]; authorCount: number; authorsTruncated: boolean } {
+  if (!Array.isArray(value)) {
+    return { authors: [], authorCount: 0, authorsTruncated: false };
+  }
   const authors: string[] = [];
+  let authorCount = 0;
   for (const entry of value) {
     const rec = asRecord(entry);
     if (!rec) continue;
     const org = asNonEmptyString(rec.name);
+    let label: string | null = null;
     if (org) {
-      authors.push(org);
+      label = org;
     } else {
       const given = asNonEmptyString(rec.given);
       const family = asNonEmptyString(rec.family);
       const full = [given, family].filter(Boolean).join(" ").trim();
-      if (full) authors.push(full);
+      if (full) label = full;
     }
-    if (authors.length >= maxAuthors) break;
+    if (label) {
+      authorCount += 1;
+      if (authors.length < maxAuthors) {
+        authors.push(label);
+      }
+    }
   }
-  return authors;
+  return {
+    authors,
+    authorCount,
+    authorsTruncated: authorCount > authors.length,
+  };
 }
 
 function stripAbstractXml(value: unknown): string | null {
@@ -153,6 +169,7 @@ function computeNextOffset(offset: number, returned: number, totalResults: numbe
 
 function normalizeWorkSummary(raw: unknown): Record<string, unknown> {
   const rec = asRecord(raw) ?? {};
+  const { authors, authorCount, authorsTruncated } = extractAuthors(rec.author);
   return {
     doi: asNonEmptyString(rec.DOI),
     title: firstStringFromArray(rec.title),
@@ -164,7 +181,9 @@ function normalizeWorkSummary(raw: unknown): Record<string, unknown> {
       extractDateParts(rec["published-print"]) ??
       extractDateParts(rec["published-online"]) ??
       extractDateParts(rec.issued),
-    authors: extractAuthors(rec.author),
+    authors,
+    authorCount,
+    authorsTruncated,
     citedByCount: asFiniteNumber(rec["is-referenced-by-count"]),
     url: asNonEmptyString(rec.URL),
   };

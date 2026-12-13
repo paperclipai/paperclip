@@ -161,6 +161,8 @@ describe("Crossref reviewed REST connector", () => {
           containerTitle: "Nature",
           publishedDate: "2015-05-27",
           authors: ["Yann LeCun"],
+          authorCount: 1,
+          authorsTruncated: false,
           citedByCount: 80000,
           url: "https://doi.org/10.1038/nature14539",
         },
@@ -269,7 +271,32 @@ describe("Crossref reviewed REST connector", () => {
     });
   });
 
-  it("retries transient HTTP 429 responses within the deadline", async () => {
+  it("reports authorCount and authorsTruncated when a work has more than 10 authors", async () => {
+    const elevenAuthors = Array.from({ length: 11 }, (_, idx) => ({
+      given: `First${idx + 1}`,
+      family: `Last${idx + 1}`,
+    }));
+    const client = crossrefClient({}, async () =>
+      jsonResponse({
+        status: "ok",
+        message: {
+          DOI: "10.1000/many-authors",
+          title: ["Collaborative Paper"],
+          author: elevenAuthors,
+        },
+      }),
+    );
+
+    const work = (await client.invoke("crossref_get_work", {
+      doi: "10.1000/many-authors",
+    })) as { authors: string[]; authorCount: number; authorsTruncated: boolean };
+
+    expect(work.authors).toHaveLength(10);
+    expect(work.authorCount).toBe(11);
+    expect(work.authorsTruncated).toBe(true);
+  });
+
+  it("retries transient HTTP 429 responses within the deadline and stops on abort, deadline, or persistent 429", async () => {
     vi.useFakeTimers();
     try {
       let calls = 0;
@@ -289,6 +316,66 @@ describe("Crossref reviewed REST connector", () => {
       const result = await pending;
       expect(calls).toBe(2);
       expect(result).toEqual({ ok: true, totalWorks: 42 });
+
+      const abortController = new AbortController();
+      let abortCalls = 0;
+      const abortClient = crossrefClient(
+        {},
+        async () => {
+          abortCalls += 1;
+          return new Response("Rate limit exceeded", {
+            status: 429,
+            headers: { "Retry-After": "2" },
+          });
+        },
+        abortController.signal,
+        Date.now() + 10_000,
+      );
+      const abortPending = abortClient.probe();
+      const abortCheck = expect(abortPending).rejects.toMatchObject({
+        status: 504,
+        details: { code: "crossref_deadline_exceeded" },
+      });
+      await Promise.resolve();
+      abortController.abort();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await abortCheck;
+      expect(abortCalls).toBe(1);
+
+      let deadlineCalls = 0;
+      const deadlineClient = crossrefClient(
+        {},
+        async () => {
+          deadlineCalls += 1;
+          return new Response("Rate limit exceeded", {
+            status: 429,
+            headers: { "Retry-After": "2" },
+          });
+        },
+        new AbortController().signal,
+        Date.now() + 500,
+      );
+      await expect(deadlineClient.probe()).rejects.toMatchObject({ status: 429 });
+      expect(deadlineCalls).toBe(1);
+
+      let persistentCalls = 0;
+      const persistentClient = crossrefClient(
+        {},
+        async () => {
+          persistentCalls += 1;
+          return new Response("Rate limit exceeded", {
+            status: 429,
+            headers: { "Retry-After": "1" },
+          });
+        },
+        new AbortController().signal,
+        Date.now() + 10_000,
+      );
+      const persistentPending = persistentClient.probe();
+      const persistentCheck = expect(persistentPending).rejects.toMatchObject({ status: 429 });
+      await vi.advanceTimersByTimeAsync(3_000);
+      await persistentCheck;
+      expect(persistentCalls).toBe(3);
     } finally {
       vi.useRealTimers();
     }
