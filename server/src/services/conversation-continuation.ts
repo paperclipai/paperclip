@@ -4,6 +4,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm"
 import { unionAll } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { sshLeaseParkedForAbandonedFilesSql } from "./ssh-abandoned-files-lease.js";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -290,6 +291,7 @@ export async function listConversationOwnershipBlockers(
         sql`${environmentLeases.status} = 'pending_cleanup'`,
         sql`${environmentLeases.cleanupStatus} = 'failed'`,
       ),
+      sql`not ${sshLeaseParkedForAbandonedFilesSql()}`,
     ))
     .limit(1)
     .as("ownership_unsettled_lease");
@@ -360,7 +362,8 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       and ${environmentLeases.heartbeatRunId} = "heartbeat_runs"."id"
       and (${environmentLeases.releasedAt} is null
         or ${environmentLeases.status} = 'pending_cleanup'
-        or ${environmentLeases.cleanupStatus} = 'failed'))`;
+        or ${environmentLeases.cleanupStatus} = 'failed')
+      and not ${sshLeaseParkedForAbandonedFilesSql()})`;
   const candidates = await db.select({
     run: {
       id: heartbeatRuns.id,

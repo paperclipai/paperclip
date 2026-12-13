@@ -21,6 +21,8 @@ export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_
 export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, input: {
   companyId: string; workspaceId: string; runId: string; epoch: number; snapshotId: string | null;
   location: NonNullable<RemoteWorkspaceAuthority["location"]>;
+  /** Why the epoch ended, recorded on the receipt and the activity entry. */
+  reason?: string;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
     eq(executionWorkspaces.companyId, input.companyId))).for("update");
@@ -37,6 +39,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   const abandoned = { schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: current.epoch, runId: input.runId,
     snapshotId: current.snapshotId, location, providerRef: workspace.providerRef,
     ...(workspace.metadata?.nativeWorkspaceMigration !== undefined ? { nativeWorkspaceMigration: workspace.metadata.nativeWorkspaceMigration } : {}),
+    ...(input.reason ? { reason: input.reason } : {}),
     abandonedAt: new Date().toISOString(), retainUntil: new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() };
   const held = (receipt: unknown) => {
     const value = receipt as { schema?: unknown; released?: unknown; location?: { providerLeaseId?: unknown } } | null;
@@ -57,6 +60,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     updatedAt: new Date() }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, input.companyId))).returning();
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",
     action: "workspace.remote_epoch_abandoned", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
-    details: { abandonedEpoch: current.epoch, epoch: next.epoch, snapshotId: next.snapshotId } });
+    details: { abandonedEpoch: current.epoch, epoch: next.epoch, snapshotId: next.snapshotId,
+      ...(input.reason ? { reason: input.reason } : {}) } });
   return { workspace: saved!, authority: next };
 }

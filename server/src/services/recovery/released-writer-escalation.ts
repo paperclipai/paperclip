@@ -4,7 +4,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
-import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
+import { readRemoteWorkspaceWriterHold, releaseFailedSaveRemoteWorkspaceWriter, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { deliverPendingRecoveryWakes, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
 
@@ -122,7 +122,8 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
     .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId))).for("update");
   let authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
   if (workspace && authority?.dirty && authority.writerRunId) {
-    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority });
+    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority })
+      ?? await releaseFailedSaveRemoteWorkspaceWriter(tx, { workspace, authority });
     if (released) authority = released.authority;
   }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;

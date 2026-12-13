@@ -1,5 +1,6 @@
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { sshLeaseParkedForAbandonedFilesSql } from "./ssh-abandoned-files-lease.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
@@ -129,6 +130,7 @@ export async function pendingRunCleanupRunIds(
         OR EXISTS (SELECT 1 FROM ${environmentLeases}
           WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
             ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map((id) => sql`${id}`), sql`, `)})` : sql``}
+            AND NOT ${sshLeaseParkedForAbandonedFilesSql()}
             AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
                 ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
                   AND ${environmentLeases.cleanupStatus} = 'success', false))
