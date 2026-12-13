@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "aftership",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List enabled carriers, list and inspect shipment trackings and checkpoints, and create, update, or delete trackings via AfterShip Tracking 2024-04 REST API using an as-api-key header.",
+      "evidence": [
+        "https://www.aftership.com/docs/tracking/quickstart/api-quick-start",
+        "https://admin.aftership.com/tracking/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected AfterShip live in Chrome via vaulted as-api-key header (Reads 3 Allowed, Writes 3 Allowed, Track D aftership-default-v1 ON), and executed a strictly read-only Paperclip Runner task (CON-54) invoking all 3 read tools live (5 of 9 couriers including fedex/usps/ups, 2 trackings including seeded USPS 9400111899223197428490 mtrqorkkwyvmfmxm0kg70017 Pending, and get_tracking detail with zero mutations). (Write tools verified via unit tests only; live account kept mutation-free. Reconnect and revocation not run.)",
+      "keyPermissions": "Create an API key in AfterShip under Organization Settings -> API keys with Tracking read/write and Carriers read permissions."
     }
   ]
 }
