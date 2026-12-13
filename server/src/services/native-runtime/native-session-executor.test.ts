@@ -13,6 +13,7 @@ import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
+import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
 import { DurablePrpControlPlane, dispatchToolCallback } from "../../vendor/paperclip-runner/index.js";
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
 import * as pluginCredentialWriteback from "../plugin-task-credential-writeback.js";
@@ -23986,6 +23987,187 @@ describe("runnerd provider runtime wiring", () => {
       expect(task.mock.calls.some(([op]) => ["prepare", "submit", "stop"].includes(op.kind))).toBe(false);
     } finally { portable?.mockRestore(); }
   });
+
+  it.each(["valid", "tampered"] as const)(
+    "reattaches a surviving plugin task across a reusable lease replacement chain (%s)",
+    async mode => {
+      const current = scopedNativeExecution(`plugin-reusable-chain-${mode}`);
+      const rootLeaseId = "root-reusable-lease";
+      const currentLeaseId = "replacement-reusable-lease";
+      const rootRunId = "prior-run-id";
+      const envId = "shared-env-id";
+      const now = new Date();
+      const earlier = new Date(now.getTime() - 60_000);
+      const identity = {
+        runId: current.binding.runId,
+        normalizedSessionId: current.session.normalizedSessionId!,
+        runnerInstanceId: "plugin-runner",
+        environmentLeaseId: rootLeaseId,
+        turnId: "admitted-turn",
+        itemId: "admitted-item",
+      };
+      const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+      await mkdir(join(root, "control-plane"), { recursive: true });
+      await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+
+      const baseLease = {
+        companyId: current.binding.companyId,
+        environmentId: envId,
+        executionWorkspaceId: null,
+        issueId: current.binding.issueId,
+        provider: "plugin:test:driver",
+        providerLeaseId: "same-task",
+        leasePolicy: "reuse_by_environment" as const,
+        expiresAt: new Date(now.getTime() + 600_000),
+      };
+      const rootLeaseDraft = {
+        ...baseLease,
+        id: rootLeaseId,
+        heartbeatRunId: rootRunId,
+        acquiredAt: earlier,
+        releasedAt: now,
+        status: "expired" as const,
+        cleanupStatus: "success" as const,
+        metadata: {
+          driver: "plugin",
+          runnerTaskLease: true,
+          agentId: current.binding.agentId,
+          runnerTaskIdentity: {
+            runnerId: identity.runnerInstanceId,
+            leaseId: rootLeaseId,
+            runId: rootRunId,
+            sessionId: identity.normalizedSessionId,
+            turnId: "prior-turn",
+            itemId: "prior-item",
+          },
+        },
+      };
+      const currentLeaseDraft = {
+        ...baseLease,
+        id: currentLeaseId,
+        heartbeatRunId: current.binding.runId,
+        acquiredAt: now,
+        releasedAt: null,
+        status: "active" as const,
+        cleanupStatus: null,
+        metadata: {
+          driver: "plugin",
+          runnerTaskLease: true,
+          runnerTaskReused: true,
+          runnerTaskDispatched: true,
+          agentId: current.binding.agentId,
+          runnerTaskIdentity: {
+            runnerId: identity.runnerInstanceId,
+            leaseId: rootLeaseId,
+            runId: current.binding.runId,
+            sessionId: identity.normalizedSessionId,
+            turnId: identity.turnId,
+            itemId: identity.itemId,
+          },
+        },
+      };
+      const handoff = createReusableLeaseHandoff(rootLeaseDraft, currentLeaseDraft);
+      const rootLease = {
+        ...rootLeaseDraft,
+        metadata: {
+          ...rootLeaseDraft.metadata,
+          reusableLeaseSuccessor: mode === "tampered" ? { ...handoff, handoffId: "tampered" } : handoff,
+        },
+      };
+      const currentLease = {
+        ...currentLeaseDraft,
+        metadata: {
+          ...currentLeaseDraft.metadata,
+          reusableLeasePredecessor: handoff,
+        },
+      };
+
+      const baseDb = leaseDb(current);
+      const selectWithLeases = (delegateSelect: typeof baseDb.select) => (columns?: unknown) => {
+        const baseSelect = (delegateSelect as (cols?: unknown) => ReturnType<typeof baseDb.select>)(columns);
+        return {
+          from: (table: unknown) => {
+            if (table !== environmentLeases || columns !== undefined) return baseSelect.from(table as never);
+            const rows = [currentLease, rootLease];
+            const query = {
+              then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+              leftJoin: () => query,
+              where: () => query,
+              orderBy: () => query,
+              for: () => query,
+              limit: () => query,
+            };
+            return query;
+          },
+        };
+      };
+      const chainDb = {
+        ...baseDb,
+        select: selectWithLeases(baseDb.select),
+        transaction: async (operation: (tx: Db) => Promise<unknown>) =>
+          baseDb.transaction(tx => operation({ ...tx, select: selectWithLeases(tx.select) } as unknown as Db)),
+      } as unknown as Db;
+
+      const task = vi.fn(async (operation: any) => {
+        environmentTaskOperationSchema.parse(operation);
+        if (operation.kind === "status") return { kind: "status", taskId: "same-task", phase: "running", executionStopped: false };
+        if (operation.kind === "read_state") return { kind: "state", taskId: "same-task", state: durableRunnerState(identity, "ready") };
+        return {
+          kind: "description",
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          taskId: "same-task",
+          runner: { version: "new-artifact", digest: `sha256:${"b".repeat(64)}` },
+        };
+      });
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+
+      const backend = createRunnerdBackend({
+        db: chainDb,
+        execution: current,
+        runnerInstanceId: identity.runnerInstanceId,
+        runnerIngressAuthorized: true,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: ".",
+          leaseId: currentLeaseId,
+          runnerTask: task,
+          sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "same-task" },
+        },
+        controllerPersistence: {
+          bootId: "successor",
+          runnerArtifact: { version: "admitted-artifact", digest: `sha256:${"a".repeat(64)}` },
+        },
+        restartRecovery: {
+          kind: "reattach_remote_runner",
+          runId: current.binding.runId,
+          leaseOwner: "controller",
+          controllerGeneration: 2,
+          providerAttempt: 1,
+          restartKind: "hard",
+          recoveryRequestId: null,
+          remote: { kind: "plugin_task", leaseId: currentLeaseId },
+        },
+      });
+
+      if (mode === "tampered") {
+        await expect(backend).rejects.toThrow("native_portable_task_ownership_unverified");
+        expect(state.createBackend).not.toHaveBeenCalled();
+        return;
+      }
+
+      await backend;
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const options = state.createTransport.mock.calls.at(-1)![0];
+      expect(options).toMatchObject({
+        prpIdentity: identity,
+        adoptExistingRunner: { pid: null, startedAt: null },
+        runnerArtifact: { version: "admitted-artifact" },
+      });
+    },
+  );
 
   it("classifies a stopped plugin_task on reattach_remote_runner with turn proof and emits native.remote_runner_recovery_failed", async () => {
     const current = scopedNativeExecution("plugin-stopped-reattach");
