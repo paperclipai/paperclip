@@ -73,14 +73,20 @@ function nonEmptyString(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function noticePayloadBelongsToTurn(payload: Record<string, unknown>): boolean {
+  return payload.scope === "turn"
+    || nonEmptyString(payload.providerTurnId)
+    || nonEmptyString(payload.turnId)
+    || nonEmptyString(record(payload.provenance).turnId);
+}
+
 function preTurnEventIsSafe(event: Record<string, unknown>, allowedTypes: ReadonlySet<string>): boolean {
   const eventType = prpEventType(event);
   if (!allowedTypes.has(eventType)) return false;
   if (eventType === "provider.notice.recorded") {
     const inner = record(record(record(event.envelope).payload).payload);
     const direct = record(event.payload);
-    if (nonEmptyString(inner.providerTurnId) || nonEmptyString(inner.turnId)
-      || nonEmptyString(direct.providerTurnId) || nonEmptyString(direct.turnId)) {
+    if (noticePayloadBelongsToTurn(inner) || noticePayloadBelongsToTurn(direct)) {
       return false;
     }
   }

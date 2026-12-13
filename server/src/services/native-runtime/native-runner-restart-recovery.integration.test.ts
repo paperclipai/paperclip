@@ -3213,6 +3213,22 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     ["an acknowledged event is missing", { mutate: core => { openSession(core); core.store.state.ackedSourceSeq = 4; } }, null],
     ["a provider turn event was projected", { mutate: core => openSession(core) }, { eventType: "turn.started" }],
     ["a turn event follows a startup provider notice", { mutate: core => openSession(core, ["session.started", "provider.notice.recorded", "turn.started"]) }, null],
+    ["a turn-scoped provider notice was committed", { mutate: core => {
+      openSession(core, ["session.started", "provider.notice.recorded"]);
+      const notice = core.store.state.committedEvents.at(-1)! as unknown as {
+        envelope: { payload: { payload: Record<string, unknown> } };
+      };
+      notice.envelope.payload.payload = {
+        schema: "paperclip.provider.notice.v1",
+        noticeId: "notice-turn-1",
+        severity: "info",
+        category: "acpx_provider_update",
+        scope: "turn",
+        recoverable: true,
+        userActionable: false,
+        summary: "Turn-scoped provider update",
+      };
+    } }, null],
   ])("keeps a drained remote session held when %s", async (label, options, projected) => {
     const fixture = await seedClaimedRemoteBootstrap(`OPENED-${label.replace(/\W+/g, "-")}`, options);
     if (projected) await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 902,
@@ -3231,6 +3247,19 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
           "provider.notice.recorded",
           "auth.credentials.updated",
         ]);
+        const notice = core.store.state.committedEvents[3]! as unknown as {
+          envelope: { payload: { payload: Record<string, unknown> } };
+        };
+        notice.envelope.payload.payload = {
+          schema: "paperclip.provider.notice.v1",
+          noticeId: "codex-rate-limits-1",
+          severity: "info",
+          category: "codex_rate_limits",
+          scope: "account",
+          recoverable: true,
+          userActionable: false,
+          summary: "Account rate limit snapshot",
+        };
         core.queueCommand("session.goal.get", {});
         const goal = core.store.state.commands.at(-1)!;
         goal.status = "completed";
