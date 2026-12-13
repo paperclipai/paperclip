@@ -855,6 +855,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "pdf4me",
+      "provider": "PDF4me",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/pdf4me.png"
     }
   ]
 }

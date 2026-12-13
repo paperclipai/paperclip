@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "pdf4me",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect PDF metadata and extract text by expression, and convert, compress, or merge PDF documents via the PDF4me v2 REST API.",
+      "evidence": [
+        "https://api.pdf4me.com/api/v2",
+        "https://dev.pdf4me.com/apiv2/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (read-only): Connected live via vaulted API key (Authorization: Basic) against https://api.pdf4me.com/api/v2 using zero-credit /GetPdfMetadata auth discrimination, verified all 5 reviewed REST tools default to Allowed with Track D pdf4me-default-v1 enabled, and ran real Paperclip Runner agent task executing pdf4me_get_pdf_metadata on a minimal 1-page PDF returning live metadata (pageCount 1, pdfVersion 1.4, size 317 bytes, isEncrypted false, orientation Landscape). Not run live: pdf4me_extract_text_by_expression, pdf4me_convert_to_pdf, pdf4me_compress_pdf, pdf4me_merge_pdfs, reconnect, and revocation (write response handling and secret redaction are covered by unit tests).",
+      "keyPermissions": "Copy your API key from the PDF4me Developer Portal under API Keys & Apps. The key stays encrypted in the Paperclip vault."
     }
   ]
 }
