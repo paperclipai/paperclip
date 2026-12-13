@@ -96,7 +96,6 @@
       },
       "guidanceMd": "Connect Miro in the browser. A Miro account; enterprise administrators may restrict third-party MCP clients.",
       "riskTier": "S3",
-      "askFirstRiskLevels": [],
       "label": "Sign in with Miro",
       "consoleLinks": {
         "docs": "https://help.miro.com/hc/en-us/articles/31625301583890-How-to-enable-Miro-s-MCP-Server-user-guide"
