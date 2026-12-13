@@ -647,7 +647,8 @@
       "slug": "supermemory",
       "provider": "Supermemory",
       "catalogVisible": true,
-      "localAsset": "/brands/apps/supermemory.png"
+      "localAsset": "/brands/apps/supermemory.png",
+      "darkAsset": "/brands/apps/supermemory-dark.png"
     },
     {
       "slug": "zep",
