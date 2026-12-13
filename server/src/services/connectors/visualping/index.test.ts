@@ -175,6 +175,34 @@ describe("Visualping REST connector", () => {
       details: { code: "visualping_outcome_unknown" },
     });
 
+    const objectIdWrite = visualpingClient({ Authorization: `Bearer ${secret}` }, async () =>
+      jsonResponse({ id: {} }),
+    );
+    await expect(
+      objectIdWrite.invoke("visualping_create_job", { url: "https://example.com" }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "visualping_outcome_unknown" },
+    });
+
+    const failedStatusWrite = visualpingClient({ Authorization: `Bearer ${secret}` }, async () =>
+      jsonResponse({ status: "failed", jobId: 10459732 }),
+    );
+    await expect(
+      failedStatusWrite.invoke("visualping_launch_job", { jobId: "10459732" }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "visualping_outcome_unknown" },
+    });
+
+    const overLimitReport = visualpingClient({ Authorization: `Bearer ${secret}` }, async () =>
+      new Response("x".repeat(4 * 1024 * 1024 + 10), { status: 200 }),
+    );
+    await expect(overLimitReport.invoke("visualping_get_report_page", {})).rejects.toMatchObject({
+      status: 502,
+      details: { code: "visualping_output_limit" },
+    });
+
     const overLimit = visualpingClient({ Authorization: `Bearer ${secret}` }, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 10), { status: 200 }),
     );

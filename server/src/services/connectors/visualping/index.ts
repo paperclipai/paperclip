@@ -46,17 +46,37 @@ function expectObject(body: unknown, label: string, isWrite = false): Record<str
   return rec;
 }
 
-function expectWriteConfirmation(body: unknown, label: string, requiredKeys: readonly string[]): Record<string, unknown> {
+const POSITIVE_WRITE_STATUSES = new Set(["ok", "success", "succeeded", "queued", "launched", "updated", "created"]);
+const NUMERIC_ID_RE = /^\d{1,18}$/;
+
+function isValidJobIdValue(value: unknown): boolean {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0;
+  if (typeof value === "string") return NUMERIC_ID_RE.test(value.trim());
+  return false;
+}
+
+function expectWriteConfirmation(
+  body: unknown,
+  label: string,
+  options: { allowPositiveStatus?: boolean } = {},
+): Record<string, unknown> {
   const rec = expectObject(body, label, true);
-  const hasAny = requiredKeys.some((key) => {
-    const val = rec[key];
-    return val !== undefined && val !== null && String(val).trim().length > 0;
-  });
-  if (!hasAny) {
+  const hasValidId =
+    isValidJobIdValue(rec.id) || isValidJobIdValue(rec.jobId) || isValidJobIdValue(rec.job_id);
+  const rawStatus = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+  if (rawStatus && !POSITIVE_WRITE_STATUSES.has(rawStatus)) {
     throw failure(
       502,
       "visualping_outcome_unknown",
-      `Visualping ${label} response omitted confirmation identifiers. Inspect existing monitors via visualping_list_jobs before retrying.`,
+      `Visualping ${label} response reported non-success status. Inspect existing monitors via visualping_list_jobs before retrying.`,
+    );
+  }
+  const hasPositiveStatus = options.allowPositiveStatus === true && rawStatus.length > 0;
+  if (!hasValidId && !hasPositiveStatus) {
+    throw failure(
+      502,
+      "visualping_outcome_unknown",
+      `Visualping ${label} response omitted valid confirmation identifiers. Inspect existing monitors via visualping_list_jobs before retrying.`,
     );
   }
   return rec;
@@ -82,9 +102,21 @@ export function visualpingClient(
   signal?: AbortSignal,
   deadlineAt?: number,
 ) {
+  let pendingReadPostBody: string | null = null;
+  const wireRequest: RequestFn = async (url, init) => {
+    if (pendingReadPostBody !== null) {
+      const body = pendingReadPostBody;
+      pendingReadPostBody = null;
+      const nextHeaders = new Headers(init.headers);
+      nextHeaders.set("Content-Type", "application/json");
+      return request(url, { ...init, method: "POST", headers: nextHeaders, body });
+    }
+    return request(url, init);
+  };
+
   const transport = createGovernedRestTransport({
     headers,
-    request,
+    request: wireRequest,
     baseUrl: VISUALPING_API_URL,
     maxBytes: 4 * 1024 * 1024,
     signal,
@@ -184,9 +216,14 @@ export function visualpingClient(
         if (args.pageIndex !== undefined) jsonBody.pageIndex = args.pageIndex;
         if (args.pageSize !== undefined) jsonBody.pageSize = args.pageSize;
         if (args.workspaceId !== undefined) jsonBody.workspaceId = args.workspaceId;
-        const res = await transport.send({ path: "/jobs/report-page", method: "POST", jsonBody });
-        const rec = expectObject(res.body, "report page");
-        return sanitize(rec);
+        pendingReadPostBody = JSON.stringify(jsonBody);
+        try {
+          const res = await transport.send({ path: "/jobs/report-page", method: "GET" });
+          const rec = expectObject(res.body, "report page");
+          return sanitize(rec);
+        } finally {
+          pendingReadPostBody = null;
+        }
       }
       case "visualping_create_job": {
         const jsonBody: Record<string, unknown> = { url: args.url };
@@ -197,7 +234,7 @@ export function visualpingClient(
         if (args.xpath !== undefined) jsonBody.xpath = args.xpath;
         if (args.workspaceId !== undefined) jsonBody.workspaceId = args.workspaceId;
         const res = await transport.send({ path: "/jobs", method: "POST", jsonBody });
-        const rec = expectWriteConfirmation(res.body, "create job", ["id", "jobId", "job_id"]);
+        const rec = expectWriteConfirmation(res.body, "create job");
         return sanitize(rec);
       }
       case "visualping_update_job": {
@@ -213,7 +250,7 @@ export function visualpingClient(
           throw failure(400, "visualping_invalid_input", "Provide at least one field to update on the Visualping monitor.");
         }
         const res = await transport.send({ path: `/jobs/${jobId}`, method: "PUT", jsonBody });
-        const rec = expectWriteConfirmation(res.body, "update job", ["id", "jobId", "job_id", "status", "message"]);
+        const rec = expectWriteConfirmation(res.body, "update job", { allowPositiveStatus: true });
         return sanitize(rec);
       }
       case "visualping_launch_job": {
@@ -222,7 +259,7 @@ export function visualpingClient(
           method: "POST",
           jsonBody: { jobId: Number(args.jobId) },
         });
-        const rec = expectWriteConfirmation(res.body, "launch job", ["id", "jobId", "job_id", "status", "message"]);
+        const rec = expectWriteConfirmation(res.body, "launch job", { allowPositiveStatus: true });
         return sanitize(rec);
       }
       default:
