@@ -105,7 +105,7 @@
     "packages/shared/src/app-definitions/calendly.json": "cdedf7bed6940ec375042b6e1982b7af6e2d7284",
     "packages/shared/src/app-definitions/candid.json": "7d9668da949918163ef3d4b4be85bf7b559613d5",
     "packages/shared/src/app-definitions/canva.json": "ce0dcba0f00b0cc7f3a8414955b27e9db9d79e75",
-    "packages/shared/src/app-definitions/capsule-crm.json": "1ae4a7af912e0f6c9ef53e8f20f916eaabf70e71",
+    "packages/shared/src/app-definitions/capsule-crm.json": "e4f3367462a0552b976f15792ed21a60e7fd2200",
     "packages/shared/src/app-definitions/chat-completions-api.json": "021e0df41be5bdc3801f33586adf91c22bb080ae",
     "packages/shared/src/app-definitions/circleback.json": "717d53e78a405902a5ea52bc1f734ec67e171d69",
     "packages/shared/src/app-definitions/clickhouse.json": "f7ede2aa309c5607b008309ba32397924c73950d",

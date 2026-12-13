@@ -59,6 +59,6 @@
   "agentInstructions": {
     "id": "capsule-crm-default-v1",
     "version": 1,
-    "text": "When using Capsule CRM REST tools, start with read-only tools (capsule_crm_get_current_user, capsule_crm_list_parties, capsule_crm_search_parties, capsule_crm_get_party, capsule_crm_list_opportunities, capsule_crm_list_tasks, capsule_crm_list_projects) to discover contacts, organisations, deals, tasks, and projects before creating records. Check capsule_crm_search_parties before calling capsule_crm_create_party to avoid duplicate contacts, and always pass valid YYYY-MM-DD dates for dueOn in capsule_crm_create_task. If a call fails with 401/403, report that the Personal Access Token is invalid; if a write fails with capsule_crm_outcome_unknown or a timeout, inspect capsule_crm_list_parties or capsule_crm_list_tasks before retrying."
+    "text": "Read or search existing Capsule CRM contacts, organisations, opportunities, tasks, and projects before creating new records so you avoid duplicates. Pass valid YYYY-MM-DD calendar dates for task due dates, and confirm person vs organisation required fields before creating a party. If a request fails with 401/403, report that the Personal Access Token is invalid; if a write returns capsule_crm_outcome_unknown or times out, inspect existing parties or tasks before retrying."
   }
 }
