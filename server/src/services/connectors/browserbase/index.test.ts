@@ -154,13 +154,18 @@ describe("Browserbase reviewed REST connector", () => {
     ]);
   });
 
-  it("returns browserbase_outcome_unknown when create_session lacks id and rejects invalid inputs & non-array responses", async () => {
-    const missingIdClient = browserbaseClient(headers, async () =>
-      jsonResponse({ status: "RUNNING" }),
-    );
-    await expect(
-      missingIdClient.invoke("browserbase_create_session", { projectId: "proj_1" }),
-    ).rejects.toMatchObject({ status: 502, details: { code: "browserbase_outcome_unknown" } });
+  it("returns browserbase_outcome_unknown when create_session lacks id (including null/array/empty 2xx) and rejects invalid inputs & non-array responses", async () => {
+    for (const resp of [
+      () => jsonResponse({ status: "RUNNING" }),
+      () => jsonResponse(null),
+      () => jsonResponse([]),
+      () => new Response("", { status: 200 }),
+    ]) {
+      const badWriteClient = browserbaseClient(headers, async () => resp());
+      await expect(
+        badWriteClient.invoke("browserbase_create_session", { projectId: "proj_1" }),
+      ).rejects.toMatchObject({ status: 502, details: { code: "browserbase_outcome_unknown" } });
+    }
 
     const nonArrayClient = browserbaseClient(headers, async () =>
       jsonResponse({ unexpected: true }),

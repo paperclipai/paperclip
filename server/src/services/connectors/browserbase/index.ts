@@ -208,8 +208,11 @@ export function browserbaseClient(
           if (input.region !== undefined) body.region = input.region;
           if (input.userMetadata !== undefined) body.userMetadata = input.userMetadata;
           const res = await transport.send({ path: "/sessions", method: "POST", jsonBody: body });
-          const created = assertObject(res.body, "create_session");
-          if (typeof created.id !== "string" || created.id.length === 0) {
+          const created =
+            res.body && typeof res.body === "object" && !Array.isArray(res.body)
+              ? (res.body as Record<string, unknown>)
+              : null;
+          if (!created || typeof created.id !== "string" || created.id.length === 0) {
             throw new HttpError(
               502,
               "Browserbase create_session succeeded without returning a session id; inspect browserbase_list_sessions before retrying.",
