@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { agents, companies } from "@paperclipai/db";
 import { getAgentWorkEligibility } from "@paperclipai/shared";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
-import { evaluateAgentInvokability, evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb, type AgentOrgRow } from "../services/agent-invokability.js";
+import { evaluateAgentInvokability, evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb, promoteErroredAgentRecoveryIfInvokable, type AgentOrgRow } from "../services/agent-invokability.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 const STATUSES = ["active", "idle", "running", "error", "paused", "terminated", "pending_approval", "retired"];
@@ -126,5 +126,44 @@ describeEmbeddedPostgres("agent reporting chain", () => {
       invalidOrgChain: true,
     });
     expect(await evaluateErroredAgentRecoveryInvokabilityFromDb(ctx.db, healthyCoder!)).toEqual({ invokable: true });
+  });
+
+  it("promotes an errored agent only while its reporting chain stays valid", async () => {
+    const home = await company("Recovery promote");
+    const managerId = randomUUID();
+    const coderId = randomUUID();
+    const orphanId = randomUUID();
+    const pausedId = randomUUID();
+    await ctx.db.insert(agents).values([
+      { id: managerId, companyId: home, name: "manager", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "terminated", reportsTo: null },
+      { id: coderId, companyId: home, name: "coder", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "error", reportsTo: managerId },
+      { id: orphanId, companyId: home, name: "orphan", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "error", reportsTo: null },
+      { id: pausedId, companyId: home, name: "paused", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "paused", reportsTo: null },
+    ]);
+    const [coder] = await ctx.db.select().from(agents).where(eq(agents.id, coderId));
+    const [orphan] = await ctx.db.select().from(agents).where(eq(agents.id, orphanId));
+    const [paused] = await ctx.db.select().from(agents).where(eq(agents.id, pausedId));
+
+    // A healthy chain promotes the errored agent to running.
+    const promoted = await promoteErroredAgentRecoveryIfInvokable(ctx.db, orphan!);
+    expect(promoted.invokability).toEqual({ invokable: true });
+    expect(promoted.agent?.status).toBe("running");
+    expect((await ctx.db.select().from(agents).where(eq(agents.id, orphanId)))[0]!.status).toBe("running");
+
+    // A chain that went invalid refuses the promote and keeps the error.
+    const refused = await promoteErroredAgentRecoveryIfInvokable(ctx.db, coder!);
+    expect(refused.agent).toBeNull();
+    expect(refused.invokability).toMatchObject({ invokable: false, reason: "manager_terminated" });
+    expect((await ctx.db.select().from(agents).where(eq(agents.id, coderId)))[0]!.status).toBe("error");
+
+    // An agent that left error for another blocked status is refused too.
+    const pausedOutcome = await promoteErroredAgentRecoveryIfInvokable(ctx.db, paused!);
+    expect(pausedOutcome.agent).toBeNull();
+    expect(pausedOutcome.invokability).toMatchObject({ invokable: false, reason: "paused" });
+    expect((await ctx.db.select().from(agents).where(eq(agents.id, pausedId)))[0]!.status).toBe("paused");
   });
 });

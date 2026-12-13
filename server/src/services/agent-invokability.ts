@@ -1,3 +1,4 @@
+import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents } from "@paperclipai/db";
 import { getAgentWorkEligibility, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
@@ -159,6 +160,60 @@ export async function evaluateErroredAgentRecoveryInvokabilityFromDb(
 ): Promise<AgentInvokability> {
   if (!agent || agent.status !== "error") return evaluateAgentInvokabilityFromDb(db, agent);
   return evaluateAgentInvokability({ ...agent, status: "idle" }, await readAgentReportingChain(db, agent));
+}
+
+export type ErroredAgentRecoveryPromotion = {
+  /** The promoted agent row, or null when the start is refused. */
+  agent: typeof agents.$inferSelect | null;
+  invokability: AgentInvokability;
+};
+
+/**
+ * Promote an agent to `running` for a person-requested recovery run, proving
+ * the reporting chain and writing the status inside one transaction. The
+ * agent row locks first so its own `reportsTo` cannot move under us, then the
+ * chain ancestors lock in id order: a concurrent manager terminate or pause
+ * either commits before these reads or waits for the promote — it cannot land
+ * between the check and the write the way a read-then-update pair can.
+ */
+export async function promoteErroredAgentRecoveryIfInvokable(
+  db: Db,
+  agent: AgentOrgRow,
+): Promise<ErroredAgentRecoveryPromotion> {
+  return db.transaction(async (tx) => {
+    const [lockedAgent] = await tx
+      .select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
+      .from(agents)
+      .where(eq(agents.id, agent.id))
+      .for("update");
+    const chain = lockedAgent?.reportsTo ? await readAgentReportingChain(tx, lockedAgent) : [];
+    if (chain.length > 0) {
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(inArray(agents.id, chain.map((row) => row.id)))
+        .orderBy(asc(agents.id))
+        .for("update");
+    }
+    const invokability = evaluateErroredAgentRecoveryInvokability(
+      lockedAgent ?? null,
+      await readAgentReportingChain(tx, lockedAgent ?? agent),
+    );
+    if (!invokability.invokable) return { agent: null, invokability };
+    const promoted = await tx
+      .update(agents)
+      .set({ status: "running", updatedAt: new Date() })
+      .where(
+        and(
+          eq(agents.id, agent.id),
+          notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
+          eq(agents.lifecycleState, "ready"),
+        ),
+      )
+      .returning()
+      .then((rows) => rows[0] ?? null);
+    return { agent: promoted, invokability };
+  });
 }
 
 export function listInvalidOrgChainDescendantIds(
