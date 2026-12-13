@@ -2054,10 +2054,10 @@ it("exposes Cloudflare in the app store with reviewed tools, agent instructions,
   expect(cf!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(cf!.reviewedTools?.unlisted).toBe("write");
   expect(cf!.reviewedTools?.read).toEqual(
-    expect.arrayContaining(["whoami", "d1_studio", "usage_alert", "workers_diagram"]),
+    expect.arrayContaining(["whoami", "docs", "search", "d1_studio", "usage_alert", "workers_diagram"]),
   );
   expect(cf!.reviewedTools?.write).toEqual(
-    expect.arrayContaining(["search", "docs", "alerting_policies_create"]),
+    expect.arrayContaining(["alerting_policies_create", "d1_raw", "submit_feedback"]),
   );
   expect(cf!.reviewedTools?.destructive).toEqual(
     expect.arrayContaining(["execute", "alerting_policies_delete", "alerting_policies_update"]),

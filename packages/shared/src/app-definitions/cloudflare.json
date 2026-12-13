@@ -85,6 +85,8 @@
     "sourceUrl": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
     "read": [
       "d1_studio",
+      "docs",
+      "search",
       "usage_alert",
       "whoami",
       "workers_diagram"
@@ -92,8 +94,6 @@
     "write": [
       "alerting_policies_create",
       "d1_raw",
-      "docs",
-      "search",
       "submit_feedback"
     ],
     "destructive": [
