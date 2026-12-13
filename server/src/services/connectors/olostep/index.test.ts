@@ -265,6 +265,16 @@ describe("Olostep REST connector", () => {
       ).rejects.toMatchObject({ status: 502, details: { code: "olostep_outcome_unknown" } });
     }
 
+    for (const badReadBody of [null, [], {}, { success: false }]) {
+      const incompleteRead = olostepClient(
+        { Authorization: "Bearer olo_secret" },
+        async () => jsonResponse(badReadBody, 200),
+      );
+      await expect(
+        incompleteRead.invoke("olostep_retrieve_content", { retrieveId: "ret_1" }),
+      ).rejects.toMatchObject({ status: 502, details: { code: "olostep_invalid_response" } });
+    }
+
     const oversized = olostepClient(
       { Authorization: "Bearer olo_secret" },
       async () =>

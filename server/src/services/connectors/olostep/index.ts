@@ -156,10 +156,29 @@ export function olostepClient(
           }
         }
         const response = await transport.send({ path: `/retrieve?${params.toString()}`, method: "GET" });
-        const body = record(response.body);
+        const raw = response.body;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw failure(502, "olostep_invalid_response", "Olostep returned an invalid retrieval response.");
+        }
+        const body = raw as Record<string, unknown>;
+        if (body.success === false) {
+          throw failure(502, "olostep_invalid_response", "Olostep reported an unsuccessful retrieval response.");
+        }
+        const hasRetrievalFields =
+          body.success === true ||
+          "markdown_content" in body ||
+          "text_content" in body ||
+          "html_content" in body ||
+          "json_content" in body ||
+          "markdown_hosted_url" in body ||
+          "html_hosted_url" in body ||
+          "json_hosted_url" in body;
+        if (!hasRetrievalFields) {
+          throw failure(502, "olostep_invalid_response", "Olostep returned an incomplete retrieval response.");
+        }
         result = {
           retrieveId,
-          success: typeof body.success === "boolean" ? body.success : true,
+          success: body.success === true,
           sizeExceeded: typeof body.size_exceeded === "boolean" ? body.size_exceeded : false,
           markdownContent: typeof body.markdown_content === "string" ? body.markdown_content : null,
           textContent: typeof body.text_content === "string" ? body.text_content : null,
