@@ -168,7 +168,7 @@
     "packages/shared/src/app-definitions/netlify.json": "b94365447e8f890ea9534dfa455cd122b5f5cb71",
     "packages/shared/src/app-definitions/notion.json": "54d07923fc2f79fc95c6bbf0098eb3c179af3a7d",
     "packages/shared/src/app-definitions/oauth-generic.json": "b9a7ece3c237bd152c6870e0df1e286b822d3b91",
-    "packages/shared/src/app-definitions/oh-dear.json": "c9fd4f95eb1a9e53ef30b6506fb4d232480cd7ad",
+    "packages/shared/src/app-definitions/oh-dear.json": "cd060b2597f71c58e5924298b2f826fb39064904",
     "packages/shared/src/app-definitions/okara.json": "f5c8d89f192887564e33b75524e17b0d9838c29c",
     "packages/shared/src/app-definitions/openai.json": "14708e9bacff1e65b4041979f4c27aeb6c1c322b",
     "packages/shared/src/app-definitions/openrouter.json": "d4d1be16fce8f5e33ad1597d0f02076e40d485b8",

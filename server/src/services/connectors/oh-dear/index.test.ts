@@ -365,6 +365,12 @@ describe("oh-dear reviewed REST connector", () => {
       details: { code: "oh_dear_invalid_response" },
     });
     await expect(
+      emptyClient.invoke("oh_dear_request_check_run", { checkId: 1 }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "oh_dear_outcome_unknown" },
+    });
+    await expect(
       emptyClient.invoke("oh_dear_snooze_check", { checkId: 1, minutes: 10 }),
     ).rejects.toMatchObject({
       status: 502,

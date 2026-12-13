@@ -44,7 +44,7 @@
     "id": "oh-dear-default-v1",
     "version": 1,
     "title": "Oh Dear Website Monitoring Guidance",
-    "text": "Use `oh_dear_list_monitors`, `oh_dear_get_monitor`, `oh_dear_get_uptime`, `oh_dear_get_downtime`, `oh_dear_list_broken_links`, `oh_dear_get_certificate_health`, and `oh_dear_list_status_pages` to inspect monitor health, uptime/downtime windows (UTC `YYYYMMDDHHmmss`), broken links, and SSL certificate status.\n\nUse `oh_dear_request_check_run` to trigger an on-demand check run and `oh_dear_snooze_check` to snooze alerts for 1..43200 minutes. If a write times out with `oh_dear_outcome_unknown`, re-read the monitor before retrying."
+    "text": "Format Oh Dear uptime and downtime query windows as ordered UTC YYYYMMDDHHmmss timestamps, inspect monitor and check state before triggering on-demand runs or snoozing alerts, and re-read check state before retrying if a write returns an unknown outcome."
   },
   "methods": [
     {

@@ -630,6 +630,13 @@ export function ohDearClient(
               method: "POST",
             });
             const check = body === null ? null : summarizeCheck(body);
+            if (body !== null && !check) {
+              throw new HttpError(
+                502,
+                "Oh Dear check run request returned an unexpected response; verify check state before retrying.",
+                { code: "oh_dear_outcome_unknown" },
+              );
+            }
             return transport.sanitize({
               requested: true,
               checkId: input.checkId,
