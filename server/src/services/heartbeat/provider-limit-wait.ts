@@ -223,6 +223,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   runId?: string;
   /** Only waits whose limit was reported on one of these grants. */
   grantIds?: readonly string[];
+  /** Only waits whose limit was reported on the host's own account. */
+  hostOnly?: boolean;
   actor?: { actorType: "user" | "agent" | "system" | "plugin"; actorId: string };
   publications?: ActivityPublication[];
   now?: Date;
@@ -253,7 +255,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
         : eq(waitRun.errorCode, "provider_limit_wait"),
     ));
   let released = candidates;
-  if (input.grantIds) {
+  if (input.grantIds || input.hostOnly) {
     // Waits saved before the grant was recorded on them name their evidence run.
     const sourceRunIds = candidates.flatMap(row => !row.limitGrantId && row.sourceRunId && UUID.test(row.sourceRunId) ? [row.sourceRunId] : []);
     const sources = sourceRunIds.length === 0 ? [] : await db
@@ -265,7 +267,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     }));
     released = candidates.filter(row => {
       const grantId = row.limitGrantId ?? (row.sourceRunId ? sourceGrant.get(row.sourceRunId) : null);
-      return Boolean(grantId && input.grantIds!.includes(grantId));
+      return input.grantIds ? Boolean(grantId && input.grantIds.includes(grantId)) : !grantId;
     });
   }
   if (released.length === 0) return [];
@@ -332,7 +334,7 @@ export async function releaseProviderLimitWaitsAfterRecovery(
     companyId: run.companyId,
     agentId: run.agentId,
     reason: "provider_recovered",
-    ...(credential.kind === "grants" ? { grantIds: credential.grantIds } : {}),
+    ...(credential.kind === "grants" ? { grantIds: credential.grantIds } : credential.kind === "host" ? { hostOnly: true } : {}),
     now,
   });
 }
