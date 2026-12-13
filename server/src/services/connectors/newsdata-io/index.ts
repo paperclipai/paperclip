@@ -95,6 +95,19 @@ function redactKey(text: string, apiKey: string): string {
   return out;
 }
 
+function redactValue(value: unknown, apiKey: string): unknown {
+  if (typeof value === "string") return redactKey(value, apiKey);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, apiKey));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[redactKey(k, apiKey)] = redactValue(v, apiKey);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function newsdataClient(
   headers: Record<string, string>,
   request: (url: string, init: RequestInit) => Promise<Response> = fetch,
@@ -171,7 +184,7 @@ export function newsdataClient(
       if (!data || data.status !== "success") {
         throw failure(502, "newsdata_invalid_response", "NewsData.io returned a non-success response payload.");
       }
-      return data;
+      return record(transport.sanitize(redactValue(data, apiKey))) ?? data;
     } catch (error) {
       if (error instanceof HttpError) {
         const details = record(error.details) ?? {};

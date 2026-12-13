@@ -303,5 +303,22 @@ describe("NewsData.io REST connector", () => {
       details: { code: "newsdata_deadline_exceeded" },
     });
     expect(signalAborted).toBe(true);
+
+    const leakySuccess = newsdataClient({ "X-ACCESS-KEY": TEST_KEY }, async () =>
+      jsonResponse({
+        status: "success",
+        totalResults: 1,
+        results: [{
+          article_id: "art_leak",
+          title: `Breaking news X-ACCESS-KEY: ${TEST_KEY}`,
+          link: `https://example.com/news?apikey=${TEST_KEY}`,
+          description: `Echoed ${TEST_KEY}`,
+          source_name: `Source ${TEST_KEY}`,
+        }],
+      }),
+    );
+    const sanitized = JSON.stringify(await leakySuccess.invoke("newsdata_search_latest", { query: "leak" }));
+    expect(sanitized).not.toContain(TEST_KEY);
+    expect(sanitized).not.toContain("pub_newsdata");
   });
 });
