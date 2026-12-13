@@ -229,6 +229,20 @@ describe("weatherapi REST connector", () => {
       details: { code: "weatherapi_invalid_response" },
     });
 
+    const missingAlerts = weatherapiClient(AUTH_HEADERS, async () =>
+      jsonResponse({
+        location: { name: "London", country: "United Kingdom" },
+        current: { temp_c: 8.5, condition: { text: "Overcast" } },
+        forecast: { forecastday: [] },
+      }),
+    );
+    await expect(
+      missingAlerts.invoke("weatherapi_get_forecast", { query: "London", days: 1, includeAlerts: true }),
+    ).rejects.toMatchObject({
+      status: 502,
+      details: { code: "weatherapi_invalid_response" },
+    });
+
     const oversized = weatherapiClient(AUTH_HEADERS, async () =>
       jsonResponse({ location: { name: "London", region: "x".repeat(4 * 1024 * 1024 + 64) } }),
     );

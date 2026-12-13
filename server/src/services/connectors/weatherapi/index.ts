@@ -257,8 +257,16 @@ export function weatherapiClient(
           if (!Array.isArray(forecastObj.forecastday)) {
             throw failure(502, "weatherapi_invalid_response", "WeatherAPI forecast response is missing forecastday array.");
           }
-          const alertsRaw = record(body.alerts).alert;
-          const alerts = Array.isArray(alertsRaw) ? alertsRaw.map(summarizeAlert) : [];
+          let alerts: Record<string, unknown>[] = [];
+          if (args.includeAlerts === true) {
+            const alertsObj = expectObject(body.alerts);
+            if (!Array.isArray(alertsObj.alert)) {
+              throw failure(502, "weatherapi_invalid_response", "WeatherAPI forecast response is missing alerts.alert array.");
+            }
+            alerts = alertsObj.alert.map(summarizeAlert);
+          } else if (isPlainObject(body.alerts) && Array.isArray(body.alerts.alert)) {
+            alerts = body.alerts.alert.map(summarizeAlert);
+          }
           return transport.sanitize({
             location: summarizeLocation(body.location),
             current: summarizeCurrent(body.current),
