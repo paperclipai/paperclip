@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   createDb,
   toolPolicies,
@@ -633,5 +633,66 @@ describeEmbeddedPostgres("tool policy index decisions", () => {
     expect(cachedDecisions[1]!.reasonCode).toBe("deny_default");
     expect(cachedDecisions[2]!.decision).toBe("allow");
     expect(cachedDecisions[2]!.reasonCode).toBe("allow_profile");
+  }, 30_000);
+
+  it("rechecks timeWindow profile conditions when the clock expires during an intervening read", async () => {
+    const fixture = await createListingFixture(db, 4);
+    const target = fixture.entries.find((entry, index) => entry.riskLevel === "read" && index !== 2)!;
+    const [timedProfile] = await db.insert(toolProfiles).values({
+      companyId: fixture.company.id,
+      profileKey: `timed-profile-${randomUUID()}`,
+      name: "Timed Profile",
+      status: "active",
+      defaultAction: "deny",
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: fixture.company.id,
+      profileId: timedProfile!.id,
+      targetType: "agent",
+      targetId: fixture.agent.id,
+      priority: 10,
+    });
+    await db.insert(toolProfileEntries).values({
+      companyId: fixture.company.id,
+      profileId: timedProfile!.id,
+      selectorType: "catalog_entry",
+      catalogEntryId: target.id,
+      effect: "include",
+      conditions: { timeWindow: { endAt: "2026-06-01T12:01:00Z" } },
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
+      const clockAdvancingDb = new Proxy(db, {
+        get(dbTarget, key) {
+          if (key !== "select") return Reflect.get(dbTarget, key);
+          return (...fields: Parameters<DbClient["select"]>) => {
+            const builder = dbTarget.select(...fields);
+            const from = builder.from.bind(builder);
+            builder.from = ((...args: Parameters<typeof from>) => {
+              const selection = from(...args);
+              if (args[0] !== toolPolicies) return selection;
+              const execute = selection.execute.bind(selection);
+              selection.execute = (async (...executeArgs: Parameters<typeof execute>) => {
+                vi.setSystemTime(new Date("2026-06-01T12:05:00Z"));
+                return execute(...executeArgs);
+              }) as typeof execute;
+              return selection;
+            }) as typeof builder.from;
+            return builder;
+          };
+        },
+      });
+      const input = {
+        ...decisionInput(fixture, target),
+        runContext: { heartbeatRunId: fixture.run.id, issueId: fixture.issue.id, projectId: fixture.project.id, gatewayId: null },
+      };
+      const result = await toolAccessPolicyService(clockAdvancingDb).decide(input);
+      expect(result.decision).toBe("deny");
+      expect(result.reasonCode).toBe("deny_default");
+    } finally {
+      vi.useRealTimers();
+    }
   }, 30_000);
 });

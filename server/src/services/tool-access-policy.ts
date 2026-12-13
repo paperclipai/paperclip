@@ -694,6 +694,10 @@ export function matchEnabledToolPolicies(
 
 const EMPTY_PROFILE_ENTRIES_BY_PROFILE: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> = new Map();
 
+function entryHasTimeWindowCondition(entry: typeof toolProfileEntries.$inferSelect): boolean {
+  return isRecord(entry.conditions) && Boolean(entry.conditions.timeWindow);
+}
+
 export function indexProfileEntriesByProfile(
   entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect>,
 ): ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> {
@@ -1355,6 +1359,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         profiles: [],
         entries: [] as Array<typeof toolProfileEntries.$inferSelect>,
         entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE,
+        hasTimeWindowConditions: false,
       };
     }
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
@@ -1392,10 +1397,23 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const entryState = activeProfileIds.length > 0
       ? await cachedRead(cache, `profile-entries:${ctx.companyId}:${[...activeProfileIds].sort().join(",")}`, async () => {
           const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds)));
-          return { entries, entriesByProfile: indexProfileEntriesByProfile(entries) };
+          return {
+            entries,
+            entriesByProfile: indexProfileEntriesByProfile(entries),
+            hasTimeWindowConditions: entries.some(entryHasTimeWindowCondition),
+          };
         })
-      : { entries: [] as Array<typeof toolProfileEntries.$inferSelect>, entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE };
-    return { profiles: activeProfiles, entries: entryState.entries, entriesByProfile: entryState.entriesByProfile };
+      : {
+          entries: [] as Array<typeof toolProfileEntries.$inferSelect>,
+          entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE,
+          hasTimeWindowConditions: false,
+        };
+    return {
+      profiles: activeProfiles,
+      entries: entryState.entries,
+      entriesByProfile: entryState.entriesByProfile,
+      hasTimeWindowConditions: entryState.hasTimeWindowConditions,
+    };
   }
 
   async function connectionAccessBoundary(
@@ -1864,7 +1882,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
-    if (permittedByProfile) {
+    const allowedByProfile = profileState.hasTimeWindowConditions
+      ? profileState.profiles.some((profile) => profilePermitsTool(profile, profileState.entriesByProfile.get(profile.id), ctx))
+      : permittedByProfile;
+    if (allowedByProfile) {
       return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
