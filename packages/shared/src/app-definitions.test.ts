@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2035,5 +2035,30 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Typeform in the app store with reviewed REST adapter, dark logo, and Allowed read/write defaults", () => {
+  const app = getAppStoreDefinition("typeform");
+  expect(app).toBeDefined();
+  expect(app!.branding).toMatchObject({
+    logoUrl: "/brands/apps/typeform.svg",
+    darkLogoUrl: "/brands/apps/typeform-dark.svg",
+  });
+  expect(app!.agentInstructions).toMatchObject({
+    id: "typeform-default-v1",
+    version: 1,
+  });
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.typeform.com" },
+    consoleLinks: {
+      keys: "https://admin.typeform.com/user/tokens",
+      docs: "https://www.typeform.com/developers/",
+    },
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

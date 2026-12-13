@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "typeform",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Typeform account info, workspaces, forms, responses, and webhooks, and create or rename forms and workspaces via the reviewed Typeform REST adapter (9 tools: 6 read, 3 write).",
+      "evidence": [
+        "https://www.typeform.com/developers/",
+        "https://admin.typeform.com/user/tokens"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Personal Access Token in Paperclip Chrome UI (probe GET https://api.typeform.com/me succeeded, 9 actions loaded with Read/Write defaulting to Allowed) and real Paperclip agent task invoking typeform_get_account, typeform_list_workspaces, and typeform_list_forms against the live Typeform API.",
+      "keyPermissions": "Generate a Personal Access Token in Typeform under Settings -> Personal tokens with accounts, forms, responses, and workspaces scopes."
     }
   ]
 }

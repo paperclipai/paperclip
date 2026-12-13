@@ -543,6 +543,13 @@
       "localAsset": "/brands/apps/todoist.svg"
     },
     {
+      "slug": "typeform",
+      "provider": "Typeform",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/typeform.svg",
+      "darkAsset": "/brands/apps/typeform-dark.svg"
+    },
+    {
       "slug": "vercel",
       "provider": "Vercel",
       "catalogVisible": true,
