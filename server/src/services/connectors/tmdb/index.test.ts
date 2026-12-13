@@ -50,10 +50,10 @@ describe("TMDB Track B REST connector", () => {
   });
 
   it("exercises probe and all 7 tools with exact URLs, query params, and secret redaction", async () => {
-    const calls: Array<{ url: string; auth: string | null }> = [];
+    const calls: Array<{ url: string; method: string; auth: string | null }> = [];
     const client = tmdbClient(AUTH_HEADERS, async (url, init) => {
       const h = new Headers(init.headers);
-      calls.push({ url, auth: h.get("Authorization") });
+      calls.push({ url, method: init.method ?? "GET", auth: h.get("Authorization") });
 
       if (url === `${TMDB_API_URL}/authentication`) return jsonResponse({ success: true });
       if (url.startsWith(`${TMDB_API_URL}/search/movie`)) {
@@ -95,10 +95,19 @@ describe("TMDB Track B REST connector", () => {
 
     expect(calls).toHaveLength(8);
     for (const c of calls) {
+      expect(c.method).toBe("GET");
       expect(c.auth).toBe(`Bearer ${SECRET}`);
     }
-    expect(calls[1]?.url).toBe(`${TMDB_API_URL}/search/movie?query=Inception&year=2010&language=en-US&include_adult=false&page=1`);
-    expect(calls[7]?.url).toBe(`${TMDB_API_URL}/trending/movie/week?language=en-US&page=2`);
+    expect(calls.map(c => c.url)).toEqual([
+      `${TMDB_API_URL}/authentication`,
+      `${TMDB_API_URL}/search/movie?query=Inception&year=2010&language=en-US&include_adult=false&page=1`,
+      `${TMDB_API_URL}/search/tv?query=Game+of+Thrones&first_air_date_year=2011&language=en-US&include_adult=false&page=1`,
+      `${TMDB_API_URL}/search/person?query=Christopher+Nolan&language=en-US&include_adult=false&page=1`,
+      `${TMDB_API_URL}/movie/550?language=en-US`,
+      `${TMDB_API_URL}/tv/1399?language=en-US`,
+      `${TMDB_API_URL}/person/525?language=en-US`,
+      `${TMDB_API_URL}/trending/movie/week?language=en-US&page=2`,
+    ]);
   });
 
   it("rejects invalid inputs with 0 upstream calls, malformed lists, HTTP errors, 4 MiB responses, and mid-flight abort", async () => {
