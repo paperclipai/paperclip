@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,42 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Prisma in the app store with OAuth DCR, light/dark branding, 53 reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "prisma");
+  expect(app).toBeDefined();
+  expect(app!.branding).toEqual({
+    logoUrl: "/brands/apps/prisma.svg",
+    darkLogoUrl: "/brands/apps/prisma-dark.svg",
+  });
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    transport: "mcp_remote",
+    ownershipModes: ["dcr"],
+    defaults: {
+      serverUrl: "https://mcp.prisma.io/mcp",
+      scopesHint: ["workspace:admin", "offline_access"],
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(25);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["list_prisma_projects", "list_prisma_postgres_databases", "introspect_database_schema"]),
+  );
+  expect(app!.reviewedTools?.write).toHaveLength(12);
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["create_prisma_project", "create_prisma_postgres_database"]),
+  );
+  expect(app!.reviewedTools?.destructive).toHaveLength(16);
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["execute_sql_query", "delete_prisma_postgres_database"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("prisma-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
 });
