@@ -1187,7 +1187,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
             cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
-          qualified = version.exitCode === 0 && /^codex-cli 0\.170\.0\s*$/.test(version.stdout.trim());
+          qualified = version.exitCode === 0 && /^codex-cli 0\.177\.4\s*$/.test(version.stdout.trim());
         } catch { /* Export qualification must not block baseline work. */ }
         if (!qualified) {
           await observabilityProfile.cleanup();

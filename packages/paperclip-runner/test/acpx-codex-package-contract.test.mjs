@@ -128,7 +128,7 @@ test("old and new pnpm configuration both apply the exact runtime patches", () =
     providerPackBuilder,
     /copyFileSync\(process\.execPath, stableNodeCommand\)/,
   );
-  assert.match(codexPatch, /\+    "@openai\/codex": "0\.170\.0"/);
+  assert.match(codexPatch, /\+    "@openai\/codex": "0\.177\.4"/);
 });
 
 test("the ACPX patch preserves verified spawning and leaves the environment to the host", () => {
