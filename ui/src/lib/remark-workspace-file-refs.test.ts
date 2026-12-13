@@ -363,5 +363,21 @@ describe("remarkWorkspaceFileRefs", () => {
       expect(tree.children![0].type).toBe("link");
       expect(tree.children![0].url).toBe("docs/guide.md");
     });
+
+    it("leaves an openable code label untouched when the destination is a local path", () => {
+      const tree = paragraph([link("/Users/alice/archive/report.md", [inlineCode("src/report.md")])]);
+      runPlugin(tree, resolveAllOpenable);
+      const node = tree.children![0];
+      expect(node.type).toBe("link");
+      expect(node.url).toBe("/Users/alice/archive/report.md");
+    });
+
+    it("leaves a local-path destination link for demotion to preserve", () => {
+      const tree = paragraph([link("/Users/alice/archive/report.md", [inlineCode("src/report.md")])]);
+      runPlugin(tree, resolveAllOpenable);
+      demote(tree);
+      expect(tree.children!.some((child) => child.type === "link")).toBe(false);
+      expect(tree.children!.some((child) => child.type === "inlineCode" && child.value === "/Users/alice/archive/report.md")).toBe(true);
+    });
   });
 });

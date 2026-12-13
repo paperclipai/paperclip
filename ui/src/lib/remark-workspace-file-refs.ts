@@ -149,10 +149,12 @@ function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolv
   // file-viewer links instead of issue/external links — but only when the
   // viewer can actually open them. Otherwise the ordinary link is preserved.
   if (node.type === "link") {
-    const ref = parseSingleInlineCodeFileRef(node);
-    const resolved = ref ? openableRef(ref, resolve) : null;
-    if (resolved) {
-      node.url = buildWorkspaceFileHref(resolved);
+    if (!localFilesystemPathFromHref(node.url)) {
+      const ref = parseSingleInlineCodeFileRef(node);
+      const resolved = ref ? openableRef(ref, resolve) : null;
+      if (resolved) {
+        node.url = buildWorkspaceFileHref(resolved);
+      }
     }
     return;
   }
@@ -163,7 +165,7 @@ function rewriteMarkdownTree(node: MarkdownNode, resolve: WorkspaceFileRefResolv
 
   const nextChildren: MarkdownNode[] = [];
   for (const child of node.children) {
-    if (child.type === "link" && typeof child.url === "string") {
+    if (child.type === "link" && typeof child.url === "string" && !localFilesystemPathFromHref(child.url)) {
       const destRef = parseWorkspaceFileRef(safeDecodeURIComponent(child.url));
       const resolvedDest = destRef ? openableRef(destRef, resolve) : null;
       if (resolvedDest) child.url = buildWorkspaceFileHref(resolvedDest);
