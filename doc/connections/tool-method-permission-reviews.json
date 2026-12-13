@@ -3231,6 +3231,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live against HubSpot CRM v3 (`account-info/v3/details` verified), discovered 10 tools (5 read, 5 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live portal, contact, and company records. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with crm.objects.contacts, crm.objects.companies, and crm.objects.deals scopes."
+    },
+    {
+      "app": "dropbox",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Dropbox account info and storage usage, list/search folders and metadata, create folders, move files, and create shared links via the reviewed Dropbox REST adapter.",
+      "evidence": [
+        "https://www.dropbox.com/developers/documentation/http/documentation",
+        "https://www.dropbox.com/developers/apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Dropbox API v2 (`POST /2/users/get_current_account` verified), discovered 8 tools (5 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and root folder listings. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Dropbox Scoped Access app token in the Dropbox App Console (Settings -> OAuth 2 -> Generated access token) with account_info.read, files.metadata.read/write, files.content.read/write, and sharing.write."
     }
   ]
 }

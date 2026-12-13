@@ -824,6 +824,12 @@
       "provider": "HubSpot",
       "catalogVisible": true,
       "localAsset": "/brands/apps/hubspot.svg"
+    },
+    {
+      "slug": "dropbox",
+      "provider": "Dropbox",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dropbox.svg"
     }
   ]
 }
