@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(109);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2059,5 +2059,21 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Frankfurter in the app store with hosted MCP and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "frankfurter");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/frankfurter.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/frankfurter-dark.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]!.transport).toBe("mcp_remote");
+  expect(app!.methods[0]!.auth).toBe("none");
+  expect(app!.methods[0]!.defaults?.serverUrl).toBe("https://mcp.frankfurter.dev/");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toEqual(["convert", "get_rates", "list_currencies", "list_providers"]);
+  expect(app!.agentInstructions?.id).toBe("frankfurter-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

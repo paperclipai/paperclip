@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "frankfurter",
+      "provider": "Frankfurter",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/frankfurter.svg",
+      "darkAsset": "/brands/apps/frankfurter-dark.svg"
     }
   ]
 }

@@ -56,6 +56,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "trello",
   "customer-io",
   "figma",
+  "frankfurter",
   "hubspot",
   "dropbox",
   "attio",
