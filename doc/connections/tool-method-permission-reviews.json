@@ -1595,8 +1595,8 @@
       "evidence": [
         "https://docs.mem0.ai/platform/mem0-mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Mem0 API key against `https://mcp.mem0.ai/mcp/`, discovered 11 reviewed MCP tools (6 read, 5 destructive matching upstream `destructiveHint: true`, `quarantineNewEntries: true`) all defaulted to Allowed with Agent instructions ON, and executed a strictly read-only Paperclip agent task invoking `list_entities` and `list_events` returning 3 live user entities and 7 live MCP events.",
       "keyPermissions": "Add/update/delete memories under the API key account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {

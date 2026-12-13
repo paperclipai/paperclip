@@ -2045,3 +2045,15 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("exposes Mem0 in the app store with reviewed MCP tools, agent instructions, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "mem0");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/mem0.svg");
+  expect(app!.agentInstructions?.id).toBe("mem0.usage");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://mcp.mem0.ai/mcp/");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.destructive).toHaveLength(5);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});

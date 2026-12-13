@@ -59,6 +59,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "dropbox",
   "attio",
   "canva",
+  "mem0",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
