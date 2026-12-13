@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "brandfetch",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search brands by name and retrieve official brand logos, colors, typography, social links, and company profiles by domain or stock ticker via Brandfetch API.",
+      "evidence": [
+        "https://docs.brandfetch.com/",
+        "https://developers.brandfetch.com/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected Brandfetch live in Chrome via vaulted Bearer API key (Reads 4 Allowed, Track D brandfetch-default-v1 ON), and executed a real Paperclip Runner task (CON-52) invoking all 4 read-only tools live (stripe search returning stripe.com idxAg10C0L, nike.com domain lookup id_0dwKPKT with 3 logos/3 colors/2 fonts/6 links, AAPL ticker lookup returning Apple idnrCPuv87, and brandfetch.com dark assets idL0iThUh6 with 4 dark logos, 8 colors, Poppins and Inter fonts). (Reconnect and revocation not separately exercised live.)",
+      "keyPermissions": "Copy your Brand API key from https://developers.brandfetch.com/. All exposed tools are strictly read-only."
     }
   ]
 }
