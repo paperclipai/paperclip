@@ -5,7 +5,7 @@ import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { agentGroupConnectionAccess, agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
 import { and, eq, or } from "drizzle-orm";
@@ -81,6 +81,7 @@ import { secretService } from "../services/secrets.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
+import { defaultGrantKindForConnect } from "../services/tool-access/connection-methods.js";
 import { mcpAppToolCallSchema } from "@paperclipai/shared";
 import { RailwayError } from "../services/railway.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
@@ -120,6 +121,16 @@ const AGENT_PICKER_DENIAL_REASON =
 const ORGANIZATION_GRANT_DENIAL_REASON =
   "Only a company owner, administrator, or connection manager can share this credential with the organization.";
 type Heartbeat = ReturnType<typeof heartbeatService>;
+
+function applyDefaultConnectGrantKind(req: Request, _res: Response, next: NextFunction) {
+  const body = req.body ?? {};
+  const isFreshConnect = !body.grantKind && !body.resumeConnectionId && !body.reconnectConnectionId;
+  const defaultGrantKind = isFreshConnect && typeof body.galleryKey === "string" && typeof body.connectionMethodKey === "string"
+    ? defaultGrantKindForConnect(body.galleryKey, body.connectionMethodKey)
+    : null;
+  if (defaultGrantKind) req.body = { ...body, grantKind: defaultGrantKind };
+  next();
+}
 
 /** Allowlist (e.g. Google Sheets allowed spreadsheet ids) lives in connection config. */
 function asRecord(value: unknown): Record<string, unknown> {
@@ -1066,12 +1077,13 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.type("application/json").json(oauthClientIdMetadataDocument({ clientId, redirectUri }));
   });
 
-  router.post("/companies/:companyId/tools/apps/connect", managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/connect", { personal: true }), validate(connectToolAppSchema), async (req, res) => {
+  router.post("/companies/:companyId/tools/apps/connect", applyDefaultConnectGrantKind, managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/connect", { personal: true }), validate(connectToolAppSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertToolAppMutationAccess(req, companyId);
-    // An omitted grant kind is the backward-compatible organization default.
-    // On resume, the persisted connection identity is authoritative: accepting
-    // a contradictory `grantKind: "user"` here could otherwise let a creator
+    // An omitted grant kind already holds the named method's default; without a
+    // method it stays the backward-compatible organization default. On resume,
+    // the persisted connection identity is authoritative: accepting a
+    // contradictory `grantKind: "user"` here could otherwise let a creator
     // replace the credential behind an existing organization grant.
     const retainedConnectionId = req.body.resumeConnectionId ?? req.body.reconnectConnectionId;
     const resumedConnection = retainedConnectionId
@@ -1866,6 +1878,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       const existing = await svc.getConnection(req.params.connectionId as string, companyId);
       await assertToolConnectionConfigureAccess(req, existing);
+      await assertFinishKeepsAgentReach(req, existing, { access: "all_agents" });
       const result = await svc.finalizeOAuthAccess(companyId, existing.id, req.body, connectionRequestActor(req));
       await logActivity(db, {
         companyId,

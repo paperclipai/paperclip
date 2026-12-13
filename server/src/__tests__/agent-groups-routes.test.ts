@@ -447,4 +447,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(removed.status).toBe(200);
     expect(await boundAgentIds(profileId)).toEqual([company.firstAgent]);
   });
+
+  it("records an explicit access choice when a connection is assigned to an empty group", async () => {
+    const company = await seedCompany();
+    const connectionId = await seedConnection(company.companyId, "per_user");
+    const group = await createGroup(company.companyId, "Empty", []);
+
+    const assigned = await request(app(company.companyId, "admin"))
+      .put(`/api/agent-groups/${group.body.id}/connections/${connectionId}`);
+
+    expect(assigned.status).toBe(200);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(connection!.config).toMatchObject({ agentAccessConfigured: true });
+    expect(connection!.transportConfig).toMatchObject({ agentAccessConfigured: true });
+    expect(await installedAgentIds(connectionId)).toEqual([]);
+  });
 });

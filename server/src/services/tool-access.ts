@@ -96,7 +96,7 @@ import { validateInstanceConfig } from "./plugin-config-validator.js";
 
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 
-import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { defaultConnectionAgentInstructions, defaultConnectionGrantKind, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
@@ -739,11 +739,6 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
   const legacyShared = !grants.length && connection.credentialPolicy === "shared";
   if (!allowed.length && !legacyShared) throw forbidden("Choose a GitHub connection with an active authorization you can use.");
   return { connection, allowed, legacyShared };
-}
-
-function defaultGrantKindForMethod(method: ConnectionMethodDef | null): ConnectionGrantKind {
-  if (!method?.grantKinds || method.grantKinds.includes("organization")) return "organization";
-  return method.grantKinds.includes("user") ? "user" : method.grantKinds[0]!;
 }
 
 export function toolAccessService(
@@ -2126,7 +2121,7 @@ export function toolAccessService(
       }
     }
     const requestedGrantKind =
-      retainedGrantKind ?? input.grantKind ?? defaultGrantKindForMethod(method);
+      retainedGrantKind ?? input.grantKind ?? defaultConnectionGrantKind(method?.grantKinds);
     if (method?.grantKinds && !method.grantKinds.includes(requestedGrantKind)) {
       throw badRequest(
         `${galleryEntry?.name ?? "This app"} supports only ${method.grantKinds.join(" or ")} credentials`,

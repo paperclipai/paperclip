@@ -1,6 +1,7 @@
 import { parseRemoteHttpEndpoint } from "../remote-http-endpoint-guard.js";
-import type { AppDefinition, ConnectionMethodDef, ToolConnectionTransport } from "@paperclipai/shared";
+import type { AppDefinition, ConnectionGrantKind, ConnectionMethodDef, ToolConnectionTransport } from "@paperclipai/shared";
 import {
+  defaultConnectionGrantKind,
   credentialConfigPath,
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
@@ -54,6 +55,12 @@ export function connectionMethodFor(app: AppDefinition, methodKey?: string | nul
       "This app does not have an available connection method",
     );
   return method;
+}
+
+export function defaultGrantKindForConnect(galleryKey?: string | null, methodKey?: string | null): ConnectionGrantKind | null {
+  const app = galleryKey && methodKey ? getConnectableAppDefinition(galleryKey) : null;
+  const method = app?.methods.find((candidate) => candidate.key === methodKey);
+  return method ? defaultConnectionGrantKind(method.grantKinds) : null;
 }
 
 export function connectionMethodForConnection(

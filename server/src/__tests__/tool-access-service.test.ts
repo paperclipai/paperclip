@@ -6289,6 +6289,26 @@ describeEmbeddedPostgres("tool access service", () => {
     await expect(db.select().from(toolConnections)).resolves.toHaveLength(0);
   });
 
+  it("refuses a member who finalizes sign-in access for every agent", async () => {
+    const company = await createCompany(db);
+    const actor = boardSessionActor(company.id, "member");
+    const service = createTestToolAccessService(db);
+    const personal = await service.connectGalleryApp(
+      company.id,
+      { galleryKey: "notion", grantKind: "user" },
+      { actorType: "user", actorId: actor!.userId! },
+    );
+    const app = createRouteApp(db, actor);
+
+    const res = await request(app)
+      .post(`/api/companies/${company.id}/tools/apps/${personal.connectionId}/finalize-oauth-access`)
+      .send({ grantKind: "user" });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe("Only a company owner or admin can choose specific agents or all agents. Assign this connection to an agent group instead.");
+    await expect(db.select().from(toolConnectionInstalls)).resolves.toHaveLength(0);
+  });
+
   it("requires connection-manager authority to resume an organization credential", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
@@ -14700,6 +14720,27 @@ describeEmbeddedPostgres("tool access service", () => {
       }, { actorType: "user" as const, actorId: userId });
 
       expect(connected.connection.credentialPolicy).toBe("per_user");
+    } finally {
+      githubDefinition.ownershipAvailability = previousOwnershipAvailability;
+    }
+  });
+
+  it("lets a member connect the managed GitHub method without naming an identity", async () => {
+    const company = await createCompany(db);
+    const actor = boardSessionActor(company.id, "member");
+    const app = createRouteApp(db, actor, undefined, {
+      paperclipCloudConnector: fakeGitHubConnector(company.id, `user:${actor!.userId}`),
+    });
+    const githubDefinition = getConnectableAppDefinition("github")!;
+    const previousOwnershipAvailability = githubDefinition.ownershipAvailability;
+    githubDefinition.ownershipAvailability = { ...previousOwnershipAvailability, platform_shared: true };
+    try {
+      const res = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ galleryKey: "github", connectionMethodKey: "managed", name: "GitHub" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(res.body.connection.credentialPolicy).toBe("per_user");
     } finally {
       githubDefinition.ownershipAvailability = previousOwnershipAvailability;
     }

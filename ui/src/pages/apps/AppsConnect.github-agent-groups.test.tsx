@@ -15,6 +15,7 @@ vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIs
 const listGalleryMock = vi.hoisted(() => vi.fn());
 const connectAppMock = vi.hoisted(() => vi.fn());
 const mockParams = vi.hoisted(() => ({ appKey: undefined as string | undefined }));
+const mockSearch = vi.hoisted(() => ({ query: "" }));
 
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: {
   getExperimental: async () => ({ enableChatConnectors: false }),
@@ -55,11 +56,14 @@ vi.mock("@/api/access", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/api/access")>()),
   accessApi: { getCurrentBoardAccess: async () => ({ source: "session", isInstanceAdmin: false, memberships: [{ companyId: "company-1", status: "active", membershipRole: boardAccessMock.role }] }) },
 }));
+vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: { list: vi.fn().mockResolvedValue([]), create: vi.fn() } }));
+vi.mock("@/api/environments", () => ({ environmentsApi: { list: vi.fn().mockResolvedValue([]) } }));
+vi.mock("@/api/health", () => ({ healthApi: { get: vi.fn().mockResolvedValue({}) } }));
 vi.mock("@/lib/browserNavigation", () => ({ navigateTopLevel: vi.fn() }));
 vi.mock("@/lib/router", () => ({
   useNavigate: () => vi.fn(),
   useParams: () => mockParams,
-  useSearchParams: () => [new URLSearchParams(), vi.fn()],
+  useSearchParams: () => [new URLSearchParams(mockSearch.query), vi.fn()],
 }));
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { id: "company-1", name: "Paperclip" } }),
@@ -75,6 +79,7 @@ const GITHUB_MANAGED = {
   ...GITHUB,
   ownershipAvailability: { ...GITHUB.ownershipAvailability, platform_shared: true },
 };
+const GITHUB_COPILOT = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "github-copilot")!;
 const GITHUB_CONNECTED = {
   connectionId: "conn-github",
   application: { id: "app-github", name: "GitHub" },
@@ -122,6 +127,7 @@ describe("AppsConnect — GitHub for agent groups", () => {
     } as unknown as Window);
     window.sessionStorage.clear();
     mockParams.appKey = "github";
+    mockSearch.query = "";
     container = document.createElement("div");
     document.body.appendChild(container);
     mountedRoot = null;
@@ -168,6 +174,36 @@ describe("AppsConnect — GitHub for agent groups", () => {
     await render();
     await openAccessAdvanced();
     await chooseReleaseBotsGroup();
+    await click(buttonByText("Continue to GitHub"));
+
+    expect(connectAppMock).toHaveBeenLastCalledWith("company-1", expect.objectContaining({
+      galleryKey: "github", connectionMethodKey: "managed", grantKind: "user",
+    }));
+    expect(assignConnectionMock).toHaveBeenCalledWith("conn-github", ["group-1"]);
+  });
+
+  it("keeps the agent choices of a Copilot AI connection for a member", async () => {
+    boardAccessMock.role = "member";
+    mockParams.appKey = "github-copilot";
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_COPILOT] });
+    await render();
+    await openAccessAdvanced();
+
+    expect(radioContaining("Only agents I choose")).toBeTruthy();
+    expect(radioContaining("Any agent")).toBeTruthy();
+    expect(radioContaining("Agent groups")).toBeUndefined();
+  });
+
+  it("connects as a personal account when an organization choice is restored after Cloud enrollment", async () => {
+    boardAccessMock.role = "admin";
+    window.sessionStorage.setItem("paperclip.connector-enrollment-access:github", JSON.stringify({
+      companyId: "company-1", grantKind: "organization", installChoice: "groups", agentIds: [], groupIds: ["group-1"],
+    }));
+    mockSearch.query = "cloud_connector=enrolled";
+    await render();
+
+    expect(document.body.textContent).toContain("Connects as you");
+    expect(document.body.textContent).not.toContain("Connects for everyone in your organization");
     await click(buttonByText("Continue to GitHub"));
 
     expect(connectAppMock).toHaveBeenLastCalledWith("company-1", expect.objectContaining({

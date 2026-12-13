@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentGroupConnectionAccess,
@@ -154,6 +154,16 @@ async function readConnectionAccess(db: Db, companyId: string, connectionIds: st
     }
   }
   return accessByConnectionId;
+}
+
+async function markAgentAccessConfigured(tx: Db, connection: ConnectionRow) {
+  if (connection.config.agentAccessConfigured === true) return;
+  const marker = JSON.stringify({ agentAccessConfigured: true });
+  await tx.update(toolConnections).set({
+    config: sql`${toolConnections.config} || ${marker}::jsonb`,
+    transportConfig: sql`${toolConnections.transportConfig} || ${marker}::jsonb`,
+    updatedAt: new Date(),
+  }).where(eq(toolConnections.id, connection.id));
 }
 
 function createAccessSync(tx: Db, actor: AgentGroupActor) {
@@ -541,6 +551,7 @@ export function agentGroupService(db: Db) {
           .insert(agentGroupConnections)
           .values({ companyId: group.companyId, groupId: group.id, connectionId, createdByUserId: actor.userId })
           .onConflictDoNothing();
+        await markAgentAccessConfigured(tx, connectionAccess.connection);
         await access.sync(group.companyId, [connectionId], new Set(memberIds), authorize);
       });
       return hydrateOne(groupId);
