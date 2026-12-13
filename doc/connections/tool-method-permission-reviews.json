@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "rebrandly",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Rebrandly account, domains, workspaces, and branded short links, and create or update branded short links via Rebrandly's REST API.",
+      "evidence": [
+        "https://api.rebrandly.com/v1",
+        "https://developers.rebrandly.com/docs"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (rewritten to apikey header) against https://api.rebrandly.com/v1, discovered all 8 REST tools (6 read, 2 write) defaulted to Allowed, and verified read-only actions (rebrandly_get_account, rebrandly_list_links, rebrandly_list_domains, rebrandly_count_links) live; write mutations, reconnect, and revocation not-run live.",
+      "keyPermissions": "Create an API key in Rebrandly Account -> API Keys. Paperclip stores the key in its encrypted vault and sends it in the apikey header to https://api.rebrandly.com/v1."
     }
   ]
 }
