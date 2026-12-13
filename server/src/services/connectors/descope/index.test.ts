@@ -309,5 +309,35 @@ describe("Descope reviewed REST connector", () => {
       expect((caught as Error).message).toMatch(pattern);
       expect((caught as Error).message).not.toContain(MGMT_KEY);
     }
+
+    const search500Client = descopeClient(
+      AUTH_HEADERS,
+      async () => new Response(JSON.stringify({ errorMessage: `Leaked ${MGMT_KEY}` }), { status: 500 }),
+      PROJECT_ID,
+    );
+    await expect(search500Client.invoke("descope_search_users", { text: "alice" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "descope_request_failed" },
+    });
+
+    const searchBadJsonClient = descopeClient(
+      AUTH_HEADERS,
+      async () => new Response("not-json", { status: 200, headers: { "content-type": "application/json" } }),
+      PROJECT_ID,
+    );
+    await expect(searchBadJsonClient.invoke("descope_search_users", { text: "alice" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "descope_invalid_response" },
+    });
+
+    const searchOversizedClient = descopeClient(
+      AUTH_HEADERS,
+      async () => new Response("x".repeat(4 * 1024 * 1024 + 128), { status: 200 }),
+      PROJECT_ID,
+    );
+    await expect(searchOversizedClient.invoke("descope_search_users", { text: "alice" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "descope_output_limit" },
+    });
   });
 });

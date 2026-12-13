@@ -177,7 +177,8 @@ export function descopeClient(
   const sanitizeOutput = <T>(value: T): T => transport.sanitize(redactSecret(value, secretsToRedact)) as T;
 
   const dispatchedWrites = new Set<string>();
-  let writeSeq = 0;
+  const pendingReadPostBodies = new Map<string, string>();
+  let requestSeq = 0;
 
   const wireRequest: GovernedRestRequest = (url, init) => {
     const outgoingHeaders = new Headers(init.headers);
@@ -186,6 +187,13 @@ export function descopeClient(
     if (writeId) {
       outgoingHeaders.delete("x-paperclip-write-id");
       dispatchedWrites.add(writeId);
+    }
+    const readPostId = outgoingHeaders.get("x-paperclip-read-post-id");
+    if (readPostId) {
+      outgoingHeaders.delete("x-paperclip-read-post-id");
+      const payload = pendingReadPostBodies.get(readPostId) ?? "{}";
+      outgoingHeaders.set("Content-Type", "application/json");
+      return request(url, { ...init, method: "POST", body: payload, headers: outgoingHeaders });
     }
     return request(url, { ...init, headers: outgoingHeaders });
   };
@@ -259,8 +267,27 @@ export function descopeClient(
     },
   });
 
+  async function sendReadPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+    const serialized = JSON.stringify(body);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_RESPONSE_BYTES) {
+      throw failure(413, "descope_input_limit", "The Descope request exceeds 4 MiB.");
+    }
+    const readPostId = `r_${++requestSeq}`;
+    pendingReadPostBodies.set(readPostId, serialized);
+    try {
+      const response = await transport.send({
+        path,
+        method: "GET",
+        headers: { "x-paperclip-read-post-id": readPostId },
+      });
+      return response.body;
+    } finally {
+      pendingReadPostBodies.delete(readPostId);
+    }
+  }
+
   async function sendWrite(path: string, body: Record<string, unknown>): Promise<unknown> {
-    const writeId = `w_${++writeSeq}`;
+    const writeId = `w_${++requestSeq}`;
     try {
       const response = await transport.send({
         path,
@@ -319,8 +346,8 @@ export function descopeClient(
       if (args.roleNames !== undefined) body.roleNames = args.roleNames;
       if (args.limit !== undefined) body.limit = args.limit;
       if (args.page !== undefined) body.page = args.page;
-      const response = await transport.send({ path: "/user/search", method: "POST", jsonBody: body });
-      const users = extractRecordList(response.body, "users", "userId", "users").map(u => pick(u, userFields));
+      const raw = await sendReadPost("/user/search", body);
+      const users = extractRecordList(raw, "users", "userId", "users").map(u => pick(u, userFields));
       return sanitizeOutput({ count: users.length, users });
     }
 
