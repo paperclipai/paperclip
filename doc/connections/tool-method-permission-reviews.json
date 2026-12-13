@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "imgbb",
+      "method": "imgbb-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Upload images to ImgBB from base64 payloads or validated public HTTP(S) URLs with optional expiration, omitting secret delete_url tokens.",
+      "evidence": [
+        "https://api.imgbb.com/",
+        "https://api.imgbb.com/1/upload"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted ImgBB API key (zero-upload probe against https://api.imgbb.com/1/upload returning error code 130) in Chrome, verified 2 write actions enabled (both defaulting to Allowed), and ran Paperclip Runner task CON-61 invoking imgbb_upload_image_url with an auto-expiring (60s) test image (id 3Y1SdFNg, 300x300, expiration 60s, delete_url confirmed absent). imgbb_upload_image_base64 is unit-tested only; reconnect and key revocation not run.",
+      "keyPermissions": "Copy your API v1 key from https://api.imgbb.com/. Paperclip stores it in its encrypted vault and verifies it with a zero-upload probe."
     }
   ]
 }
