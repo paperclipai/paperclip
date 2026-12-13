@@ -1474,8 +1474,8 @@
         "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/",
         "https://mcp.atlassian.com/.well-known/oauth-protected-resource/v1/mcp/authv2"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://mcp.atlassian.com/v1/mcp/authv2 discovered 41 tools; live Paperclip Runner verification via atlassianUserInfo, getAccessibleAtlassianResources, getVisibleJiraProjects, and getJiraIssue on KAN-1)"
     },
     {
       "app": "kernel",

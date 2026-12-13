@@ -2038,6 +2038,41 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
+it("exposes Jira in the app store with reviewed tools, agent instructions, and Allowed read/write defaults", () => {
+  const jira = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "jira");
+  expect(jira).toBeDefined();
+  expect(jira!.branding?.logoUrl).toBe("/brands/apps/jira.svg");
+  expect(jira!.methods.map((m) => m.key)).toEqual(["mcp-oauth"]);
+  expect(recommendedDefaultsForApp(jira!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(jira!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(jira!.reviewedTools?.unlisted).toBe("write");
+  expect(jira!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "atlassianUserInfo",
+      "getAccessibleAtlassianResources",
+      "getVisibleJiraProjects",
+      "getJiraIssue",
+      "searchJiraIssuesUsingJql",
+    ]),
+  );
+  expect(jira!.reviewedTools?.write).toEqual(
+    expect.arrayContaining([
+      "createJiraIssue",
+      "editJiraIssue",
+      "addCommentToJiraIssue",
+      "transitionJiraIssue",
+    ]),
+  );
+  expect(jira!.reviewedTools?.destructive).toEqual([]);
+  expect(jira!.agentInstructions).toMatchObject({
+    id: "jira-default-v1",
+    version: 1,
+  });
+});
+
 it("exposes Canva in the app store with Allowed read/write defaults", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "canva");
   expect(app).toBeDefined();
