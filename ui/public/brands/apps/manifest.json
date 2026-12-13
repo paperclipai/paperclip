@@ -320,6 +320,12 @@
       ]
     },
     {
+      "slug": "instantly",
+      "provider": "Instantly",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/instantly.png"
+    },
+    {
       "slug": "jira",
       "provider": "Jira",
       "catalogVisible": true,

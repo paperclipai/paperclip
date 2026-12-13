@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "instantly",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Read and manage Instantly outreach campaigns, email accounts, lead lists, leads, analytics, inbox placement, and lifecycle broadcasts via the official Instantly hosted MCP server (304 reviewed tools: 154 read, 116 write, 34 destructive).",
+      "evidence": [
+        "https://mcp.instantly.ai/mcp",
+        "https://developer.instantly.ai/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted V2 API key against https://mcp.instantly.ai/mcp, synced all 304 hosted MCP tools (154 read, 116 write, 34 destructive) all defaulted to Allowed with Track D instantly-default-v1 enabled, and ran a strictly read-only Paperclip agent task invoking workspace_get, list_lead_lists, list_accounts, and list_campaigns against live Instantly workspace data. Not run: reconnect and revocation flows; write and destructive MCP tools were not executed live.",
+      "keyPermissions": "Create a scoped V2 API key in Instantly Settings -> Integrations -> API Keys. The key's scopes control which workspace resources agents can read or modify."
     }
   ]
 }
