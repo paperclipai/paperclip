@@ -16323,12 +16323,15 @@ async function readRemoteRunnerProviderState(input: {
 }
 
 const REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS = 20_000;
+const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS = 60_000;
+const REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS = 2_000;
+const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS = 15_000;
 const REMOTE_RUNNER_PROCESS_POLL_MS = 1_000;
 
 // Linux boot identity plus start ticks identifies a process generation across
 // PID reuse. exec preserves both the launch shell's PID and its start ticks.
 const REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT =
-  "process_fingerprint=$(node -e 'const fs=require(\"node:fs\");try{const stat=fs.readFileSync(\"/proc/\"+process.argv[1]+\"/stat\",\"utf8\");const end=stat.lastIndexOf(\") \");const ticks=stat.slice(end+2).trim().split(/\\s+/)[19];const boot=fs.readFileSync(\"/proc/sys/kernel/random/boot_id\",\"utf8\").trim();if(end<0||!/^\\d+$/.test(ticks||\"\")||!/^[-a-fA-F0-9]+$/.test(boot))process.exit(4);process.stdout.write(\"linux:\"+boot+\":\"+ticks)}catch{process.exit(4)}' \"$pid\")";
+  "process_fingerprint=$(node -e 'const fs=require(\"node:fs\");const statPath=\"/proc/\"+process.argv[1]+\"/stat\";if(fs.existsSync(statPath)){try{const stat=fs.readFileSync(statPath,\"utf8\");const end=stat.lastIndexOf(\") \");const ticks=stat.slice(end+2).trim().split(/\\s+/)[19];const boot=fs.readFileSync(\"/proc/sys/kernel/random/boot_id\",\"utf8\").trim();if(end<0||!/^\\d+$/.test(ticks||\"\")||!/^[-a-fA-F0-9]+$/.test(boot))process.exit(4);process.stdout.write(\"linux:\"+boot+\":\"+ticks)}catch{process.exit(4)}}else if(process.platform===\"darwin\"){try{const cp=require(\"node:child_process\");const boot=cp.execFileSync(\"/usr/sbin/sysctl\",[\"-n\",\"kern.bootsessionuuid\"],{encoding:\"utf8\"}).trim().toLowerCase();const lstart=cp.execFileSync(\"/bin/ps\",[\"-o\",\"lstart=\",\"-p\",process.argv[1]],{encoding:\"utf8\",env:{...process.env,LC_ALL:\"C\",TZ:\"UTC\"}}).trim();const started=Date.parse(lstart+\" UTC\");if(!/^[-a-f0-9]+$/.test(boot)||!Number.isSafeInteger(started)||started<=0)process.exit(4);process.stdout.write(\"darwin:\"+boot+\":\"+started)}catch{process.exit(4)}}else{process.exit(4)}' \"$pid\")";
 
 const REMOTE_RUNNER_IDENTITY_CHECK_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; expected_pid=$4; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test "$pid" = "$expected_pid" && test -n "$started_at" || exit 4; kill -0 "$pid" 2>/dev/null || exit 3; if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi';
@@ -16470,7 +16473,7 @@ export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
-  'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); pid=$$; process_fingerprint=""; if ' +
+  'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); case "$started_at" in *N*) started_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ") ;; esac; pid=$$; process_fingerprint=""; if ' +
   REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT +
   '; then :; else process_fingerprint=""; fi; ' +
   // Bounded stderr evidence: rotate an oversized file once, then trim it in place while runnerd runs.
@@ -16501,7 +16504,7 @@ export function parseRemoteRunnerProcessIdentity(
     pid <= 0 ||
     !startedAt ||
     Number.isNaN(new Date(startedAt).getTime()) ||
-    (processStartFingerprint !== undefined && !/^linux:[0-9a-f-]+:[0-9]+$/.test(processStartFingerprint))
+    (processStartFingerprint !== undefined && !/^(?:linux|darwin):[0-9a-f-]+:[0-9]+$/.test(processStartFingerprint))
   ) {
     return null;
   }
@@ -16965,8 +16968,11 @@ async function waitForRemoteRunnerProcessIdentity(input: {
   nonce: string;
   runnerInstanceId: string;
   requireProcessStartFingerprint?: boolean;
+  waitBudgetMs?: number;
+  readTimeoutMs?: number;
 }): Promise<{ pid: number; startedAt: string; processStartFingerprint?: string }> {
-  let deadline = Date.now() + REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS;
+  let deadline = Date.now() + (input.waitBudgetMs ?? REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS);
+  const readTimeoutMs = input.readTimeoutMs ?? REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS;
   const stallDeadline = Date.now() + REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS;
   while (Date.now() < deadline) {
     const result = await input.runner
@@ -16979,7 +16985,7 @@ async function waitForRemoteRunnerProcessIdentity(input: {
           input.identityPath,
         ],
         bypassSession: true,
-        timeoutMs: 2_000,
+        timeoutMs: readTimeoutMs,
       })
       .catch((error: unknown) => {
         if (isPluginRpcTimeout(error)) deadline = Math.max(deadline, stallDeadline);
@@ -17246,6 +17252,12 @@ export function createRemoteRunnerProcessLauncher(input: {
           nonce: identityNonce,
           runnerInstanceId: input.runnerInstanceId,
           requireProcessStartFingerprint: input.requireProcessStartFingerprint,
+          waitBudgetMs: input.target.transport === "ssh"
+            ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
+            : REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS,
+          readTimeoutMs: input.target.transport === "ssh"
+            ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS
+            : REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS,
         });
       } catch {
         const cleanupStartedAtMs = Date.now();
@@ -17295,7 +17307,14 @@ export function createRemoteRunnerProcessLauncher(input: {
           observed = await readRemoteRunnerRecoveryProbe({
             runner,
             stage: "process_verification",
-            deadline: Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS,
+            deadline: Date.now() + (
+              input.target.transport === "ssh"
+                ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
+                : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS
+            ),
+            ...(input.target.transport === "ssh"
+              ? { attemptTimeoutMs: REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS }
+              : {}),
             readOnly: true,
             request: {
               command: "sh",

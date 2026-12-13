@@ -1574,6 +1574,185 @@ describe("remote runner launch fingerprint compatibility", () => {
     }
   });
 
+  it("falls back to whole-second ISO timestamps when date does not expand %3N", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-bsd-date-"));
+    const bin = join(root, "bin");
+    const marker = join(root, "identity");
+    try {
+      await mkdir(bin);
+      await symlink(process.execPath, join(bin, "node"));
+      for (const name of ["mkdir", "chmod", "mv"]) {
+        await symlink(execFileSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim(), join(bin, name));
+      }
+      await writeFile(
+        join(bin, "date"),
+        '#!/bin/sh\ncase "$*" in *%3N*) printf "2026-09-06T04:20:30.3NZ\\n" ;; *) printf "2026-09-06T04:20:30Z\\n" ;; esac\n',
+        { mode: 0o755 },
+      );
+      const output = execFileSync(
+        "/bin/sh",
+        ["-c", REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT, "launch", marker, "nonce", "bsd-runner", join(root, "diagnostics"), "/bin/sh", "-c", "printf ok"],
+        { env: { ...process.env, PATH: bin }, encoding: "utf8" },
+      );
+      expect(output).toBe("ok");
+      const raw = await readFile(marker, "utf8");
+      const parsed = parseRemoteRunnerProcessIdentity(raw, { nonce: "nonce", runnerInstanceId: "bsd-runner" });
+      expect(parsed).not.toBeNull();
+      expect(parsed?.startedAt).toBe("2026-09-06T04:20:30Z");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "darwin")("emits and verifies a real Darwin process generation end to end", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-darwin-generation-"));
+    const marker = join(root, "identity");
+    const child = spawn(
+      "/bin/sh",
+      [
+        "-c",
+        REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+        "writer",
+        marker,
+        "darwin-nonce",
+        "darwin-verifier",
+        join(root, "diagnostics"),
+        process.execPath,
+        "-e",
+        'process.stdout.write("ready");setInterval(() => {}, 1000)',
+        "--",
+        "--runner-id",
+        "darwin-verifier",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.stdout.once("data", () => resolve());
+        child.once("error", reject);
+        child.once("exit", code => reject(new Error(`darwin launch writer exited early: ${code}`)));
+      });
+      const raw = await readFile(marker, "utf8");
+      const parsed = parseRemoteRunnerProcessIdentity(raw, { nonce: "darwin-nonce", runnerInstanceId: "darwin-verifier" });
+      expect(parsed).not.toBeNull();
+      expect(parsed?.pid).toBe(child.pid);
+      expect(parsed?.processStartFingerprint).toMatch(/^darwin:[0-9a-f-]+:[0-9]+$/);
+      const generation = parsed!.processStartFingerprint!;
+      expect(
+        execFileSync(
+          "sh",
+          ["-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "verifier", marker, "darwin-nonce", "darwin-verifier", String(child.pid), generation],
+          { encoding: "utf8" },
+        ),
+      ).toBe("");
+      const wrongGeneration = spawnSync(
+        "sh",
+        ["-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "verifier", marker, "darwin-nonce", "darwin-verifier", String(child.pid), `${generation}-changed`],
+        { encoding: "utf8" },
+      );
+      expect(wrongGeneration.status).toBe(47);
+      const mismatchedMarker = join(root, "identity-wrong-id");
+      await writeFile(mismatchedMarker, raw.replace("darwin-verifier", "other-runner"));
+      const wrongRunnerId = spawnSync(
+        "sh",
+        ["-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "verifier", mismatchedMarker, "darwin-nonce", "other-runner", String(child.pid), generation],
+        { encoding: "utf8" },
+      );
+      expect(wrongRunnerId.status).toBe(48);
+      child.kill("SIGKILL");
+      await exited;
+      const stopped = spawnSync(
+        "sh",
+        ["-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, "verifier", marker, "darwin-nonce", "darwin-verifier", String(child.pid), generation],
+        { encoding: "utf8" },
+      );
+      expect(stopped.status).toBe(45);
+    } finally {
+      child.kill("SIGKILL");
+      await exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses longer identity read and supervision probe timeouts for slow ssh targets while keeping sandbox timeouts unchanged", async () => {
+    const readTimeouts = new Map<string, number | undefined>();
+    const monitorTimeouts = new Map<string, number | undefined>();
+    for (const transport of ["ssh", "sandbox"] as const) {
+      let nonce = "";
+      let monitorCalls = 0;
+      const execute = vi.fn(async (request: { command: string; args?: string[]; timeoutMs?: number }) => {
+        const label = request.args?.[2];
+        if (label === "paperclip-runner-launch") {
+          nonce = request.args?.[4] ?? "";
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (label === "paperclip-runner-process-identity") {
+          readTimeouts.set(transport, request.timeoutMs);
+          if (transport === "ssh" && (request.timeoutMs ?? 0) < 12_000) {
+            return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
+          }
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: `${nonce}\n4321\n2026-09-06T00:00:00Z\nrunner-${transport}\ndarwin:abcd-1234:1797149264000\n`,
+            stderr: "",
+          };
+        }
+        if (label === "paperclip-runner-monitor") {
+          monitorTimeouts.set(transport, request.timeoutMs);
+          if (transport === "ssh" && (request.timeoutMs ?? 0) < 12_000) {
+            return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
+          }
+          monitorCalls += 1;
+          return { exitCode: monitorCalls === 1 ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      });
+      const target = transport === "ssh"
+        ? {
+            kind: "remote" as const,
+            transport: "ssh" as const,
+            environmentId: "environment",
+            leaseId: "lease",
+            remoteCwd: "/tmp/work",
+            spec: {
+              host: "runner.internal",
+              port: 22,
+              username: "runner",
+              remoteWorkspacePath: "/tmp/work",
+              remoteCwd: "/tmp/work",
+              privateKey: null,
+              knownHosts: null,
+              strictHostKeyChecking: true,
+            },
+          }
+        : {
+            kind: "remote" as const,
+            transport: "sandbox" as const,
+            environmentId: "environment",
+            leaseId: "lease",
+            remoteCwd: "/tmp/work",
+          };
+      const handle = createRemoteRunnerProcessLauncher({
+        target,
+        runner: { execute } as never,
+        remoteBinary: "/runtime/runnerd",
+        processIdentityPath: "/tmp/work/identity",
+        stateDirectory: "/tmp/work/state",
+        diagnosticsDirectory: "/tmp/work/diagnostics",
+        runnerInstanceId: `runner-${transport}`,
+        requireProcessStartFingerprint: true,
+      })({ command: "/runtime/runnerd", args: [], cwd: "/tmp/work", environment: {} });
+      await handle.completion;
+      expect(monitorCalls).toBe(2);
+    }
+    expect(readTimeouts.get("ssh")).toBe(15_000);
+    expect(readTimeouts.get("sandbox")).toBe(2_000);
+    expect(monitorTimeouts.get("ssh")).toBe(15_000);
+    expect(monitorTimeouts.get("sandbox")).toBe(10_000);
+  });
+
   it.each(["missing", "broken", "working"] as const)("checks the Node probe before creating launch state (%s)", async runtime => {
     const root = await mkdtemp(join(tmpdir(), "runner-launch-probe-"));
     const bin = join(root, "bin");
@@ -6376,6 +6555,28 @@ describe("remote runner build metadata", () => {
     expect(
       parseRemoteRunnerProcessIdentity(
         "launch-nonce\nnot-a-pid\n2026-09-06T04:20:30.123Z\nrunner-remote-process\n",
+        expected,
+      ),
+    ).toBeNull();
+    expect(
+      parseRemoteRunnerProcessIdentity(
+        "launch-nonce\n4102\n2026-09-06T04:20:30Z\nrunner-remote-process\ndarwin:c16f0789-39d3-4e09-bd63-abf657bb8559:1797149264000\n",
+        expected,
+      ),
+    ).toEqual({
+      pid: 4102,
+      startedAt: "2026-09-06T04:20:30Z",
+      processStartFingerprint: "darwin:c16f0789-39d3-4e09-bd63-abf657bb8559:1797149264000",
+    });
+    expect(
+      parseRemoteRunnerProcessIdentity(
+        "launch-nonce\n4102\n2026-09-06T04:20:30.3NZ\nrunner-remote-process\ndarwin:c16f0789-39d3-4e09-bd63-abf657bb8559:1797149264000\n",
+        expected,
+      ),
+    ).toBeNull();
+    expect(
+      parseRemoteRunnerProcessIdentity(
+        "launch-nonce\n4102\n2026-09-06T04:20:30Z\nrunner-remote-process\ndarwin:INVALID_BOOT:1797149264000\n",
         expected,
       ),
     ).toBeNull();
