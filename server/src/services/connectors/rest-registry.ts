@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { CONVERTAPI_TOOLS, isConvertapiConnection, isCurrentConvertapiCatalogEntry, convertapiClient, convertapiRisk } from "./convertapi/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "convertapi", name: "ConvertAPI",
+    matches: isConvertapiConnection, tools: CONVERTAPI_TOOLS,
+    risk: convertapiRisk, isCurrent: isCurrentConvertapiCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      convertapiClient(headers, request, signal, deadlineAt),
   },
 ];
 

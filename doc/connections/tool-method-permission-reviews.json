@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "convertapi",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect ConvertAPI account quota and supported format converters (3 read tools) and convert files, web pages to PDF, or extract PDF text (3 write tools) via the reviewed ConvertAPI v2 REST API adapter.",
+      "evidence": [
+        "https://docs.convertapi.com/docs/rest-api",
+        "https://v2.convertapi.com"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted ConvertAPI Bearer API token against `https://v2.convertapi.com`, registered 6 reviewed REST actions (3 read, 3 write) all defaulted to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live user quota and converter metadata. (write conversions not exercised in automated run)",
+      "keyPermissions": "Copy your ConvertAPI API Token from https://www.convertapi.com/a/auth. The token stays encrypted in the Paperclip vault."
     }
   ]
 }

@@ -61,6 +61,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "canva",
   "otter-ai",
   "apollo",
+  "convertapi",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
