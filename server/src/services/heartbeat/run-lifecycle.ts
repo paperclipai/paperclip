@@ -67,6 +67,7 @@ import { terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
+import { acknowledgeExecutionStatusDelivery } from "../execution-status-delivery.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -1222,6 +1223,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         type: "heartbeat.run.status",
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
+      try {
+        await acknowledgeExecutionStatusDelivery(db, updated);
+      } catch (error) {
+        logger.warn({ runId: updated.id, err: error }, "Execution status delivery acknowledgement failed");
+      }
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
     }
@@ -1386,6 +1392,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         type: "heartbeat.run.status",
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
+      try {
+        await acknowledgeExecutionStatusDelivery(db, updated);
+      } catch (error) {
+        logger.warn({ runId: updated.id, err: error }, "Execution status delivery acknowledgement failed");
+      }
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
       return { run: updated, updated: true as const };
