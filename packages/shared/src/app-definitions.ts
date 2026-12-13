@@ -58,6 +58,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "figma",
   "hubspot",
   "dropbox",
+  "diffbot",
   "attio",
   "canva",
   "otter-ai",
