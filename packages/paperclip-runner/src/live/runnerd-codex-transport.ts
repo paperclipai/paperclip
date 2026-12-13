@@ -597,6 +597,7 @@ function rotatedRunAttachPayload(
     { revision: string; criterionIds: readonly string[] } | undefined,
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
+  opencodeLaunch?: { command: string; args: readonly string[] },
 ): Record<string, unknown> {
   const commands = Array.isArray(state.commands)
     ? state.commands.map(record)
@@ -624,6 +625,7 @@ function rotatedRunAttachPayload(
     completionContract,
     runtimeContext,
     currentInstructions,
+    opencodeLaunch,
   );
 }
 
@@ -635,6 +637,7 @@ function retargetRunAttachPayload(
     { revision: string; criterionIds: readonly string[] } | undefined,
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
+  opencodeLaunch?: { command: string; args: readonly string[] },
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
   const provider = record(payload.provider);
@@ -663,6 +666,10 @@ function retargetRunAttachPayload(
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
+    payload.provider = provider;
+  } else if (provider.kind === "opencode" && opencodeLaunch !== undefined) {
+    provider.command = opencodeLaunch.command;
+    provider.args = [...opencodeLaunch.args];
     payload.provider = provider;
   }
   if (authorizedTools !== null) payload.authorizedTools = authorizedTools;
@@ -7462,6 +7469,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.options.baseInstructions === undefined
           ? undefined
           : { text: this.options.baseInstructions, context: sourceRuntimeContext },
+        preparesProviderLaunch && provider === "opencode"
+          ? { command: providerNodeCommand, args: [opencodeProxyPath] }
+          : undefined,
       );
       if (!this.options.prepareLaunch && provider === "codex") {
         // These controller-owned, token-free paths belong to the new run.

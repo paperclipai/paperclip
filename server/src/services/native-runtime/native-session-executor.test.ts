@@ -1419,6 +1419,116 @@ describe("remote controller restart adoption", () => {
       }),
     ).rejects.toThrow("runner_remote_process_identity_unavailable");
   });
+
+  it.each(["ready", "connecting"] as const)(
+    "launches a replacement when a settled %s runner exited before any turn command was issued",
+    async (lifecycle) => {
+      const stateDir = await mkdtemp(join(tmpdir(), "paperclip-settled-preturn-"));
+      onTestFinished(() => rm(stateDir, { recursive: true, force: true }));
+      await mkdir(join(stateDir, "control-plane"), { recursive: true });
+      await writeFile(join(stateDir, "control-plane", "control-plane-state.json"), JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v2",
+        identity,
+        connectionCount: 1,
+        ackedSourceSeq: 1,
+        committedEvents: [{ sourceSeq: 1, eventType: "session.resumed" }],
+        commands: [{ type: "run.attach", status: "failed" }, { type: "runner.suspend", status: "pending" }],
+      }));
+      const settledPreTurn = { lifecycle, outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null };
+      await expect(verifyRemoteRunnerOrSettledExit({
+        claim,
+        target: exitedRunner(settledPreTurn) as never,
+        identity,
+        runId: "run",
+        normalizedSessionId: "session",
+        providerAttempt: 2,
+        controlPlaneRoot: stateDir,
+      } as never)).resolves.toBeUndefined();
+
+      // A turn command issued on the same settled state must stay fail-closed.
+      await writeFile(join(stateDir, "control-plane", "control-plane-state.json"), JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v2",
+        identity,
+        connectionCount: 1,
+        ackedSourceSeq: 2,
+        committedEvents: [
+          { sourceSeq: 1, eventType: "session.resumed" },
+          { sourceSeq: 2, eventType: "turn.accepted" },
+        ],
+        commands: [{ type: "run.attach", status: "completed" }, { type: "turn.start", status: "completed" }],
+      }));
+      const midTurnError = await verifyRemoteRunnerOrSettledExit({
+        claim,
+        target: exitedRunner(settledPreTurn) as never,
+        identity,
+        runId: "run",
+        normalizedSessionId: "session",
+        providerAttempt: 2,
+        controlPlaneRoot: stateDir,
+      } as never).catch(caught => caught);
+      expect(readRemoteRunnerRecoveryError(midTurnError)).toMatchObject({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerLifecycle: lifecycle,
+        runnerSettled: true,
+      });
+    },
+  );
+
+  it("authorizes a fresh launch when state_read_failed occurs on an unconnected rotated controller authority", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "paperclip-unconnected-rotation-"));
+    onTestFinished(() => rm(stateDir, { recursive: true, force: true }));
+    await mkdir(join(stateDir, "control-plane"), { recursive: true });
+    const writeControlPlane = (overrides: Record<string, unknown>) =>
+      writeFile(join(stateDir, "control-plane", "control-plane-state.json"), JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v2",
+        identity,
+        connectionCount: 0,
+        ackedSourceSeq: 0,
+        committedEvents: [],
+        leases: {},
+        tickets: { ticket_1: { usedAt: null } },
+        commands: [{ type: "run.attach", status: "pending" }],
+        ...overrides,
+      }));
+    await writeControlPlane({});
+    const missingStateTarget = () => {
+      const { target, execute } = fixture();
+      const original = execute.getMockImplementation()!;
+      execute.mockImplementation(async request => {
+        if (request.args[1]?.includes("base64")) {
+          return { stdout: "", stderr: "", exitCode: 1, timedOut: false };
+        }
+        return original(request);
+      });
+      return target;
+    };
+    await expect(verifyRemoteRunnerOrSettledExit({
+      claim,
+      target: missingStateTarget() as never,
+      identity,
+      runId: "run",
+      normalizedSessionId: "session",
+      providerAttempt: 1,
+      controlPlaneRoot: stateDir,
+    } as never)).resolves.toBeUndefined();
+
+    // Once the runner connected or consumed a ticket, missing state must fail closed.
+    await writeControlPlane({ connectionCount: 1, tickets: { ticket_1: { usedAt: "2026-12-13T00:00:00Z" } } });
+    const connectedError = await verifyRemoteRunnerOrSettledExit({
+      claim,
+      target: missingStateTarget() as never,
+      identity,
+      runId: "run",
+      normalizedSessionId: "session",
+      providerAttempt: 1,
+      controlPlaneRoot: stateDir,
+    } as never).catch(caught => caught);
+    expect(readRemoteRunnerRecoveryError(connectedError)).toMatchObject({
+      stage: "runner_state",
+      reason: "state_read_failed",
+    });
+  });
 });
 
 
@@ -20617,6 +20727,50 @@ describe("runnerd provider runtime wiring", () => {
       expect(admittedNativeProviderPack(replaced, nativeIdentity)).toMatchObject({
         authority: "core_verified_selection", providerPackDigest: (installed as { digest: string }).digest });
     }
+  });
+
+  it("refuses replacement and preserves remote continuity state when the run is detaching for restart", async () => {
+    const current = scopedNativeExecution("replacement-restart-detach");
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "admitted-codex", environmentLeaseId: "admitted-lease",
+      turnId: `turn_attachment_${randomUUID()}`, itemId: `item_attachment_${randomUUID()}` };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      return { exitCode: 0, timedOut: false, stderr: "",
+        stdout: request.args[0] === "--build-metadata" ? JSON.stringify({
+          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+          packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+          durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+          providerPacks: [],
+        }) : script.includes("base64") ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "suspended" })).toString("base64")
+          : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "" };
+    });
+    const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+    const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity,
+      detachControllerForRestart: async () => undefined }));
+    state.createBackend.mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "initial" }) } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
+      runnerIngressAuthorized: true,
+      controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace",
+        environmentId: "environment", leaseId: identity.environmentLeaseId, providerKey: "daytona", runner: { execute },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never,
+      restartRecovery: { kind: "reattach_remote_runner", runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" } },
+    });
+    execute.mockClear();
+    await expect(detachNativeSessionsForRestart([current.binding.runId])).resolves.toMatchObject({
+      inactiveRunIds: [current.binding.runId],
+    });
+    await expect(backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never))
+      .rejects.toBeInstanceOf(NativeControllerDetachedForRestartError);
+    expect(execute.mock.calls.some(([request]) => (request.args[1] ?? "").includes(".continuity-break-"))).toBe(false);
+    expect(execute.mock.calls.some(([request]) => (request.args[1] ?? "").includes('kill -"$6"'))).toBe(false);
   });
 
   it("refuses a remote replacement and keeps the saved state when the adopted runner's stop is unproven", async () => {

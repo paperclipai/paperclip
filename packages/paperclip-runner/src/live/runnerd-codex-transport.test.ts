@@ -1035,6 +1035,36 @@ it("reopens Copilot with the current registered files after collecting the previ
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it("retargets OpenCode command and proxy args to the current controller launch profile on rotation", () => {
+  const identity = {
+    runnerInstanceId: "runner", environmentLeaseId: "lease",
+    runId: "next-run", normalizedSessionId: "session", turnId: "turn", itemId: "item",
+  };
+  const provider = {
+    kind: "opencode", provider: "opencode", driver: "opencode_server",
+    command: "/old-workspace/node", args: ["/old-workspace/opencode-app-server-proxy.cjs"],
+    cwd: "/workspace", model: "openai/gpt-5", instructions: "Complete the task.",
+  };
+  const payload = runnerdRecoveryInternals.rotatedRunAttachPayload(
+    { runAttachTemplate: { provider } },
+    identity,
+    null,
+    undefined,
+    undefined,
+    undefined,
+    { command: "/new-pack/node", args: ["/new-pack/opencode-app-server-proxy.cjs"] },
+  );
+  expect(payload.provider).toMatchObject({
+    kind: "opencode",
+    command: "/new-pack/node",
+    args: ["/new-pack/opencode-app-server-proxy.cjs"],
+  });
+  expect(provider.command).toBe("/old-workspace/node");
+  expect(runnerdRecoveryInternals.rotatedRunAttachPayload(
+    { runAttachTemplate: { provider } }, identity, null, undefined,
+  ).provider).toEqual(provider);
+});
+
 it("refreshes Cloud instructions on cold rotation without replacing the pinned launch profile", () => {
   const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "next-run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
   const provider = { kind: "cursor_cloud", provider: "cursor_cloud", instructions: "Prior instructions.", command: "/pinned/node", args: ["/pinned/proxy.cjs"], model: "pinned-model", conversationMode: "task" };

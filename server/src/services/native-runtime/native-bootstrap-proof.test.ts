@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   attemptLaunchesFreshBootstrap,
   runnerdStateHasNoProviderTurn,
+  runnerdStateHasNoTurnCommand,
   runnerdStateIsIncompleteBootstrap,
   runnerdStateIsOpenedSessionBeforeTurn,
   runnerdStateIsUnconnectedBootstrap,
@@ -49,5 +50,48 @@ describe("compacted command journal fail-closed proofs", () => {
         { localProcesses: true, processGone: () => true },
       ),
     ).toBe(false);
+    expect(runnerdStateHasNoTurnCommand(compactedState)).toBe(false);
+  });
+});
+
+describe("runnerdStateHasNoTurnCommand", () => {
+  const baseState = {
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    connectionCount: 1,
+    ackedSourceSeq: 2,
+  };
+
+  it("accepts pre-turn run.attach and session setup commands without turn work", () => {
+    const state = {
+      ...baseState,
+      commands: [
+        { type: "run.attach", status: "failed" },
+        { type: "runner.suspend", status: "pending" },
+      ],
+      committedEvents: [
+        { sourceSeq: 1, eventType: "session.resumed" },
+        { sourceSeq: 2, eventType: "run.attached" },
+      ],
+    };
+    expect(runnerdStateHasNoTurnCommand(state)).toBe(true);
+    expect(runnerdStateHasNoProviderTurn(state)).toBe(false);
+  });
+
+  it("rejects states once a turn command or turn event exists", () => {
+    expect(runnerdStateHasNoTurnCommand({
+      ...baseState,
+      ackedSourceSeq: 1,
+      commands: [{ type: "run.attach", status: "completed" }, { type: "turn.start", status: "pending" }],
+      committedEvents: [{ sourceSeq: 1, eventType: "run.attached" }],
+    })).toBe(false);
+    expect(runnerdStateHasNoTurnCommand({
+      ...baseState,
+      ackedSourceSeq: 2,
+      commands: [{ type: "run.attach", status: "completed" }],
+      committedEvents: [
+        { sourceSeq: 1, eventType: "run.attached" },
+        { sourceSeq: 2, eventType: "turn.accepted" },
+      ],
+    })).toBe(false);
   });
 });

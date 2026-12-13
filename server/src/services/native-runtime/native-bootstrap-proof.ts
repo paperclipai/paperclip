@@ -138,6 +138,11 @@ const RUNNER_MAINTENANCE_COMMAND_TYPES = new Set([
   "runner.drain", "runner.suspend", "runner.shutdown", "session.snapshot", "session.goal.get",
 ]);
 
+/** Commands that open or rebind a runner session without issuing a provider turn. */
+const PRE_TURN_COMMAND_TYPES = new Set([
+  "run.prepare", "run.attach", "session.open", ...RUNNER_MAINTENANCE_COMMAND_TYPES,
+]);
+
 /** Events a runner emits while opening a fresh session or managing its own process, before any turn. */
 const PRE_TURN_EVENT_TYPES = new Set([
   "session.starting", "session.started", "session.capabilities.updated", "session.goal.snapshot",
@@ -145,6 +150,57 @@ const PRE_TURN_EVENT_TYPES = new Set([
   "runner.connected", "runner.disconnected", "runner.reconnected", "runner.diagnostic", "runner.backpressure",
   "runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped",
 ]);
+
+const NO_TURN_COMMAND_EVENT_TYPES = new Set([
+  ...SESSION_OPEN_EVENT_TYPES,
+  ...PRE_TURN_EVENT_TYPES,
+  "run.attached",
+]);
+
+/**
+ * Complete controller journal proof that no provider turn command (`turn.start`,
+ * `turn.steer`) or turn event was ever issued, including `run.attach` continuations.
+ * Does not authorize quarantining a saved session root.
+ */
+export function runnerdStateHasNoTurnCommand(state: Record<string, unknown>): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
+  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
+  if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
+      state.connectionCount < 0) return false;
+  if (state.warmTransition != null || state.completedWarmTransition != null ||
+      state.stagedRunAttachment != null) return false;
+  if (!Array.isArray(state.commands) || !Array.isArray(state.committedEvents)) return false;
+  const commands = state.commands.map(record);
+  if (!commands.every(command => PRE_TURN_COMMAND_TYPES.has(String(command.type)))) return false;
+  const events = state.committedEvents.map(record);
+  if (typeof state.ackedSourceSeq !== "number" || !Number.isSafeInteger(state.ackedSourceSeq) ||
+      state.ackedSourceSeq < 0 || state.ackedSourceSeq > events.length) return false;
+  return events.every((event, index) => event.sourceSeq === index + 1 &&
+    NO_TURN_COMMAND_EVENT_TYPES.has(String(event.eventType)));
+}
+
+/**
+ * Proves this controller authority record belongs to the expected run and never
+ * authenticated any runner process (including a rotated `run.attach` authority).
+ */
+export function runnerdStateIsUnconnectedAuthority(
+  state: Record<string, unknown>,
+  expected: { runId: string; normalizedSessionId: string; runnerInstanceId: string },
+): boolean {
+  if (!runnerdStateHasNoTurnCommand(state)) return false;
+  const identity = record(state.identity);
+  if (identity.runId !== expected.runId
+    || identity.normalizedSessionId !== expected.normalizedSessionId
+    || identity.runnerInstanceId !== expected.runnerInstanceId) return false;
+  const events = state.committedEvents as unknown[];
+  const leases = record(state.leases);
+  const tickets = Object.values(record(state.tickets)).map(record);
+  return state.connectionCount === 0
+    && state.ackedSourceSeq === 0
+    && events.length === 0
+    && Object.keys(leases).length === 0
+    && tickets.every(ticket => ticket.usedAt === null);
+}
 
 /** Collects every recorded process and process-group id so each can be proven gone. */
 function collectRecordedProcessIds(value: unknown, into: Array<{ id: unknown; group: boolean }>, depth = 0): boolean {

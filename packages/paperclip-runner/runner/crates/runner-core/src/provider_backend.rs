@@ -2131,7 +2131,8 @@ impl CodexCommandExecutor {
         {
             return Err(DurableRunnerError::invalid(
                 "OpenCode run.prepare launch does not match the runner-owned qualified profile",
-            ));
+            )
+            .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let mut digest = Sha256::new();
         digest.update(b"paperclip.runner.opencode-launch-profile.v1\0");
@@ -2594,6 +2595,12 @@ impl CodexCommandExecutor {
             ))
         })?;
         state.validate()?;
+        if state.config.provider == "opencode" && self.rebinds_settled_opencode_session(&state) {
+            if let Some(profile) = self.opencode_launch_profile.as_ref() {
+                state.config.command = profile.command.path.clone();
+                state.config.args = vec![profile.proxy_script.path.to_string_lossy().into_owned()];
+            }
+        }
         let expected_launch_profile_digest = self.bind_opencode_launch_profile(&state.config)?;
         if state.opencode_launch_profile_digest != expected_launch_profile_digest
             && self.rebinds_settled_opencode_session(&state)

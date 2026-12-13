@@ -269,6 +269,7 @@ export type SettledRemoteRunnerExitPolicy =
   | "suspended"
   | "fresh_start"
   | "fresh_bootstrap"
+  | "settled_pre_turn"
   | "warm_settled";
 
 export function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
@@ -290,6 +291,13 @@ export function diagnosticMatchesSettledRunnerExit(
       return true;
     case "suspended":
       return diagnostic.runnerLifecycle === "suspended" && diagnostic.runnerSettled === true;
+    case "settled_pre_turn":
+      return diagnostic.runnerSettled === true && (
+        diagnostic.runnerLifecycle === "suspended"
+        || diagnostic.runnerLifecycle === "ready"
+        || diagnostic.runnerLifecycle === "connecting"
+        || exitedRunnerRequestedFreshBootstrap(diagnostic)
+      );
     case "warm_settled":
       return diagnostic.runnerSettled === true && (
         diagnostic.runnerLifecycle === "ready"
@@ -310,6 +318,11 @@ export function runnerStateMatchesSettledExitPolicy(
       return runnerStateAllowsFreshStart(state);
     case "suspended":
       return state.lifecycle === "suspended" && describeExitedRemoteRunner(state).runnerSettled === true;
+    case "settled_pre_turn":
+      return (
+        describeExitedRemoteRunner(state).runnerSettled === true
+        && runnerStateAllowsFreshStart(state)
+      ) || runnerStateRequestsFreshBootstrap(state);
     case "warm_settled":
       return describeExitedRemoteRunner(state).runnerSettled === true && (
         state.lifecycle === "ready"

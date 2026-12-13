@@ -53,6 +53,12 @@ import {
   type RetainedRunnerdCleanupProof,
 } from "./live/runnerd-codex-transport.js";
 
+function hasCauseNamed(error: unknown, name: string, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 5) return false;
+  if ((error as { name?: unknown }).name === name) return true;
+  return hasCauseNamed((error as { cause?: unknown }).cause, name, depth + 1);
+}
+
 export const DEFAULT_NATIVE_RUNTIME_INPUT_LIVE_WINDOW_MS = 120_000;
 const OPTIONAL_SESSION_CANCELLATION_GRACE_MS = 100;
 const FAILED_OPERATION_SETTLEMENT_GRACE_MS = 100;
@@ -2770,6 +2776,11 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      if (options.startup?.signal?.aborted || hasCauseNamed(recovery.cause, "LocalRuntimeApiListenerClosedError")) {
+        throw recovery.cause instanceof Error
+          ? recovery.cause
+          : new Error(`native_session_recovery_failed: ${recovery.reason ?? "unknown"}`, { cause: recovery.cause });
+      }
       const recoveryErrorOptions =
         recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
       if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
