@@ -2,6 +2,7 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
+import { promisify } from "node:util";
 
 export const NODE_CHILD_TITLE_PRELOAD_FILENAME = "node-child-title.cjs";
 export const PROCESS_NAME_ENV = "PPC_PROCESS_NAME";
@@ -27,14 +28,6 @@ try {
   }
 } catch {}
 `;
-
-export function nodeOptionsWithChildTitle(nodeOptions: string | undefined, preloadPath: string): string {
-  const current = (nodeOptions ?? "").trim();
-  if (current.includes(preloadPath)) return current;
-  if (/\s/.test(preloadPath)) return current;
-  const flag = `--require=${preloadPath}`;
-  return current ? `${current} ${flag}` : flag;
-}
 
 const SKIP_FRAME = /(^node:|[\\/]node-child-title\.|[\\/]node_modules[\\/](execa|cross-spawn|tinyexec|npm-run-path)[\\/])/;
 const GENERIC_FILE = /^(index|spawn|spawn-process|child-process|process|exec|run|run-child-process|server-utils|utils)$/;
@@ -108,18 +101,22 @@ function hookChildProcess(): void {
   for (const [fnName, optionsIndex] of targets) {
     const original = cp[fnName];
     if (typeof original !== "function") continue;
-    const wrapped = function (this: unknown, ...args: unknown[]) {
+    const named = (target: SpawnFn) => function (this: unknown, ...args: unknown[]) {
       let nextArgs = args;
       try { nextArgs = withProcessName(fnName, args, optionsIndex); } catch { nextArgs = args; }
-      return original.apply(this, nextArgs);
+      return target.apply(this, nextArgs);
     };
-    Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(original));
+    const wrapped = named(original);
+    const descriptors: Record<PropertyKey, PropertyDescriptor> = Object.getOwnPropertyDescriptors(original);
+    const custom = descriptors[promisify.custom];
+    if (custom && typeof custom.value === "function") descriptors[promisify.custom] = { ...custom, value: named(custom.value) };
+    Object.defineProperties(wrapped, descriptors);
     cp[fnName] = wrapped as SpawnFn;
   }
   syncBuiltinESMExports();
 }
 
-export function installNodeChildTitle(instanceRoot: string, env: NodeJS.ProcessEnv = process.env): string | null {
+export function installNodeChildTitle(instanceRoot: string): string | null {
   if (process.platform !== "linux") return null;
   const preloadPath = path.join(instanceRoot, NODE_CHILD_TITLE_PRELOAD_FILENAME);
   try {
@@ -129,7 +126,6 @@ export function installNodeChildTitle(instanceRoot: string, env: NodeJS.ProcessE
   } catch {
     return null;
   }
-  env.NODE_OPTIONS = nodeOptionsWithChildTitle(env.NODE_OPTIONS, preloadPath);
   preloadFile = preloadPath;
   hookChildProcess();
   return preloadPath;

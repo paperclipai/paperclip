@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { promisify } from "node:util";
 import {
   NODE_CHILD_TITLE_PRELOAD_SOURCE,
-  nodeOptionsWithChildTitle,
   spawnSiteName,
 } from "../node-child-title.js";
 
@@ -19,12 +19,6 @@ describe("node child title", () => {
       "    at probe (file:///srv/node_modules/@paperclipai/server/dist/services/agent-directory-probe.js:30:7)",
     ].join("\n");
     expect(spawnSiteName(stack)).toBe("agent-directory-probe");
-  });
-
-  it("appends the preload once to NODE_OPTIONS", () => {
-    const once = nodeOptionsWithChildTitle("--max-old-space-size=512", "/x/node-child-title.cjs");
-    expect(once).toBe("--max-old-space-size=512 --require=/x/node-child-title.cjs");
-    expect(nodeOptionsWithChildTitle(once, "/x/node-child-title.cjs")).toBe(once);
   });
 
   it.runIf(process.platform === "linux")("renames only comm and keeps the command line", () => {
@@ -42,8 +36,9 @@ describe("node child title", () => {
   it.runIf(process.platform === "linux")("names a direct node child even when NODE_OPTIONS is cleared", async () => {
     const { installNodeChildTitle } = await import("../node-child-title.js");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "node-child-title-argv-"));
-    const env: NodeJS.ProcessEnv = {};
-    expect(installNodeChildTitle(dir, env)).toBe(path.join(dir, "node-child-title.cjs"));
+    const nodeOptions = process.env.NODE_OPTIONS;
+    expect(installNodeChildTitle(dir)).toBe(path.join(dir, "node-child-title.cjs"));
+    expect(process.env.NODE_OPTIONS).toBe(nodeOptions);
     const childProcess = await import("node:child_process");
     const out = childProcess.execFileSync(
       process.execPath,
@@ -54,5 +49,18 @@ describe("node child title", () => {
     expect(comm.startsWith("ppc-")).toBe(true);
     expect(comm).not.toBe("ppc-node");
     expect(argv).toEqual(["arg"]);
+  });
+
+  it.runIf(process.platform === "linux")("names a node child started through promisify(execFile)", async () => {
+    const { installNodeChildTitle } = await import("../node-child-title.js");
+    installNodeChildTitle(fs.mkdtempSync(path.join(os.tmpdir(), "node-child-title-promisify-")));
+    const childProcess = await import("node:child_process");
+    const { stdout } = await promisify(childProcess.execFile)(
+      process.execPath,
+      ["-e", "console.log(require('fs').readFileSync('/proc/self/comm','utf8').trim())"],
+      { encoding: "utf8", env: { PATH: process.env.PATH, NODE_OPTIONS: "" } },
+    );
+    expect(stdout.trim().startsWith("ppc-")).toBe(true);
+    expect(stdout.trim()).not.toBe("ppc-node");
   });
 });
