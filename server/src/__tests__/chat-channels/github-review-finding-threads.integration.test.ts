@@ -22,6 +22,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "../../services/native-runtime/current-wake-comments.js";
 import { nativeCompletionFeedback } from "../../services/native-runtime/native-completion-feedback.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
@@ -287,6 +288,14 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
             commentIds: [wake.wakeCommentId], latestCommentId: wake.wakeCommentId, commentWindow: { requestedCount: 1 },
           } } }).returning();
       await db.update(issues).set({ status: "in_progress", executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+      // Inline-only assessments update an existing working reply. Drain that
+      // delivery explicitly so it does not depend on background-worker timing.
+      const responses = githubResponseCommentService(db, f.providerFetch);
+      const workingReply = await vi.waitFor(async () => {
+        const receipt = await responses.tryAcknowledge(delivery.id);
+        expect(receipt).toMatchObject({ id: expect.any(String), url: expect.any(String) });
+        return receipt!;
+      }, { timeout: 10_000 });
       const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId: run.id };
       const binding = await resolveCurrentWakeCommentsBinding(db, session);
       let cursor: string | null = null;
@@ -333,16 +342,18 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
           await expect(submit()).resolves.toMatchObject({ status: "processed" });
         }
         expect(findingWrites).toHaveLength(1);
-        expect(f.responseWrites.filter(write => write.body.includes("Review complete."))).toHaveLength(1);
+        expect(f.responseWrites.filter(write => write.body.includes("Review complete."))).toEqual([
+          expect.objectContaining({ id: Number(workingReply.id), method: "PATCH" }),
+        ]);
         await expect(finish("Replied in the original thread.")).resolves.toContain("Completion report accepted");
         return;
       }
       const reply = { body: "Thanks, the change addresses the finding.", idempotencyKey: "merged-author-reply" };
       await expect(review.execute(session, "comment", reply)).resolves.toMatchObject({ status: "processed" });
       await expect(finish("Replied in the original thread.")).resolves.toContain("Completion report accepted");
-      expect(replyTargets).toEqual(["/repos/paperclipai/paperclip/pulls/418/comments/83000/replies"]);
+      expect(replyTargets).toContain("/repos/paperclipai/paperclip/pulls/418/comments/83000/replies");
       expect(f.responseWrites.filter(write => write.body.startsWith(reply.body))).toEqual([
-        expect.objectContaining({ method: "PATCH" }),
+        expect.objectContaining({ id: Number(workingReply.id), method: "PATCH" }),
       ]);
       expect(await readChatGitHubReviewsByEndpointId(f.endpoint.id)).toHaveLength(0);
     });
