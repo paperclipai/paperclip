@@ -15195,12 +15195,16 @@ export function issueService(db: Db) {
               issueId,
               createdByRunId,
             );
-          } else if (metadata?.authorizationReason === "paperclip_runner_protocol") {
+          } else if (
+            metadata?.authorizationReason === "paperclip_runner_protocol" &&
+            !metadata.attachmentPreparation
+          ) {
             // During an active live Speko voice call, agents are instructed to
             // call report_progress every 10-20 seconds so the caller hears
             // spoken progress instead of dead air. Allow those mid-run updates
             // to publish ONLY to bindings backed by an active live Speko voice
-            // session; non-Speko chat bindings and ended calls keep
+            // session; file-preparation comments (metadata.attachmentPreparation),
+            // non-Speko chat bindings, and ended calls keep
             // chatFinalOwnsProviderReply enforced.
             const candidateBindings = await resolveChatOriginPublicationBindings(
               dbOrTx,

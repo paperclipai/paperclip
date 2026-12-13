@@ -417,6 +417,32 @@ function signWebhook(
     );
   });
 
+  it("does not speak file-preparation comments during an active Speko call", async () => {
+    const h = await setupActiveInboundCall();
+    const issuesSvc = issueService(db);
+
+    const prepComment = await issuesSvc.addComment(
+      h.issueId,
+      "Prepared report.pdf for this response.",
+      { agentId: h.agentId, runId: h.runId },
+      {
+        authorizationReason: "paperclip_runner_protocol",
+        metadata: {
+          version: 1,
+          sections: [],
+          attachmentPreparation: { attachmentId: randomUUID() },
+        },
+      },
+    );
+
+    const publications = await db
+      .select()
+      .from(chatPublications)
+      .where(and(eq(chatPublications.companyId, h.companyId), eq(chatPublications.commentId, prepComment.id)));
+    expect(publications).toHaveLength(0);
+    expect(h.mockProvider.sendCallMessage).not.toHaveBeenCalled();
+  });
+
   it("does not publish report_progress after the Speko call has ended", async () => {
     const h = await setupActiveInboundCall();
     const issuesSvc = issueService(db);
