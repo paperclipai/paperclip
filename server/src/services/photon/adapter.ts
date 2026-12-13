@@ -92,12 +92,49 @@ export function splitPhotonText(text: string, maximum = 4000): string[] {
   if (points.length) result.push(points.join(""));
   return result;
 }
+export function formatPhotonPlainText(input: string): string {
+  const normalized = input.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const out: string[] = [];
+  let inCodeBlock = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) {
+      out.push(line);
+      continue;
+    }
+    let next = line
+      .replace(/^(\s*)#{1,6}\s+/, "$1")
+      .replace(/^(\s*)>\s?/, "$1")
+      .replace(/^(\s*)[-*]\s+/, "$1• ");
+    next = next.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt: string, url: string) => {
+      const label = alt.trim();
+      return label && label !== url ? `${label} (${url})` : url;
+    });
+    next = next.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
+      const clean = label.trim();
+      return clean && clean !== url ? `${clean} (${url})` : url;
+    });
+    next = next.replace(/`([^`\n]+)`/g, "$1");
+    next = next.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+    next = next.replace(/(^|[\s([{"'])__([^_\n]+)__(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    next = next.replace(/~~([^~\n]+)~~/g, "$1");
+    next = next.replace(/(^|[\s([{"'])\*([^*\n]+)\*(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    next = next.replace(/(^|[\s([{"'])_([^_\n]+)_(?=$|[\s)\]}"'.,!?;:])/g, "$1$2");
+    out.push(next);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function textOf(message: AdapterPostableMessage): string {
-  if (typeof message === "string") return message;
-  if ("markdown" in message) return message.markdown;
+  if (typeof message === "string") return formatPhotonPlainText(message);
+  if ("markdown" in message) return formatPhotonPlainText(message.markdown);
   if ("raw" in message) return message.raw;
-  if ("ast" in message) return stringifyMarkdown(message.ast);
-  if ("fallbackText" in message) return message.fallbackText ?? "";
+  if ("ast" in message) return formatPhotonPlainText(stringifyMarkdown(message.ast));
+  if ("fallbackText" in message) return formatPhotonPlainText(message.fallbackText ?? "");
   throw new Error("Photon requires a reviewed text or poll publication");
 }
 

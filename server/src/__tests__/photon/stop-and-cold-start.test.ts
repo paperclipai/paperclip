@@ -4,6 +4,8 @@ import { linearControlCommand } from "../../services/chat-channels/inbound/surfa
 import { hasActivePhotonConversationWork } from "../../services/chat-channels/imessage-photon/runtime-callbacks.js";
 import { stopActiveConversationWork } from "../../services/chat-channels/imessage-photon/stop.js";
 import { telegramInboundControls } from "../../services/chat-channels/telegram/commands.js";
+import { formatPhotonPlainText } from "../../services/photon/adapter.js";
+import { buildPaperclipTaskMarkdown } from "../../services/heartbeat/task-markdown.js";
 
 function makeSequentialSelectDb(results: Array<Array<{ id: string }>>) {
   let index = 0;
@@ -234,5 +236,39 @@ describe("iMessage Photon /stop interrupt and cold-start typing", () => {
         baseInput,
       ),
     ).toBe(false);
+  });
+
+  it("formats Markdown into clean Apple Messages plain text and injects iMessage plain-text agent guidance", () => {
+    const sample = [
+      "You have **219 open GitHub PRs**, with 121 in `paperclipai/paperclip`.",
+      "",
+      "- **Checks:** 123 passing, 52 failing.",
+      "- **Recent blockers:** [ngrok #24762](https://github.com/paperclipai/paperclip/pull/24762) has failing checks.",
+      "",
+      "[View all your open PRs](https://github.com/pulls)",
+    ].join("\n");
+
+    const plain = formatPhotonPlainText(sample);
+    expect(plain).not.toContain("**");
+    expect(plain).not.toContain("`");
+    expect(plain).not.toContain("](");
+    expect(plain).toContain("You have 219 open GitHub PRs, with 121 in paperclipai/paperclip.");
+    expect(plain).toContain("• Checks: 123 passing, 52 failing.");
+    expect(plain).toContain("ngrok #24762 (https://github.com/paperclipai/paperclip/pull/24762)");
+    expect(plain).toContain("View all your open PRs (https://github.com/pulls)");
+    expect(formatPhotonPlainText("snake_case_name and https://example.com/a_b_c")).toBe(
+      "snake_case_name and https://example.com/a_b_c",
+    );
+
+    const taskMd = buildPaperclipTaskMarkdown({
+      issue: {
+        id: "iss-1",
+        identifier: "PAP-1",
+        title: "Check PRs",
+      },
+      externalChatProvider: "imessage-photon",
+    });
+    expect(taskMd).toContain("iMessage formatting:");
+    expect(taskMd).toContain("does not render Markdown");
   });
 });
