@@ -3277,13 +3277,13 @@
         "all"
       ],
       "capability": "write",
-      "supportedActions": "Read and manage Brevo CRM contacts, lists, email campaigns, transactional templates, and deals via Brevo hosted MCP (324 reviewed tools: 139 read, 139 write, 46 destructive).",
+      "supportedActions": "Read and manage Brevo CRM contacts, lists, email campaigns, transactional templates, and deals via Brevo hosted MCP (324 reviewed tools: 139 read, 138 write, 47 destructive).",
       "evidence": [
         "https://developers.brevo.com/",
         "https://mcp.brevo.com/.well-known/oauth-protected-resource/v1/brevo/mcp"
       ],
       "reviewedAt": "2026-12-12",
-      "liveProof": "verified-live: Connected live via OAuth DCR against https://mcp.brevo.com/v1/brevo/mcp (POST https://mcp.brevo.com/oauth/register returned HTTP 201), discovered 324 MCP tools (139 read, 139 write, 46 destructive) all defaulted to Allowed, and executed real Paperclip agent task CON-3 returning live account (dotta@paperclip.ing, Paperclip Sandbox, Marketing Free), 1 contact, and 1 list (Your first list). (write mutations and static MCP key path not separately exercised)"
+      "liveProof": "verified-live: Connected live via OAuth DCR against https://mcp.brevo.com/v1/brevo/mcp (POST https://mcp.brevo.com/oauth/register returned HTTP 201), discovered 324 MCP tools (139 read, 138 write, 47 destructive) all defaulted to Allowed, and executed real Paperclip agent task CON-3 returning live account (dotta@paperclip.ing, Paperclip Sandbox, Marketing Free), 1 contact, and 1 list (Your first list). (write mutations and static MCP key path not separately exercised)"
     },
     {
       "app": "brevo",
