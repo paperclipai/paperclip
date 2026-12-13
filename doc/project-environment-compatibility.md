@@ -88,6 +88,17 @@ names the owner action, and run-failure reporting does not send it to Sentry.
 A task that moves to another project keeps its selected source, so the source
 project's storage still decides compatibility.
 
+When an agent delegates a new subtask or follow-up task without specifying an
+explicit `projectId` or workspace selection, and the inherited project's
+repository storage cannot serve the assigned agent's execution environment,
+Paperclip keeps the organizational `projectId` and defaults the new task's
+workspace selection to its own `task_directory` instead of inheriting the
+incompatible repository source. When an agent explicitly requests a `projectId`
+whose repository storage cannot serve the assigned agent's environment—or calls
+`reassign_task` to hand an existing repository- or remote-workspace-bound task
+to an agent in an incompatible environment—the tool or route refuses the write
+with `409` before creating a doomed task or interrupting active execution.
+
 ## Project Configuration
 
 Storage is fixed when the project is created. `PATCH /api/projects/:id` rejects a

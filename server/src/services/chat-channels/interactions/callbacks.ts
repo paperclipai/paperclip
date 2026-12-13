@@ -1,3 +1,6 @@
+import {
+  CHAT_SELECTION_REQUIRED_NOTICE,
+} from "./notices.js";
 import { stageSlackFormSubmission } from "../slack/form-session.js";
 import { slackFormSubmissionEvidence } from "../slack/cloud-forms.js";
 import { slackFormOpenContext } from "../slack/cloud-forms.js";
@@ -1253,7 +1256,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     const selectedOptions = optionIds.map(id => question.options.find(option => option.id === id));
     if (selectedOptions.some(option => !option)) return deny(safelyKnown);
     if (multiple && !optionIds.length && question.required !== false) {
-      const notice = "Choose at least one option, then select Submit answer.";
+      const notice = CHAT_SELECTION_REQUIRED_NOTICE;
       if (event.provider === "telegram" && options.telegramInteractions) {
         await options.telegramInteractions.sendTelegramCallbackAlert(record.endpoint, event, notice);
       } else {

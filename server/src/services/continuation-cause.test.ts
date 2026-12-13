@@ -5,6 +5,7 @@ import {
   continuesAutomatically,
   isSystemOwnedFailureCode,
 } from "./continuation-cause.js";
+import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "./workspace-provider-failure.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
@@ -65,5 +66,47 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
       resultJson: null,
     })).toBe(true);
+  });
+
+  it.each(["authentication", "permission"] as const)("never auto-continues %s provider failures even under restart or recovery error codes", category => {
+    const providerFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "anthropic",
+      phase: "turn",
+      category,
+      message: "Not logged in · Please run /login",
+      retryability: "requires_action",
+    };
+    for (const errorCode of ["adapter_failed", "native_session_interrupted", "native_provider_terminal_failed"]) {
+      const failedRun = {
+        status: "failed",
+        errorCode,
+        error: providerFailure.message,
+        retryOfRunId: "11111111-1111-4111-8111-111111111111",
+        scheduledRetryReason: "transient_failure",
+        contextSnapshot: { wakeReason: "issue_continuation_needed" },
+        runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+        resultJson: { providerFailure },
+      };
+      expect(continuationCauseIsSystemOwned(failedRun)).toBe(false);
+      expect(canContinueRecoveryRunAutomatically(failedRun)).toBe(false);
+      expect(continuesAutomatically(failedRun)).toBe(false);
+      const now = new Date("2026-12-12T18:00:00Z");
+      const strandedRun = {
+        agentId: "agent-1",
+        status: failedRun.status,
+        errorCode: failedRun.errorCode,
+        error: failedRun.error,
+        finishedAt: new Date(now.getTime() - 60_000),
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        providerFailure,
+        retryOfRunId: failedRun.retryOfRunId,
+        scheduledRetryReason: failedRun.scheduledRetryReason,
+        contextSnapshot: failedRun.contextSnapshot,
+        runnerProfileJson: failedRun.runnerProfileJson,
+      };
+      expect(strandedRunCauseIsTemporary(strandedRun)).toBe(false);
+      expect(strandedHoldContinuesAutomatically({ kind: STRANDED_KIND, ownerType: "board" }, strandedRun, "agent-1", now)).toBe(false);
+    }
   });
 });

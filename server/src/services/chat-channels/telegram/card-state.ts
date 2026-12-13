@@ -1,0 +1,578 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { SafeChatPublicationPayload } from "@paperclipai/shared";
+import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
+import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
+import { isTelegramMessageNotModifiedError } from "./callback-dedupe.js";
+import {
+  telegramCardStateKey,
+  telegramPublicationCard,
+  type TelegramCardState,
+} from "./interaction-cards.js";
+
+const TELEGRAM_CARD_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+const TELEGRAM_CARD_STATE_CAS_ATTEMPTS = 16;
+const TELEGRAM_CARD_RECONCILE_MAX_PASSES = 6;
+const TELEGRAM_CARD_APPLIED_CALLBACKS_MAX = 64;
+
+const TELEGRAM_CARD_RENDERED_ENTRIES_MAX = 128;
+const TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS = 8;
+const TELEGRAM_API_REQUEST_TIMEOUT_MS = 45_000;
+const TELEGRAM_EDIT_MAX_REQUESTS = 3;
+export const TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS =
+  TELEGRAM_API_REQUEST_TIMEOUT_MS * (TELEGRAM_EDIT_MAX_REQUESTS + 1);
+
+export function cardCallbackMarker(callbackId: string): string {
+  return createHash("sha256")
+    .update(`telegram-card-callback:${callbackId}`)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function callbackEntryMarker(entry: string): string {
+  const separator = entry.indexOf(":");
+  return separator === -1 ? entry : entry.slice(0, separator);
+}
+
+function findCallbackEntry(
+  state: TelegramCardState,
+  marker: string,
+): string | null {
+  return (
+    state.appliedCallbacks?.find(
+      (entry) => callbackEntryMarker(entry) === marker,
+    ) ?? null
+  );
+}
+
+function withoutCallbackMarker(
+  state: TelegramCardState,
+  marker: string,
+): TelegramCardState {
+  const { appliedCallbacks, ...rest } = state;
+  const remaining = (appliedCallbacks ?? []).filter(
+    (entry) => callbackEntryMarker(entry) !== marker,
+  );
+  return remaining.length > 0 ? { ...rest, appliedCallbacks: remaining } : rest;
+}
+
+function withCallbackEntry(
+  state: TelegramCardState,
+  marker: string,
+): TelegramCardState {
+  const previous = (state.appliedCallbacks ?? []).filter(
+    (entry) => callbackEntryMarker(entry) !== marker,
+  );
+  const entry = `${marker}:${randomBytes(6).toString("hex")}`;
+  return {
+    ...state,
+    appliedCallbacks: [...previous, entry].slice(
+      -TELEGRAM_CARD_APPLIED_CALLBACKS_MAX,
+    ),
+  };
+}
+
+export type TelegramCardCallbackUpdate = {
+  alreadyApplied: boolean;
+  nextState: TelegramCardState;
+  writtenVersion: number;
+  appliedEntry: string | null;
+  rollback: { state: TelegramCardState | null } | null;
+};
+
+export function cardRenderedStorageKey(publicationId: string): string {
+  const digest = createHash("sha256")
+    .update(`rendered:${telegramCardStateKey(publicationId)}`)
+    .digest("hex");
+  return `telegram-card-rendered:${digest}`;
+}
+
+export function cardStateStorageKey(publicationId: string): string {
+  const digest = createHash("sha256")
+    .update(telegramCardStateKey(publicationId))
+    .digest("hex");
+  return `telegram-card:${digest}`;
+}
+
+export function decodeCardState(raw: unknown): TelegramCardState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as {
+    page?: unknown;
+    selectedActionIds?: unknown;
+    appliedCallbacks?: unknown;
+  };
+  return {
+    page:
+      typeof record.page === "number" &&
+      Number.isSafeInteger(record.page) &&
+      record.page >= 0
+        ? record.page
+        : 0,
+    ...(Array.isArray(record.selectedActionIds) &&
+    record.selectedActionIds.every((item) => typeof item === "string")
+      ? { selectedActionIds: record.selectedActionIds as string[] }
+      : {}),
+    ...(Array.isArray(record.appliedCallbacks) &&
+    record.appliedCallbacks.length > 0 &&
+    record.appliedCallbacks.every((item) => typeof item === "string")
+      ? { appliedCallbacks: record.appliedCallbacks as string[] }
+      : {}),
+  };
+}
+
+export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
+  const cardEditChains = new Map<string, Promise<void>>();
+
+  async function loadCardState(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+  ): Promise<{ state: TelegramCardState | null; version: number | null }> {
+    const record = await persistence.read(
+      { companyId, endpointId },
+      cardStateStorageKey(publicationId),
+    );
+    if (!record) return { state: null, version: null };
+    if (record.expiresAt && record.expiresAt.getTime() <= Date.now()) {
+      return { state: null, version: record.version };
+    }
+    return { state: decodeCardState(record.value), version: record.version };
+  }
+
+  async function updateCardStateCas(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    updater: (current: TelegramCardState | null) => TelegramCardState,
+  ): Promise<{
+    previousState: TelegramCardState | null;
+    nextState: TelegramCardState;
+    writtenVersion: number;
+  }> {
+    const key = cardStateStorageKey(publicationId);
+    for (
+      let attempt = 0;
+      attempt < TELEGRAM_CARD_STATE_CAS_ATTEMPTS;
+      attempt += 1
+    ) {
+      const { state: current, version } = await loadCardState(
+        companyId,
+        endpointId,
+        publicationId,
+      );
+      const nextState = updater(current);
+      const written = await persistence.compareAndSet({
+        companyId,
+        endpointId,
+        key,
+        expectedVersion: version,
+        value: nextState,
+        expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
+      });
+      if (written) {
+        return {
+          previousState: current,
+          nextState,
+          writtenVersion: (version ?? 0) + 1,
+        };
+      }
+    }
+    throw new Error(
+      "Could not update Telegram card state after concurrent clicks",
+    );
+  }
+
+  async function applyCardCallbackCas(input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    callbackId: string | null;
+    initialState: () => TelegramCardState;
+    apply: (current: TelegramCardState) => TelegramCardState;
+    revert?: (current: TelegramCardState) => TelegramCardState;
+  }): Promise<TelegramCardCallbackUpdate> {
+    const marker = input.callbackId ? cardCallbackMarker(input.callbackId) : null;
+    const key = cardStateStorageKey(input.publicationId);
+    for (
+      let attempt = 0;
+      attempt < TELEGRAM_CARD_STATE_CAS_ATTEMPTS;
+      attempt += 1
+    ) {
+      const { state: saved, version } = await loadCardState(
+        input.companyId,
+        input.endpointId,
+        input.publicationId,
+      );
+      const current = saved ?? input.initialState();
+      const existingEntry = marker ? findCallbackEntry(current, marker) : null;
+      if (marker && existingEntry && version !== null) {
+        return {
+          alreadyApplied: true,
+          nextState: current,
+          writtenVersion: version,
+          appliedEntry: existingEntry,
+          rollback: input.revert
+            ? { state: withoutCallbackMarker(input.revert(current), marker) }
+            : null,
+        };
+      }
+      const next = input.apply(current);
+      const nextState = marker ? withCallbackEntry(next, marker) : next;
+      const written = await persistence.compareAndSet({
+        companyId: input.companyId,
+        endpointId: input.endpointId,
+        key,
+        expectedVersion: version,
+        value: nextState,
+        expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
+      });
+      if (written) {
+        return {
+          alreadyApplied: false,
+          nextState,
+          writtenVersion: (version ?? 0) + 1,
+          appliedEntry: marker ? findCallbackEntry(nextState, marker) : null,
+          rollback: { state: saved },
+        };
+      }
+    }
+    throw new Error(
+      "Could not update Telegram card state after concurrent clicks",
+    );
+  }
+
+  async function loadRenderRecord(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+  ): Promise<{ entries: string[]; attempts: string[]; version: number | null }> {
+    const record = await persistence.read(
+      { companyId, endpointId },
+      cardRenderedStorageKey(publicationId),
+    );
+    if (!record) return { entries: [], attempts: [], version: null };
+    const raw = record.value as { entries?: unknown; attempts?: unknown } | null;
+    const live = !record.expiresAt || record.expiresAt.getTime() > Date.now();
+    const strings = (value: unknown) =>
+      live &&
+      Array.isArray(value) &&
+      value.every((item) => typeof item === "string")
+        ? (value as string[])
+        : [];
+    return {
+      entries: strings(raw?.entries),
+      attempts: strings(raw?.attempts),
+      version: record.version,
+    };
+  }
+
+  async function updateRenderRecord(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    update: (record: { entries: string[]; attempts: string[] }) => {
+      entries: string[];
+      attempts: string[];
+    } | null,
+  ): Promise<boolean> {
+    for (
+      let attempt = 0;
+      attempt < TELEGRAM_CARD_RENDERED_CAS_ATTEMPTS;
+      attempt += 1
+    ) {
+      const current = await loadRenderRecord(
+        companyId,
+        endpointId,
+        publicationId,
+      );
+      const next = update(current);
+      if (!next) return true;
+      const written = await persistence.compareAndSet({
+        companyId,
+        endpointId,
+        key: cardRenderedStorageKey(publicationId),
+        expectedVersion: current.version,
+        value: {
+          entries: next.entries.slice(-TELEGRAM_CARD_RENDERED_ENTRIES_MAX),
+          attempts: next.attempts.slice(-TELEGRAM_CARD_RENDERED_ENTRIES_MAX),
+        },
+        expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
+      });
+      if (written) return true;
+    }
+    return false;
+  }
+
+  function parseAttempt(
+    attempt: string,
+  ): { entry: string; attemptId: string; startedAt: number } | null {
+    const parts = attempt.split("|");
+    if (parts.length !== 3) return null;
+    const startedAt = Number(parts[2]);
+    if (!Number.isSafeInteger(startedAt)) return null;
+    return { entry: parts[0]!, attemptId: parts[1]!, startedAt };
+  }
+
+  function isLiveAttempt(attempt: string, now: number): boolean {
+    const parsed = parseAttempt(attempt);
+    return (
+      parsed !== null &&
+      now - parsed.startedAt < TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS
+    );
+  }
+
+  function isAttemptBy(attempt: string, attemptId: string): boolean {
+    return parseAttempt(attempt)?.attemptId === attemptId;
+  }
+
+  function isLiveAttemptForEntry(
+    attempt: string,
+    entry: string,
+    now: number,
+  ): boolean {
+    return parseAttempt(attempt)?.entry === entry && isLiveAttempt(attempt, now);
+  }
+
+  async function beginRenderAttempt(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    entries: string[],
+    attemptId: string,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    await updateRenderRecord(companyId, endpointId, publicationId, (record) => {
+      const now = Date.now();
+      const pending = entries.filter((entry) => !record.entries.includes(entry));
+      if (pending.length === 0) return null;
+      const kept = record.attempts.filter(
+        (item) => isLiveAttempt(item, now) && !isAttemptBy(item, attemptId),
+      );
+      const added = pending.map((entry) => `${entry}|${attemptId}|${now}`);
+      return { entries: record.entries, attempts: [...kept, ...added] };
+    });
+  }
+
+  async function finishRenderAttempt(
+    companyId: string,
+    endpointId: string,
+    publicationId: string,
+    rendered: string[],
+    attemptId: string,
+  ): Promise<void> {
+    await updateRenderRecord(companyId, endpointId, publicationId, (record) => {
+      const now = Date.now();
+      const known = new Set(record.entries);
+      const added = rendered.filter((entry) => !known.has(entry));
+      const attempts = record.attempts.filter(
+        (item) => isLiveAttempt(item, now) && !isAttemptBy(item, attemptId),
+      );
+      if (added.length === 0 && attempts.length === record.attempts.length) {
+        return null;
+      }
+      return { entries: [...record.entries, ...added], attempts };
+    });
+  }
+
+  async function rollbackCardCallback(input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    update: TelegramCardCallbackUpdate;
+  }): Promise<boolean> {
+    const { update } = input;
+    if (!update.rollback) return false;
+    if (update.alreadyApplied && !update.appliedEntry) return false;
+    if (update.appliedEntry) {
+      const entry = update.appliedEntry;
+      let mayBeVisible: boolean;
+      try {
+        const record = await loadRenderRecord(
+          input.companyId,
+          input.endpointId,
+          input.publicationId,
+        );
+        const now = Date.now();
+        mayBeVisible =
+          record.entries.includes(entry) ||
+          record.attempts.some((item) =>
+            isLiveAttemptForEntry(item, entry, now),
+          );
+      } catch {
+        mayBeVisible = update.alreadyApplied;
+      }
+      if (mayBeVisible) return false;
+    }
+    return rollbackCardState({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      publicationId: input.publicationId,
+      previousState: update.rollback.state,
+      writtenVersion: update.writtenVersion,
+    });
+  }
+
+  async function rollbackCardState(input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    previousState: TelegramCardState | null;
+    writtenVersion: number;
+  }): Promise<boolean> {
+    const key = cardStateStorageKey(input.publicationId);
+    if (input.previousState) {
+      return persistence
+        .compareAndSet({
+          companyId: input.companyId,
+          endpointId: input.endpointId,
+          key,
+          expectedVersion: input.writtenVersion,
+          value: input.previousState,
+          expiresAt: new Date(Date.now() + TELEGRAM_CARD_STATE_TTL_MS),
+        })
+        .catch(() => false);
+    }
+    return persistence
+      .deleteIfVersion({
+        companyId: input.companyId,
+        endpointId: input.endpointId,
+        key,
+        expectedVersion: input.writtenVersion,
+      })
+      .catch(() => false);
+  }
+
+  async function syncCardMessage(input: {
+    companyId: string;
+    endpointId: string;
+    publicationId: string;
+    payload: SafeChatPublicationPayload;
+    runtimeThread: ReturnType<ChatEndpointRuntime["thread"]>;
+    messageId: string;
+    initialState: TelegramCardState;
+    initialVersion: number;
+    onRenderFailure?: () => Promise<unknown>;
+  }): Promise<void> {
+    const attemptId = randomBytes(6).toString("hex");
+    const lockKey = `${input.companyId}:${input.endpointId}:${input.publicationId}`;
+    const prev = cardEditChains.get(lockKey) ?? Promise.resolve();
+    let releaseSelf!: () => void;
+    const self = new Promise<void>((resolve) => {
+      releaseSelf = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => self);
+    cardEditChains.set(lockKey, tail);
+
+    try {
+      await beginRenderAttempt(
+        input.companyId,
+        input.endpointId,
+        input.publicationId,
+        input.initialState.appliedCallbacks ?? [],
+        attemptId,
+      ).catch(() => undefined);
+      await prev.catch(() => undefined);
+
+      let targetState = input.initialState;
+      let targetVersion = input.initialVersion;
+
+      for (let pass = 0; pass < TELEGRAM_CARD_RECONCILE_MAX_PASSES; pass += 1) {
+        let entries = targetState.appliedCallbacks ?? [];
+        for (let refresh = 0; ; refresh += 1) {
+          await beginRenderAttempt(
+            input.companyId,
+            input.endpointId,
+            input.publicationId,
+            entries,
+            attemptId,
+          ).catch(() => undefined);
+          const beforeEdit = await loadCardState(
+            input.companyId,
+            input.endpointId,
+            input.publicationId,
+          );
+          if (
+            !beforeEdit.state ||
+            beforeEdit.version === null ||
+            beforeEdit.version <= targetVersion ||
+            refresh + 1 >= TELEGRAM_CARD_RECONCILE_MAX_PASSES
+          ) {
+            break;
+          }
+          targetState = beforeEdit.state;
+          targetVersion = beforeEdit.version;
+          entries = targetState.appliedCallbacks ?? [];
+        }
+        const card = telegramPublicationCard(input.payload, targetState);
+        if (!card) return;
+        try {
+          await input.runtimeThread.adapter.editMessage(
+            input.runtimeThread.id,
+            input.messageId,
+            {
+              card,
+              fallbackText: input.payload.text,
+            },
+          );
+        } catch (error) {
+          if (!isTelegramMessageNotModifiedError(error)) {
+            await finishRenderAttempt(
+              input.companyId,
+              input.endpointId,
+              input.publicationId,
+              [],
+              attemptId,
+            ).catch(() => undefined);
+            if (pass === 0) {
+              await input.onRenderFailure?.();
+              throw error;
+            }
+            return;
+          }
+        }
+        await finishRenderAttempt(
+          input.companyId,
+          input.endpointId,
+          input.publicationId,
+          entries,
+          attemptId,
+        ).catch(() => undefined);
+
+        const afterEdit = await loadCardState(
+          input.companyId,
+          input.endpointId,
+          input.publicationId,
+        );
+        if (
+          !afterEdit.state ||
+          afterEdit.version === null ||
+          afterEdit.version <= targetVersion
+        ) {
+          return;
+        }
+        targetState = afterEdit.state;
+        targetVersion = afterEdit.version;
+      }
+    } finally {
+      await finishRenderAttempt(
+        input.companyId,
+        input.endpointId,
+        input.publicationId,
+        [],
+        attemptId,
+      ).catch(() => undefined);
+      releaseSelf();
+      if (cardEditChains.get(lockKey) === tail) {
+        cardEditChains.delete(lockKey);
+      }
+    }
+  }
+
+  return {
+    loadCardState,
+    updateCardStateCas,
+    applyCardCallbackCas,
+    rollbackCardState,
+    rollbackCardCallback,
+    syncCardMessage,
+  };
+}

@@ -1,0 +1,392 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  ChatSdkStatePersistence,
+  ChatSdkStateRecord,
+} from "../../chat-sdk-state.js";
+import {
+  createTelegramCardState,
+  TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS,
+} from "./card-state.js";
+import type { TelegramCardState } from "./interaction-cards.js";
+
+function createMemoryPersistence(
+  options: { failRenderedReads?: () => boolean } = {},
+): ChatSdkStatePersistence {
+  const store = new Map<string, ChatSdkStateRecord>();
+  const keyOf = (companyId: string, endpointId: string, key: string) =>
+    `${companyId}:${endpointId}:${key}`;
+  return {
+    async read(scope, key) {
+      if (key.startsWith("telegram-card-rendered:") && options.failRenderedReads?.()) {
+        throw new Error("state store unavailable");
+      }
+      return store.get(keyOf(scope.companyId, scope.endpointId, key)) ?? null;
+    },
+    async compareAndSet(input) {
+      const fullKey = keyOf(input.companyId, input.endpointId, input.key);
+      const current = store.get(fullKey) ?? null;
+      if (input.expectedVersion === null) {
+        if (current !== null) return false;
+      } else if (!current || current.version !== input.expectedVersion) {
+        return false;
+      }
+      store.set(fullKey, {
+        value: input.value,
+        expiresAt: input.expiresAt,
+        version: (current?.version ?? 0) + 1,
+      });
+      return true;
+    },
+    async deleteIfVersion(input) {
+      const fullKey = keyOf(input.companyId, input.endpointId, input.key);
+      const current = store.get(fullKey) ?? null;
+      if (!current || current.version !== input.expectedVersion) return false;
+      store.delete(fullKey);
+      return true;
+    },
+  };
+}
+
+const payload = {
+  text: "Pick options",
+  card: {
+    body: "Pick options",
+    selection: {
+      multiple: true,
+      options: [
+        { actionId: "tok_a", label: "Alpha" },
+        { actionId: "tok_b", label: "Beta" },
+      ],
+      submitActionId: "tok_submit",
+      submitLabel: "Submit",
+    },
+    actions: [],
+  },
+} as const;
+
+function toggle(token: string) {
+  return (state: TelegramCardState): TelegramCardState => {
+    const selected = new Set(state.selectedActionIds ?? []);
+    if (selected.has(token)) selected.delete(token);
+    else selected.add(token);
+    return { ...state, selectedActionIds: [...selected] };
+  };
+}
+
+function gatedThread() {
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const rendered: string[] = [];
+  return {
+    rendered,
+    release,
+    started: startedPromise,
+    thread: {
+      id: "telegram:-100123:7",
+      adapter: {
+        async editMessage(
+          _threadId: string,
+          _messageId: string,
+          body: { card: unknown },
+        ) {
+          started();
+          await gate;
+          rendered.push(JSON.stringify(body.card));
+        },
+      },
+    } as never,
+  };
+}
+
+const failingThread = {
+  id: "telegram:-100123:7",
+  adapter: {
+    async editMessage() {
+      throw new Error("Telegram editMessageText timed out");
+    },
+  },
+} as never;
+
+const okThread = {
+  id: "telegram:-100123:7",
+  adapter: {
+    async editMessage() {
+      return undefined;
+    },
+  },
+} as never;
+
+describe("Telegram card state under overlapping callback delivery", () => {
+  function instance(persistence: ChatSdkStatePersistence) {
+    const cardState = createTelegramCardState(persistence);
+    const scope = { companyId: "c1", endpointId: "e1" };
+    return {
+      cardState,
+      apply: (publicationId: string, callbackId: string, token = "tok_a") =>
+        cardState.applyCardCallbackCas({
+          ...scope,
+          publicationId,
+          callbackId,
+          initialState: () => ({ page: 0, selectedActionIds: [] }),
+          apply: toggle(token),
+          revert: toggle(token),
+        }),
+      render: (
+        publicationId: string,
+        update: Awaited<ReturnType<typeof cardState.applyCardCallbackCas>>,
+        runtimeThread: never,
+      ) =>
+        cardState.syncCardMessage({
+          ...scope,
+          publicationId,
+          payload: payload as never,
+          runtimeThread,
+          messageId: "-100123:55",
+          initialState: update.nextState,
+          initialVersion: update.writtenVersion,
+          onRenderFailure: () =>
+            cardState.rollbackCardCallback({ ...scope, publicationId, update }),
+        }),
+      selected: async (publicationId: string) =>
+        (await cardState.loadCardState("c1", "e1", publicationId)).state
+          ?.selectedActionIds ?? [],
+    };
+  }
+
+  it("keeps a choice another instance is rendering when a redelivery's edit fails first", async () => {
+    const persistence = createMemoryPersistence();
+    const first = instance(persistence);
+    const second = instance(persistence);
+
+    const applied = await first.apply("pub-race", "cb-1");
+    expect(applied.alreadyApplied).toBe(false);
+    const slowEdit = gatedThread();
+    const firstRender = first.render("pub-race", applied, slowEdit.thread);
+    await slowEdit.started;
+
+    const redelivery = await second.apply("pub-race", "cb-1");
+    expect(redelivery.alreadyApplied).toBe(true);
+    await expect(
+      second.render("pub-race", redelivery, failingThread),
+    ).rejects.toThrow("timed out");
+
+    slowEdit.release();
+    await firstRender;
+
+    expect(slowEdit.rendered.at(-1)).toContain("☑ Alpha");
+    expect(await first.selected("pub-race")).toEqual(["tok_a"]);
+  });
+
+  it("does not rewrite card state when a redelivery finds its callback already applied", async () => {
+    const persistence = createMemoryPersistence();
+    const card = instance(persistence);
+
+    const applied = await card.apply("pub-once", "cb-1");
+    const redelivery = await card.apply("pub-once", "cb-1");
+    expect(redelivery.alreadyApplied).toBe(true);
+    expect(redelivery.writtenVersion).toBe(applied.writtenVersion);
+    expect(redelivery.nextState.selectedActionIds).toEqual(["tok_a"]);
+
+    const secondTap = await card.apply("pub-once", "cb-2");
+    expect(secondTap.alreadyApplied).toBe(false);
+    expect(await card.selected("pub-once")).toEqual([]);
+  });
+
+  it("keeps a rendered choice when a later redelivery's edit fails, so separate Submit still applies it", async () => {
+    const persistence = createMemoryPersistence();
+    const card = instance(persistence);
+
+    const applied = await card.apply("pub-seen", "cb-1");
+    await card.render("pub-seen", applied, okThread);
+
+    const redelivery = await card.apply("pub-seen", "cb-1");
+    expect(redelivery.alreadyApplied).toBe(true);
+    await expect(
+      card.render("pub-seen", redelivery, failingThread),
+    ).rejects.toThrow("timed out");
+    expect(await card.selected("pub-seen")).toEqual(["tok_a"]);
+  });
+
+  it("keeps a redelivered choice when the render record cannot be read", async () => {
+    let failReads = false;
+    const persistence = createMemoryPersistence({ failRenderedReads: () => failReads });
+    const card = instance(persistence);
+
+    await card.apply("pub-unknown", "cb-1");
+    const redelivery = await card.apply("pub-unknown", "cb-1");
+    failReads = true;
+    expect(
+      await card.cardState.rollbackCardCallback({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId: "pub-unknown",
+        update: redelivery,
+      }),
+    ).toBe(false);
+    expect(await card.selected("pub-unknown")).toEqual(["tok_a"]);
+  });
+
+  it("reverts a redelivered choice when the original delivery never started rendering", async () => {
+    const persistence = createMemoryPersistence();
+    const card = instance(persistence);
+
+    await card.apply("pub-lost", "cb-1");
+    const redelivery = await card.apply("pub-lost", "cb-1");
+    expect(redelivery.alreadyApplied).toBe(true);
+    await expect(
+      card.render("pub-lost", redelivery, failingThread),
+    ).rejects.toThrow("timed out");
+    expect(await card.selected("pub-lost")).toEqual([]);
+
+    const retry = await card.apply("pub-lost", "cb-1");
+    expect(retry.alreadyApplied).toBe(false);
+    expect(await card.selected("pub-lost")).toEqual(["tok_a"]);
+  });
+
+  it("reverts once when both overlapping renders fail, so the unseen choice is not submittable", async () => {
+    const persistence = createMemoryPersistence();
+    const first = instance(persistence);
+    const second = instance(persistence);
+
+    const applied = await first.apply("pub-both", "cb-1");
+    let failFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      failFirst = resolve;
+    });
+    let firstStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    const slowFailing = {
+      id: "telegram:-100123:7",
+      adapter: {
+        async editMessage() {
+          firstStarted();
+          await firstGate;
+          throw new Error("Telegram editMessageText timed out");
+        },
+      },
+    } as never;
+    const firstRender = first.render("pub-both", applied, slowFailing);
+    await started;
+
+    const redelivery = await second.apply("pub-both", "cb-1");
+    await expect(
+      second.render("pub-both", redelivery, failingThread),
+    ).rejects.toThrow("timed out");
+    expect(await second.selected("pub-both")).toEqual(["tok_a"]);
+
+    failFirst();
+    await expect(firstRender).rejects.toThrow("timed out");
+    expect(await first.selected("pub-both")).toEqual([]);
+
+    const retry = await first.apply("pub-both", "cb-1");
+    expect(retry.alreadyApplied).toBe(false);
+    expect(await first.selected("pub-both")).toEqual(["tok_a"]);
+  });
+
+  it("rolls back a fresh delivery whose edit fails when no render showed it, so the callback can apply again", async () => {
+    const persistence = createMemoryPersistence();
+    const card = instance(persistence);
+
+    const applied = await card.apply("pub-unseen", "cb-1");
+    await expect(
+      card.render("pub-unseen", applied, failingThread),
+    ).rejects.toThrow("timed out");
+    expect(await card.selected("pub-unseen")).toEqual([]);
+
+    const retry = await card.apply("pub-unseen", "cb-1");
+    expect(retry.alreadyApplied).toBe(false);
+    expect(retry.appliedEntry).not.toBe(applied.appliedEntry);
+    expect(await card.selected("pub-unseen")).toEqual(["tok_a"]);
+  });
+
+  it("keeps a fresh delivery's choice when its edit fails after another render showed it", async () => {
+    const persistence = createMemoryPersistence();
+    const first = instance(persistence);
+    const second = instance(persistence);
+
+    const applied = await first.apply("pub-shown", "cb-1");
+    const redelivery = await second.apply("pub-shown", "cb-1");
+    await second.render("pub-shown", redelivery, okThread);
+
+    await expect(
+      first.render("pub-shown", applied, failingThread),
+    ).rejects.toThrow("timed out");
+    expect(await first.selected("pub-shown")).toEqual(["tok_a"]);
+  });
+
+  it("keeps a later selection when an earlier delivery's edit fails", async () => {
+    const persistence = createMemoryPersistence();
+    const first = instance(persistence);
+    const second = instance(persistence);
+
+    const earlier = await first.apply("pub-later", "cb-1", "tok_a");
+    const later = await second.apply("pub-later", "cb-2", "tok_b");
+    expect(later.nextState.selectedActionIds).toEqual(["tok_a", "tok_b"]);
+
+    await expect(
+      first.render("pub-later", earlier, failingThread),
+    ).rejects.toThrow("timed out");
+    expect(await first.selected("pub-later")).toEqual(["tok_a", "tok_b"]);
+  });
+
+  describe("with an abandoned render attempt", () => {
+    const telegramEditWorstCaseMs = 3 * 45_000;
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function crashMidRender(publicationId: string) {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-12T12:00:00.000Z"));
+      const persistence = createMemoryPersistence();
+      const crashed = instance(persistence);
+      const survivor = instance(persistence);
+      const applied = await crashed.apply(publicationId, "cb-1");
+      const hungEdit = gatedThread();
+      void crashed.render(publicationId, applied, hungEdit.thread);
+      await hungEdit.started;
+      return { survivor };
+    }
+
+    it("rolls back an unseen choice once the attempt outlives the live render window", async () => {
+      const { survivor } = await crashMidRender("pub-abandoned");
+      vi.setSystemTime(
+        Date.now() + TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS + 1_000,
+      );
+
+      const redelivery = await survivor.apply("pub-abandoned", "cb-1");
+      expect(redelivery.alreadyApplied).toBe(true);
+      await expect(
+        survivor.render("pub-abandoned", redelivery, failingThread),
+      ).rejects.toThrow("timed out");
+      expect(await survivor.selected("pub-abandoned")).toEqual([]);
+
+      const retry = await survivor.apply("pub-abandoned", "cb-1");
+      expect(retry.alreadyApplied).toBe(false);
+      expect(await survivor.selected("pub-abandoned")).toEqual(["tok_a"]);
+    });
+
+    it("keeps the choice while another instance's edit can still be within Telegram's worst-case edit time", async () => {
+      expect(TELEGRAM_CARD_RENDER_ATTEMPT_TTL_MS).toBeGreaterThan(
+        telegramEditWorstCaseMs,
+      );
+      const { survivor } = await crashMidRender("pub-live");
+      vi.setSystemTime(Date.now() + telegramEditWorstCaseMs);
+
+      const redelivery = await survivor.apply("pub-live", "cb-1");
+      await expect(
+        survivor.render("pub-live", redelivery, failingThread),
+      ).rejects.toThrow("timed out");
+      expect(await survivor.selected("pub-live")).toEqual(["tok_a"]);
+    });
+  });
+});

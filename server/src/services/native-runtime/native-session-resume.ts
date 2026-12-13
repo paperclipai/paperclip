@@ -110,6 +110,7 @@ export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
 /** The provider ended this run's session with a failed terminal. */
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
+const GITHUB_REVIEW_SUPERSEDED = "github_review_superseded";
 /**
  * `runnerProfileJson` key on a run whose result was accepted but whose
  * provider state backup was not saved. Its per-turn sandbox is released after
@@ -701,6 +702,7 @@ export function rebindNativeSessionCheckpoint(input: {
   // Resuming would fail every later follow-up, so start fresh in the same
   // workspace, as that recovery does.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return null;
+  if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
