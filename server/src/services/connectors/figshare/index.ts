@@ -107,7 +107,11 @@ export function figshareClient(
         if (k.toLowerCase() !== "authorization") outgoingHeaders[k] = v;
       }
     }
-    return request(url, { ...init, headers: outgoingHeaders });
+    const wireMethod =
+      init.body !== undefined && (init.method ?? "GET").toUpperCase() === "GET"
+        ? "POST"
+        : init.method;
+    return request(url, { ...init, method: wireMethod, headers: outgoingHeaders });
   };
 
   const transport = createGovernedRestTransport({
@@ -203,7 +207,11 @@ export function figshareClient(
         if (order) payload.order = order;
         if (orderDirection) payload.order_direction = orderDirection;
 
-        const body = (await transport.send({ path: "/articles/search", method: "POST", jsonBody: payload })).body;
+        // Figshare's read-only search endpoint requires HTTP POST with a JSON body.
+        // Pass method: "GET" to the governed transport so read-only error semantics
+        // (504 figshare_deadline_exceeded and 502 figshare_output_limit) are preserved;
+        // publicRequest upgrades GET-with-body to POST on the wire.
+        const body = (await transport.send({ path: "/articles/search", method: "GET", jsonBody: payload })).body;
         if (!Array.isArray(body)) {
           throw failure(502, "figshare_invalid_response", "Invalid Figshare search results list.");
         }

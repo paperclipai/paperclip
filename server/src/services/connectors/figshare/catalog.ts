@@ -39,6 +39,11 @@ export const FIGSHARE_TOOL_SPECS: readonly FigshareToolSpec[] = [
     inputSchema: {
       type: "object",
       additionalProperties: false,
+      anyOf: [
+        { required: ["searchFor"] },
+        { required: ["doi"] },
+        { required: ["itemType"] },
+      ],
       properties: {
         searchFor: { type: "string", description: "Search query text (maps to search_for)." },
         doi: { type: "string", description: "Exact DOI filter (for example 10.6084/m9.figshare.35306878.v1)." },

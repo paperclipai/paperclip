@@ -244,5 +244,24 @@ describe("Figshare REST connector", () => {
       vi.fn(async () => new Response("x".repeat(4 * 1024 * 1024 + 64), { status: 200, headers: { "Content-Type": "application/json" } })),
     );
     await expect(hugeClient.invoke("figshare_list_articles", {})).rejects.toThrow(/4 MiB/);
+    await expect(hugeClient.invoke("figshare_search_articles", { searchFor: "ml" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "figshare_output_limit" },
+    });
+
+    const searchAbort = new AbortController();
+    const abortingSearchClient = figshareClient(
+      {},
+      vi.fn(async (_url, init) => {
+        expect(init.method).toBe("POST");
+        searchAbort.abort();
+        throw new DOMException("Aborted", "AbortError");
+      }),
+      searchAbort.signal,
+    );
+    await expect(abortingSearchClient.invoke("figshare_search_articles", { searchFor: "ml" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "figshare_deadline_exceeded" },
+    });
   });
 });
