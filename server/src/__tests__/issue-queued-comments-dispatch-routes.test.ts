@@ -887,4 +887,72 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
     expect(successor.status).toBe("queued");
     expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
   });
+
+  const saveSendForSweep = async (seeded: Awaited<ReturnType<typeof seedQueue>>) => {
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    await db.update(agentWakeupRequests).set({
+      payload: { ...wake.payload, queuedCommentInterrupt: { actorId: "queue-owner", requestedAt: new Date().toISOString() } },
+      requestedAt: new Date(Date.now() - 300_000),
+      updatedAt: new Date(Date.now() - 300_000),
+    }).where(eq(agentWakeupRequests.id, seeded.wakeId));
+  };
+
+  const finishPreviousRun = async (seeded: Awaited<ReturnType<typeof seedQueue>>,
+    issuePatch: Partial<typeof issues.$inferInsert>) => {
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    await commitNativeSuccess(seeded);
+    await db.update(issues).set({ ...issuePatch, executionRunId: null }).where(eq(issues.id, seeded.issueId));
+  };
+
+  it.each([
+    { change: "unassigned", patch: { assigneeAgentId: null } },
+    { change: "moved to backlog", patch: { status: "backlog" } },
+  ] as const)("records the wait on a re-driven Send refused because its open task was $change, without a refusal row", async ({ patch }) => {
+    const seeded = await seedQueue();
+    await saveSendForSweep(seeded);
+    await finishPreviousRun(seeded, patch);
+
+    await heartbeatService(db).resumeQueuedRuns();
+
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(saved.payload?.executionWait).toMatchObject({ reason: "issue_state_guard_mismatch" });
+    const refusals = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.reason, "issue_state_guard_mismatch"));
+    expect(refusals).toHaveLength(0);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, seeded.companyId))).toEqual([{ id: seeded.runId }]);
+  });
+
+  it("does not re-drive a saved Send on a cancelled task or write a refusal row", async () => {
+    const seeded = await seedQueue();
+    await saveSendForSweep(seeded);
+    await finishPreviousRun(seeded, { status: "cancelled" });
+
+    await heartbeatService(db).resumeQueuedRuns();
+
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(saved.payload?.executionWait).toBeUndefined();
+    const refusals = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.reason, "issue_state_guard_mismatch"));
+    expect(refusals).toHaveLength(0);
+  });
+
+  it("still delivers a saved Send on a done task from the sweep", async () => {
+    const seeded = await seedQueue();
+    await saveSendForSweep(seeded);
+    await finishPreviousRun(seeded, { status: "done" });
+    await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      status: "running", contextSnapshot: { issueId: randomUUID() },
+    });
+
+    await heartbeatService(db).resumeQueuedRuns();
+
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    expect(wake.status).toBe("coalesced");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+    expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
+  });
 });

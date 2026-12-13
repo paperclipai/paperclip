@@ -284,6 +284,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
 
 export { DEFERRED_WAKE_CONTEXT_KEY } from "../../lib/queued-comment-context.js";
 
+const EXECUTION_DISABLED_WAIT_MESSAGE = "Waiting for task execution to be enabled. Your message is saved.";
+
 export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "queued",
   "running",
@@ -2102,11 +2104,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const cutoff = await getWorktreeExecutionCutoff();
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(companies, eq(companies.id, agentWakeupRequests.companyId))
+      .leftJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
+        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(companies.status, "active"),
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
+        sql`${issues.status} is distinct from 'cancelled'`,
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
@@ -3060,7 +3065,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const waitSaved = await writeDeferredExecutionWait(db, { companyId: agent.companyId, requestId: executionWaitRequestId }, {
           reason: skipReason, message: patch.error ?? (skipReason === "issue_tree_hold_active"
             ? "This task is paused. Resume it to send your saved message."
-            : "Waiting for task execution to be enabled. Your message is saved."),
+            : EXECUTION_DISABLED_WAIT_MESSAGE),
         });
         return { created: false, waitSaved };
       }
@@ -3839,6 +3844,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A deferred monitor retains its schedule; do not create a receipt
             // that could suppress its next admission attempt.
             if (issueStateGuard.monitorNextCheckAt !== undefined) return { kind: "skipped" as const };
+            if (executionWaitRequestId) {
+              await writeDeferredExecutionWait(tx as unknown as Db, { companyId: agent.companyId,
+                requestId: executionWaitRequestId }, { reason: "issue_state_guard_mismatch",
+                message: EXECUTION_DISABLED_WAIT_MESSAGE }, { publications: issueActivityPublications });
+              return { kind: "skipped" as const };
+            }
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
               companyId: agent.companyId,
