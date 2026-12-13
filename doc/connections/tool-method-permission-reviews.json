@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "positionstack",
+      "method": "positionstack-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only Positionstack forward and reverse geocoding via https://api.apilayer.net/positionstack/v1.",
+      "evidence": [
+        "https://positionstack.com/documentation",
+        "https://app.apilayer.com/api-details/positionstack"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live in local Paperclip test-drive on 2026-12-13 (CON-66): connected Positionstack API key via GET /forward probe against https://api.apilayer.net/positionstack/v1, confirmed Reads 2 Allowed, and invoked positionstack_forward_geocode (Mountain View, 94043, 37.422002 / -122.084936) and positionstack_reverse_geocode (Amphitheatre Parkway, Mountain View, California) via Paperclip Runner.",
+      "keyPermissions": "Copy your Positionstack API access key from https://app.apilayer.com/api-details/positionstack."
     }
   ]
 }
