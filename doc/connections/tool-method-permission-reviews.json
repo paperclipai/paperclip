@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "sec-edgar",
+      "method": "public-rest",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Look up SEC CIKs by stock ticker or company name, fetch public company EDGAR filings and submission metadata, inspect XBRL company financial concepts, query cross-company XBRL frames, and run full-text EDGAR filing searches.",
+      "evidence": [
+        "https://www.sec.gov/search-filings/edgar-application-programming-interfaces",
+        "https://www.sec.gov/os/accessing-edgar-data"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected SEC EDGAR live in Chrome with zero credentials (No sign-in, Reads 5 Allowed), and executed a real Paperclip Runner task (CON-49) invoking all 5 read-only tools against live SEC EDGAR APIs (AAPL CIK 0000320193, 3 recent 10-K submissions, Apple USD Assets $404,548,000,000, CY2024Q4I Assets frame with 6,287 total points, and full-text EDGAR search returning 10,000 total hits). (Reconnect and optional contactEmail override not separately exercised in live run.)"
     }
   ]
 }
