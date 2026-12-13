@@ -99,6 +99,12 @@
       "darkAsset": "/brands/apps/braintrust-dark.png"
     },
     {
+      "slug": "brevo",
+      "provider": "Brevo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/brevo.svg"
+    },
+    {
       "slug": "brex",
       "provider": "Brex",
       "catalogVisible": false,
