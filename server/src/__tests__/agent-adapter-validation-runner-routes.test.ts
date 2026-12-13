@@ -484,6 +484,39 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     expect(saved.adapterConfig).not.toHaveProperty("disableWebSearch");
   });
 
+  it("preserves Grok settings on partial paperclip_runner PATCH that omits acpxAgent", async () => {
+    const existing = await mockAgentService.getById();
+    mockAgentService.getById.mockResolvedValue({
+      ...existing,
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx" },
+      }));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "acpx",
+        acpxAgent: "grok",
+        model: "grok-4.7",
+        disableWebSearch: true,
+        cwd: "/workspace/project",
+      },
+    });
+  });
+
   it.each(["codex_local", "claude_local"])("upgrades an existing %s through runner selection with its saved settings", async adapterType => {
     const existing = await mockAgentService.getById();
     const env = { MIGRATION_MARKER: { type: "plain", value: "keep" } };

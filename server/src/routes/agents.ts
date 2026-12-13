@@ -5830,12 +5830,33 @@ export function agentRoutes(
     const requestedAdapterTypeBeforeRunner = typeof patchData.adapterType === "string"
       ? patchData.adapterType
       : existing.adapterType;
+    const sameRunnerWireType =
+      existing.adapterType === "paperclip_runner" &&
+      requestedAdapterTypeBeforeRunner === "paperclip_runner";
+    const inheritExistingAcpxProvider =
+      sameRunnerWireType &&
+      !hasOwn(requestedRunnerConfig, "provider") &&
+      hasOwn(requestedRunnerConfig, "acpxAgent") &&
+      existingAdapterConfigForRunner.provider === "acpx";
+    const resolvedRunnerProbeConfig = sameRunnerWireType
+      ? {
+          ...(existingAdapterConfigForRunner.provider !== undefined
+            ? { provider: existingAdapterConfigForRunner.provider }
+            : {}),
+          ...(existingAdapterConfigForRunner.acpxAgent !== undefined &&
+          (!hasOwn(requestedRunnerConfig, "provider") ||
+            requestedRunnerConfig.provider === existingAdapterConfigForRunner.provider)
+            ? { acpxAgent: existingAdapterConfigForRunner.acpxAgent }
+            : {}),
+          ...requestedRunnerConfig,
+        }
+      : requestedRunnerConfig;
     const specifiesRunnerProvider =
       requestedAdapterTypeBeforeRunner !== "paperclip_runner" ||
       hasOwn(requestedRunnerConfig, "provider") ||
       hasOwn(requestedRunnerConfig, "acpxAgent");
     const targetHarnessBeforeRunner = specifiesRunnerProvider
-      ? agentHarnessType(requestedAdapterTypeBeforeRunner, requestedRunnerConfig)
+      ? agentHarnessType(requestedAdapterTypeBeforeRunner, resolvedRunnerProbeConfig)
       : existingHarness;
     const changingHarness =
       !convertingPi &&
@@ -5844,8 +5865,11 @@ export function agentRoutes(
       targetHarnessBeforeRunner !== existingHarness;
     if (runner !== undefined || convertingPi || convertingGrok) {
       await assertCanConfigureAgentSetup(req, existing);
+      const baseConfig = replaceAdapterConfig || changingHarness
+        ? (inheritExistingAcpxProvider ? { provider: "acpx" } : {})
+        : existing.adapterConfig;
       const config = hasOwn(patchData, "adapterConfig")
-        ? { ...(replaceAdapterConfig || changingHarness ? {} : existing.adapterConfig), ...asRecord(patchData.adapterConfig) }
+        ? { ...baseConfig, ...asRecord(patchData.adapterConfig) }
         : changingHarness ? {} : existing.adapterConfig;
       Object.assign(patchData, await resolveNewAgentRunnerForCompany(db, existing.companyId, {
         adapterType: convertingPi || convertingGrok ? existing.adapterType : requestedAdapterTypeBeforeRunner,
@@ -5910,6 +5934,9 @@ export function agentRoutes(
         rawEffectiveAdapterConfig = applyMcpReasoningEffort(requestedAdapterType, rawEffectiveAdapterConfig, requestedAdapterConfig);
       }
       if (changingAdapterOrHarness) {
+        if (inheritExistingAcpxProvider && !hasOwn(rawEffectiveAdapterConfig, "provider")) {
+          rawEffectiveAdapterConfig = { provider: "acpx", ...rawEffectiveAdapterConfig };
+        }
         // Preserve adapter-agnostic keys (env, cwd, etc.) from the existing config
         // when the adapter type or runner harness changes. Without this, a PATCH that includes
         // adapterConfig but omits these keys would silently drop them.

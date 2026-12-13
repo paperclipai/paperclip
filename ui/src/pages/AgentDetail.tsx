@@ -1112,12 +1112,10 @@ export function AgentDetail() {
                 {finishSetup.isPending ? "Finishing…" : "Finish setup"}
               </Button>
             ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => navigate(`/agents/${canonicalAgentRef}/runtime`)}
-              >
-                Configure harness
+              <Button variant="outline" size="sm" asChild>
+                <Link to={`/agents/${canonicalAgentRef}/runtime`}>
+                  Configure harness
+                </Link>
               </Button>
             )
           }
