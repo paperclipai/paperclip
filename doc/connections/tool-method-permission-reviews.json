@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "zerobounce",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Check ZeroBounce credit balance and API usage, validate email addresses, guess domain email formats, inspect email activity, and run AI deliverability scoring via ZeroBounce v2 REST API.",
+      "evidence": [
+        "https://www.zerobounce.net/docs/email-validation-api-quickstart/",
+        "https://api.zerobounce.net/v2"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Copy your ZeroBounce API key from ZeroBounce Dashboard -> API. Paperclip invokes only read-only credit, usage, validation, format, activity, and AI scoring endpoints."
     }
   ]
 }
