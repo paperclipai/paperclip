@@ -167,10 +167,10 @@ function isIgnorableAuthor(author: {
   );
 }
 
-function linearControlCommand(text: string): "new" | "close" | "status" | null {
-  const match = /^\/(new|close|status)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+function linearControlCommand(text: string): "new" | "close" | "status" | "stop" | null {
+  const match = /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
   return (
-    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ??
+    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | "stop" | undefined) ??
     null
   );
 }

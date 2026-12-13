@@ -414,6 +414,7 @@ export function telegramInboundControls(
     commandText === null ? null : linearControlCommand(commandText);
   const guidanceCommand = telegramGuidanceCommand(text, options?.botUsername);
   const bypassesControlChronology = controlCommand === "status" ||
+    controlCommand === "stop" ||
     (controlCommand === "new" && isForumTopic) || guidanceCommand !== null;
   return { controlCommand, guidanceCommand, isForumTopic, bypassesControlChronology };
 }
