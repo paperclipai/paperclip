@@ -30,9 +30,9 @@ describe("atomic managed repository publication", () => {
     await mkdir(bin);
     await writeFile(path.join(bin, "git"), `#!${process.execPath}\n`
       + `const fs = require('node:fs');\n`
-      + `fs.appendFileSync(${JSON.stringify(started)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + '\\n');\n`
       + `process.on('SIGTERM', () => { if (${ignoresTermination}) return; setTimeout(() => { const staging = process.argv.at(-1); fs.mkdirSync(staging, { recursive: true }); fs.writeFileSync(require('node:path').join(staging, 'late-write'), 'late'); fs.writeFileSync(${JSON.stringify(stopped)}, 'stopped'); process.exit(0); }, 200); });\n`
-      + `setTimeout(() => process.exit(1), 5000);\n`, { mode: 0o755 });
+      + `process.stdin.resume();\n`
+      + `fs.appendFileSync(${JSON.stringify(started)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + '\\n');\n`, { mode: 0o755 });
     vi.stubEnv("PATH", bin);
     const controller = new AbortController();
     const reason = new Error("controller lease lost");
@@ -55,13 +55,14 @@ describe("atomic managed repository publication", () => {
         expect(calls).toHaveLength(1);
         expect(calls[0].args.includes("--reference-if-able")).toBe(cached);
       });
+      expect(() => process.kill(pid!, 0)).not.toThrow();
       controller.abort(reason);
       const abortedAt = Date.now();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await expect(Promise.race([result, new Promise(resolve => { timer = setTimeout(() => resolve("abort deadline exceeded"), 1500); })])).resolves.toBe(reason);
+        await expect(Promise.race([result, new Promise(resolve => { timer = setTimeout(() => resolve("abort deadline exceeded"), 1000); })])).resolves.toBe(reason);
       } finally { clearTimeout(timer); }
-      expect(Date.now() - abortedAt).toBeLessThan(1500);
+      expect(Date.now() - abortedAt).toBeLessThan(1000);
       if (!ignoresTermination) expect(await readFile(stopped, "utf8")).toBe("stopped");
       expect(() => process.kill(pid!, 0)).toThrow();
       expect((await readFile(started, "utf8")).trim().split("\n")).toHaveLength(1);
@@ -83,7 +84,7 @@ describe("atomic managed repository publication", () => {
     await writeFile(path.join(bin, "git"), `#!${process.execPath}\n`
       + `const fs = require('node:fs'); const path = require('node:path');\n`
       + `process.on('SIGTERM', () => setTimeout(() => { fs.mkdirSync(process.argv[3], { recursive: true }); fs.writeFileSync(path.join(process.argv[3], 'late-write'), 'late'); fs.writeFileSync(${JSON.stringify(stopped)}, 'stopped'); process.exit(0); }, 200));\n`
-      + `fs.writeFileSync(${JSON.stringify(started)}, String(process.pid)); setTimeout(() => process.exit(1), 5000);\n`, { mode: 0o755 });
+      + `process.stdin.resume(); fs.writeFileSync(${JSON.stringify(started)}, String(process.pid));\n`, { mode: 0o755 });
     const controller = new AbortController();
     const reason = new Error("lease lost during publication Git");
     const result = materializeManagedProjectWorkspace(target, {
@@ -96,6 +97,7 @@ describe("atomic managed repository publication", () => {
     let pid: number | undefined;
     try {
       await vi.waitFor(async () => { pid = Number(await readFile(started, "utf8")); });
+      expect(() => process.kill(pid!, 0)).not.toThrow();
       controller.abort(reason);
       expect(await result).toBe(reason);
       await vi.waitFor(async () => expect(await readFile(stopped, "utf8")).toBe("stopped"));
