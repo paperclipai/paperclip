@@ -2038,6 +2038,35 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
+it("exposes Cloudinary in the app store with reviewed tools, agent instructions, and Allowed defaults", () => {
+  const cld = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "cloudinary");
+  expect(cld).toBeDefined();
+  expect(cld!.branding).toEqual({
+    logoUrl: "/brands/apps/cloudinary.svg",
+    darkLogoUrl: "/brands/apps/cloudinary-dark.svg",
+  });
+  expect(cld!.methods.map((m) => m.key)).toEqual(["mcp-oauth"]);
+  expect(recommendedDefaultsForApp(cld!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+  expect(cld!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(cld!.reviewedTools?.unlisted).toBe("write");
+  expect(cld!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["get-usage-details", "list-images", "search-assets", "get-video-generation-job"]),
+  );
+  expect(cld!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["upload-asset", "create-folder", "asset-update"]),
+  );
+  expect(cld!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["delete-asset", "delete-folder", "delete-collection"]),
+  );
+  expect(cld!.agentInstructions).toMatchObject({
+    id: "cloudinary-default-v1",
+    version: 1,
+  });
+});
+
 it("exposes Canva in the app store with Allowed read/write defaults", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "canva");
   expect(app).toBeDefined();

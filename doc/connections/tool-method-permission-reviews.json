@@ -428,8 +428,8 @@
         "https://cloudinary.com/documentation/cloudinary_llm_mcp",
         "https://asset-management.mcp.cloudinary.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://asset-management.mcp.cloudinary.com/mcp discovered 45 tools; live Paperclip Runner verification via get-usage-details, list-images, and search-folders)"
     },
     {
       "app": "coda",
