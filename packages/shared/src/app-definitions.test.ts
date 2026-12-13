@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2036,27 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Amplitude in the app store with OAuth DCR, reviewed MCP tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "amplitude");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/amplitude.png");
+  expect(app!.agentInstructions?.id).toBe("amplitude-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("get_amplitude_context");
+  expect(app!.reviewedTools?.read).toContain("query_amplitude_data");
+  expect(app!.reviewedTools?.write).toContain("use_amplitude_cohorts");
+  expect(app!.reviewedTools?.destructive).toContain("manage_amp_events");
+  const oauthMethod = app!.methods.find((method) => method.key === "mcp-oauth");
+  expect(oauthMethod).toBeDefined();
+  expect(oauthMethod?.transport).toBe("mcp_remote");
+  expect(oauthMethod?.auth).toBe("oauth");
+  expect(oauthMethod?.oauthClientRegistration).toBe("dcr");
+  expect(oauthMethod?.defaults?.serverUrl).toBe("https://mcp.amplitude.com/mcp");
+  expect(oauthMethod?.defaults?.scopesHint).toEqual(["all:read", "all:write", "offline_access"]);
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });

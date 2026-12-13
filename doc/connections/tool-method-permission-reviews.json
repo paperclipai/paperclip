@@ -3267,6 +3267,26 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "amplitude",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "all:read",
+        "all:write",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and query Amplitude projects, events, charts, dashboards, cohorts, and experiments, and create or update analytics artifacts via Amplitude's official hosted MCP server.",
+      "evidence": [
+        "https://amplitude.com/docs/amplitude-ai/amplitude-mcp",
+        "https://mcp.amplitude.com/.well-known/oauth-protected-resource",
+        "https://mcp.amplitude.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "2026-12-12: live OAuth DCR (POST https://mcp.amplitude.com/register HTTP 201) + consent in Chrome discovered 43 reviewed tools (25 read, 5 write, 13 destructive), all defaulted to Allowed; real Paperclip agent task (CON-5) queried live org paperclip-904741 (ID 523393), project 932417, and seeded Paperclip Test Event."
     }
   ]
 }
