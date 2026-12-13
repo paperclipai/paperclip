@@ -59,7 +59,7 @@ export function isSafePublicHttpUrl(raw: string): boolean {
 
 const publicUrlSchema = z.string().trim().min(8).max(2048).refine(
   isSafePublicHttpUrl,
-  "URL must be a public http(s) URL without embedded credentials or private/local addresses.",
+  "URL must be an http(s) URL without embedded credentials, localhost/local/internal hostnames, or private/reserved IP literals.",
 );
 
 const waitUntilSchema = z.enum(["load", "domcontentloaded", "networkidle0", "networkidle2"]);

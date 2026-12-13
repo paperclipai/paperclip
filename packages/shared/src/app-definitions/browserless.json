@@ -68,7 +68,7 @@
       ],
       "guidanceMd": "Enter your Browserless API token. Paperclip verifies access with a lightweight inline HTML render and defaults all 4 read-only tools to Allowed.",
       "warnings": [
-        "Each render consumes units from your Browserless plan quota. Only public http(s) URLs are allowed; private/local addresses and embedded URL credentials are blocked."
+        "Each render consumes units from your Browserless plan quota. Pre-dispatch validation blocks non-HTTP(S), credentialed, localhost/local/internal hostnames, and private/reserved IP-literal URLs."
       ],
       "consoleLinks": {
         "keys": "https://www.browserless.io/account/home",

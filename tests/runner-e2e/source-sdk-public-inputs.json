@@ -101,7 +101,7 @@
     "packages/shared/src/app-definitions/braintrust.json": "c7b52e8588bed8692e7e8fc02394f5f31a5ec027",
     "packages/shared/src/app-definitions/brex.json": "08fce55d3993b5368e90289432b209517c0675cc",
     "packages/shared/src/app-definitions/browser-use-cloud.json": "28ae41d20c1ed6750d8767679e6167ceed56ed5e",
-    "packages/shared/src/app-definitions/browserless.json": "f4117ae8494c795a7719522390303ddb6a40e252",
+    "packages/shared/src/app-definitions/browserless.json": "ff68ff56b40756b8becb1ef4ea8b702edd49c1d4",
     "packages/shared/src/app-definitions/buffer.json": "290c1f78f6ec2fd9c6b883b9f74a40abbb9647e3",
     "packages/shared/src/app-definitions/calendly.json": "cdedf7bed6940ec375042b6e1982b7af6e2d7284",
     "packages/shared/src/app-definitions/candid.json": "7d9668da949918163ef3d4b4be85bf7b559613d5",

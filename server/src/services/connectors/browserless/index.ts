@@ -15,6 +15,8 @@ export {
 export type BrowserlessRequest = GovernedRestRequest;
 
 const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_ERROR_BYTES = 16 * 1024;
+const DEFAULT_DEADLINE_MS = 30_000;
 const WIRE_POST_ID_HEADER = "x-paperclip-wire-post-id";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -51,6 +53,43 @@ function redactTokenInValue(value: unknown, token: string): unknown {
     );
   }
   return value;
+}
+
+async function readBoundedErrorText(response: Response): Promise<string> {
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
+    return buf.subarray(0, MAX_ERROR_BYTES).toString("utf8");
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    let finished = false;
+    while (total < MAX_ERROR_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      if (!value) continue;
+      const remaining = MAX_ERROR_BYTES - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function readBoundedBytes(response: Response): Promise<Buffer> {
@@ -207,7 +246,8 @@ export function browserlessClient(
     payload: Record<string, unknown>,
     accept: string,
   ): Promise<{ contentType: string; bytes: Buffer }> {
-    if (signal?.aborted || (deadlineAt !== undefined && Date.now() >= deadlineAt)) {
+    const effectiveDeadline = deadlineAt ?? (Date.now() + DEFAULT_DEADLINE_MS);
+    if (signal?.aborted || Date.now() >= effectiveDeadline) {
       throw failure(504, "browserless_deadline_exceeded", "Browserless request timed out before dispatch.");
     }
     const url = new URL(`${BROWSERLESS_DEFAULT_URL}${path}`);
@@ -215,11 +255,8 @@ export function browserlessClient(
     const controller = new AbortController();
     const onParentAbort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", onParentAbort, { once: true });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (deadlineAt !== undefined) {
-      const remaining = Math.max(1, deadlineAt - Date.now());
-      timer = setTimeout(() => controller.abort(new Error("deadline_exceeded")), remaining);
-    }
+    const remaining = Math.max(1, effectiveDeadline - Date.now());
+    const timer = setTimeout(() => controller.abort(new Error("deadline_exceeded")), remaining);
     try {
       const response = await request(url.toString(), {
         method: "POST",
@@ -232,7 +269,7 @@ export function browserlessClient(
         signal: controller.signal,
       });
       if (!response.ok) {
-        const text = await response.text().catch(() => "");
+        const text = await readBoundedErrorText(response);
         throw mapHttpError(response.status, text);
       }
       const bytes = await readBoundedBytes(response);
@@ -247,7 +284,7 @@ export function browserlessClient(
       }
       throw failure(502, "browserless_request_failed", redactTokenInText(err instanceof Error ? err.message : "Network error", token));
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       signal?.removeEventListener("abort", onParentAbort);
     }
   }

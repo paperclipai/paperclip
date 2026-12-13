@@ -223,5 +223,27 @@ describe("Browserless REST connector", () => {
     const abortedClient = browserlessClient(HEADERS, async () => new Response("ok"), aborted.signal);
     await expect(abortedClient.invoke("browserless_get_content", { url: "https://example.com" }))
       .rejects.toMatchObject({ status: 504, details: { code: "browserless_deadline_exceeded" } });
+
+    let probeSignalPresent = false;
+    const defaultDeadlineClient = browserlessClient(HEADERS, async (_url, init) => {
+      probeSignalPresent = Boolean(init.signal);
+      return new Response("<html><body><p>ok</p></body></html>", { status: 200, headers: { "content-type": "text/html" } });
+    });
+    expect(await defaultDeadlineClient.probe()).toEqual({ ok: true, endpoint: BROWSERLESS_DEFAULT_URL });
+    expect(probeSignalPresent).toBe(true);
+
+    let errorStreamCancelled = false;
+    const hugeErrorStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(8192).fill(0x78));
+      },
+      cancel() {
+        errorStreamCancelled = true;
+      },
+    });
+    const hugeErrClient = browserlessClient(HEADERS, async () => new Response(hugeErrorStream, { status: 500 }));
+    await expect(hugeErrClient.invoke("browserless_get_content", { url: "https://example.com" }))
+      .rejects.toMatchObject({ status: 502, details: { code: "browserless_request_failed" } });
+    expect(errorStreamCancelled).toBe(true);
   });
 });
