@@ -195,6 +195,13 @@
       "localAsset": "/brands/apps/executor.png"
     },
     {
+      "slug": "folk",
+      "provider": "Folk",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/folk.png",
+      "darkAsset": "/brands/apps/folk-dark.png"
+    },
+    {
       "slug": "gauge",
       "provider": "Gauge",
       "catalogVisible": true,
