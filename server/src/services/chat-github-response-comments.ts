@@ -94,7 +94,7 @@ async function stageResponse(db: Db, source: Source) {
 
 export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
-  input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
+  input: { body: string; final: boolean; replyRunId?: string; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
     status?: boolean },
   assertCurrent: () => Promise<void>,
@@ -191,6 +191,7 @@ export async function writeGitHubResponseComment(
     }, updatedAt: new Date() }).where(eq(chatActions.id, target.id));
     await tx.update(chatActions).set({ status: "processed", result: {
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
+      ...(source.replyId && input.final && input.replyRunId ? { replyRunId: input.replyRunId } : {}),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
     await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
@@ -381,7 +382,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         await writeGitHubResponseComment(db, sibling, api, lease, {
           body: link.deliveryId === primary.delivery.id
             ? `Review complete. See the [review finding](${receipt.url}).`
-            : `Handled with the [response to this request](${receipt.url}).`, final: true, versionAt: new Date(),
+            : `Handled with the [response to this request](${receipt.url}).`, final: true, replyRunId: input.runId, versionAt: new Date(),
         }, async () => { await assertCurrent(); await context(link.deliveryId!); });
       } catch (error) {
         const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;

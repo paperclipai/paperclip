@@ -199,7 +199,9 @@ assessment instead of publishing it again only to change status.
 
 A finite discussion reply can finish after confirmed publication when no assigned
 work remains. For a native turn answering an inline review comment, Paperclip
-asks the agent to publish in the original thread before it accepts a done report.
+requires a confirmed reply to the original message in its thread before it accepts
+a done report. An assessment finding published in another thread leaves the
+original reply outstanding.
 The thread can receive replies after the pull request closes or merges. An
 ordinary discussion reply leaves the review score as it was. Use a response wait
 only for an authorized reply or later review that the assignment still needs.

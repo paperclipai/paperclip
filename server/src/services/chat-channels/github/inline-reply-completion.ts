@@ -9,7 +9,7 @@ import {
   type Db,
   type heartbeatRuns,
 } from "@paperclipai/db";
-import { deriveCommentId } from "../../../modules/run-dispatch/domain/wake-context.js";
+import { deriveCommentId } from "../../../modules/run-dispatch/index.js";
 import { githubChatPrincipalAccess } from "../../chat-github-access.js";
 import { githubRunReplyState } from "../../chat-run-publications.js";
 import { chatRunSourceMessageId } from "../run-origin.js";
@@ -48,7 +48,7 @@ export async function assertGitHubInlineReplyComplete(db: Db, run: typeof heartb
   if (!source?.principalId || !(await githubChatPrincipalAccess(db, source.endpoint, source.principalId))?.allowed) return;
 
   const reply = await githubRunReplyState(db, { companyId: run.companyId, issueId, runId: run.id,
-    endpointId: source.endpoint.id, sourceCommentId });
+    endpointId: source.endpoint.id, sourceCommentId, requireThreadReply: true });
   if (reply === "unsettled") {
     throw new Error("The reply to this inline GitHub thread has no confirmed publication receipt yet. Reconcile the existing publication with its original idempotency key before reporting done.");
   }

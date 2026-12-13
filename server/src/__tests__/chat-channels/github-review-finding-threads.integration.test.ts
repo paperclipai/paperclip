@@ -209,16 +209,51 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
       });
     });
 
-    it("requires a published reply before completing a signed author follow-up on a merged PR", async () => {
+    it.each([
+      "merged pull request",
+      "failed original reply after publishing a finding",
+      "confirmed original reply after publishing a finding",
+    ] as const)("requires a published reply to complete a signed author follow-up (%s)", async (scenario) => {
       const f = await subscribedGitHubFixture("github:paperclipai/paperclip:418:rc:83000");
       const author = { id: 42, login: "octocat", type: "User" };
-      const pull = { number: 418, title: "Fix", state: "closed", merged: true, user: author,
+      const merged = scenario === "merged pull request";
+      let failOriginalReply = scenario === "failed original reply after publishing a finding";
+      if (!merged) {
+        const saved = await f.management.configuration(f.endpoint.id, "owner-user");
+        await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision,
+          configuration: { ...saved.configuration, defaults: { ...saved.configuration.defaults,
+            publishSummary: false, publishInline: true } } }, "owner-user");
+      }
+      const pull = { number: 418, title: "Fix", state: merged ? "closed" : "open", merged, user: author,
         head: { sha: "b".repeat(40) }, base: { sha: "a".repeat(40), ref: "master" }, labels: [] };
       const replyTargets: string[] = [];
+      let originalReplyAttempts = 0;
+      const findingReceipt = { id: 84000, html_url: "https://github.com/paperclipai/paperclip/pull/418#discussion_r84000" };
+      const findingWrites: string[] = [];
       f.setSupplementalProviderFetch(async (input, init) => {
         const url = String(input);
         if (url.endsWith("/pulls/418")) return Response.json(pull);
         if (init?.method === "POST" && url.endsWith("/replies")) replyTargets.push(new URL(url).pathname);
+        if (merged) return undefined;
+        if (url.includes("/files?")) return Response.json([
+          { filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" },
+        ]);
+        if (init?.method === "POST" && url.endsWith("/pulls/418/comments")) {
+          const { body } = JSON.parse(String(init.body));
+          findingWrites.push(body);
+          f.responseComments.set(findingReceipt.id, { ...findingReceipt, body, thread: "pulls:418",
+            user: { login: f.endpoint.botUsername! } });
+          return Response.json(findingReceipt);
+        }
+        if (init?.method === "PATCH" && url.includes("/pulls/comments/") &&
+            String(init.body).includes("Review complete. See the [review finding]")) {
+          originalReplyAttempts++;
+          if (failOriginalReply) return new Response(null, { status: 503 });
+        }
+        if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
+        if (init?.method === "POST" && url.endsWith("/check-runs")) {
+          return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
+        }
         return undefined;
       });
       const payload = { action: "created", installation: { id: 2468 },
@@ -263,13 +298,45 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
       } while (cursor);
       expect(wakeBody).toContain("Fixed the earlier finding.");
       const review = githubChatReviewService(db, f.providerFetch);
-      expect(await review.execute(session, "read_pull_request", { section: "metadata" })).toMatchObject({ pull: { merged: true } });
+      expect(await review.execute(session, "read_pull_request", { section: "metadata" })).toMatchObject({ pull: { merged } });
       const finish = (summary: string) => nativeCompletionFeedback(db, run.id, {
         schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary,
         completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
         evidence: [], verification: [], attentionRequests: [], artifacts: [],
       });
       await expect(finish("The PR merged. No new review or comment was posted.")).rejects.toThrow(/publish.*inline.*GitHub/i);
+      if (!merged) {
+        await review.execute(session, "begin_review", { reviewedCommit: pull.head.sha });
+        const assessmentInput = {
+          reviewedCommit: pull.head.sha, score: 3, complete: true,
+          summary: "Advisory review", rationale: "Reviewed the file",
+          coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] },
+          findings: [{ key: "note", path: "src/math.ts", line: 1, side: "RIGHT",
+            severity: "error", category: "correctness", body: "Separate finding" }],
+        };
+        const submit = () => review.execute(session, "submit_review", assessmentInput, "inline-only-assessment");
+        const assessment = await submit();
+        expect(assessment).toMatchObject({ status: failOriginalReply ? "failed" : "processed" });
+        expect(originalReplyAttempts).toBeGreaterThan(0);
+        const [savedReview] = await readChatGitHubReviewsByEndpointId(f.endpoint.id);
+        expect(Object.values(savedReview.publicationReceipts)).toEqual([
+          expect.objectContaining({ id: String(findingReceipt.id), url: findingReceipt.html_url }),
+        ]);
+        if (failOriginalReply) {
+          expect(f.responseWrites.some(write => write.body.includes("Review complete."))).toBe(false);
+          await expect(finish("Published the assessment.")).rejects.toThrow(/reconcile.*original idempotency key/i);
+          failOriginalReply = false;
+          const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+            eq(chatActions.kind, "github_review_publication")));
+          await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } })
+            .where(eq(chatActions.id, action.id));
+          await expect(submit()).resolves.toMatchObject({ status: "processed" });
+        }
+        expect(findingWrites).toHaveLength(1);
+        expect(f.responseWrites.filter(write => write.body.includes("Review complete."))).toHaveLength(1);
+        await expect(finish("Replied in the original thread.")).resolves.toContain("Completion report accepted");
+        return;
+      }
       const reply = { body: "Thanks, the change addresses the finding.", idempotencyKey: "merged-author-reply" };
       await expect(review.execute(session, "comment", reply)).resolves.toMatchObject({ status: "processed" });
       await expect(finish("Replied in the original thread.")).resolves.toContain("Completion report accepted");

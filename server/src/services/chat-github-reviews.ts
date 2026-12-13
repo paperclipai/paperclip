@@ -1262,7 +1262,7 @@ export function githubChatReviewService(
           let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
-              body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
+              body: String(action.payload.body), final: operation === "comment", replyRunId: source.run.id, versionAt: action.createdAt,
             }, async () => assertPublicationAuthority(await scope(session, true), action));
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
@@ -1365,7 +1365,7 @@ export function githubChatReviewService(
               if (!currentSummarySource.policy.publishSummary)
                 throw forbidden("Summary publication is disabled");
               const published = await writeGitHubResponseComment(db, source, api, lease, {
-                body: `${summary}\n\n${summaryMarker}`, final: true, versionAt: action.createdAt,
+                body: `${summary}\n\n${summaryMarker}`, final: true, replyRunId: source.run.id, versionAt: action.createdAt,
               }, async () => { await currentHead(review.headSha); });
               const isNewSummary = !review.publicationReceipts.summary;
               summaryReceipt = { id: Number(published.id), html_url: published.url };
