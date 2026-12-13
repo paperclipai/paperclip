@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "survicate",
+      "provider": "Survicate",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/survicate.png",
+      "darkAsset": "/brands/apps/survicate-dark.png"
     }
   ]
 }

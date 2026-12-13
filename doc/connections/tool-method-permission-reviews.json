@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "survicate",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "List Survicate surveys, inspect survey metadata, questions, and responses, and read respondent attributes and responses via the Survicate Data Export API v2.",
+      "keyPermissions": "Copy your Data Export API key in Survicate under Settings → Access keys → Data Export API.",
+      "evidence": [
+        "https://developers.survicate.com/data-export-api/",
+        "https://data-api.survicate.com/v2"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: connected on local Paperclip with Survicate Data Export API key; strictly read-only agent run CON-41 called survicate_list_surveys, survicate_get_survey (1e817a7f8b0bae95 New survey PageSurvey enabled=true Shared Surveys), survicate_list_survey_questions (0), and survicate_list_survey_responses (0) with zero mutations. Unit-tested (not run live): survicate_get_respondent_attributes, survicate_list_respondent_responses, two-page nextUrl pagination, and secret-leak redaction. Not run: reconnect and revocation."
     }
   ]
 }
