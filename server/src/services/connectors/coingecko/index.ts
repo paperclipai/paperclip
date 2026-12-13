@@ -165,6 +165,9 @@ export function coingeckoClient(
           exchanges: Array.isArray(raw.exchanges)
             ? raw.exchanges.slice(0, 10).map((ex) => pick(ex, ["id", "name", "market_type"]))
             : [],
+          nfts: Array.isArray(raw.nfts)
+            ? raw.nfts.slice(0, 15).map((nft) => pick(nft, ["id", "name", "symbol", "thumb"]))
+            : [],
         };
         break;
       }
@@ -217,6 +220,9 @@ export function coingeckoClient(
         const marketData = record(raw.market_data);
         const description = record(raw.description);
         const links = record(raw.links);
+        const localization = args.localization ? record(raw.localization) : undefined;
+        const communityData = args.communityData ? record(raw.community_data) : undefined;
+        const developerData = args.developerData ? record(raw.developer_data) : undefined;
         result = {
           id: raw.id,
           symbol: raw.symbol,
@@ -238,6 +244,50 @@ export function coingeckoClient(
                 "max_supply",
               ])
             : undefined,
+          localization:
+            localization && Object.keys(localization).length
+              ? Object.fromEntries(Object.entries(localization).slice(0, 25))
+              : undefined,
+          tickers:
+            args.tickers && Array.isArray(raw.tickers)
+              ? raw.tickers.slice(0, 20).map((ticker) => {
+                  const t = record(ticker);
+                  const market = record(t.market);
+                  return {
+                    base: t.base,
+                    target: t.target,
+                    market: typeof market.name === "string" ? market.name : undefined,
+                    last: t.last,
+                    volume: t.volume,
+                    trust_score: t.trust_score,
+                    trade_url: t.trade_url,
+                  };
+                })
+              : undefined,
+          community_data:
+            communityData && Object.keys(communityData).length
+              ? pick(communityData, [
+                  "facebook_likes",
+                  "reddit_average_posts_48h",
+                  "reddit_average_comments_48h",
+                  "reddit_subscribers",
+                  "reddit_accounts_active_48h",
+                  "telegram_channel_user_count",
+                ])
+              : undefined,
+          developer_data:
+            developerData && Object.keys(developerData).length
+              ? pick(developerData, [
+                  "forks",
+                  "stars",
+                  "subscribers",
+                  "total_issues",
+                  "closed_issues",
+                  "pull_requests_merged",
+                  "pull_request_contributors",
+                  "commit_count_4_weeks",
+                ])
+              : undefined,
           last_updated: raw.last_updated ?? null,
         };
         break;
@@ -252,6 +302,18 @@ export function coingeckoClient(
             const item = record(record(entry).item);
             return pick(item, ["id", "coin_id", "name", "symbol", "market_cap_rank", "score", "slug"]);
           }),
+          nfts: Array.isArray(raw.nfts)
+            ? raw.nfts.slice(0, 15).map((nft) =>
+                pick(nft, [
+                  "id",
+                  "name",
+                  "symbol",
+                  "floor_price_in_native_currency",
+                  "floor_price_24h_percentage_change",
+                  "thumb",
+                ]),
+              )
+            : [],
           categories: Array.isArray(raw.categories)
             ? raw.categories.slice(0, 10).map((cat) => pick(cat, ["id", "name", "slug", "coins_count"]))
             : [],

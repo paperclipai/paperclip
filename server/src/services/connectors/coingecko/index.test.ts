@@ -63,6 +63,7 @@ describe("CoinGecko REST connector", () => {
       if (url.includes("/search/trending")) {
         return jsonResponse({
           coins: [{ item: { id: "bitcoin", coin_id: 1, name: "Bitcoin", symbol: "BTC", market_cap_rank: 1, score: 0, slug: "bitcoin" } }],
+          nfts: [{ id: "pudgy-penguins", name: "Pudgy Penguins", symbol: "PPG", floor_price_in_native_currency: 12.5 }],
           categories: [{ id: 1, name: "Layer 1", slug: "layer-1", coins_count: 50 }],
         });
       }
@@ -71,6 +72,7 @@ describe("CoinGecko REST connector", () => {
           coins: [{ id: "bitcoin", name: "Bitcoin", api_symbol: "bitcoin", symbol: "BTC", market_cap_rank: 1 }],
           categories: [],
           exchanges: [],
+          nfts: [{ id: "cryptopunks", name: "CryptoPunks", symbol: "PUNK", thumb: "https://example.test/punk.png" }],
         });
       }
       if (url.includes("/coins/markets")) {
@@ -86,6 +88,10 @@ describe("CoinGecko REST connector", () => {
           description: { en: "Peer-to-peer electronic cash." },
           links: { homepage: ["https://bitcoin.org"] },
           market_data: { current_price: { usd: 95000 } },
+          localization: { en: "Bitcoin", es: "Bitcoin" },
+          tickers: [{ base: "BTC", target: "USD", market: { name: "Coinbase" }, last: 95000, volume: 1000, trust_score: "green" }],
+          community_data: { reddit_subscribers: 6000000 },
+          developer_data: { stars: 78000, forks: 36000 },
         });
       }
       if (url.endsWith("/global")) {
@@ -108,17 +114,31 @@ describe("CoinGecko REST connector", () => {
     ).toEqual({ bitcoin: { usd: 95000, usd_24h_change: 2.5 } });
     expect(await client.invoke("coingecko_search", { query: "btc" })).toMatchObject({
       coins: [{ id: "bitcoin", symbol: "BTC" }],
+      nfts: [{ id: "cryptopunks", symbol: "PUNK" }],
     });
     expect(await client.invoke("coingecko_get_coin_markets", { vsCurrency: "usd", perPage: 5 })).toMatchObject({
       markets: [{ id: "bitcoin", current_price: 95000 }],
     });
-    expect(await client.invoke("coingecko_get_coin", { id: "bitcoin" })).toMatchObject({
+    expect(
+      await client.invoke("coingecko_get_coin", {
+        id: "bitcoin",
+        localization: true,
+        tickers: true,
+        communityData: true,
+        developerData: true,
+      }),
+    ).toMatchObject({
       id: "bitcoin",
       name: "Bitcoin",
       market_cap_rank: 1,
+      localization: { en: "Bitcoin", es: "Bitcoin" },
+      tickers: [{ base: "BTC", target: "USD", market: "Coinbase", last: 95000 }],
+      community_data: { reddit_subscribers: 6000000 },
+      developer_data: { stars: 78000, forks: 36000 },
     });
     expect(await client.invoke("coingecko_get_trending", {})).toMatchObject({
       coins: [{ id: "bitcoin", symbol: "BTC" }],
+      nfts: [{ id: "pudgy-penguins", symbol: "PPG" }],
     });
     expect(await client.invoke("coingecko_get_global", {})).toMatchObject({
       active_cryptocurrencies: 15000,
