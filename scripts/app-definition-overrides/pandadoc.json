@@ -43,7 +43,7 @@
           "required": true,
           "placeholder": "Your PandaDoc API key",
           "secret": true,
-          "helperMd": "Generate a Sandbox or Production API key under PandaDoc Settings -> API Dashboard."
+          "helperMd": "Create a Sandbox or Production API key in PandaDoc API Dashboard. Paperclip invokes only reviewed document/template/contact/folder reads and document/contact writes; destructive document deletion is excluded in v1."
         }
       ],
       "keyPlacement": {
@@ -56,5 +56,10 @@
         "docs": "https://developers.pandadoc.com/reference/about"
       }
     }
-  ]
+  ],
+  "agentInstructions": {
+    "id": "pandadoc-default-v1",
+    "version": 1,
+    "text": "Use PandaDoc to inspect documents, templates, contacts, and folders, or create and send documents:\n- Start with read-only tools (`pandadoc_list_documents`, `pandadoc_get_document`, `pandadoc_get_document_details`, `pandadoc_list_templates`, `pandadoc_list_contacts`, `pandadoc_list_folders`) before creating or sending documents.\n- Confirm recipient emails and template UUIDs before calling `pandadoc_create_document_from_template` or `pandadoc_send_document`.\n- If a write fails or returns `pandadoc_outcome_unknown`, check `pandadoc_list_documents` or `pandadoc_list_contacts` before retrying to avoid duplicate documents or sends."
+  }
 }
