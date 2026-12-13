@@ -3267,6 +3267,43 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "slite",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search, read, create, edit, organize, and comment on Slite docs, channels, collections, and knowledge-management notes through Slite's official hosted MCP server using a personal API key.",
+      "evidence": [
+        "https://developers.slite.com/",
+        "https://api.slite.com/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via Bearer API key against `https://api.slite.com/mcp`, discovered 47 MCP tools (21 read, 24 write, 2 destructive) all defaulted to Allowed, and executed a real Paperclip agent task (CON-5) invoking `list-channels` (3 channels), `search-notes` (`Getting started`, ID `aG8kvUudQqn10B`), and `search-users` (`Dotta B`).",
+      "keyPermissions": "Generate a Slite API key in Settings -> API (https://slite.com/api). Paperclip stores it in its encrypted vault and sends it as a Bearer token to https://api.slite.com/mcp."
+    },
+    {
+      "app": "slite",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "email",
+        "mcp:read",
+        "mcp:write",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Search, read, create, edit, organize, and comment on Slite docs, channels, and collections through Slite's official hosted MCP server via OAuth 2.0 DCR/CIMD.",
+      "evidence": [
+        "https://developers.slite.com/",
+        "https://api.slite.com/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run"
     }
   ]
 }
