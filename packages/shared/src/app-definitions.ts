@@ -90,7 +90,6 @@ export const APP_STORE_HIDDEN_SLUGS = new Set([
   "razorpay",
   "sanity",
   "similarweb",
-  "ticket-tailor",
   "ticktick",
   "xero",
 ]);

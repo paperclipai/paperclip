@@ -2357,16 +2357,19 @@
       "app": "ticket-tailor",
       "method": "mcp-oauth",
       "auth": "oauth",
-      "policy": "provider-default",
-      "requestedScopes": [],
-      "capability": "provider-controlled",
-      "supportedActions": "Box-office operations allowed by the API key chosen at provider consent.",
-      "evidence": [
-        "https://developers.tickettailor.com/docs/mcp/authentication/"
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp.access"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
-      "providerDefaultReason": "Hosted authorization controls box-office API-key permissions; do not treat OAuth sign-in as increasing the underlying key permissions. This method requires account-bound proof."
+      "capability": "provider-controlled",
+      "supportedActions": "Box-office operations (events, event series, ticket types, orders, issued tickets, memberships, vouchers, products) allowed by the Ticket Tailor API key entered at provider consent.",
+      "evidence": [
+        "https://developers.tickettailor.com/docs/mcp/authentication/",
+        "https://mcp.tickettailor.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
+      "providerDefaultReason": "Hosted authorization requests `mcp.access` and binds to the box-office API key entered at provider consent; do not treat OAuth sign-in as increasing the underlying key permissions."
     },
     {
       "app": "ticktick",

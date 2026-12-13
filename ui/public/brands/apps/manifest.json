@@ -526,7 +526,7 @@
     {
       "slug": "ticket-tailor",
       "provider": "Ticket Tailor",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/ticket-tailor.svg",
       "darkAsset": "/brands/apps/ticket-tailor-dark.svg"
     },

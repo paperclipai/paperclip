@@ -972,11 +972,10 @@ describe("AppDefinition catalog", () => {
       "razorpay",
       "sanity",
       "similarweb",
-      "ticket-tailor",
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2051,5 +2050,34 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Ticket Tailor in the app store with OAuth DCR, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "ticket-tailor");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/ticket-tailor.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/ticket-tailor-dark.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: {
+      serverUrl: "https://mcp.tickettailor.ai/mcp",
+      scopesHint: ["mcp.access"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(21);
+  expect(app!.reviewedTools?.write).toHaveLength(13);
+  expect(app!.reviewedTools?.destructive).toHaveLength(31);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["overview_get", "event_series_get", "events_get", "orders_get"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["event_management", "product_create", "voucher_create"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["event_series_delete", "issued_ticket_void", "order_confirm_payment"]));
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
