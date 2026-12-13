@@ -214,6 +214,14 @@ describe("npm-registry connector", () => {
     expect(capRes.nextFrom).toBeNull();
     expect(capRes.hasMore).toBe(false);
 
+    const emptyPage = npmRegistryClient({}, async () => jsonResponse({ total: 500, objects: [] }));
+    const emptyRes = (await emptyPage.invoke("npm_registry_search_packages", {
+      text: "react",
+      from: 20,
+      size: 20,
+    })) as Record<string, unknown>;
+    expect(emptyRes).toMatchObject({ count: 0, total: 500, from: 20, hasMore: false, nextFrom: null });
+
     const badSearch = npmRegistryClient({}, async () => jsonResponse({ notObjects: [] }));
     await expect(badSearch.probe()).rejects.toMatchObject({
       status: 502,

@@ -186,10 +186,11 @@ function parseSearchResponse(body: unknown, from: number) {
     };
   });
   const total = typeof record.total === "number" && Number.isInteger(record.total) ? record.total : null;
-  const nextFrom = total !== null && from + packages.length < total && from + packages.length <= 10000
-    ? from + packages.length
-    : null;
-  const hasMore = total !== null ? from + packages.length < total && nextFrom !== null : null;
+  const nextFrom =
+    total !== null && packages.length > 0 && from + packages.length < total && from + packages.length <= 10000
+      ? from + packages.length
+      : null;
+  const hasMore = total !== null ? nextFrom !== null : null;
   return {
     count: packages.length,
     total,
