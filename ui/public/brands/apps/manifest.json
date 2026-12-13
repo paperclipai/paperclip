@@ -849,6 +849,12 @@
       "provider": "Otter.ai",
       "catalogVisible": true,
       "localAsset": "/brands/apps/otter-ai.png"
+    },
+    {
+      "slug": "e2b",
+      "provider": "E2B",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/e2b.png"
     }
   ]
 }
