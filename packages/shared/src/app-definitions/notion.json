@@ -92,11 +92,7 @@
       "notion-view-version"
     ],
     "write": [
-      "notion-calendar-create-events",
-      "notion-calendar-update-events",
       "notion-complete-mcp-setup",
-      "notion-convert-page-to-skill",
-      "notion-convert-to-meetings-database",
       "notion-create-attachment",
       "notion-create-comment",
       "notion-create-database",
@@ -107,10 +103,20 @@
       "notion-create-suggested-edit",
       "notion-create-view",
       "notion-duplicate-page",
+      "notion-restore-pages"
+    ],
+    "destructive": [
+      "notion-calendar-cancel-events",
+      "notion-calendar-create-events",
+      "notion-calendar-update-events",
+      "notion-convert-page-to-skill",
+      "notion-convert-to-meetings-database",
+      "notion-delete-comment",
+      "notion-delete-databases",
+      "notion-delete-pages",
       "notion-link-meeting-note-to-calendar-event",
       "notion-move-pages",
       "notion-resolve-suggested-edit",
-      "notion-restore-pages",
       "notion-restore-version",
       "notion-set-comment-reaction",
       "notion-set-discussion-resolved",
@@ -123,12 +129,6 @@
       "notion-update-skill-settings",
       "notion-update-view",
       "notion-upload-skill"
-    ],
-    "destructive": [
-      "notion-calendar-cancel-events",
-      "notion-delete-comment",
-      "notion-delete-databases",
-      "notion-delete-pages"
     ],
     "unlisted": "write",
     "quarantineNewEntries": true

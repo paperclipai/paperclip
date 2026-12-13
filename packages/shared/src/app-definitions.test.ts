@@ -870,9 +870,9 @@ describe("AppDefinition catalog", () => {
     expect(notion?.reviewedTools?.write).toEqual(
       expect.arrayContaining([
         "notion-create-pages",
-        "notion-update-page",
         "notion-create-database",
         "notion-create-comment",
+        "notion-duplicate-page",
       ]),
     );
     expect(notion?.reviewedTools?.destructive).toEqual(
@@ -880,6 +880,7 @@ describe("AppDefinition catalog", () => {
         "notion-delete-pages",
         "notion-delete-databases",
         "notion-delete-comment",
+        "notion-update-page",
         "notion-calendar-cancel-events",
       ]),
     );
