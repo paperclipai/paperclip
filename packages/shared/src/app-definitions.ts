@@ -58,6 +58,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "hubspot",
   "dropbox",
   "attio",
+  "buildkite",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>

@@ -3267,6 +3267,40 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "buildkite",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect and manage Buildkite pipelines, builds, jobs, logs, clusters, artifacts, and test runs via Buildkite hosted MCP (90 reviewed tools: 63 read, 8 write, 19 destructive).",
+      "evidence": [
+        "https://buildkite.com/docs/apis/mcp-server",
+        "https://buildkite.com/user/api-access-tokens"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via API Access Token against https://mcp.buildkite.com/direct, discovered 90 MCP tools (63 read, 8 write, 19 destructive) with 0 quarantined and all Read/Write defaulted to Allowed, and executed real Paperclip agent task CON-2 invoking current_user, user_token_organization, and list_pipelines returning live org paperclip-sandbox and pipeline starter-pipeline. (write mutations not exercised on live org)",
+      "keyPermissions": "Create an API Access Token in Buildkite (Personal Settings -> API Access Tokens) scoped to your organization and the read/write pipeline and build permissions needed."
+    },
+    {
+      "app": "buildkite",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "write"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Buildkite pipelines, builds, jobs, logs, clusters, artifacts, and test runs via Buildkite hosted MCP OAuth.",
+      "evidence": [
+        "https://buildkite.com/docs/apis/mcp-server",
+        "https://mcp.buildkite.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "protocol-probed: Verified OAuth metadata at https://mcp.buildkite.com/.well-known/oauth-authorization-server and live DCR registration (POST https://mcp.buildkite.com/oauth/register returned HTTP 201); primary API token flow live-verified end-to-end."
     }
   ]
 }

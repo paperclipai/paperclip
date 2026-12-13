@@ -106,6 +106,12 @@
       "darkAsset": "/brands/apps/brex-dark.svg"
     },
     {
+      "slug": "buildkite",
+      "provider": "Buildkite",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/buildkite.svg"
+    },
+    {
       "slug": "candid",
       "provider": "Candid",
       "catalogVisible": false,
