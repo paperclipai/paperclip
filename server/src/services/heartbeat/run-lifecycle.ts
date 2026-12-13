@@ -52,6 +52,7 @@ import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
+  acknowledgedNativeGitHubSupersessionStopSql,
   hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
@@ -1447,8 +1448,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
+      const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
       if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
-        || hasAcknowledgedNativeLifecycleStopIntent(run) || hasAcknowledgedNativeGitHubSupersessionStopIntent(run)) terminalStatus = "cancelled";
+        || hasAcknowledgedNativeLifecycleStopIntent(run) || acknowledgedGitHubSupersession) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
       // never reached "running", so a running-only update would miss it and leave
@@ -1463,12 +1465,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
           errorCode:
             run.errorCode ??
-            (terminalStatus === "interrupted"
-              ? "lease_released_before_terminal"
-              : null),
+            (acknowledgedGitHubSupersession
+              ? "github_review_superseded"
+              : terminalStatus === "interrupted"
+                ? "lease_released_before_terminal"
+                : null),
         },
         undefined,
-        terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
+        terminalStatus === "cancelled"
+          ? undefined
+          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
