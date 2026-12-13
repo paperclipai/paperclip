@@ -155,6 +155,7 @@ describe("Fixer Track B REST connector", () => {
       return jsonResponse({ success: true });
     });
 
+    const tomorrowUtc = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const badCases: Array<[string, Record<string, unknown>]> = [
       ["fixer_list_symbols", { offset: -1 }],
       ["fixer_list_symbols", { limit: 0 }],
@@ -163,6 +164,7 @@ describe("Fixer Track B REST connector", () => {
       ["fixer_get_latest_rates", { symbols: ["123"] }],
       ["fixer_get_historical_rates", { date: "2025-02-30" }],
       ["fixer_get_historical_rates", { date: "1990-01-01" }],
+      ["fixer_get_historical_rates", { date: tomorrowUtc }],
       ["fixer_get_historical_rates", { date: "2099-01-01" }],
       ["fixer_convert_currency", { from: "USD", to: "EUR", amount: 0 }],
       ["fixer_convert_currency", { from: "USD", to: "EUR", amount: -10 }],

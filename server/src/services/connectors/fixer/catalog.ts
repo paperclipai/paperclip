@@ -14,7 +14,7 @@ function isValidHistoricalDate(raw: string): boolean {
   if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
     return false;
   }
-  return dt.getTime() <= Date.now() + 24 * 60 * 60 * 1000;
+  return raw <= new Date().toISOString().slice(0, 10);
 }
 
 const historicalDateSchema = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must use YYYY-MM-DD format.")
