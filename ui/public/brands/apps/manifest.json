@@ -818,6 +818,12 @@
       "provider": "Figma",
       "catalogVisible": true,
       "localAsset": "/brands/apps/figma.svg"
+    },
+    {
+      "slug": "hubspot",
+      "provider": "HubSpot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/hubspot.svg"
     }
   ]
 }
