@@ -79,7 +79,6 @@ export const APP_STORE_HIDDEN_SLUGS = new Set([
   "coda",
   "egnyte",
   "embat",
-  "kernel",
   "klaviyo",
   "local-falcon",
   "manufact",

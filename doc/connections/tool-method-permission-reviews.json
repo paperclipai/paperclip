@@ -1506,8 +1506,8 @@
         "https://www.kernel.sh/docs/reference/mcp-server/",
         "https://mcp.onkernel.com/.well-known/oauth-protected-resource/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (2026-12-13, https://mcp.onkernel.com/mcp via Authorization: Bearer API key, 38 tools discovered: 3 read / 5 write / 30 destructive)",
       "keyPermissions": "Launch/manage browsers, profiles, apps and browser automation. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {

@@ -962,7 +962,6 @@ describe("AppDefinition catalog", () => {
       "coda",
       "egnyte",
       "embat",
-      "kernel",
       "klaviyo",
       "local-falcon",
       "manufact",
@@ -976,7 +975,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2044,4 +2043,36 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/canva.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Kernel in the app store with Bearer API key default, dark branding, 38 reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "kernel");
+  expect(app).toBeDefined();
+  expect(app!.branding).toEqual({
+    logoUrl: "/brands/apps/kernel.svg",
+    darkLogoUrl: "/brands/apps/kernel-dark.svg",
+  });
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    auth: "api_key",
+    transport: "mcp_remote",
+    defaults: { serverUrl: "https://mcp.onkernel.com/mcp" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    auth: "oauth",
+    transport: "mcp_remote",
+    ownershipModes: ["dcr"],
+    defaults: { serverUrl: "https://mcp.onkernel.com/mcp", scopesHint: ["openid"] },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(5);
+  expect(app!.reviewedTools?.destructive).toHaveLength(30);
+  expect(app!.agentInstructions?.id).toBe("kernel-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
 });
