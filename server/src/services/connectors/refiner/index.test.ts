@@ -198,10 +198,17 @@ describe("Refiner REST connector", () => {
       expect(req.auth).toBe("Bearer refiner_secret_api_key_555");
     }
     expect(captured[0]!.url).toBe(`${REFINER_API_URL}/`);
+    expect(captured[1]!.url).toBe(`${REFINER_API_URL}/`);
+    expect(captured[2]!.url).toBe(`${REFINER_API_URL}/team/stats`);
+    expect(captured[3]!.url).toBe(`${REFINER_API_URL}/forms?page=1&per_page=10`);
     expect(captured[4]!.url).toBe(
       `${REFINER_API_URL}/responses?form_uuid=2909c220-f6c9-11f1-b477-0370f706e425&per_page=5`,
     );
     expect(captured[5]!.url).toBe(`${REFINER_API_URL}/responses?cursor=${encodeURIComponent("cur/2+a=b")}`);
+    expect(captured[6]!.url).toBe(
+      `${REFINER_API_URL}/contacts?segment_uuid=1b05ab20-f6c9-11f1-88fc-e99557817ae9&per_page=5`,
+    );
+    expect(captured[7]!.url).toBe(`${REFINER_API_URL}/segments?page=1`);
     expect(captured[8]).toMatchObject({
       method: "POST",
       url: `${REFINER_API_URL}/identify-user`,
@@ -229,6 +236,12 @@ describe("Refiner REST connector", () => {
     await expect(client.invoke("refiner_list_responses", { formUuid: ".." })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("refiner_list_contacts", { segmentUuid: "a/b" })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("refiner_identify_user", {})).rejects.toMatchObject({ status: 422 });
+    await expect(
+      client.invoke("refiner_identify_user", { id: "user_42", attributes: { email: false } }),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      client.invoke("refiner_identify_user", { email: "user@example.com", attributes: { id: "override" } }),
+    ).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("refiner_track_event", { event: "clicked" })).rejects.toMatchObject({ status: 422 });
     expect(calls).toBe(0);
   });

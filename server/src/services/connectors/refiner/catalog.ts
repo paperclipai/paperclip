@@ -108,8 +108,11 @@ export const refinerOperations = [
         email: z.string().trim().email().max(255).optional().describe("User email address."),
         attributes: z
           .record(z.string().min(1).max(128), primitiveAttrSchema)
+          .refine((attrs) => !Object.keys(attrs).some((k) => k === "id" || k === "email"), {
+            message: "attributes must not contain reserved identity keys (id, email).",
+          })
           .optional()
-          .describe("Optional key-value user attributes."),
+          .describe("Optional key-value user attributes (excluding reserved id/email keys)."),
       })
       .strict()
       .refine((v) => v.id !== undefined || v.email !== undefined, {
