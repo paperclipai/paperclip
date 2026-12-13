@@ -174,7 +174,7 @@
     "packages/shared/src/app-definitions/pagerduty.json": "47dd41d1cf64b5d409ec3632092cc1d39d29d836",
     "packages/shared/src/app-definitions/paperclip-notebook.json": "4bdf194d6ba5eb94788ea34a61bc6253ada635fc",
     "packages/shared/src/app-definitions/parallel-search.json": "cbc9843fb9649b620c745fc43e7d8228628fbe8c",
-    "packages/shared/src/app-definitions/plain.json": "1a987b8043a8205cee82dabed2989439704a7434",
+    "packages/shared/src/app-definitions/plain.json": "2ea0c27ed1e1cfc5efb3c68ce93ff8ebe6cbff54",
     "packages/shared/src/app-definitions/planetscale.json": "96d64734ee4b5b918461c6169ce97e9027bdfdc1",
     "packages/shared/src/app-definitions/posthog.json": "6042a291a24354e3eaba2ca283ec59c9cc7a258e",
     "packages/shared/src/app-definitions/postman.json": "bcee846eabd7d8592342324b2f6c0a825a912e3f",
