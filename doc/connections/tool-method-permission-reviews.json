@@ -3,6 +3,23 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "toggl",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read Toggl Track user settings, organizations, workspace settings, projects, tags, and clients, and create projects or tags via the reviewed REST adapter against https://app.toggl.com/api.",
+      "evidence": [
+        "https://engineering.toggl.com/docs/",
+        "https://track.toggl.com/profile"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create a scoped Toggl Track API token (`toggl_sk_...`) in Profile Settings. Paperclip invokes only reviewed organization/workspace/project/tag/client reads and project/tag creation writes; destructive deletions are excluded in v1.",
+      "evidenceLimit": "Live-verified read-only user settings, organizations, workspace settings, and project calls against https://app.toggl.com/api; project/tag creation writes are unit-tested."
+    },
+    {
       "app": "21st-dev",
       "method": "mcp-api-key",
       "auth": "api_key",

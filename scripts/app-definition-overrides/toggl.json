@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "slug": "toggl",
+  "name": "Toggl Track",
+  "description": "Inspect Toggl Track organizations, workspaces, projects, tags, and clients, and create projects or tags via Toggl's scoped REST API.",
+  "categories": [
+    "productivity",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/toggl.svg"
+  },
+  "urlPatterns": [
+    "https://track.toggl.com/*",
+    "https://app.toggl.com/*"
+  ],
+  "docsUrl": "https://engineering.toggl.com/docs/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Toggl API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Toggl Track directly with a vaulted scoped Bearer API token (`toggl_sk_...`).",
+      "defaults": {
+        "serverUrl": "https://app.toggl.com/api"
+      },
+      "guidanceMd": "Create a scoped Toggl Track API token (`toggl_sk_...`) in your Toggl profile settings (https://track.toggl.com/profile) and paste it here. Paperclip stores the token in its encrypted vault and sends it as `Authorization: Bearer <token>` against `https://app.toggl.com/api`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Toggl Track API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "toggl_sk_...",
+          "secret": true,
+          "helperMd": "Use a scoped Toggl Track API token (`toggl_sk_...`) from https://track.toggl.com/profile."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://track.toggl.com/profile",
+        "docs": "https://engineering.toggl.com/docs/"
+      }
+    }
+  ]
+}
