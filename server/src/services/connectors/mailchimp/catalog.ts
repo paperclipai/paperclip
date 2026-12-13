@@ -29,7 +29,7 @@ export const mailchimpOperations = [
     "read",
     z.object({
       count: z.number().int().min(1).max(100).optional().describe("Maximum audiences to return (default 25, max 100)."),
-      offset: z.number().int().min(0).max(10_000).optional().describe("Pagination offset (default 0)."),
+      offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)."),
     }).strict(),
   ),
   operation(
@@ -50,7 +50,7 @@ export const mailchimpOperations = [
       listId,
       status: z.enum(["subscribed", "unsubscribed", "cleaned", "pending", "transactional"]).optional().describe("Filter members by subscription status."),
       count: z.number().int().min(1).max(100).optional().describe("Maximum members to return (default 25, max 100)."),
-      offset: z.number().int().min(0).max(10_000).optional().describe("Pagination offset (default 0)."),
+      offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)."),
     }).strict(),
   ),
   operation(
@@ -100,7 +100,7 @@ export const mailchimpOperations = [
       status: z.enum(["save", "paused", "schedule", "sending", "sent"]).optional().describe("Filter campaigns by status."),
       type: z.enum(["regular", "plaintext", "absplit", "rss", "variate"]).optional().describe("Filter campaigns by type."),
       count: z.number().int().min(1).max(100).optional().describe("Maximum campaigns to return (default 25, max 100)."),
-      offset: z.number().int().min(0).max(10_000).optional().describe("Pagination offset (default 0)."),
+      offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)."),
     }).strict(),
   ),
   operation(

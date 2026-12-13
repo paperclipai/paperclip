@@ -197,4 +197,22 @@ describe("Mailchimp REST connector", () => {
       message: expect.stringContaining("exceeded 4 MiB"),
     });
   });
+
+  it("supports paginating audience members beyond offset 10000", async () => {
+    const calls: string[] = [];
+    const req = vi.fn(async (url: string) => {
+      calls.push(url);
+      return jsonResponse({ members: [], total_items: 12500 });
+    });
+    const client = mailchimpClient(AUTH_HEADERS, req);
+    const res = await client.invoke("mailchimp_list_members", {
+      listId: "a6d386148a",
+      count: 50,
+      offset: 10100,
+    });
+    expect(res).toMatchObject({ total_items: 12500, members: [] });
+    expect(calls).toEqual([
+      "https://us5.api.mailchimp.com/3.0/lists/a6d386148a/members?count=50&offset=10100",
+    ]);
+  });
 });
