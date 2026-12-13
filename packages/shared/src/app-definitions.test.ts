@@ -973,10 +973,9 @@ describe("AppDefinition catalog", () => {
       "sanity",
       "similarweb",
       "ticket-tailor",
-      "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2044,4 +2043,18 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/canva.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes TickTick in the app store with 63 reviewed MCP tools and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "ticktick");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/ticktick.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]!.grantKinds).toEqual(["user", "organization"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(33);
+  expect(app!.reviewedTools?.write).toHaveLength(25);
+  expect(app!.reviewedTools?.destructive).toHaveLength(5);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

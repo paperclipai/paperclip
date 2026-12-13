@@ -533,7 +533,7 @@
     {
       "slug": "ticktick",
       "provider": "TickTick",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/ticktick.svg"
     },
     {

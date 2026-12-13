@@ -2378,13 +2378,13 @@
         "tasks:read"
       ],
       "capability": "write",
-      "supportedActions": "Create/update tasks in the authenticated account.",
+      "supportedActions": "Read, create, update, complete, and organize TickTick tasks, projects, columns, tags, habits, focus sessions, comments, and calendars across 63 reviewed MCP tools (33 read, 25 write, 5 destructive).",
       "evidence": [
         "https://help.ticktick.com/articles/7438129581631995904",
         "https://mcp.ticktick.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "todoist",
