@@ -165,6 +165,12 @@
       "darkAsset": "/brands/apps/discord-dark.svg"
     },
     {
+      "slug": "docuseal",
+      "provider": "DocuSeal",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/docuseal.svg"
+    },
+    {
       "slug": "ditto",
       "provider": "Ditto",
       "catalogVisible": true,

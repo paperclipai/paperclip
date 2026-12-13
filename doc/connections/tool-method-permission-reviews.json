@@ -3311,6 +3311,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "docuseal",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect DocuSeal signing templates, submissions, and submitters (6 read tools) and create or archive e-signature submissions (2 write tools) via the reviewed DocuSeal REST API adapter.",
+      "evidence": [
+        "https://www.docuseal.com/docs/api",
+        "https://api.docuseal.com"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted DocuSeal API key (`X-Auth-Token`) against `https://api.docuseal.com`, registered 8 reviewed REST actions (6 read, 2 write) all defaulted to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live templates, submissions, and submitters. (write mutations not exercised in automated run)",
+      "keyPermissions": "Copy your DocuSeal API key from Console -> Settings -> API. The key grants access to templates, submissions, and submitters for your DocuSeal workspace."
     }
   ]
 }
