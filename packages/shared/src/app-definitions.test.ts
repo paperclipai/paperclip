@@ -2065,12 +2065,12 @@ it("exposes Rootly in the app store with OAuth DCR, reviewed tools, and Allowed 
     transport: "mcp_remote",
     auth: "oauth",
     oauthClientRegistration: "dcr",
-    quarantineNewEntries: true,
     defaults: {
       serverUrl: "https://mcp.rootly.com/mcp",
     },
   });
   expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.reviewedTools?.read).toHaveLength(155);
   expect(app!.reviewedTools?.write).toHaveLength(60);
   expect(app!.reviewedTools?.destructive).toHaveLength(62);

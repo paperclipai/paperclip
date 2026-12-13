@@ -59,13 +59,13 @@
         "key": "write",
         "label": "Read and write",
         "description": "Read and manage Rootly incidents, alerts, services, schedules, and retrospectives for the signed-in Rootly account."
-      },
-      "quarantineNewEntries": true
+      }
     }
   ],
   "reviewedTools": {
     "reviewedAt": "2026-12-12",
     "unlisted": "write",
+    "quarantineNewEntries": true,
     "read": [
       "check_responder_availability",
       "collect_incidents",
