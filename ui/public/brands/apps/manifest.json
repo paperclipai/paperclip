@@ -189,6 +189,12 @@
       "localAsset": "/brands/apps/enterpret.png"
     },
     {
+      "slug": "eventbrite",
+      "provider": "Eventbrite",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/eventbrite.png"
+    },
+    {
       "slug": "executor",
       "provider": "Executor",
       "catalogVisible": true,

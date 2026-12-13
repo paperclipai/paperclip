@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "eventbrite",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Eventbrite user profile, organizations, events, venues, orders, and attendees (7 read tools) and create or publish events (2 write tools) via the reviewed Eventbrite v3 REST API adapter.",
+      "evidence": [
+        "https://www.eventbrite.com/platform/api",
+        "https://www.eventbriteapi.com/v3"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted Eventbrite Private Token (`Authorization: Bearer`) against `https://www.eventbriteapi.com/v3`, registered 9 reviewed REST actions (7 read, 2 write) all defaulted to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live user, organization, events, and venues data. (write mutations not exercised in automated run)",
+      "keyPermissions": "Copy your Eventbrite Private Token from Account Settings -> Developer Links -> API Keys. The token stays encrypted in the Paperclip vault."
     }
   ]
 }
