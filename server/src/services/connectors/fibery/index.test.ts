@@ -219,11 +219,32 @@ describe("Fibery REST connector", () => {
       }),
     ).rejects.toMatchObject({ status: 502, details: { code: "fibery_outcome_unknown" } });
 
-    const oversizedClient = fiberyClient(
+    const emptyWrite204Client = fiberyClient(
+      HEADERS,
+      async () => new Response(null, { status: 204 }),
+      WORKSPACE,
+    );
+    await expect(
+      emptyWrite204Client.invoke("fibery_create_entity", {
+        database: "Project Tracking/Task",
+        entity: { "Project Tracking/name": "Test" },
+      }),
+    ).rejects.toMatchObject({ status: 502, details: { code: "fibery_outcome_unknown" } });
+
+    const oversizedReadClient = fiberyClient(
       HEADERS,
       async () => new Response("x".repeat(4 * 1024 * 1024 + 64), { status: 200, headers: { "Content-Type": "application/json" } }),
       WORKSPACE,
     );
-    await expect(oversizedClient.probe()).rejects.toMatchObject({ status: 502, details: { code: "fibery_outcome_unknown" } });
+    await expect(oversizedReadClient.probe()).rejects.toMatchObject({ status: 502, details: { code: "fibery_output_limit" } });
+
+    const expiredReadClient = fiberyClient(
+      HEADERS,
+      async () => jsonResponse([{ success: true, result: SAMPLE_SCHEMA }]),
+      WORKSPACE,
+      AbortSignal.timeout(30_000),
+      Date.now() - 1,
+    );
+    await expect(expiredReadClient.probe()).rejects.toMatchObject({ status: 504, details: { code: "fibery_deadline_exceeded" } });
   });
 });

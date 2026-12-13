@@ -76,7 +76,8 @@ export function fiberyClient(
       ...(init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers) ? init.headers : {}),
       Authorization: `Token ${token}`,
     };
-    return request(url, { ...init, headers: outgoingHeaders });
+    const wireMethod = init.method === "GET" && init.body !== undefined ? "POST" : init.method;
+    return request(url, { ...init, method: wireMethod, headers: outgoingHeaders });
   };
 
   const transport = createGovernedRestTransport({
@@ -125,13 +126,17 @@ export function fiberyClient(
 
   async function runCommand(command: string, args: Record<string, unknown> | undefined, write: boolean): Promise<unknown> {
     const payload = args ? [{ command, args }] : [{ command }];
-    const response = await transport.send({ path: "/commands", method: "POST", jsonBody: payload });
-    const entries = asArray(response.body);
-    if (entries.length === 0) {
+    const response = await transport.send({
+      path: "/commands",
+      method: write ? "POST" : "GET",
+      jsonBody: payload,
+    });
+    if (!Array.isArray(response.body) || response.body.length === 0) {
       throw write
-        ? failure(502, "fibery_outcome_unknown", "Fibery returned an empty command response after the write. Inspect the database before retrying.")
-        : failure(502, "fibery_invalid_response", "Fibery returned an empty command response.");
+        ? failure(502, "fibery_outcome_unknown", "Fibery returned an empty or unexpected command response after the write. Inspect the database before retrying.")
+        : failure(502, "fibery_invalid_response", "Fibery returned an empty or invalid command response.");
     }
+    const entries = response.body;
     const first = record(entries[0]);
     if (first.success !== true) {
       const errResult = record(first.result);
