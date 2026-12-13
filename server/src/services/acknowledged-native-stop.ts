@@ -55,6 +55,21 @@ export function hasAcknowledgedNativeLifecycleStopIntent(run: Parameters<typeof 
   return isAgentLifecycleStopRecord(run.resultJson) && hasAcknowledgedNativeRunStopReceipt(run);
 }
 
+/** Control-plane cancellation of a GitHub review run superseded by a newer push. */
+export function hasAcknowledgedNativeGitHubSupersessionStopIntent(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0] & { errorCode?: string | null },
+): boolean {
+  const result = parseObject(run.resultJson);
+  const cancellation = parseObject(result.cancellation);
+  const initiator = parseObject(cancellation.initiator);
+  const startup = parseObject(result.startupCancellation);
+  return initiator.type === "system" &&
+    cancellation.source === "control_plane" &&
+    cancellation.expected === true &&
+    (run.errorCode === "github_review_superseded" || startup.errorCode === "github_review_superseded") &&
+    hasAcknowledgedNativeRunStopReceipt(run);
+}
+
 /** An intentional handoff retains task state and deferred work for its successor. */
 export function hasAcknowledgedNativeReassignmentStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
   return run.resultJson?.reassignmentStopRequested === true && hasAcknowledgedNativeRunStopReceipt(run);

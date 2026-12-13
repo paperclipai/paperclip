@@ -52,6 +52,7 @@ import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
+  hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeStopIntent,
@@ -1447,7 +1448,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
       if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
-        || hasAcknowledgedNativeLifecycleStopIntent(run)) terminalStatus = "cancelled";
+        || hasAcknowledgedNativeLifecycleStopIntent(run) || hasAcknowledgedNativeGitHubSupersessionStopIntent(run)) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
       // never reached "running", so a running-only update would miss it and leave

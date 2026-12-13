@@ -275,6 +275,42 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     expect(terminal).toMatchObject({ status: "cancelled", error: null, errorCode: null });
   });
 
+  it("preserves an acknowledged GitHub review supersession Stop when teardown wins the finalizer race", async () => {
+    const { companyId, issueId, runId } = await seed({ issueStatus: "in_progress", runStatus: "running" });
+    const [run] = await db.update(heartbeatRuns).set({
+      nativeIssueId: issueId,
+      errorCode: "github_review_superseded",
+      resultJson: {
+        cancellation: {
+          reason: "Superseded by a newer GitHub review push.",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          recordedAt: new Date().toISOString(),
+        },
+        startupCancellation: {
+          reason: "Superseded by a newer GitHub review push.",
+          errorCode: "github_review_superseded",
+          recordedAt: new Date().toISOString(),
+        },
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1",
+          runId,
+          companyId,
+          issueId,
+          scope: "run",
+          reasonCode: "cancellation_run_only",
+          dispatched: true,
+          dispatchState: "acknowledged",
+          intentAuditId: randomUUID(),
+          acknowledgementAuditId: randomUUID(),
+        },
+      },
+    }).where(eq(heartbeatRuns.id, runId)).returning();
+    const terminal = await heartbeatService(db).terminalizeRunOnLeaseRelease(run!);
+    expect(terminal).toMatchObject({ status: "cancelled", error: null, errorCode: "github_review_superseded" });
+  });
+
   it("forces a still-queued run to interrupted when the lease releases before it starts", async () => {
     // A queued run holds a lease but never reached "running". The teardown
     // released the lease, so the run must not stay queued and show a phantom

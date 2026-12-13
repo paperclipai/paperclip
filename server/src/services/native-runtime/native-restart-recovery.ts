@@ -1,5 +1,6 @@
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
+import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
@@ -988,6 +989,150 @@ export function appendBoundedRecoveryHistory(entry: Record<string, unknown>) {
   )`;
 }
 
+function readStartupCancellationErrorCode(resultJson: Record<string, unknown> | null): string | null {
+  const startup = resultJson?.startupCancellation;
+  if (!startup || typeof startup !== "object" || Array.isArray(startup)) return null;
+  const code = (startup as Record<string, unknown>).errorCode;
+  return typeof code === "string" && code.length > 0 ? code : null;
+}
+
+/**
+ * Settles a deferred retryable_failure run cleanly without flipping it to
+ * native_restart_recovery_blocked or raising a board-owned recovery hold.
+ */
+async function retireRetryableNativeRun(
+  tx: Db,
+  input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    coordinator: typeof nativeRunFinalizations.$inferSelect;
+    controller: NativeControllerIdentity;
+    restartKind: NativeRestartKind;
+    recoveryRequestId: string | null;
+    now: Date;
+    outcome:
+      | { kind: "cancelled" }
+      | { kind: "superseded"; successorRunId: string };
+  },
+) {
+  const { run, coordinator, controller, restartKind, recoveryRequestId, now, outcome } = input;
+  const dispositionReason = outcome.kind === "cancelled"
+    ? "native_retry_cancelled"
+    : "native_retry_source_superseded";
+  const failureCode = outcome.kind === "cancelled"
+    ? "native_retry_cancelled"
+    : "native_retry_superseded";
+  const event = historyEntry({
+    now,
+    restartKind,
+    controller,
+    generation: coordinator.controllerGeneration,
+    disposition: "blocked",
+    reason: dispositionReason,
+    requestId: recoveryRequestId,
+    providerAttempt: coordinator.attempt,
+    processPid: run.processPid,
+    processStartedAt: run.processStartedAt,
+    hasCheckpoint: coordinator.failureDetail?.checkpointExists === true,
+    hasProviderEvidence:
+      coordinator.failureDetail?.providerSessionEstablished === true ||
+      coordinator.failureDetail?.providerEventsExist === true,
+    stderrTail: run.stderrExcerpt,
+  });
+
+  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  await tx
+    .update(nativeRunFinalizations)
+    .set({
+      phase: "terminal_failure",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+      controlDeadlineAt: null,
+      failureCode,
+      failureDetail: {
+        ...coordinator.failureDetail,
+        reason: dispositionReason,
+        ...(outcome.kind === "superseded" ? { successorRunId: outcome.successorRunId } : {}),
+      },
+      recoveryState: "blocked",
+      recoveryRequestId,
+      recoveryHistory: appendBoundedRecoveryHistory(event),
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(nativeRunFinalizations.runId, run.id),
+        eq(nativeRunFinalizations.companyId, run.companyId),
+        eq(nativeRunFinalizations.attempt, coordinator.attempt),
+        eq(nativeRunFinalizations.phase, "retryable_failure"),
+        isNull(nativeRunFinalizations.resultId),
+      ),
+    );
+
+  await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+  await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+  await notifyUnsafeWorkspaceExportRunChange(tx, run);
+
+  const cancelledErrorCode =
+    readStartupCancellationErrorCode(run.resultJson) ??
+    (["native_session_interrupted", "native_restart_recovery_blocked"].includes(run.errorCode ?? "")
+      ? null
+      : run.errorCode);
+  const [updatedRun] = await tx
+    .update(heartbeatRuns)
+    .set({
+      ...(outcome.kind === "cancelled"
+        ? {
+            status: "cancelled",
+            executionStatusDeliveryId: randomUUID(),
+            finishedAt: run.finishedAt ?? now,
+            error: null,
+            errorCode: cancelledErrorCode,
+            controllerLeaseOwner: null,
+            controllerLeaseExpiresAt: null,
+          }
+        : {}),
+      nativePhase: "terminal_failure",
+      nativePhaseUpdatedAt: now,
+      updatedAt: now,
+    })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+    .returning();
+
+  await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
+  await tx
+    .update(issues)
+    .set({ executionRunId: null, updatedAt: now })
+    .where(
+      and(
+        eq(issues.id, coordinator.issueId),
+        eq(issues.companyId, run.companyId),
+        eq(issues.executionRunId, run.id),
+      ),
+    );
+  await tx
+    .update(issues)
+    .set({ checkoutRunId: null, updatedAt: now })
+    .where(
+      and(
+        eq(issues.id, coordinator.issueId),
+        eq(issues.companyId, run.companyId),
+        eq(issues.checkoutRunId, run.id),
+      ),
+    );
+
+  if (updatedRun) {
+    await preserveNativeFailedWorkspace(
+      tx,
+      updatedRun,
+      outcome.kind === "cancelled" ? { allowPreterminal: true, requireCancelledStop: true } : {},
+    );
+  }
+  return { kind: "blocked", runId: run.id, reason: dispositionReason } as const;
+}
+
 /** How long a lapsed controller whose process space cannot be verified is
  * waited for before its run ends and the task continues in a fresh run. */
 export const NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS = 2 * 60_000;
@@ -1263,6 +1408,20 @@ export async function claimNativeRestartRecoveries(input: {
         }
         return { kind: "blocked", runId: row.run.id, reason: "native_retry_superseded" } as const;
       }
+      if (row.coordinator.phase === "retryable_failure" && hasAcknowledgedNativeRunStopRequest(row.run)) {
+        if (input.liveRunExecutions?.has(row.run.id)) {
+          return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
+        }
+        return await retireRetryableNativeRun(tx as unknown as Db, {
+          run: row.run,
+          coordinator: row.coordinator,
+          controller,
+          restartKind: input.restartKind,
+          recoveryRequestId: input.recoveryRequestId ?? null,
+          now,
+          outcome: { kind: "cancelled" },
+        });
+      }
       const profile = row.run.runnerProfileJson ?? {};
       const storedRemoteWorkspace = remoteWorkspaceRunReferenceSchema.safeParse(profile.remoteWorkspace);
       const remoteWorkspace = readNativeWorkspaceSyncReference(profile.nativeWorkspaceSync)
@@ -1339,6 +1498,20 @@ export async function claimNativeRestartRecoveries(input: {
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
           )).limit(1);
         if (newer) {
+          if (lockLostBootstrapRetry) {
+            if (input.liveRunExecutions?.has(row.run.id)) {
+              return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
+            }
+            return await retireRetryableNativeRun(tx as unknown as Db, {
+              run: row.run,
+              coordinator: row.coordinator,
+              controller,
+              restartKind: input.restartKind,
+              recoveryRequestId: input.recoveryRequestId ?? null,
+              now,
+              outcome: { kind: "superseded", successorRunId: newer.id },
+            });
+          }
           const deferred = await deferRemoteRetry("native_retry_source_superseded", true);
           if (deferred) return deferred;
         }
