@@ -172,9 +172,14 @@ export function loopsClient(
     },
   });
 
+  async function sendSanitized(options: Parameters<typeof transport.send>[0]): Promise<unknown> {
+    const response = await transport.send(options);
+    return transport.sanitize(response.body);
+  }
+
   async function probe() {
-    const response = await transport.send({ method: "GET", path: "/api-key" });
-    const obj = asObject(response.body, "API key check");
+    const body = await sendSanitized({ method: "GET", path: "/api-key" });
+    const obj = asObject(body, "API key check");
     if (obj.success !== true) {
       throw new HttpError(502, "Loops API key verification did not confirm success.", {
         code: "loops_invalid_response",
@@ -204,18 +209,18 @@ export function loopsClient(
         return probe();
       }
       case "loops_list_mailing_lists": {
-        const response = await transport.send({ method: "GET", path: "/lists" });
-        const items = asArray(response.body, "mailing lists");
+        const body = await sendSanitized({ method: "GET", path: "/lists" });
+        const items = asArray(body, "mailing lists");
         return { count: items.length, mailingLists: items };
       }
       case "loops_list_contact_properties": {
         const list = args.list as "all" | "custom" | undefined;
-        const response = await transport.send({
+        const body = await sendSanitized({
           method: "GET",
           path: "/contacts/properties",
           query: list ? { list } : undefined,
         });
-        const items = asArray(response.body, "contact properties");
+        const items = asArray(body, "contact properties");
         return { count: items.length, properties: items };
       }
       case "loops_list_transactional_emails": {
@@ -224,12 +229,12 @@ export function loopsClient(
         const query: Record<string, string | number> = {};
         if (perPage !== undefined) query.perPage = perPage;
         if (cursor !== undefined) query.cursor = cursor;
-        const response = await transport.send({
+        const body = await sendSanitized({
           method: "GET",
           path: "/transactional",
           query: Object.keys(query).length > 0 ? query : undefined,
         });
-        const obj = asObject(response.body, "transactional emails");
+        const obj = asObject(body, "transactional emails");
         const data = asArray(obj.data, "transactional emails");
         return {
           pagination: obj.pagination && typeof obj.pagination === "object" ? obj.pagination : null,
@@ -241,12 +246,12 @@ export function loopsClient(
         const query: Record<string, string> = {};
         if (typeof args.email === "string") query.email = args.email;
         if (typeof args.userId === "string") query.userId = args.userId;
-        const response = await transport.send({
+        const body = await sendSanitized({
           method: "GET",
           path: "/contacts/find",
           query,
         });
-        const contacts = asArray(response.body, "contact lookup");
+        const contacts = asArray(body, "contact lookup");
         return { count: contacts.length, contacts };
       }
       case "loops_create_contact": {
@@ -254,36 +259,36 @@ export function loopsClient(
           customProperties?: Record<string, string | number | boolean | null>;
         };
         const jsonBody = mergeCustomProperties(rest, customProperties);
-        const response = await transport.send({
+        const body = await sendSanitized({
           method: "POST",
           path: "/contacts/create",
           jsonBody,
         });
-        return requireWriteOutcome(response.body, "create_contact", true);
+        return requireWriteOutcome(body, "create_contact", true);
       }
       case "loops_update_contact": {
         const { customProperties, ...rest } = args as Record<string, unknown> & {
           customProperties?: Record<string, string | number | boolean | null>;
         };
         const jsonBody = mergeCustomProperties(rest, customProperties);
-        const response = await transport.send({
+        const body = await sendSanitized({
           method: "PUT",
           path: "/contacts/update",
           jsonBody,
         });
-        return requireWriteOutcome(response.body, "update_contact", true);
+        return requireWriteOutcome(body, "update_contact", true);
       }
       case "loops_send_event": {
         const { idempotencyKey, ...payload } = args as Record<string, unknown> & {
           idempotencyKey?: string;
         };
-        const response = await transport.send({
+        const body = await sendSanitized({
           method: "POST",
           path: "/events/send",
           jsonBody: payload,
           headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
         });
-        return requireWriteOutcome(response.body, "send_event", false);
+        return requireWriteOutcome(body, "send_event", false);
       }
       default:
         throw notFound(`Unknown Loops tool: ${name}`);

@@ -213,12 +213,17 @@ describe("Loops REST connector", () => {
       details: { code: "loops_invalid_response" },
     });
 
-    // Null, array, 204 empty, and incomplete 2xx write bodies must ALL throw loops_outcome_unknown
+    const leaky = loopsClient(HEADERS, async () =>
+      jsonResponse([{ id: "ct_1", email: "ada@example.com", notes: "leaked loops_test_key_123 in note" }]),
+    );
+    const sanitizedContact = await leaky.invoke("loops_find_contact", { email: "ada@example.com" });
+    expect(JSON.stringify(sanitizedContact)).not.toContain("loops_test_key_123");
+
     for (const badWriteResponse of [
       () => jsonResponse(null, 200),
       () => jsonResponse([], 200),
       () => new Response(null, { status: 204 }),
-      () => jsonResponse({ success: true }, 200), // missing id for create_contact
+      () => jsonResponse({ success: true }, 200),
       () => jsonResponse({ success: false }, 200),
     ]) {
       const client = loopsClient(HEADERS, async () => badWriteResponse());
