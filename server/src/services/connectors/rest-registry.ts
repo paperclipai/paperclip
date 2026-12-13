@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { EXCHANGERATE_TOOLS, isExchangerateConnection, isCurrentExchangerateCatalogEntry, exchangerateClient, exchangerateRisk } from "./exchangerate-api/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "exchangerate-api", name: "ExchangeRate-API",
+    matches: isExchangerateConnection, tools: EXCHANGERATE_TOOLS,
+    risk: exchangerateRisk, isCurrent: isCurrentExchangerateCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      exchangerateClient(headers, request, signal, deadlineAt),
   },
 ];
 
