@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "baserow",
+      "method": "database-token",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Baserow table fields and list, search, retrieve, create, update, or delete rows via Baserow's Database REST API.",
+      "evidence": [
+        "https://api.baserow.io/api/database/tokens/check/",
+        "https://baserow.io/api-docs"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Baserow Database Token against `https://api.baserow.io`, verified all 6 tools (3 read, 3 write) defaulted to Allowed with Track D `baserow-default-v1` ON, and executed a strictly read-only Paperclip agent task invoking `baserow_list_fields`, `baserow_list_rows`, and `baserow_get_row` returning live table schema and rows. Not run: `baserow_create_row`, `baserow_update_row`, `baserow_delete_row`, reconnect, and revocation.",
+      "keyPermissions": "Create a scoped Database Token in Baserow Settings -> Database tokens with per-table read/create/update/delete permissions."
     }
   ]
 }
