@@ -2045,3 +2045,17 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("exposes Sentry in the app store with reviewed MCP tools, agent instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "sentry");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/sentry.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/sentry-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("sentry-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(54);
+  expect(app!.reviewedTools?.write).toHaveLength(15);
+  expect(app!.reviewedTools?.destructive).toHaveLength(14);
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(recommendedDefaultsForApp(app!, "mcp-user-token")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
