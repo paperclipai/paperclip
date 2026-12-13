@@ -52,7 +52,7 @@ describe("Positionstack REST connector", () => {
     ).toBe(false);
   });
 
-  it("probes /forward and invokes both tools with access_key query param while stripping Authorization", async () => {
+  it("probes /forward with zero-cost validation_error check and invokes both tools with access_key while stripping Authorization", async () => {
     const seen: Array<{ url: string; method: string; hasAnyAuthHeader: boolean }> = [];
     const request: PositionstackRequest = async (url, init) => {
       const headers = (init.headers ?? {}) as Record<string, string>;
@@ -61,6 +61,13 @@ describe("Positionstack REST connector", () => {
         method: init.method ?? "GET",
         hasAnyAuthHeader: Object.keys(headers).some((k) => k.toLowerCase() === "authorization"),
       });
+      const parsed = new URL(url);
+      if (parsed.pathname === "/positionstack/v1/forward" && !parsed.searchParams.has("query")) {
+        return jsonResponse(
+          { error: { code: "validation_error", message: "Request failed with validation error" } },
+          422,
+        );
+      }
       return jsonResponse({
         data: [
           {
@@ -81,7 +88,8 @@ describe("Positionstack REST connector", () => {
     };
 
     const client = positionstackClient({ Authorization: `Bearer ${SECRET_KEY}` }, request);
-    expect(await client.probe()).toEqual({ ok: true, resultCount: 1 });
+    expect(await client.probe()).toEqual({ ok: true });
+    expect(new URL(seen[0]!.url).searchParams.has("query")).toBe(false);
 
     const fwd = (await client.invoke("positionstack_forward_geocode", {
       query: "1600 Amphitheatre Parkway, Mountain View, CA",
@@ -126,6 +134,9 @@ describe("Positionstack REST connector", () => {
     await expect(client.invoke("positionstack_forward_geocode", { query: "" })).rejects.toMatchObject({ status: 400 });
     await expect(
       client.invoke("positionstack_forward_geocode", { query: "Berlin", country: "INVALID" }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      client.invoke("positionstack_forward_geocode", { query: "Berlin", country: `${"US,".repeat(17)}US` }),
     ).rejects.toMatchObject({ status: 400 });
     await expect(
       client.invoke("positionstack_reverse_geocode", { latitude: 95, longitude: 0 }),

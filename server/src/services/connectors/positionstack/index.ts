@@ -1,4 +1,5 @@
 import { HttpError } from "../../../errors.js";
+import { redactSensitiveText } from "../../../redaction.js";
 import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-transport.js";
 import { POSITIONSTACK_API_URL } from "./catalog.js";
 export {
@@ -183,11 +184,8 @@ export function positionstackClient(
       const errCode = asNonEmptyString(errObj.code) ?? "upstream_error";
       const errMsg = asNonEmptyString(errObj.message) ?? `Positionstack error (${errCode})`;
       const mapped = mapPositionstackError(errCode);
-      throw failure(
-        mapped.status,
-        mapped.code,
-        `Positionstack error: ${redactAccessKey(errMsg, accessKey).slice(0, MAX_ERROR_CHARS)}`,
-      );
+      const safeMessage = redactSensitiveText(redactAccessKey(errMsg, accessKey)).slice(0, MAX_ERROR_CHARS);
+      throw failure(mapped.status, mapped.code, `Positionstack error: ${safeMessage}`);
     }
     if (!Array.isArray(payload.data)) {
       throw failure(502, "positionstack_invalid_response", "Positionstack response did not include a data array.");
@@ -196,9 +194,63 @@ export function positionstackClient(
   }
 
   return {
-    async probe(): Promise<{ ok: boolean; resultCount: number }> {
-      const results = await getResults("/forward", { query: "Mountain View", limit: 1 });
-      return { ok: true, resultCount: results.length };
+    async probe(): Promise<{ ok: boolean }> {
+      let response: Response;
+      try {
+        response = await transport.withinDeadline(() =>
+          wireRequest(`${POSITIONSTACK_API_URL}/forward`, {
+            method: "GET",
+            headers: { Accept: "application/json", "User-Agent": "Paperclip" },
+            redirect: "error",
+            signal,
+          }),
+        );
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw failure(502, "positionstack_outcome_unknown", "Positionstack could not be reached. Retry the probe.");
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        throw failure(401, "positionstack_auth_failed", "Positionstack denied access. Check your API key and reconnect.");
+      }
+      if (response.status === 429) {
+        throw failure(429, "positionstack_rate_limited", "Positionstack rate limited this probe. Wait before retrying.");
+      }
+
+      let rawText: string;
+      try {
+        rawText = await transport.withinDeadline(() => response.text());
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw failure(502, "positionstack_outcome_unknown", "Positionstack's response was interrupted.");
+      }
+      if (Buffer.byteLength(rawText, "utf8") > MAX_BYTES) {
+        throw failure(502, "positionstack_output_limit", "Positionstack's response exceeded 4 MiB.");
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        throw failure(502, "positionstack_invalid_response", "Positionstack returned an invalid response.");
+      }
+
+      const payload = record(parsed);
+      if (response.status === 422 && record(payload.error).code === "validation_error") {
+        return { ok: true };
+      }
+      if (response.status === 200 && Array.isArray(payload.data)) {
+        return { ok: true };
+      }
+      if (payload.error && typeof payload.error === "object") {
+        const errObj = record(payload.error);
+        const errCode = asNonEmptyString(errObj.code) ?? "upstream_error";
+        const errMsg = asNonEmptyString(errObj.message) ?? `Positionstack error (${errCode})`;
+        const mapped = mapPositionstackError(errCode);
+        const safeMessage = redactSensitiveText(redactAccessKey(errMsg, accessKey)).slice(0, MAX_ERROR_CHARS);
+        throw failure(mapped.status, mapped.code, `Positionstack error: ${safeMessage}`);
+      }
+      throw failure(502, "positionstack_invalid_response", "Positionstack probe returned an unexpected response.");
     },
 
     async invoke(name: string, parameters: unknown): Promise<unknown> {
@@ -212,11 +264,15 @@ export function positionstackClient(
           }
           let country: string | undefined;
           if (params.country !== undefined) {
-            if (typeof params.country !== "string" || !COUNTRY_CODES_RE.test(params.country.trim())) {
+            if (
+              typeof params.country !== "string" ||
+              params.country.trim().length > 50 ||
+              !COUNTRY_CODES_RE.test(params.country.trim())
+            ) {
               throw failure(
                 400,
                 "positionstack_invalid_input",
-                "country must be a 2-letter ISO code or comma-separated 2-letter codes.",
+                "country must be a 2-letter ISO code or comma-separated 2-letter codes up to 50 characters.",
               );
             }
             country = params.country.trim().toUpperCase();
