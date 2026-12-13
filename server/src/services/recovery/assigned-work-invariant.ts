@@ -334,9 +334,6 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
   if (facts.budgetStop) return "budget";
   if (facts.companyPaused) return "company_paused";
   if (facts.pauseHold || !facts.agent) return "agent_paused";
-  // An errored agent is a wait on the agent only while nothing names a
-  // person's move; a pending recovery action (expired credential, quota
-  // resume) is the more accurate owner of the wait.
   if (!facts.agent.invokable) {
     const action = facts.activeRecoveryAction;
     const personOwnedWait = facts.agent.status === "error" && action !== null

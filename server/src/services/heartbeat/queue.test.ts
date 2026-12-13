@@ -1375,10 +1375,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("promotes a person-requested recovery wake deferred behind an errored agent's failed run", async () => {
-    // The run died at heartbeat execution setup (configuration_incomplete) and
-    // errored the agent; its recovery action deferred the resume wake that
-    // repairing the AI connection fired. Promotion must apply the same
-    // person-recovery waiver the admission, claim, and execution-start gates do.
     const { company, agent, issue, run } = await fixture("failed");
     await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, run.id));
@@ -1430,11 +1426,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("escalates the blocked outcome when a pause hold suppresses the deferred recovery wake", async () => {
-    // Same errored-agent recovery setup as the promotion test above, with an
-    // active subtree pause hold on the issue. decideWakeOutcome refuses to
-    // promote a deferred wake under the hold, so the wake cannot own the
-    // task's next turn and the release must still take the pre-drain blocked
-    // outcome instead of leaving the issue neither resumed nor escalated.
     const { company, agent, issue, run } = await fixture("failed");
     await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, run.id));
@@ -1491,10 +1482,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("dispatches a person-requested connection repair wake on an errored agent", async () => {
-    // The e2e resume path: the first run died at setup (configuration_incomplete),
-    // the agent errored, the user repaired the AI connection, and the resolved
-    // connection intent wakes the agent. Admission must queue a run and dispatch
-    // must claim it even though the agent still reads error.
     const { company, agent, issue, run } = await fixture("failed");
     await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, run.id));
@@ -1670,8 +1657,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       .where(eq(agents.id, f.agent.id)).returning();
     const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" })
       .where(eq(heartbeatRuns.id, f.run.id)).returning();
-    // The person requested this wake themselves (Retry), which is what lifts
-    // the agent's own error status — and nothing else — at claim time.
     const [wake] = await db.update(agentWakeupRequests)
       .set({ requestedByActorType: "user", requestedByActorId: "queue-test-user",
         reason: "retry_failed_run" })
@@ -1694,8 +1679,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
     expect(deps.cancelRunInternal).toHaveBeenCalledExactlyOnceWith(
       queued.id, expect.stringContaining("manager_terminated"));
-    // cancelRunInternal owns the terminal write; the claim must not touch the
-    // queued run or its wake itself.
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
       .toMatchObject({ status: "queued", startedAt: null, errorCode: null });
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
@@ -1710,8 +1693,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it("refuses a user-authored non-recovery wake queued on an errored agent", async () => {
     const { queued, wake, deps, queue } = await erroredAgentRecoveryFixture("healthy");
-    // An issue comment is person-authored but not person-initiated recovery
-    // work: no manual wake, retry, recovery-action, or interaction marker.
     await db.update(agentWakeupRequests)
       .set({ reason: "issue_commented",
         payload: { issueId: "issue-1", mutation: "comment" } })
@@ -1724,8 +1705,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it("refuses a Slack board comment wake queued on an errored agent", async () => {
     const { queued, wake, deps, queue } = await erroredAgentRecoveryFixture("healthy");
-    // A Slack board comment marks resumeIntent to reopen the issue — message
-    // continuation, not a person-requested recovery — so it stays refused.
     await db.update(agentWakeupRequests)
       .set({ reason: "issue_commented",
         payload: { issueId: "issue-1", commentId: randomUUID(),

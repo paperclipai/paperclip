@@ -263,10 +263,6 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   };
 }
 
-// Whether the issue has a deferred wake a person raised as recovery that a
-// runnable agent can still claim: an invokable agent, or an errored one that
-// passes the same recovery evaluation the queued-run claim gate applies. Used
-// to keep a deferred recovery wake ahead of the pre-drain "blocked" outcome.
 async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, issueId: string): Promise<boolean> {
   const rows = await tx
     .select({
@@ -286,10 +282,6 @@ async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, 
   const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
   for (const row of rows) {
     if (!isPersonRecoveryWakeup(row)) continue;
-    // decideWakeOutcome applies this same gate at promotion time: an active
-    // pause hold suppresses every deferred wake that is not the hold's own
-    // verified tree-control interaction. Such a wake cannot own the task's
-    // next turn, so it must not keep the release from escalating blocked.
     if (activePauseHold && !(await isVerifiedIssueTreeControlInteractionWake(tx, {
       companyId,
       issueId,
@@ -1681,10 +1673,6 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         )).limit(1);
         if (successor) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
 
-        // A person-requested recovery wake deferred behind this run already
-        // owns the task's next turn: an errored agent the claim gate still
-        // admits for recovery can run it, so the drain gets to promote it
-        // instead of the release escalating the task back to blocked.
         if (preDrain.kind === "blocked" && !(await hasRunnableDeferredPersonRecoveryWake(tx, input.companyId, issueRow.id))) {
           return {
             outcome: {

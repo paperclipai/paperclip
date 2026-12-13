@@ -146,9 +146,7 @@ export type DeferredWakeAgentFacts = {
   /** True when the agent is invokable (status, org chain). Meaningless when agentFound is false. */
   invokable: boolean;
   paused?: boolean;
-  /** True when the agent is non-invokable for the `error` reason specifically. */
   errored?: boolean;
-  /** True when an errored agent still passes the recovery evaluation — the claim gate's person-recovery waiver. */
   errorRecoveryInvokable?: boolean;
 };
 
@@ -161,7 +159,6 @@ export type DeferredWakePauseHoldFacts = {
 
 export type DeferredWakeOutcomeFacts = {
   agent: DeferredWakeAgentFacts;
-  /** Facts about the deferred wake itself; absent means ordinary (not person-requested recovery) work. */
   wake?: {
     personRequestedRecovery?: boolean;
   };
@@ -205,9 +202,6 @@ export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWake
     if (!agent.errored) {
       return { kind: "fail_not_invokable" };
     }
-    // An errored agent still runs the recovery a person asked for; every
-    // other wake waits deferred until the agent's error clears, the same
-    // way a paused agent's wake waits, instead of dying here.
     if (
       agent.errorRecoveryInvokable === true &&
       facts.wake?.personRequestedRecovery === true &&

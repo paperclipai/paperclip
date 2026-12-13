@@ -1,14 +1,19 @@
+import {
+  ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
+  TASK_RETRY_WAKE_REASON,
+} from "../../modules/wake-queue/index.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 
-export const ISSUE_CONTINUATION_NEEDED_WAKE_REASON = "issue_continuation_needed";
+export { ISSUE_CONTINUATION_NEEDED_WAKE_REASON };
 
 export const RECOVERY_WAKE_REASONS: ReadonlySet<string> = new Set([
-  "issue_recovery_action_restored",
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
   ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
 ]);
 
 export const PERSON_WAKE_REASONS: ReadonlySet<string> = new Set([
-  "task_retry",
+  TASK_RETRY_WAKE_REASON,
   EXTERNAL_CHAT_MESSAGE_WAKE_REASON,
 ]);
 

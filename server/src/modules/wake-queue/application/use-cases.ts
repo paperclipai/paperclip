@@ -349,9 +349,6 @@ async function runReleaseDrain(
       continue;
     }
 
-    // decideWakeOutcome only returns "promote" when the agent is found and
-    // runnable — invokable, or an errored agent the person-recovery waiver
-    // still admits; the promote path only needs its identity fields.
     if (!deferredAgent) throw new Error("wake-queue: promoted a deferred wake with no runnable agent");
 
     const promoted = await promoteDeferredWake(ports, run, issue, workingCandidate, deferredAgent, pauseHold, postCommitEffects, input,

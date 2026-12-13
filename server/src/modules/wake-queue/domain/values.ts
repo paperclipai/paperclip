@@ -24,17 +24,15 @@ export function isWorkspaceValidationFailedRun(run: { errorCode: string | null }
   return run.errorCode === WORKSPACE_VALIDATION_FAILURE_CODE;
 }
 
-// The wake reasons and payload/context markers that prove a person asked the
-// agent to act on the agent's own pending work — the board wake/run controls,
-// retries, recovery actions, resolving the agent's interaction or approval,
-// or asking for a resume. Everything the gates read is already persisted on
-// the wakeup request row (`reason`, `payload`, and the snapshot embedded
-// under the deferred-wake context key), so wake admission, queued-run claim,
-// and the execution-start gate classify one request identically.
+export const RETRY_FAILED_RUN_WAKE_REASON = "retry_failed_run";
+export const TASK_RETRY_WAKE_REASON = "task_retry";
+export const ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON = "issue_recovery_action_restored";
+export const ISSUE_CONTINUATION_NEEDED_WAKE_REASON = "issue_continuation_needed";
+
 export const PERSON_RECOVERY_WAKE_REASONS = new Set([
-  "retry_failed_run",
-  "task_retry",
-  "issue_recovery_action_restored",
+  RETRY_FAILED_RUN_WAKE_REASON,
+  TASK_RETRY_WAKE_REASON,
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
 ]);
 
 const PERSON_RECOVERY_WAKE_MARKERS = [
@@ -49,13 +47,6 @@ const PERSON_RECOVERY_WAKE_MARKERS = [
   "failedRunId",
 ] as const;
 
-/**
- * Whether a user-attributed wake is a person-requested recovery action
- * rather than ordinary user-authored work. A wake that is merely authored
- * by a person — an issue comment, an annotation reaction, an assignment, an
- * inbound chat message — carries none of these markers and must wait until
- * the agent's error clears instead of restarting provider execution.
- */
 export function isPersonRecoveryWakeup(request: {
   requestedByActorType?: string | null;
   reason?: string | null;
@@ -64,9 +55,6 @@ export function isPersonRecoveryWakeup(request: {
   if (request.requestedByActorType !== "user") return false;
   const payload = parseObject(request.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
-  // A Slack board comment is a person's message, not a recovery action: the
-  // board path marks resumeIntent to reopen the issue, which is continuation
-  // semantics, so its markers must not lift the errored-agent block.
   if (payload.slackBoardComment === true || context.slackBoardComment === true) {
     return false;
   }
