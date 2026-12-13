@@ -139,6 +139,12 @@ describe("ZeroBounce REST connector", () => {
       client.invoke("zerobounce_validate_email", { email: "valid@example.com", timeout: 99 }),
     ).rejects.toMatchObject({ status: 400 });
     await expect(
+      client.invoke("zerobounce_validate_email", { email: "valid@example.com", ipAddress: "999.999.999.999" }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      client.invoke("zerobounce_validate_email", { email: "valid@example.com", ipAddress: "::::" }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
       client.invoke("zerobounce_guess_email_format", { domain: "../etc/passwd" }),
     ).rejects.toMatchObject({ status: 400 });
     await expect(client.invoke("zerobounce_nonexistent", {})).rejects.toMatchObject({ status: 404 });
@@ -148,7 +154,10 @@ describe("ZeroBounce REST connector", () => {
     const badKeyClient = zerobounceClient({ Authorization: "Bearer zb_bad_key" }, async () =>
       jsonResponse({ Credits: "-1" }),
     );
-    await expect(badKeyClient.probe()).rejects.toMatchObject({ status: 401, code: "zerobounce_auth_failed" });
+    await expect(badKeyClient.probe()).rejects.toMatchObject({
+      status: 401,
+      details: { code: "zerobounce_auth_failed" },
+    });
 
     const errorEnvelopeClient = zerobounceClient({ Authorization: "Bearer zb_secret_leak_42" }, async () =>
       jsonResponse({ error: "Invalid API key zb_secret_leak_42" }),

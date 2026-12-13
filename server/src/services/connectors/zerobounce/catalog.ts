@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
@@ -7,7 +8,6 @@ export const ZEROBOUNCE_METHOD = "rest-api-key";
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
-const IP_RE = /^[0-9a-fA-F:.]{3,45}$/;
 
 export function isValidCalendarDate(value: string): boolean {
   const match = ISO_DATE_RE.exec(value);
@@ -65,7 +65,12 @@ export const zerobounceOperations = [
     "read",
     z.object({
       email: emailSchema.describe("Email address to validate."),
-      ipAddress: z.string().trim().regex(IP_RE, "Invalid IP address").optional().describe("Optional IPv4/IPv6 address associated with the email signup."),
+      ipAddress: z
+        .string()
+        .trim()
+        .refine((value) => isIP(value) !== 0, "Invalid IP address")
+        .optional()
+        .describe("Optional IPv4/IPv6 address associated with the email signup."),
       timeout: z.number().int().min(3).max(60).optional().describe("Optional validation timeout in seconds (3-60)."),
     }).strict(),
   ),

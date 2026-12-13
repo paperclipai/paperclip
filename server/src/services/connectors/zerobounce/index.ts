@@ -18,15 +18,11 @@ export {
 };
 
 type RequestFn = (url: string, init: RequestInit) => Promise<Response>;
-type ZeroBounceError = Error & { status: number; code: string };
 
 const operationsByName = new Map(zerobounceOperations.map((op) => [op.name, op]));
 
-function failure(status: number, code: string, message: string): ZeroBounceError {
-  const error = new Error(message) as ZeroBounceError;
-  error.status = status;
-  error.code = code;
-  return error;
+function failure(status: number, code: string, message: string): HttpError {
+  return new HttpError(status, message, { code });
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
