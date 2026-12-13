@@ -122,6 +122,36 @@
       "liveProof": "not-run"
     },
     {
+      "app": "google-workspace-closed-beta",
+      "method": "customer-workspace-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/documents.readonly",
+        "https://www.googleapis.com/auth/documents",
+        "https://www.googleapis.com/auth/spreadsheets.readonly",
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/presentations.readonly",
+        "https://www.googleapis.com/auth/presentations",
+        "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        "https://www.googleapis.com/auth/calendar.events.freebusy",
+        "https://www.googleapis.com/auth/calendar.events.readonly",
+        "https://www.googleapis.com/auth/calendar.events"
+      ],
+      "capability": "write",
+      "supportedActions": "Self-managed customer OAuth grant for selected Gmail, Drive (Docs, Sheets, Slides), and Calendar services. Uses the same read/write selection allowlist as google-workspace while the official Paperclip Google app is in review.",
+      "evidence": [
+        "https://developers.google.com/workspace/guides/configure-mcp-servers",
+        "https://developers.google.com/identity/protocols/oauth2/resources/granular-permissions"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run"
+    },
+    {
       "app": "airtable",
       "method": "mcp-oauth",
       "auth": "oauth",
@@ -3215,6 +3245,137 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live against Figma REST API v1 (`GET /v1/me` verified), discovered 8 tools (7 read, 1 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live user and Figma file metadata. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Generate a Figma Personal Access Token (figd_...) in Settings -> Security -> Personal access tokens with current_user:read, file_content:read, file_comments:read/write, and folders:read scopes."
+    },
+    {
+      "app": "hubspot",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect HubSpot portal info and list, search, create, and update CRM contacts, companies, deals, and notes via the reviewed HubSpot REST adapter.",
+      "evidence": [
+        "https://developers.hubspot.com/docs/api/crm/understanding-the-crm",
+        "https://developers.hubspot.com/docs/api/private-apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against HubSpot CRM v3 (`account-info/v3/details` verified), discovered 10 tools (5 read, 5 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live portal, contact, and company records. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with crm.objects.contacts, crm.objects.companies, and crm.objects.deals scopes."
+    },
+    {
+      "app": "dropbox",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Dropbox account info and storage usage, list/search folders and metadata, create folders, move files, and create shared links via the reviewed Dropbox REST adapter.",
+      "evidence": [
+        "https://www.dropbox.com/developers/documentation/http/documentation",
+        "https://www.dropbox.com/developers/apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Dropbox API v2 (`POST /2/users/get_current_account` verified), discovered 8 tools (5 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and root folder listings. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Dropbox Scoped Access app token in the Dropbox App Console (Settings -> OAuth 2 -> Generated access token) with account_info.read, files.metadata.read/write, files.content.read/write, and sharing.write."
+    },
+    {
+      "app": "attio",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "offline_access",
+        "mcp",
+        "email"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and manage Attio CRM records, lists, notes, tasks, and workspace objects via Attio hosted MCP.",
+      "evidence": [
+        "https://mcp.attio.com/mcp",
+        "https://docs.attio.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "canva",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "profile:read",
+        "design:meta:read",
+        "design:content:read",
+        "design:content:write",
+        "folder:read",
+        "folder:write",
+        "asset:read",
+        "asset:write",
+        "comment:read",
+        "comment:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Search, inspect, create, export, and comment on Canva designs, folders, and assets via Canva hosted MCP.",
+      "evidence": [
+        "https://mcp.canva.com/mcp",
+        "https://www.canva.dev/docs/connect/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "otter-ai",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "profile:read",
+        "conversations:read"
+      ],
+      "capability": "read",
+      "supportedActions": "Search and read Otter.ai meeting transcripts, summaries, and action items via Otter.ai hosted MCP.",
+      "evidence": [
+        "https://mcp.otter.ai/mcp",
+        "https://otter.ai/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "apollo",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read_user_profile",
+        "app_scopes",
+        "mcp_scope"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and enrich Apollo.io contacts, accounts, sequences, and outreach data via Apollo hosted MCP.",
+      "evidence": [
+        "https://mcp.apollo.io/mcp",
+        "https://docs.apollo.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "apollo",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and enrich Apollo.io contacts and accounts via Apollo hosted MCP using an Apollo API key.",
+      "evidence": [
+        "https://mcp.apollo.io/mcp",
+        "https://docs.apollo.io/docs/create-api-key"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
     },
     {
       "app": "remembrance",

@@ -21,6 +21,7 @@ export const DEVICE_STORAGE_KEYS = {
   coordinatorSidebarWidth: "paperclip.coordinator.sidebar-width",
   panelVisible: "paperclip:panel-visible",
   skillFolderRailWidth: "paperclip.skills.folderRail.width",
+  recordDetailDrawerWidth: "paperclip.records.detailDrawer.width",
   artifactsLayout: "paperclip.artifacts.layout",
   skillStudioPaneSizes: "skillStudio.paneSizes",
   taskDetailPropertiesPaneWidth: "taskChatRedesign.taskDetailPropertiesPaneWidth",

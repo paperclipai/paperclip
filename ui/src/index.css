@@ -396,6 +396,11 @@
   --gtc-folder-row-actions: 1rem minmax(0, 1fr) auto auto;
   --sz-folder-rail: 13.25rem;
   --sz-folder-sheet-max: 80dvh;
+  --sz-record-drawer-default: 672px;
+  --sz-record-drawer-min: 400px;
+  --sz-record-drawer-viewport-margin: 48px;
+  --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
+  --sz-record-popover-max-h: 80dvh;
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height

@@ -84,6 +84,7 @@ import {
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
@@ -3101,7 +3102,80 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
-function toCompactIssue(issue: any): CompactIssue {
+export async function redactIssueRelationEdgesRows<T extends {
+  id: string;
+  blockedBy?: IssueRelationIssueSummary[];
+  blocks?: IssueRelationIssueSummary[];
+}>(
+  rows: T[],
+  resolveReadableIds: (edgeIds: string[]) => Promise<Set<string>>,
+): Promise<T[]> {
+  const pending: IssueRelationIssueSummary[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.blockedBy && row.blockedBy.length > 0) {
+      for (let j = 0; j < row.blockedBy.length; j++) {
+        pending.push(row.blockedBy[j]!);
+      }
+    }
+    if (row.blocks && row.blocks.length > 0) {
+      for (let j = 0; j < row.blocks.length; j++) {
+        pending.push(row.blocks[j]!);
+      }
+    }
+  }
+  if (pending.length === 0) return rows;
+
+  const edgeIds = new Set<string>();
+  while (pending.length > 0) {
+    const issue = pending.pop()!;
+    if (edgeIds.has(issue.id)) continue;
+    edgeIds.add(issue.id);
+    if (issue.terminalBlockers && issue.terminalBlockers.length > 0) {
+      for (let j = 0; j < issue.terminalBlockers.length; j++) {
+        pending.push(issue.terminalBlockers[j]!);
+      }
+    }
+  }
+  const readableIds = await resolveReadableIds([...edgeIds]);
+  const redact = (
+    issue: IssueRelationIssueSummary,
+    ancestors = new Set<string>(),
+  ): IssueRelationIssueSummary | IssueLockedStub => {
+    if (!readableIds.has(issue.id)) {
+      return { id: issue.id, identifier: issue.identifier, locked: true };
+    }
+    const { terminalBlockers, ...visibleFields } = issue;
+    if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
+    const nextAncestors = new Set(ancestors).add(issue.id);
+    return {
+      ...visibleFields,
+      ...(terminalBlockers
+        ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
+        : {}),
+    };
+  };
+  return rows.map((row) => {
+    const hasBlockedBy = row.blockedBy !== undefined && row.blockedBy.length > 0;
+    const hasBlocks = row.blocks !== undefined && row.blocks.length > 0;
+    if (!hasBlockedBy && !hasBlocks) return row;
+    return {
+      ...row,
+      ...(hasBlockedBy ? { blockedBy: row.blockedBy!.map((issue) => redact(issue)) } : {}),
+      ...(hasBlocks ? { blocks: row.blocks!.map((issue) => redact(issue)) } : {}),
+    };
+  }) as T[];
+}
+
+function toCompactIssue(
+  issue: any,
+  overrides?: {
+    activeRecoveryAction?: unknown;
+    interruption?: unknown;
+    successfulRunHandoff?: unknown;
+    listProjection?: "index" | "rows";
+  },
+): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
     id: issue.id,
@@ -3174,10 +3248,20 @@ function toCompactIssue(issue: any): CompactIssue {
     ...(issue.isArchivedForMe !== undefined
       ? { isArchivedForMe: issue.isArchivedForMe }
       : {}),
-    activeRecoveryAction: issue.activeRecoveryAction ?? null,
-    interruption: issue.interruption ?? null,
-    successfulRunHandoff: issue.successfulRunHandoff ?? null,
-  };
+    activeRecoveryAction:
+      overrides && "activeRecoveryAction" in overrides
+        ? (overrides.activeRecoveryAction ?? null)
+        : (issue.activeRecoveryAction ?? null),
+    interruption:
+      overrides && "interruption" in overrides
+        ? (overrides.interruption ?? null)
+        : (issue.interruption ?? null),
+    successfulRunHandoff:
+      overrides && "successfulRunHandoff" in overrides
+        ? (overrides.successfulRunHandoff ?? null)
+        : (issue.successfulRunHandoff ?? null),
+    ...(overrides?.listProjection ? { listProjection: overrides.listProjection } : {}),
+  } as CompactIssue;
 }
 
 function compactIssueListEtag(issues: CompactIssue[]): string {
@@ -5873,7 +5957,10 @@ export function issueRoutes(
       pending.push(...(issue.terminalBlockers ?? []));
     }
     const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
-    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
+    const redact = (
+    issue: IssueRelationIssueSummary,
+    ancestors = new Set<string>(),
+  ): IssueRelationIssueSummary | IssueLockedStub => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
       if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
@@ -5912,33 +5999,9 @@ export function issueRoutes(
     blockedBy?: IssueRelationIssueSummary[];
     blocks?: IssueRelationIssueSummary[];
   }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
-    const related = rows.flatMap((row) => [...(row.blockedBy ?? []), ...(row.blocks ?? [])]);
-    const edgeIds = new Set<string>();
-    const pending = [...related];
-    while (pending.length > 0) {
-      const issue = pending.pop()!;
-      if (edgeIds.has(issue.id)) continue;
-      edgeIds.add(issue.id);
-      pending.push(...(issue.terminalBlockers ?? []));
-    }
-    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
-    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
-      if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
-      const { terminalBlockers, ...visibleFields } = issue;
-      if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
-      const nextAncestors = new Set(ancestors).add(issue.id);
-      return {
-        ...visibleFields,
-        ...(terminalBlockers
-          ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
-          : {}),
-      };
-    };
-    return rows.map((row) => ({
-      ...row,
-      ...(row.blockedBy ? { blockedBy: row.blockedBy.map((issue) => redact(issue)) } : {}),
-      ...(row.blocks ? { blocks: row.blocks.map((issue) => redact(issue)) } : {}),
-    })) as T[];
+    return redactIssueRelationEdgesRows(rows, (edgeIds) =>
+      readableIssueIds(req, companyId, edgeIds),
+    );
   }
 
   async function assertIssueWriteInfluenceAllowed(
@@ -9015,7 +9078,9 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
+      const body = result.map((issue) =>
+        toCompactIssue(issue, { listProjection: "index" }),
+      );
       return {
         kind: "compact",
         body,
@@ -9053,12 +9118,12 @@ export function issueRoutes(
     }
     if (compactView) {
       const compactResult = result.map((issue) =>
-        ({ ...toCompactIssue({
-          ...issue,
+        toCompactIssue(issue, {
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+          ...(view === "rows" ? { listProjection: "rows" as const } : {}),
+        }),
       );
       return {
         kind: "compact",
@@ -14051,6 +14116,7 @@ export function issueRoutes(
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
+        ...(Boolean(rawCreateBody.projectId) ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: req.actor,
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
@@ -14488,6 +14554,7 @@ export function issueRoutes(
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
+        ...(Boolean(createBody.projectId) ? { projectIdExplicit: true } : {}),
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),
         workspaceSelectionActor: req.actor,
@@ -14729,6 +14796,8 @@ export function issueRoutes(
         );
         normalizedChildren.push({
           ...child,
+          ...(Boolean(child.projectId) ? { projectIdExplicit: true } : {}),
+          workspaceSelectionActor: req.actor,
           id: childIssueId,
           executionPolicy,
           ...(sourceTrust ? { sourceTrust } : {}),
@@ -16446,6 +16515,77 @@ export function issueRoutes(
       }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
+
+      if (
+        svc.assertReassignmentStorageCompatible &&
+        req.actor.type === "agent" &&
+        nextAssigneeAgentId &&
+        (nextAssigneeAgentId !== existing.assigneeAgentId ||
+          (updateFields.projectId !== undefined && updateFields.projectId !== existing.projectId) ||
+          updateFields.projectWorkspaceId !== undefined ||
+          updateFields.executionWorkspaceId !== undefined)
+      ) {
+        const isolatedWorkspacesEnabled =
+          (await instanceSettings.get()).experimental.enableIsolatedWorkspaces === true;
+        const effectiveNextProjectWorkspaceId =
+          updateFields.projectWorkspaceId === undefined
+            ? existing.projectWorkspaceId
+            : (updateFields.projectWorkspaceId as string | null);
+        const effectiveNextExecutionWorkspaceId =
+          !isolatedWorkspacesEnabled || updateFields.executionWorkspaceId === undefined
+            ? existing.executionWorkspaceId
+            : (updateFields.executionWorkspaceId as string | null);
+        const effectiveNextExecutionWorkspacePreference =
+          !isolatedWorkspacesEnabled || updateFields.executionWorkspacePreference === undefined
+            ? existing.executionWorkspacePreference
+            : (updateFields.executionWorkspacePreference as string | null);
+        const explicitWorkspaceFieldsChanged =
+          updateFields.projectWorkspaceId !== undefined ||
+          (isolatedWorkspacesEnabled &&
+            (updateFields.executionWorkspaceId !== undefined ||
+              updateFields.executionWorkspacePreference !== undefined ||
+              updateFields.executionWorkspaceSettings !== undefined));
+        const parsedNextWorkspaceSettings =
+          isolatedWorkspacesEnabled && updateFields.executionWorkspaceSettings !== undefined
+            ? parseIssueExecutionWorkspaceSettings(updateFields.executionWorkspaceSettings)
+            : null;
+        const normalizedNextWorkspaceSettings =
+          !isolatedWorkspacesEnabled || updateFields.executionWorkspaceSettings === undefined
+            ? existing.executionWorkspaceSettings
+            : (parsedNextWorkspaceSettings ? { ...parsedNextWorkspaceSettings } : null);
+        const workspaceBindingValueChanged =
+          effectiveNextProjectWorkspaceId !== existing.projectWorkspaceId ||
+          effectiveNextExecutionWorkspaceId !== existing.executionWorkspaceId ||
+          effectiveNextExecutionWorkspacePreference !== existing.executionWorkspacePreference ||
+          !isDeepStrictEqual(
+            normalizedNextWorkspaceSettings,
+            existing.executionWorkspaceSettings,
+          );
+        await svc.assertReassignmentStorageCompatible({
+          companyId: existing.companyId,
+          target: {
+            ...existing,
+            projectId:
+              updateFields.projectId === undefined
+                ? existing.projectId
+                : (updateFields.projectId as string | null),
+            projectWorkspaceId: effectiveNextProjectWorkspaceId,
+            executionWorkspaceId: effectiveNextExecutionWorkspaceId,
+            ...(workspaceBindingValueChanged
+              ? {
+                  workspacePendingSelection: null,
+                  workspaceSelection: null,
+                }
+              : {}),
+            executionPolicy: nextExecutionPolicy,
+            executionWorkspaceSettings: normalizedNextWorkspaceSettings,
+          },
+          previousProjectId: existing.projectId,
+          explicitWorkspaceFieldsChanged,
+          assigneeWillChange,
+          assigneeAgentId: nextAssigneeAgentId,
+        });
+      }
 
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).

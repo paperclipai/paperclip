@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Database, Kanban, Lock } from "lucide-react";
 import {
@@ -46,7 +46,11 @@ import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettin
 import {
   buildRecordBreadcrumbs,
   normalizeRecordViewSettings,
+  persistLastRecordDatabaseView,
+  readLastRecordDatabaseView,
+  resolveRecordDatabaseView,
   resolveVisibleColumnsForView,
+  type ResolvedRecordDatabaseView,
 } from "@/components/records/record-utils";
 
 export interface RecordDatabaseDetailProps {
@@ -61,6 +65,8 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const [searchParams, setSearchParams] = useSearchParams();
 
   const selectedRecordId = searchParams.get("record");
+  const urlViewParam = searchParams.get("view");
+  const lastAppliedViewRef = useRef<{ databaseId: string; viewToken: string } | null>(null);
 
   const [activeViewId, setActiveViewId] = useState<string>("__default__");
   const [fallbackLayout, setFallbackLayout] = useState<RecordViewLayout>("table");
@@ -151,31 +157,77 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const savedViews = database?.views ?? [];
 
+  const syncViewInUrl = useCallback(
+    (viewToken: string, replace: boolean) => {
+      setSearchParams(
+        (prev) => {
+          if (prev.get("view") === viewToken) return prev;
+          const next = new URLSearchParams(prev);
+          next.set("view", viewToken);
+          return next;
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const applyResolvedView = useCallback(
+    (
+      databaseId: string,
+      resolved: ResolvedRecordDatabaseView,
+      options?: { replaceUrl?: boolean; skipUrlSync?: boolean },
+    ) => {
+      lastAppliedViewRef.current = { databaseId, viewToken: resolved.token };
+      if (resolved.kind === "saved") {
+        const { view } = resolved;
+        setActiveViewId(view.id);
+        setFallbackLayout(view.layout);
+        setFilters(view.filters ?? []);
+        setSorts(
+          view.sorts && view.sorts.length > 0
+            ? view.sorts
+            : [{ field: "position", direction: "asc" }],
+        );
+        setBoardGroupColOverride(view.groupByColumnId ?? "");
+        setLocalVisibleColumnIds(view.visibleColumnIds);
+        setLocalViewSettings(view.settings ?? {});
+      } else {
+        setActiveViewId(`__${resolved.layout}__`);
+        setFallbackLayout(resolved.layout);
+        setFilters([]);
+        setSorts([{ field: "position", direction: "asc" }]);
+        setBoardGroupColOverride("");
+        setLocalVisibleColumnIds(null);
+        setLocalViewSettings({});
+      }
+      persistLastRecordDatabaseView(databaseId, resolved.token);
+      if (!options?.skipUrlSync) {
+        syncViewInUrl(resolved.token, options?.replaceUrl ?? true);
+      }
+    },
+    [syncViewInUrl],
+  );
+
   useEffect(() => {
     if (!database) return;
-    const defaultView =
-      savedViews.find((v) => v.isDefault) ?? savedViews[0] ?? null;
-    if (defaultView) {
-      setActiveViewId(defaultView.id);
-      setFallbackLayout(defaultView.layout);
-      setFilters(defaultView.filters ?? []);
-      setSorts(
-        defaultView.sorts && defaultView.sorts.length > 0
-          ? defaultView.sorts
-          : [{ field: "position", direction: "asc" }],
-      );
-      setBoardGroupColOverride(defaultView.groupByColumnId ?? "");
-      setLocalVisibleColumnIds(defaultView.visibleColumnIds);
-      setLocalViewSettings(defaultView.settings ?? {});
-    } else {
-      setActiveViewId("__table__");
-      setFallbackLayout("table");
-      setFilters([]);
-      setSorts([{ field: "position", direction: "asc" }]);
-      setLocalVisibleColumnIds(null);
-      setLocalViewSettings({});
+    const resolved = resolveRecordDatabaseView({
+      urlViewParam,
+      storedViewToken: readLastRecordDatabaseView(database.id),
+      savedViews,
+    });
+    const last = lastAppliedViewRef.current;
+    if (last && last.databaseId === database.id && last.viewToken === resolved.token) {
+      if (urlViewParam !== resolved.token) {
+        syncViewInUrl(resolved.token, true);
+      }
+      return;
     }
-  }, [database?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    applyResolvedView(database.id, resolved, {
+      replaceUrl: true,
+      skipUrlSync: urlViewParam === resolved.token,
+    });
+  }, [applyResolvedView, database, savedViews, syncViewInUrl, urlViewParam]);
 
   const activeSavedView = useMemo(
     () => savedViews.find((v) => v.id === activeViewId) ?? null,
@@ -327,7 +379,8 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       setEditDatabaseOpen(false);
       await invalidateDatabaseAndRecords();
       if (updated.path !== databasePath) {
-        navigate(`/records/${updated.path}`);
+        const qs = searchParams.toString();
+        navigate(`/records/${updated.path}${qs ? `?${qs}` : ""}`);
       }
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -340,10 +393,18 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       setMutationError(null);
       setAddViewOpen(false);
       await invalidateDatabaseAndRecords();
-      setActiveViewId(view.id);
-      setFallbackLayout(view.layout);
-      setLocalVisibleColumnIds(view.visibleColumnIds);
-      setLocalViewSettings(view.settings ?? {});
+      if (database) {
+        applyResolvedView(
+          database.id,
+          { kind: "saved", view, token: view.id },
+          { replaceUrl: true },
+        );
+      } else {
+        setActiveViewId(view.id);
+        setFallbackLayout(view.layout);
+        setLocalVisibleColumnIds(view.visibleColumnIds);
+        setLocalViewSettings(view.settings ?? {});
+      }
     },
     onError: (err) => setMutationError(describeError(err).body),
   });
@@ -361,12 +422,22 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const deleteViewMutation = useMutation({
     mutationFn: (viewId: string) =>
       recordsApi.deleteView(selectedCompanyId!, databasePath, viewId),
-    onSuccess: async () => {
+    onSuccess: async (_data, deletedViewId) => {
       setMutationError(null);
-      setActiveViewId("__table__");
-      setFallbackLayout("table");
-      setLocalVisibleColumnIds(null);
-      setLocalViewSettings({});
+      if (database) {
+        const remainingViews = savedViews.filter((v) => v.id !== deletedViewId);
+        const fallbackView = resolveRecordDatabaseView({
+          urlViewParam: null,
+          storedViewToken: null,
+          savedViews: remainingViews,
+        });
+        applyResolvedView(database.id, fallbackView, { replaceUrl: true });
+      } else {
+        setActiveViewId("__table__");
+        setFallbackLayout("table");
+        setLocalVisibleColumnIds(null);
+        setLocalViewSettings({});
+      }
       await invalidateDatabaseAndRecords();
     },
     onError: (err) => setMutationError(describeError(err).body),
@@ -584,25 +655,46 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleChangeLayout = useCallback(
     (nextLayout: RecordViewLayout) => {
-      setFallbackLayout(nextLayout);
       const groupId =
         nextLayout === "board"
           ? (activeBoardGroupColumn?.id ?? groupableColumns[0]?.id ?? null)
           : null;
+      if (activeSavedView) {
+        setFallbackLayout(nextLayout);
+        if (nextLayout === "board" && groupId) {
+          setBoardGroupColOverride(groupId);
+        }
+        if (canManageSchema) {
+          updateViewMutation.mutate({
+            viewId: activeSavedView.id,
+            dto: {
+              layout: nextLayout,
+              ...(nextLayout === "board" && groupId ? { groupByColumnId: groupId } : {}),
+            },
+          });
+        }
+        return;
+      }
+      setActiveViewId(`__${nextLayout}__`);
+      setFallbackLayout(nextLayout);
       if (nextLayout === "board" && groupId) {
         setBoardGroupColOverride(groupId);
       }
-      if (activeSavedView && canManageSchema) {
-        updateViewMutation.mutate({
-          viewId: activeSavedView.id,
-          dto: {
-            layout: nextLayout,
-            ...(nextLayout === "board" && groupId ? { groupByColumnId: groupId } : {}),
-          },
-        });
+      if (database) {
+        lastAppliedViewRef.current = { databaseId: database.id, viewToken: nextLayout };
+        persistLastRecordDatabaseView(database.id, nextLayout);
+        syncViewInUrl(nextLayout, false);
       }
     },
-    [activeBoardGroupColumn?.id, activeSavedView, canManageSchema, groupableColumns, updateViewMutation],
+    [
+      activeBoardGroupColumn?.id,
+      activeSavedView,
+      canManageSchema,
+      database,
+      groupableColumns,
+      syncViewInUrl,
+      updateViewMutation,
+    ],
   );
 
   const handleChangeGroupByColumn = useCallback(
@@ -718,24 +810,18 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           currentLayout={currentLayout}
           canManageSchema={canManageSchema}
           onSelectSavedView={(view) => {
-            setActiveViewId(view.id);
-            setFallbackLayout(view.layout);
-            setFilters(view.filters ?? []);
-            setSorts(
-              view.sorts && view.sorts.length > 0
-                ? view.sorts
-                : [{ field: "position", direction: "asc" }],
+            applyResolvedView(
+              database.id,
+              { kind: "saved", view, token: view.id },
+              { replaceUrl: false },
             );
-            setBoardGroupColOverride(view.groupByColumnId ?? "");
-            setLocalVisibleColumnIds(view.visibleColumnIds);
-            setLocalViewSettings(view.settings ?? {});
           }}
           onSelectFallbackLayout={(layout) => {
-            if (savedViews.length > 0) {
-              setActiveViewId(`__${layout}__`);
-            }
-            setFallbackLayout(layout);
-            setLocalVisibleColumnIds(null);
+            applyResolvedView(
+              database.id,
+              { kind: "fallback", layout, token: layout },
+              { replaceUrl: false },
+            );
           }}
           onAddView={() => {
             setMutationError(null);
@@ -743,7 +829,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           }}
         />
 
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           <RecordViewToolbarActions
             columns={activeColumns}
             search={search}

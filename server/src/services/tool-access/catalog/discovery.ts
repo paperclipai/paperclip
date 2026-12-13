@@ -10,7 +10,7 @@ import { projectedConnectionHeaders } from "../connection-methods.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { googleWorkspaceCatalogToolTitle, listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
-import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, type GoogleWorkspaceService } from "@paperclipai/shared";
+import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug, type GoogleWorkspaceService } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../../connection-permission-errors.js";
 import { mcpDiscoveryHttpFailure, withMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { BROWSER_USE_TOOLS, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared";
@@ -161,7 +161,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       ...projectedConnectionHeaders(connection),
       ...(await resolveCredentialHeaders(connection, actor)),
     };
-    if (connection.config.sourceTemplateKey === "google-workspace" && !workspaceEndpoint) {
+    if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) && !workspaceEndpoint) {
       const grant = await vaultGrantForConnection(connection, actor);
       const scopes = googleWorkspaceGrantedScopes(grant);
       const services = (Object.keys(GOOGLE_WORKSPACE_SERVICES) as GoogleWorkspaceService[])
@@ -712,7 +712,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     actor?: ActorInfo,
   ): Promise<{ entries: unknown[]; fresh: boolean } | null> {
     if (connection.transport !== "mcp_remote" || isRailwayConnection(connection)
-      || connection.config.sourceTemplateKey === "google-workspace") return null;
+      || isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)) return null;
     const endpoint = await resolvedRemoteEndpoint(connection, actor);
     const eraKey = mcpEraKey(connection.id, endpoint);
     const saved = asRecord(connection.config).mcpProtocolVersion;

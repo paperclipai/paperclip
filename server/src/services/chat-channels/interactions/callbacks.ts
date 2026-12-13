@@ -1,3 +1,6 @@
+import {
+  CHAT_SELECTION_REQUIRED_NOTICE,
+} from "./notices.js";
 import { stageSlackFormSubmission } from "../slack/form-session.js";
 import { slackFormSubmissionEvidence } from "../slack/cloud-forms.js";
 import { slackFormOpenContext } from "../slack/cloud-forms.js";
@@ -997,22 +1000,27 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         safelyKnown,
       });
     }
-    const resolvedEvent =
+    let resolvedEvent = event;
+    if (
       event.provider === "telegram" &&
       payload.card?.selection?.multiple &&
       payload.card.selection.actionId === sourceActionId &&
       options.telegramInteractions
-        ? {
-            ...event,
-            selectionValues:
-              await options.telegramInteractions.resolveTelegramSelectionValues({
-                companyId: record.endpoint.companyId,
-                endpointId: record.endpoint.id,
-                publication: issued.publication,
-                principalId: principal.principal.id,
-              }),
-          }
-        : event;
+    ) {
+      const selectionValues =
+        await options.telegramInteractions.resolveTelegramSelectionValues({
+          endpoint: record.endpoint,
+          event,
+          conversation,
+          publication: issued.publication,
+          principalId: principal.principal.id,
+        });
+      if (selectionValues === null) return;
+      resolvedEvent = {
+        ...event,
+        selectionValues,
+      };
+    }
     if (interaction.kind === "request_confirmation" || (event.provider === "slack" || event.provider === "telegram") && (interaction.kind === "request_checkbox_confirmation" || interaction.kind === "suggest_tasks" || interaction.kind === "connection_intent")) {
       return handleChatConfirmation({ record, event: resolvedEvent, runtimeContext, conversation, principal: { ...principal, userId: principal.userId }, issued, interaction, deny, safelyKnown });
     }
@@ -1253,7 +1261,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     const selectedOptions = optionIds.map(id => question.options.find(option => option.id === id));
     if (selectedOptions.some(option => !option)) return deny(safelyKnown);
     if (multiple && !optionIds.length && question.required !== false) {
-      const notice = "Choose at least one option, then select Submit answer.";
+      const notice = CHAT_SELECTION_REQUIRED_NOTICE;
       if (event.provider === "telegram" && options.telegramInteractions) {
         await options.telegramInteractions.sendTelegramCallbackAlert(record.endpoint, event, notice);
       } else {

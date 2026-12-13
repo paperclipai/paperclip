@@ -164,6 +164,106 @@ describe("TelegramPollingLoop", () => {
     ).toBeNull();
   });
 
+  it("keeps the offset for N-1 permanent rejections, skips on the Nth, and does not count thrown transient errors", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const persistence = createMemoryPersistence();
+    const persistedOffset = () =>
+      readStoredOffset(persistence, "c-poison", "e-poison");
+
+    const poisonOutcomes: Array<"reject" | "throw"> = [
+      "reject",
+      "throw",
+      "reject",
+      "reject",
+      "throw",
+      "reject",
+      "reject",
+    ];
+    const permanentRejectionLimit = poisonOutcomes.filter(
+      (outcome) => outcome === "reject",
+    ).length;
+    const offsetAtPoisonDelivery: Array<number | null> = [];
+    const requestOffsets: Array<number | undefined> = [];
+    let poisonDeliveries = 0;
+    let offsetWhenNextUpdateArrived: number | null | undefined;
+    let loop!: TelegramPollingLoop;
+
+    const ok = (result: unknown[]) =>
+      new Response(JSON.stringify({ ok: true, result }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { offset?: number };
+      requestOffsets.push(body.offset);
+      if (body.offset === undefined) {
+        return ok([{ update_id: 900, message: { text: "poison" } }]);
+      }
+      if (body.offset === 901) {
+        return ok([{ update_id: 901, message: { text: "next" } }]);
+      }
+      void loop.stop();
+      return ok([]);
+    }) as unknown as typeof globalThis.fetch;
+
+    try {
+      loop = new TelegramPollingLoop({
+        botToken: "123456:test-token",
+        companyId: "c-poison",
+        endpointId: "e-poison",
+        persistence,
+        fetchImpl,
+        pollTimeoutSeconds: 1,
+        assertOwned: async () => true,
+        onUpdate: async (update) => {
+          if (update.update_id === 900) {
+            offsetAtPoisonDelivery.push(await persistedOffset());
+            const outcome = poisonOutcomes[poisonDeliveries];
+            poisonDeliveries += 1;
+            if (outcome === "throw") {
+              throw new Error("Telegram ingress returned 503");
+            }
+            return false;
+          }
+          offsetWhenNextUpdateArrived = await persistedOffset();
+          return true;
+        },
+      });
+      loop.start();
+
+      let backoffsAdvanced = 0;
+      while (!requestOffsets.includes(902)) {
+        expect(backoffsAdvanced).toBeLessThan(20);
+        await vi.waitFor(() =>
+          expect(
+            requestOffsets.includes(902) || vi.getTimerCount() > 0,
+          ).toBe(true),
+        );
+        if (requestOffsets.includes(902)) break;
+        const requestsWhileParked = requestOffsets.length;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(requestOffsets.length).toBe(requestsWhileParked);
+        await vi.advanceTimersToNextTimerAsync();
+        backoffsAdvanced += 1;
+      }
+      await loop.stop();
+
+      expect(permanentRejectionLimit).toBe(5);
+      expect(poisonDeliveries).toBe(poisonOutcomes.length);
+      expect(offsetAtPoisonDelivery).toEqual(poisonOutcomes.map(() => null));
+      expect(requestOffsets.slice(0, poisonOutcomes.length)).toEqual(
+        poisonOutcomes.map(() => undefined),
+      );
+      expect(requestOffsets[poisonOutcomes.length]).toBe(901);
+      expect(offsetWhenNextUpdateArrived).toBe(901);
+      expect(await persistedOffset()).toBe(902);
+      expect(backoffsAdvanced).toBe(poisonOutcomes.length - 1);
+    } finally {
+      await loop?.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("stops cleanly on fatal 401 unauthorized response", async () => {
     const persistence = createMemoryPersistence();
     const onFatalError = vi.fn();

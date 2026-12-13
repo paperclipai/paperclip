@@ -1,0 +1,198 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import {
+  GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  appDefinitionForDeployment,
+  getConnectableAppDefinition,
+  isCloudOnlyConnectionMethod,
+  isGoogleWorkspaceUnifiedSlug,
+} from "@paperclipai/shared";
+import {
+  GoogleOAuthAgentSetup,
+  buildGoogleOAuthAgentSetupPrompt,
+} from "./GoogleOAuthAgentSetup";
+
+const GOOGLE_SLUGS = [
+  "gmail",
+  "google-calendar",
+  "google-chat",
+  "google-docs",
+  "google-drive",
+  "google-people",
+  "google-sheets",
+  "google-slides",
+  "google-workspace-search",
+  "google-workspace",
+] as const;
+
+const host = document.createElement("div");
+let root: ReturnType<typeof createRoot> | null = null;
+
+afterEach(() => {
+  if (root) {
+    flushSync(() => root!.unmount());
+    root = null;
+  }
+  host.remove();
+});
+
+function renderSetup(props: Partial<React.ComponentProps<typeof GoogleOAuthAgentSetup>> = {}) {
+  const entry = getConnectableAppDefinition("google-sheets")!;
+  const method = entry.methods.find((candidate) => candidate.key === "customer-write-oauth")!;
+  document.body.append(host);
+  root = createRoot(host);
+  flushSync(() => {
+    root!.render(
+      <GoogleOAuthAgentSetup
+        entry={entry}
+        method={method}
+        callbackUrl="http://localhost:3101/api/tools/oauth/callback"
+        manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+        {...props}
+      />,
+    );
+  });
+}
+
+describe("buildGoogleOAuthAgentSetupPrompt", () => {
+  it("includes connector guidance, callback URL, console link, and scopes for Google Sheets", () => {
+    const entry = getConnectableAppDefinition("google-sheets")!;
+    const method = entry.methods.find((candidate) => candidate.key === "customer-write-oauth")!;
+    const prompt = buildGoogleOAuthAgentSetupPrompt({
+      entry,
+      method,
+      callbackUrl: "http://localhost:3101/api/tools/oauth/callback",
+    });
+
+    expect(prompt).toContain("Google Sheets (Read & edit)");
+    expect(prompt).toContain("http://localhost:3101/api/tools/oauth/callback");
+    expect(prompt).toContain("https://console.cloud.google.com/auth/clients");
+    expect(prompt).toContain("Enable the Drive, Sheets, and Sheets MCP APIs");
+    expect(prompt).toContain("https://www.googleapis.com/auth/spreadsheets");
+    expect(prompt).toContain("Client ID and Client secret");
+  });
+
+  it("covers all self-hosted Google connectors", () => {
+    for (const slug of GOOGLE_SLUGS) {
+      const entry = getConnectableAppDefinition(slug);
+      expect(entry, `missing definition for ${slug}`).toBeDefined();
+      expect(entry!.methods.some(isCloudOnlyConnectionMethod)).toBe(true);
+      const selfHosted = appDefinitionForDeployment(entry!, { cloudHosted: false });
+      const customerOAuth = selfHosted.methods.find(
+        (candidate) => candidate.auth === "oauth" && (candidate.ownershipModes ?? []).includes("customer"),
+      );
+      expect(customerOAuth, `missing customer OAuth method for ${slug}`).toBeDefined();
+      const prompt = buildGoogleOAuthAgentSetupPrompt({
+        entry: selfHosted,
+        method: customerOAuth!,
+        callbackUrl: "https://paperclip.example.com/api/tools/oauth/callback",
+      });
+      expect(prompt).toContain(selfHosted.name);
+      expect(prompt).toContain("https://paperclip.example.com/api/tools/oauth/callback");
+    }
+  });
+});
+
+describe("GoogleOAuthAgentSetup", () => {
+  it("shows the agent setup prompt and hides manual OAuth fields under Advanced by default", () => {
+    renderSetup();
+
+    expect(host.querySelector('[data-testid="self-hosted-google-agent-setup"]')).not.toBeNull();
+    expect(host.querySelector('button[aria-label="Set it up with your agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).toBeNull();
+
+    const advancedTrigger = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Advanced",
+    );
+    expect(advancedTrigger).toBeDefined();
+    flushSync(() => advancedTrigger!.click());
+
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+  });
+
+  it("opens Advanced automatically when credentials are already filled", () => {
+    renderSetup({ hasCredentials: true });
+
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+  });
+
+  it("reopens Advanced when an error occurs after the user closes it with filled credentials", () => {
+    const entry = getConnectableAppDefinition("google-sheets")!;
+    const method = entry.methods.find((candidate) => candidate.key === "customer-write-oauth")!;
+    document.body.append(host);
+    root = createRoot(host);
+
+    const renderWith = (error: string | null) => {
+      act(() => {
+        root!.render(
+          <GoogleOAuthAgentSetup
+            entry={entry}
+            method={method}
+            callbackUrl="http://localhost:3101/api/tools/oauth/callback"
+            hasCredentials
+            error={error}
+            manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+          />,
+        );
+      });
+    };
+
+    renderWith(null);
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+
+    const advancedTrigger = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Advanced",
+    );
+    expect(advancedTrigger).toBeDefined();
+    flushSync(() => advancedTrigger!.click());
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).toBeNull();
+
+    renderWith("Invalid OAuth client ID");
+    expect(host.querySelector('[data-testid="manual-oauth-fields"]')).not.toBeNull();
+  });
+
+  it("renders the alpha notice and dynamically scopes the prompt to selected Google Workspace services", () => {
+    const entry = getConnectableAppDefinition(GOOGLE_WORKSPACE_CLOSED_BETA_SLUG)!;
+    const method = entry.methods[0]!;
+    expect(isGoogleWorkspaceUnifiedSlug(entry.slug)).toBe(true);
+
+    const prompt = buildGoogleOAuthAgentSetupPrompt({
+      entry,
+      method,
+      callbackUrl: "https://paperclip.example.com/api/tools/oauth/callback",
+      workspaceServices: { gmail: "read" },
+    });
+    expect(prompt).toContain("Gmail (Read only)");
+    expect(prompt).toContain("Gmail API");
+    expect(prompt).toContain("Gmail MCP API");
+    expect(prompt).toContain("Google Developer Preview access required");
+    expect(prompt).toContain("https://www.googleapis.com/auth/gmail.readonly");
+    expect(prompt).not.toContain("Google Calendar API");
+    expect(prompt).not.toContain("https://www.googleapis.com/auth/spreadsheets");
+
+    document.body.append(host);
+    root = createRoot(host);
+    act(() => {
+      root!.render(
+        <GoogleOAuthAgentSetup
+          entry={entry}
+          method={method}
+          callbackUrl="https://paperclip.example.com/api/tools/oauth/callback"
+          alphaNotice={GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE}
+          workspaceServices={{ gmail: "read" }}
+          onWorkspaceServicesChange={() => {}}
+          manualFields={<div data-testid="manual-oauth-fields">Manual OAuth Form</div>}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain(GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE);
+    expect(host.querySelector('[data-testid="google-workspace-inline-services"]')).not.toBeNull();
+  });
+});

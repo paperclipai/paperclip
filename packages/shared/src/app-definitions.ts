@@ -45,6 +45,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "google-people",
   "google-workspace-search",
   "google-workspace",
+  "google-workspace-closed-beta",
   "github",
   "github-code-review-bot",
   "github-copilot",
@@ -56,6 +57,12 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "trello",
   "customer-io",
   "figma",
+  "hubspot",
+  "dropbox",
+  "attio",
+  "canva",
+  "otter-ai",
+  "apollo",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>

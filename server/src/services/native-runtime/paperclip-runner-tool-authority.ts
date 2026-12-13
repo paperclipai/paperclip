@@ -7,6 +7,9 @@ import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readabl
   reviewOutcomeIssueIds } from "./native-task-context-access.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
+import {
+  assertTaskReassignmentStorageCompatible,
+} from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import { aiConnectionService } from "../ai-connections.js";
@@ -2475,8 +2478,9 @@ export class PaperclipRunnerToolAuthority {
         authorizedChannel?.kind === "existing"
           ? authorizedChannel.channel.defaultProjectId
           : null;
+      const explicitProjectId = nullableProviderId(input.projectId);
       const projectId =
-        nullableProviderId(input.projectId) ??
+        explicitProjectId ??
         parentProjectId ??
         channelDefaultProjectId;
       if (this.binding.museRuntime && projectId) {
@@ -2502,8 +2506,21 @@ export class PaperclipRunnerToolAuthority {
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy },
       });
       if (trust.kind === "denied") throw forbidden(trust.detail);
+      const createExecutionPolicy =
+        input.requiredQualityReview !== undefined
+          ? normalizeIssueExecutionPolicy({
+              ...(trust.kind === "low_trust_review"
+                ? { authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }
+                : {}),
+              requiredQualityReview: requiredQualityReviewSchema.parse(input.requiredQualityReview),
+            })
+          : trust.kind === "low_trust_review"
+            ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
+            : undefined;
       return {
         projectId,
+        explicitProjectId,
+        createExecutionPolicy,
         trust,
         parentIssueId,
         placedParentId,
@@ -2517,6 +2534,8 @@ export class PaperclipRunnerToolAuthority {
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
       const {
         projectId,
+        explicitProjectId,
+        createExecutionPolicy,
         trust,
         parentIssueId,
         placedParentId,
@@ -2569,16 +2588,11 @@ export class PaperclipRunnerToolAuthority {
       const createInput = {
         id: issueId,
         projectId,
+        ...(explicitProjectId ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: this.#privacyActor(context.run),
+        ...(createExecutionPolicy !== undefined ? { executionPolicy: createExecutionPolicy } : {}),
         ...(trust.kind === "low_trust_review" ? {
-          executionPolicy: { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) },
           sourceTrust: buildLowTrustSourceTrust({ issueId, runId: this.binding.runId, agentId: this.binding.agentId }),
-        } : {}),
-        ...(input.requiredQualityReview !== undefined ? {
-          executionPolicy: normalizeIssueExecutionPolicy({
-            ...(trust.kind === "low_trust_review" ? { authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } } : {}),
-            requiredQualityReview: requiredQualityReviewSchema.parse(input.requiredQualityReview),
-          }),
         } : {}),
         initialPlan: nullableProviderId(input.initialPlan),
         title: requiredString(input.title),
@@ -2815,6 +2829,13 @@ export class PaperclipRunnerToolAuthority {
       const target = await authorize(tx as unknown as Db, context.run);
       if (await priorReceipt(tx as unknown as Db)) return null;
       validate(target);
+      if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
+        await assertTaskReassignmentStorageCompatible(tx as unknown as Db, {
+          companyId: this.binding.companyId,
+          target,
+          assigneeAgentId,
+        });
+      }
       await assertReassignmentComment(tx as unknown as Db, target);
       return target;
     });
@@ -2869,6 +2890,13 @@ export class PaperclipRunnerToolAuthority {
       const prior = await priorReceipt(tx);
       if (prior) return prior;
       validate(target);
+      if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
+        await assertTaskReassignmentStorageCompatible(tx, {
+          companyId: this.binding.companyId,
+          target,
+          assigneeAgentId,
+        });
+      }
       if (target.executionRunId && target.executionRunId !== prepared?.executionRunId) {
         throw new Error("paperclip_runner_reassignment_conflict: a new execution started; refresh before retrying");
       }
