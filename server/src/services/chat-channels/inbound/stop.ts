@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, lte, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -30,6 +30,7 @@ export async function stopActiveConversationWork(
     conversationId: string;
     issueId: string;
     principalId: string;
+    beforeTimestamp?: Date;
     reason?: string;
     lockCurrentPrincipalAuthorization: (
       tx: DbOrTransaction,
@@ -43,6 +44,7 @@ export async function stopActiveConversationWork(
   | { authorized: true; stoppedRuns: number; cancelledWakeups: number; cancelledInboundActions: number }
 > {
   const reason = input.reason ?? "Stopped from chat";
+  const cutoff = input.beforeTimestamp ?? new Date();
   const prepared = await db.transaction(async (tx) => {
     const [conversation] = await tx
       .select({ id: chatConversations.id, issueId: chatConversations.issueId })
@@ -103,6 +105,7 @@ export async function stopActiveConversationWork(
           eq(chatActions.conversationId, input.conversationId),
           eq(chatActions.kind, "inbound_wakeup"),
           inArray(chatActions.status, ["preparing", "issued", "processing"]),
+          lte(chatActions.createdAt, cutoff),
         ),
       )
       .returning({ id: chatActions.id });
@@ -128,6 +131,7 @@ export async function stopActiveConversationWork(
             "claimed",
             "deferred_issue_execution",
           ]),
+          lte(agentWakeupRequests.createdAt, cutoff),
         ),
       )
       .returning({ id: agentWakeupRequests.id });
@@ -144,6 +148,7 @@ export async function stopActiveConversationWork(
             input.issueId,
           ),
           inArray(heartbeatRuns.status, ["queued", "running"]),
+          lte(heartbeatRuns.createdAt, cutoff),
         ),
       );
 

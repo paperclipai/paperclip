@@ -616,28 +616,43 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     const chat = await this.chatInfo(id);
     if (chat.isArchived) throw new Error("Photon conversation is unavailable");
     const extracted = rawTextOf(message);
-    let text = extracted.formatMarkdown
-      ? formatPhotonPlainText(extracted.text)
-      : extracted.text;
-    if (extracted.formatMarkdown && text !== extracted.text) {
-      const existingFirstPart = await this.state.read<SendRecord>(
-        `send:${publicationId}:text-0`,
+    const renderedKey = `rendered-text:${publicationId}`;
+    let text = extracted.text;
+    if (extracted.formatMarkdown) {
+      const existingRendered = await this.state.read<{ schema: 1; text: string }>(
+        renderedKey,
       );
-      if (existingFirstPart) {
-        const rawFirstPart = splitPhotonText(extracted.text)[0];
-        const rawDigest = createHash("sha256")
-          .update(
-            JSON.stringify({
-              chatGuid: chat.guid,
-              text: rawFirstPart,
-              replyTo: options.replyTo,
-              replaceMessageId: options.replaceMessageId,
-            }),
-          )
-          .digest("hex");
-        if (existingFirstPart.digest === rawDigest) {
-          text = extracted.text;
+      if (existingRendered) {
+        text = existingRendered.text;
+      } else {
+        const formatted = formatPhotonPlainText(extracted.text);
+        let chosen = formatted;
+        if (formatted !== extracted.text) {
+          const existingFirstPart = await this.state.read<SendRecord>(
+            `send:${publicationId}:text-0`,
+          );
+          if (existingFirstPart) {
+            const rawFirstPart = splitPhotonText(extracted.text)[0];
+            const rawDigest = createHash("sha256")
+              .update(
+                JSON.stringify({
+                  chatGuid: chat.guid,
+                  text: rawFirstPart,
+                  replyTo: options.replyTo,
+                  replaceMessageId: options.replaceMessageId,
+                }),
+              )
+              .digest("hex");
+            if (existingFirstPart.digest === rawDigest) {
+              chosen = extracted.text;
+            }
+          }
         }
+        const pinned = await this.state.update<{ schema: 1; text: string }>(
+          renderedKey,
+          (current) => current ?? { schema: 1, text: chosen },
+        );
+        text = pinned.text;
       }
     }
     const files =

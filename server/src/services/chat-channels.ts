@@ -2227,6 +2227,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             conversationId: existingConversation.id,
             issueId: existingIssue.id,
             principalId: principalResolution.principal.id,
+            beforeTimestamp: activeDelivery.createdAt,
             reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
             lockCurrentPrincipalAuthorization,
             heartbeat: options.heartbeat,
