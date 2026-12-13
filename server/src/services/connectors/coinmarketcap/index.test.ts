@@ -43,6 +43,14 @@ describe("CoinMarketCap reviewed REST connector", () => {
 
     expect(COINMARKETCAP_TOOLS).toHaveLength(7);
     expect(COINMARKETCAP_TOOLS.every((t) => coinmarketcapRisk(t.name) === "read")).toBe(true);
+    for (const toolName of [
+      "coinmarketcap_get_quotes",
+      "coinmarketcap_get_metadata",
+      "coinmarketcap_convert_price",
+    ]) {
+      const schema = COINMARKETCAP_TOOLS.find((t) => t.name === toolName)?.inputSchema;
+      expect(Array.isArray(schema?.anyOf)).toBe(true);
+    }
   });
 
   it("probes /key/info with X-CMC_PRO_API_KEY header and redacts leaked secrets in probe and invoke", async () => {

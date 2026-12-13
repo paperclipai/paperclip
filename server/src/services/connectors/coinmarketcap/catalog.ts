@@ -22,13 +22,61 @@ const currencyCode = z
   .max(12)
   .regex(/^[A-Za-z0-9]+$/, "Must be a valid currency ticker (e.g. USD, EUR, BTC).");
 
-const cryptoSelectorSchema = z
-  .object({
-    symbol: tickerList.optional().describe("Comma-separated crypto symbols (e.g. 'BTC,ETH')."),
-    slug: tickerList.optional().describe("Comma-separated CoinMarketCap slugs (e.g. 'bitcoin,ethereum')."),
-    id: idList.optional().describe("Comma-separated numeric CoinMarketCap IDs (e.g. '1,1027')."),
-  })
-  .strict();
+const quoteSelectorSchema = z.union([
+  z
+    .object({
+      symbol: tickerList.describe("Comma-separated crypto symbols (e.g. 'BTC,ETH')."),
+      convert: currencyCode.optional().describe("Quote currency symbol (default USD)."),
+    })
+    .strict(),
+  z
+    .object({
+      slug: tickerList.describe("Comma-separated CoinMarketCap slugs (e.g. 'bitcoin,ethereum')."),
+      convert: currencyCode.optional().describe("Quote currency symbol (default USD)."),
+    })
+    .strict(),
+  z
+    .object({
+      id: idList.describe("Comma-separated numeric CoinMarketCap IDs (e.g. '1,1027')."),
+      convert: currencyCode.optional().describe("Quote currency symbol (default USD)."),
+    })
+    .strict(),
+]);
+
+const metadataSelectorSchema = z.union([
+  z
+    .object({
+      symbol: tickerList.describe("Comma-separated crypto symbols (e.g. 'BTC,ETH')."),
+    })
+    .strict(),
+  z
+    .object({
+      slug: tickerList.describe("Comma-separated CoinMarketCap slugs (e.g. 'bitcoin,ethereum')."),
+    })
+    .strict(),
+  z
+    .object({
+      id: idList.describe("Comma-separated numeric CoinMarketCap IDs (e.g. '1,1027')."),
+    })
+    .strict(),
+]);
+
+const convertPriceSchema = z.union([
+  z
+    .object({
+      amount: z.number().positive().max(1e12).describe("Amount to convert."),
+      symbol: tickerList.describe("Source currency symbol (e.g. 'BTC')."),
+      convert: currencyCode.describe("Target currency symbol (e.g. 'USD', 'ETH')."),
+    })
+    .strict(),
+  z
+    .object({
+      amount: z.number().positive().max(1e12).describe("Amount to convert."),
+      id: idList.describe("Source numeric CoinMarketCap ID (e.g. '1')."),
+      convert: currencyCode.describe("Target currency symbol (e.g. 'USD', 'ETH')."),
+    })
+    .strict(),
+]);
 
 function operation(
   name: string,
@@ -70,25 +118,14 @@ export const coinmarketcapOperations = [
     "Get latest cryptocurrency quotes",
     "Return latest market quotes for one or more cryptocurrencies by symbol, slug, or numeric ID.",
     "read",
-    cryptoSelectorSchema
-      .extend({
-        convert: currencyCode.optional().describe("Quote currency symbol (default USD)."),
-      })
-      .strict()
-      .refine(
-        (v) => [v.symbol, v.slug, v.id].filter((x) => x !== undefined).length === 1,
-        "Provide exactly one of symbol, slug, or id.",
-      ),
+    quoteSelectorSchema,
   ),
   operation(
     "get_metadata",
     "Get cryptocurrency metadata",
     "Return static metadata (description, logo, URLs, category, tags) for one or more cryptocurrencies.",
     "read",
-    cryptoSelectorSchema.refine(
-      (v) => [v.symbol, v.slug, v.id].filter((x) => x !== undefined).length === 1,
-      "Provide exactly one of symbol, slug, or id.",
-    ),
+    metadataSelectorSchema,
   ),
   operation(
     "list_map",
@@ -119,18 +156,7 @@ export const coinmarketcapOperations = [
     "Convert cryptocurrency price",
     "Convert an amount of one cryptocurrency or fiat currency into another using latest market rates.",
     "read",
-    z
-      .object({
-        amount: z.number().positive().max(1e12).describe("Amount to convert."),
-        symbol: tickerList.optional().describe("Source currency symbol (e.g. 'BTC')."),
-        id: idList.optional().describe("Source numeric CoinMarketCap ID (e.g. '1')."),
-        convert: currencyCode.describe("Target currency symbol (e.g. 'USD', 'ETH')."),
-      })
-      .strict()
-      .refine(
-        (v) => [v.symbol, v.id].filter((x) => x !== undefined).length === 1,
-        "Provide exactly one of symbol or id.",
-      ),
+    convertPriceSchema,
   ),
 ] as const;
 
