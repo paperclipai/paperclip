@@ -220,7 +220,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const preserveReviewedCatalog = connectorPolicy.quarantineNewEntries && existingRows.length > 0;
     const quarantineOnRefresh =
       (!refreshOptions.enableAllByDefault || preserveReviewedCatalog) &&
-      shouldQuarantineNewEntries(connection) &&
+      (connectorPolicy.quarantineNewEntries || shouldQuarantineNewEntries(connection)) &&
       (connection.status === "active" ||
         preserveReviewedCatalog ||
         sourceTemplateKey === "posthog" ||
