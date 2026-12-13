@@ -175,6 +175,9 @@ describe("convex deployment REST connector", () => {
     const client = convexClient(VALID_URL, AUTH_HEADERS, async () => jsonResponse({}));
     await expect(client.invoke("convex_unknown", {})).rejects.toThrow(/not found/);
     await expect(client.invoke("convex_run_query", { path: "bad path with spaces" })).rejects.toThrow(/Invalid Convex/);
+    await expect(client.invoke("convex_run_query", { path: "_system/frontend/listEnvironmentVariables" })).rejects.toThrow(/Invalid Convex/);
+    await expect(client.invoke("convex_run_mutation", { path: "_system/frontend/updateEnvironmentVariables" })).rejects.toThrow(/Invalid Convex/);
+    await expect(client.invoke("convex_run_action", { path: "/_system/internal:run" })).rejects.toThrow(/Invalid Convex/);
     await expect(client.invoke("convex_update_env_vars", { changes: [{ name: "1BAD", value: "x" }] })).rejects.toThrow(/Invalid Convex/);
 
     const fnErr = convexClient(VALID_URL, AUTH_HEADERS, async () => jsonResponse({ status: "error", errorMessage: "No function" }));

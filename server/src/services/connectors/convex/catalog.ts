@@ -56,7 +56,10 @@ const op = (
   schema: z.ZodTypeAny,
 ): ConvexOperation => ({ name, title, description, risk, schema });
 
-const functionPath = z.string().trim().regex(FUNCTION_PATH_RE);
+const functionPath = z.string().trim().regex(FUNCTION_PATH_RE).refine(
+  (value) => !/(^|\/|:)_system(\/|:|$)/i.test(value) && !value.includes(".."),
+  { message: "System function paths are not allowed." },
+);
 const functionArgs = z.record(z.string(), z.unknown()).default({});
 
 export const convexOperations: ConvexOperation[] = [
