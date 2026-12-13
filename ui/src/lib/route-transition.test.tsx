@@ -1,0 +1,182 @@
+// @vitest-environment jsdom
+
+import * as React from "react";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { NavLink as RouterNavLink, Route, Routes, useNavigate } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  BrowserRouter,
+  ROUTE_TRANSITION_INDICATOR_DELAY_MS,
+  ROUTE_TRANSITION_RELOAD_GUARD_MS,
+  pathnameMatchesNavTarget,
+  reloadForStalledRouteTransition,
+  useRouteTransition,
+} from "./route-transition";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+describe("pathnameMatchesNavTarget", () => {
+  it("matches like NavLink", () => {
+    expect(pathnameMatchesNavTarget("/PAP/issues", "/PAP/issues")).toBe(true);
+    expect(pathnameMatchesNavTarget("/PAP/issues/PAP-1", "/PAP/issues")).toBe(true);
+    expect(pathnameMatchesNavTarget("/PAP/issues-archive", "/PAP/issues")).toBe(false);
+    expect(pathnameMatchesNavTarget("/PAP/issues/PAP-1", "/PAP/issues", { end: true })).toBe(false);
+    expect(pathnameMatchesNavTarget("/pap/Issues", "/PAP/issues")).toBe(true);
+    expect(pathnameMatchesNavTarget("/pap/Issues", "/PAP/issues", { caseSensitive: true })).toBe(false);
+    expect(pathnameMatchesNavTarget("/PAP/inbox", "/PAP/issues/")).toBe(false);
+  });
+});
+
+describe("reloadForStalledRouteTransition", () => {
+  function memoryStorage() {
+    const data = new Map<string, string>();
+    return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => void data.set(k, v) };
+  }
+
+  it("reloads once per guard window", () => {
+    const storage = memoryStorage();
+    const reload = vi.fn();
+    let now = 1_000_000;
+    const opts = { storage: () => storage, reload, now: () => now };
+    expect(reloadForStalledRouteTransition(opts)).toBe(true);
+    now += ROUTE_TRANSITION_RELOAD_GUARD_MS - 1;
+    expect(reloadForStalledRouteTransition(opts)).toBe(false);
+    now += 2;
+    expect(reloadForStalledRouteTransition(opts)).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("still recovers when storage is unavailable", () => {
+    const reload = vi.fn();
+    expect(reloadForStalledRouteTransition({ storage: () => null, reload })).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("BrowserRouter route transitions", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let navigate: ReturnType<typeof useNavigate> | null = null;
+  let resolveSlowPage: (() => void) | null = null;
+  let SlowPage: React.LazyExoticComponent<React.ComponentType>;
+
+  function NavigateProbe() {
+    navigate = useNavigate();
+    return null;
+  }
+
+  function PendingProbe() {
+    const { pendingLocation } = useRouteTransition();
+    return <span data-testid="pending">{pendingLocation?.pathname ?? ""}</span>;
+  }
+
+  function renderApp(onStalled: () => void, stallTimeoutMs = 10_000) {
+    act(() => {
+      root.render(
+        <BrowserRouter stallTimeoutMs={stallTimeoutMs} onStalled={onStalled}>
+          <NavigateProbe />
+          <PendingProbe />
+          <React.Suspense fallback={<div>LOADING</div>}>
+            <Routes>
+              <Route path="/home" element={<div>HOME_PAGE</div>} />
+              <Route path="/fast" element={<div>FAST_PAGE</div>} />
+              <Route path="/slow" element={<SlowPage />} />
+            </Routes>
+          </React.Suspense>
+        </BrowserRouter>,
+      );
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/home");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    navigate = null;
+    resolveSlowPage = null;
+    SlowPage = React.lazy(
+      () =>
+        new Promise<{ default: React.ComponentType }>((resolve) => {
+          resolveSlowPage = () => resolve({ default: () => <div>SLOW_PAGE</div> });
+        }),
+    );
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  const pending = () => container.querySelector('[data-testid="pending"]')!.textContent;
+  const indicator = () => document.querySelector("[data-route-transition-indicator]");
+
+  it("exposes the location being opened while the next page is still loading", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled);
+    expect(container.textContent).toContain("HOME_PAGE");
+
+    await act(async () => navigate!("/slow"));
+    expect(window.location.pathname).toBe("/slow");
+    expect(container.textContent).toContain("HOME_PAGE");
+    expect(pending()).toBe("/slow");
+    expect(indicator()).toBeNull();
+    await act(async () => vi.advanceTimersByTime(ROUTE_TRANSITION_INDICATOR_DELAY_MS));
+    expect(indicator()).not.toBeNull();
+
+    await act(async () => {
+      resolveSlowPage!();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("SLOW_PAGE");
+    expect(pending()).toBe("");
+    expect(indicator()).toBeNull();
+    expect(onStalled).not.toHaveBeenCalled();
+  });
+
+  it("recovers a navigation that never finishes", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    await act(async () => navigate!("/slow"));
+    expect(container.textContent).toContain("HOME_PAGE");
+    await act(async () => vi.advanceTimersByTime(4_999));
+    expect(onStalled).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1));
+    expect(onStalled).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not flag a navigation that renders straight away", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    await act(async () => navigate!("/fast"));
+    expect(container.textContent).toContain("FAST_PAGE");
+    expect(pending()).toBe("");
+    await act(async () => vi.advanceTimersByTime(10_000));
+    expect(onStalled).not.toHaveBeenCalled();
+    expect(indicator()).toBeNull();
+  });
+
+  it("keeps a plain react-router NavLink working inside it", async () => {
+    act(() => {
+      root.render(
+        <BrowserRouter onStalled={() => {}}>
+          <RouterNavLink to="/fast" className={({ isActive }) => (isActive ? "on" : "off")}>fast</RouterNavLink>
+          <Routes>
+            <Route path="/home" element={<div>HOME_PAGE</div>} />
+            <Route path="/fast" element={<div>FAST_PAGE</div>} />
+          </Routes>
+        </BrowserRouter>,
+      );
+    });
+    const link = container.querySelector("a")!;
+    expect(link.className).toBe("off");
+    await act(async () => link.click());
+    expect(container.textContent).toContain("FAST_PAGE");
+    expect(link.className).toBe("on");
+  });
+});
