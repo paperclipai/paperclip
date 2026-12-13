@@ -980,9 +980,27 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
     })).resolves.toBeUndefined();
   });
 
-  it("preserves project_primary strategy when reusing an isolated workspace realized as copy", async () => {
+  it("keeps a saved project_primary strategy on a reused workspace", () => {
+    // Only the saved strategy fires: the realization was a clone, not a copy.
+    const config = resolveHostExecutionWorkspaceConfig({
+      controllerOnly: false,
+      fresh: false,
+      useIsolatedTaskDirectory: false,
+      remoteAuthority: false,
+      skipHostProvision: true,
+      mergedConfig: {},
+      reusableExistingExecutionWorkspace: {
+        strategyType: "project_primary",
+        metadata: { workspaceRealization: { mode: "clone", provider: "local" } },
+      },
+    });
+    expect(config.workspaceStrategy).toEqual({ type: "project_primary" });
+  });
+
+  it("keeps project_primary for a reused workspace realized as copy", async () => {
     const nonGitCopyCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pc-copy-ws-"));
     try {
+      // Only the copy realization fires: the saved strategy is not project_primary.
       const config = resolveHostExecutionWorkspaceConfig({
         controllerOnly: false,
         fresh: false,
@@ -991,10 +1009,11 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
         skipHostProvision: true,
         mergedConfig: {},
         reusableExistingExecutionWorkspace: {
-          strategyType: "project_primary",
+          strategyType: null,
           metadata: { workspaceRealization: { mode: "copy", provider: "local" } },
         },
       });
+      expect(config.workspaceStrategy).toEqual({ type: "project_primary" });
       await expect(assertGitWorktreeBaseWorkspaceReady({
         requestedExecutionWorkspaceMode: "isolated_workspace",
         config,
