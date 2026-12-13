@@ -143,11 +143,24 @@ describe("Clockify REST connector", () => {
       tagIds: [TID],
       billable: false,
     });
+    const runningTimer = await client.invoke("clockify_create_time_entry", {
+      workspaceId: WID,
+      start: "2026-12-12T12:00:00.1Z",
+      end: "2026-12-12T12:00:00.900Z",
+      description: "Sub-second interval",
+    });
+    const activeTimer = await client.invoke("clockify_create_time_entry", {
+      workspaceId: WID,
+      start: "2026-12-12T13:00:00Z",
+      description: "Running timer",
+    });
     const createdProject = await client.invoke("clockify_create_project", {
       workspaceId: WID,
       name: "New Project",
       billable: true,
       color: "#03A9F4",
+      isPublic: false,
+      note: "QA notes",
     });
 
     expect(user).toMatchObject({ id: UID, activeWorkspace: WID });
@@ -156,7 +169,42 @@ describe("Clockify REST connector", () => {
     expect(tags).toMatchObject({ count: 1, tags: [expect.objectContaining({ id: TID, name: "Paperclip Test Tag" })] });
     expect(entries).toMatchObject({ count: 1, timeEntries: [expect.objectContaining({ duration: "PT1H" })] });
     expect(createdEntry).toMatchObject({ id: "6b1e32900000000000000002", duration: "PT30M" });
+    expect(runningTimer).toMatchObject({ id: "6b1e32900000000000000002" });
+    expect(activeTimer).toMatchObject({ id: "6b1e32900000000000000002" });
     expect(createdProject).toMatchObject({ id: "6b1e32900000000000000003", name: "New Project" });
+
+    const entryPosts = seen.filter(
+      (call) => call.method === "POST" && call.url === `https://api.clockify.me/api/v1/workspaces/${WID}/time-entries`,
+    );
+    expect(entryPosts.map((call) => call.body)).toEqual([
+      {
+        start: "2026-12-12T12:00:00Z",
+        end: "2026-12-12T12:30:00Z",
+        description: "API test",
+        projectId: PID,
+        tagIds: [TID],
+        billable: false,
+      },
+      {
+        start: "2026-12-12T12:00:00.1Z",
+        end: "2026-12-12T12:00:00.900Z",
+        description: "Sub-second interval",
+      },
+      {
+        start: "2026-12-12T13:00:00Z",
+        description: "Running timer",
+      },
+    ]);
+    const projectPost = seen.find(
+      (call) => call.method === "POST" && call.url === `https://api.clockify.me/api/v1/workspaces/${WID}/projects`,
+    );
+    expect(projectPost?.body).toEqual({
+      name: "New Project",
+      billable: true,
+      color: "#03A9F4",
+      isPublic: false,
+      note: "QA notes",
+    });
 
     for (const call of seen) {
       expect(call.headers["X-Api-Key"]).toBe("clockify_test_secret_key");
@@ -184,6 +232,20 @@ describe("Clockify REST connector", () => {
     }
     await expect(
       client.invoke("clockify_create_time_entry", { workspaceId: WID, start: "2026-99-99T00:00:00Z" }),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      client.invoke("clockify_create_time_entry", {
+        workspaceId: WID,
+        start: "2026-12-12T12:00:00.900Z",
+        end: "2026-12-12T12:00:00.100Z",
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      client.invoke("clockify_create_time_entry", {
+        workspaceId: WID,
+        start: "2026-12-12T12:00:00.500Z",
+        end: "2026-12-12T12:00:00.5Z",
+      }),
     ).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("clockify_unknown", {})).rejects.toMatchObject({ status: 404 });
 

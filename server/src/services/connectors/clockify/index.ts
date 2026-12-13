@@ -16,7 +16,7 @@ export type ClockifyRequest = GovernedRestRequest;
 const MAX_BYTES = 4 * 1024 * 1024;
 const OBJECT_ID_RE = /^[a-fA-F0-9]{24}$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?Z$/;
+const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -86,17 +86,18 @@ function parseIsoUtcTimestamp(value: unknown, field: string): { iso: string; ms:
   if (!match) {
     throw failure(422, "clockify_invalid_input", `${field} must be an ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ).`);
   }
-  const [, yearStr, monthStr, dayStr, hourStr, minStr, secStr] = match;
+  const [, yearStr, monthStr, dayStr, hourStr, minStr, secStr, fracStr] = match;
   const year = Number(yearStr);
   const month = Number(monthStr);
   const day = Number(dayStr);
   const hour = Number(hourStr);
   const min = Number(minStr);
   const sec = Number(secStr);
+  const ms = fracStr ? Number(fracStr.padEnd(3, "0")) : 0;
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) {
     throw failure(422, "clockify_invalid_input", `${field} contains an invalid calendar date or time.`);
   }
-  const date = new Date(Date.UTC(year, month - 1, day, hour, min, sec));
+  const date = new Date(Date.UTC(year, month - 1, day, hour, min, sec, ms));
   if (
     date.getUTCFullYear() !== year ||
     date.getUTCMonth() !== month - 1 ||
