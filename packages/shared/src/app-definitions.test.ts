@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2051,6 +2051,35 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Wistia in the app store with reviewed REST tools and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "wistia");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/wistia.svg");
+  expect(app!.agentInstructions?.id).toBe("wistia-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  const method = app!.methods[0]!;
+  expect(method.key).toBe("rest-api-key");
+  expect(method.transport).toBe("rest_api");
+  expect(method.auth).toBe("api_key");
+  expect(method.defaults?.serverUrl).toBe("https://api.wistia.com/v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect([...(app!.reviewedTools?.read ?? [])].sort()).toEqual([
+    "wistia_get_account",
+    "wistia_get_account_stats",
+    "wistia_get_media",
+    "wistia_get_project",
+    "wistia_list_medias",
+    "wistia_list_projects",
+  ]);
+  expect([...(app!.reviewedTools?.write ?? [])].sort()).toEqual([
+    "wistia_create_project",
+    "wistia_update_media",
+  ]);
+  expect(app!.reviewedTools?.destructive).toEqual([]);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 

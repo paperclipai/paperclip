@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "wistia",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Wistia account summary, list and inspect projects and medias, read account engagement statistics, create projects, and update media titles or descriptions via the Wistia Data REST API v1.",
+      "keyPermissions": "Create an API token in Wistia under Account → Settings → API Access with Read all data and Upload/Update permissions.",
+      "evidence": [
+        "https://docs.wistia.com/docs/data-api",
+        "https://api.wistia.com/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted Wistia API token against `https://api.wistia.com/v1`, discovered 8 reviewed REST actions (6 read, 2 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only Paperclip Runner agent task (`CON-32`) calling `wistia_get_account`, `wistia_list_projects`, `wistia_list_medias`, and `wistia_get_account_stats` — returning account `paperclip-2` (`2441783`), `3` projects (first: `Dotta's first folder`, `mk5dl9ia7t`), sample video `Lumber Party` (`klwltaylxd`, `ready`), and `play_count: 0` / `hours_watched: 0` with zero mutations. (write actions `wistia_create_project` and `wistia_update_media` covered by unit tests rather than mutating the live account)"
     }
   ]
 }
