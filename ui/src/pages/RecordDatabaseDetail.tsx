@@ -655,25 +655,48 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const handleChangeLayout = useCallback(
     (nextLayout: RecordViewLayout) => {
-      setFallbackLayout(nextLayout);
       const groupId =
         nextLayout === "board"
           ? (activeBoardGroupColumn?.id ?? groupableColumns[0]?.id ?? null)
           : null;
+      if (activeSavedView) {
+        setFallbackLayout(nextLayout);
+        if (nextLayout === "board" && groupId) {
+          setBoardGroupColOverride(groupId);
+        }
+        if (canManageSchema) {
+          updateViewMutation.mutate({
+            viewId: activeSavedView.id,
+            dto: {
+              layout: nextLayout,
+              ...(nextLayout === "board" && groupId ? { groupByColumnId: groupId } : {}),
+            },
+          });
+        }
+        return;
+      }
+      if (database) {
+        applyResolvedView(
+          database.id,
+          { kind: "fallback", layout: nextLayout, token: nextLayout },
+          { replaceUrl: false },
+        );
+      } else {
+        setFallbackLayout(nextLayout);
+      }
       if (nextLayout === "board" && groupId) {
         setBoardGroupColOverride(groupId);
       }
-      if (activeSavedView && canManageSchema) {
-        updateViewMutation.mutate({
-          viewId: activeSavedView.id,
-          dto: {
-            layout: nextLayout,
-            ...(nextLayout === "board" && groupId ? { groupByColumnId: groupId } : {}),
-          },
-        });
-      }
     },
-    [activeBoardGroupColumn?.id, activeSavedView, canManageSchema, groupableColumns, updateViewMutation],
+    [
+      activeBoardGroupColumn?.id,
+      activeSavedView,
+      applyResolvedView,
+      canManageSchema,
+      database,
+      groupableColumns,
+      updateViewMutation,
+    ],
   );
 
   const handleChangeGroupByColumn = useCallback(
