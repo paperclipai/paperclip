@@ -67,11 +67,16 @@ export async function readNativeWorkspaceMigration(db: Pick<Db, "select">, works
   return { ...(migration as NativeWorkspaceMigration), operationId: row.operationId };
 }
 
+export function migratedRemoteRoot(migration: Pick<NativeWorkspaceMigration, "remoteCwd"> | null): string | null {
+  return migration && path.posix.dirname(migration.remoteCwd) !== "/" ? migration.remoteCwd : null;
+}
+
 export function nativeWorkspaceMigrationMarker(operationId: string) {
   return { schema: SCHEMA, operationId };
 }
 
 export function migratedNativeExecutionCwd(migration: NativeWorkspaceMigration | null, input: { agentId: string; issueId: string; sessionId: string }) {
+  if (!migratedRemoteRoot(migration)) return null;
   return migration?.sessions.find(session => session.agentId === input.agentId && session.issueId === input.issueId
     && session.sessionId === input.sessionId)?.logicalCwd ?? null;
 }
