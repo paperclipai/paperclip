@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2036,4 +2036,19 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes New Relic in the app store with rest_api NerdGraph method, agent instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "new-relic");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/new-relic.png");
+  expect(app!.agentInstructions?.id).toBe("new-relic-default-v1");
+  const restMethod = app!.methods.find((method) => method.key === "rest-api-key");
+  expect(restMethod?.transport).toBe("rest_api");
+  expect(restMethod?.auth).toBe("api_key");
+  expect(restMethod?.defaults?.serverUrl).toBe("https://api.newrelic.com/graphql");
+  expect(recommendedDefaultsForApp(app!, "rest-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
 });

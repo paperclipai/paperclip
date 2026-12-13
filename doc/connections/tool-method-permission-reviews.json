@@ -3267,6 +3267,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "new-relic",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Reviewed native NerdGraph REST adapter covering 8 New Relic tools (5 read: list accounts, search entities, get entity, run NRQL, list alert policies; 3 write: create alert policy, add entity tags, create dashboard).",
+      "evidence": [
+        "https://docs.newrelic.com/docs/apis/nerdgraph/get-started/introduction-new-relic-nerdgraph/",
+        "https://api.newrelic.com/graphql"
+      ],
+      "keyPermissions": "Create a User API Key (NRAK-...) in New Relic under User menu -> API keys. Available data reflects the key owner's account permissions.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with New Relic User API Key against `https://api.newrelic.com/graphql`, discovered 8 reviewed NerdGraph tools (5 read, 3 write) all defaulted to Allowed with Agent instructions ON, and executed a real Paperclip agent task invoking `new_relic_list_accounts`, `new_relic_search_entities`, and `new_relic_get_entity` returning live accounts `8845584`/`8845586` and Paperclip Sandbox dashboard."
     }
   ]
 }

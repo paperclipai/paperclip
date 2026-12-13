@@ -837,6 +837,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/attio.svg",
       "darkAsset": "/brands/apps/attio-dark.svg"
+    },
+    {
+      "slug": "new-relic",
+      "provider": "New Relic",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/new-relic.png"
     }
   ]
 }
