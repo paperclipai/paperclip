@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,39 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Upstash in the app store with 78 reviewed MCP tools, DCR, light/dark SVG, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "upstash");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/upstash.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/upstash-dark.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]!.oauthClientRegistration).toBe("dcr");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(28);
+  expect(app!.reviewedTools?.write).toHaveLength(9);
+  expect(app!.reviewedTools?.destructive).toHaveLength(41);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining([
+    "redis_list_databases",
+    "redis_get_database",
+    "redis_get_stats",
+    "index_list",
+    "qstash_list_users",
+  ]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining([
+    "redis_create_database",
+    "redis_create_backup",
+    "qstash_publish_message",
+    "index_create",
+  ]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining([
+    "redis_delete_database",
+    "redis_run_command",
+    "redis_reset_credentials",
+    "index_delete",
+    "box_exec",
+  ]));
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

@@ -3311,6 +3311,26 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "upstash",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Upstash serverless Redis databases, usage stats, backups, and Redis commands via Upstash's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.upstash.com/.well-known/oauth-protected-resource/mcp",
+        "https://upstash.com/docs/redis/overall/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     }
   ]
 }
