@@ -1867,6 +1867,7 @@ export async function startSandboxCallbackBridgeServer(input: {
                   "if [ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null; then",
                   `  if ps -p ${shellQuote(readyPid)} -o args= 2>/dev/null | grep -F -e ${shellQuote(entrypointBasename)} > /dev/null 2>&1; then`,
                   `    elapsed="$(ps -p ${shellQuote(readyPid)} -o etimes= 2>/dev/null | tr -d ' ')"`,
+                  `    case "$elapsed" in ''|*[!0-9]*) elapsed="";; esac`,
                   `    if [ -n "$elapsed" ]; then`,
                   `      drift=$(( $(date +%s) - elapsed - ${readyStartEpoch} ))`,
                   "      [ \"$drift\" -lt 0 ] && drift=$(( -drift ))",
