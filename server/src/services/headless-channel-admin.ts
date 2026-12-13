@@ -66,6 +66,7 @@ function activityActorFields(actor: HeadlessActorContext) {
         ? actor.agentId ?? "unknown-agent"
         : actor.userId ?? "local-board",
     agentId: actor.agentId ?? null,
+    apiKeyId: actor.keyId ?? null,
     responsibleUserIdOverride: actor.responsibleUserId ?? null,
   };
 }
