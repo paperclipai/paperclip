@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
+import { readNestedWorkspaceGitSourceRoots, readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
 import { workspaceSourceIdentities } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
@@ -145,5 +145,19 @@ describe("Git physical source roots", () => {
   it("leaves absent and ordinary directories outside the Git proof", async () => {
     expect(await readWorkspaceGitSourceRoots(path.join(root, "absent"))).toBeNull();
     expect(await readWorkspaceGitSourceRoots(root)).toBeNull();
+  });
+  it("ignores an empty .git directory on a non-Git root while discovering nested repositories", async () => {
+    const container = path.join(root, "non-git-root");
+    await fs.mkdir(path.join(container, ".git"), { recursive: true });
+    const serverRepo = path.join(container, "repositories", "server");
+    const clientRepo = path.join(container, "repositories", "client");
+    await fs.mkdir(path.join(serverRepo, ".git", "objects"), { recursive: true });
+    await fs.mkdir(path.join(clientRepo, ".git", "objects"), { recursive: true });
+
+    const nested = await readNestedWorkspaceGitSourceRoots(container);
+    expect(nested.map((entry) => entry.root).sort()).toEqual([clientRepo, serverRepo].sort());
+
+    await fs.writeFile(path.join(container, ".git", "HEAD"), "partial Git state\n");
+    await expect(readNestedWorkspaceGitSourceRoots(container)).rejects.toThrow("workspace_git_source_unproven");
   });
 });

@@ -131,8 +131,11 @@ export async function readNestedWorkspaceGitSourceRoots(cwd: string): Promise<Wo
     if (entries > 100_000) throw invalid();
     if (children.some(child => child.name === ".git")) {
       const source = await readWorkspaceGitSourceRoots(directory);
-      if (!source || roots.length >= 64) throw invalid();
-      roots.push(source); inRepository = true;
+      if (source) {
+        if (roots.length >= 64) throw invalid();
+        roots.push(source);
+        inRepository = true;
+      }
     } else if (children.some(child => child.name === "objects") && children.some(child => child.name === "HEAD")) throw invalid();
     for (const child of children) {
       if (!child.isDirectory() || child.name === ".git" || depth === 0 && child.name === ".paperclip-runtime") continue;
