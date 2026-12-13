@@ -39,6 +39,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../contracts/runtime-context.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, ACPX_CREDENTIAL_NAMES, CLAUDE_ROUTING_ENV_KEYS, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
+import { PRECONFIGURED_IDENTITY_KEYS, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
 import { piCredentialNames } from "../drivers/acpx/pi-provider-config.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
 import {
@@ -5435,6 +5436,11 @@ function runnerEnvironment(
     for (const key of [...runnerExplicitProviderEnvironmentKeys, ...AGENT_OBSERVABILITY_ENV_KEYS]) {
       const value = explicitSource[key];
       if (value !== undefined) environment[key] = value;
+    }
+    if (usesPreconfiguredHome(explicitSource) || Boolean(explicitSource.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME)) {
+      for (const key of PRECONFIGURED_IDENTITY_KEYS) {
+        if (explicitSource[key] !== undefined) environment[key] = explicitSource[key];
+      }
     }
     if (explicitSource.CLAUDE_CODE_USE_BEDROCK === "1") {
       for (const key of ["AWS_BEARER_TOKEN_BEDROCK"] as const) {

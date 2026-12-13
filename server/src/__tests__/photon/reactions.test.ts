@@ -6,6 +6,7 @@ import {
   toPhotonReaction,
 } from "../../services/photon/adapter.js";
 import { createPhotonEvents } from "../../services/chat-channels/imessage-photon/events.js";
+import { createInboundReactions } from "../../services/chat-channels/reactions.js";
 import { photonFixture } from "./fixture.js";
 
 function makeEventsHarness() {
@@ -224,5 +225,68 @@ describe("iMessage Photon two-way tapback reactions", () => {
 
     expect(h.handleReaction).not.toHaveBeenCalled();
     expect(h.handleSdkMessage).not.toHaveBeenCalled();
+  });
+
+  it("accepts inbound Photon reactions in createInboundReactions even when an older endpoint row has capabilities.reactions=false", async () => {
+    const legacyEndpoint = {
+      id: "ep-legacy",
+      companyId: "co-1",
+      provider: "imessage-photon" as const,
+      status: "active" as const,
+      capabilities: { reactions: false },
+    };
+    const ensurePrincipal = vi.fn().mockResolvedValue({
+      principal: { id: "pr-1", kind: "user", isBot: false },
+      userId: "user-1",
+      linkedDenied: false,
+    });
+    const queryTail = {
+      orderBy: () => queryTail,
+      limit: () => Promise.resolve([]),
+      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(resolve([])),
+    };
+    const innerJoin = vi.fn(() => ({
+      where: () => queryTail,
+    }));
+    const selectChain = () => ({
+      from: () => ({
+        innerJoin,
+        where: () => queryTail,
+      }),
+    });
+    const fakeDb = {
+      select: selectChain,
+      selectDistinct: selectChain,
+    } as unknown as Db;
+
+    const { handleReaction } = createInboundReactions(fakeDb, {
+      runtimeCallbackRecord: vi.fn().mockResolvedValue({ endpoint: legacyEndpoint }),
+      ensurePrincipal,
+    } as never);
+
+    await handleReaction(
+      {
+        provider: "imessage-photon",
+        endpointId: "ep-legacy",
+        event: {
+          thread: { id: "thread-1" },
+          threadId: "thread-1",
+          messageId: "msg-legacy-1",
+          emoji: { name: "thumbs_up" },
+          rawEmoji: "👍",
+          added: true,
+          user: {
+            userId: "iMessage:+15555550101",
+            userName: "+15555550101",
+            fullName: "+15555550101",
+            isBot: false,
+            isMe: false,
+          },
+        } as never,
+      },
+      { generation: 1, credentialFingerprint: "fp-1" } as never,
+    );
+
+    expect(innerJoin).toHaveBeenCalled();
   });
 });

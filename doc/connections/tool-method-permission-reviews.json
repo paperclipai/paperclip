@@ -3168,6 +3168,107 @@
       "evidenceLimit": "Sole active Buffer connection method across hosted and self-hosted Paperclip deployments. Buffer's DCR OAuth endpoint rejects non-allowlisted HTTPS callback domains and https://mcp.buffer.com/mcp rejects Buffer App Client OAuth tokens with HTTP 401, so both managed and mcp-oauth methods are retired from new setup while remaining server-side compatible for already-persisted connections."
     },
     {
+      "app": "trello",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Trello member profile, boards, lists, and cards, and create, update, move, and comment on cards via the reviewed Trello REST adapter.",
+      "evidence": [
+        "https://developer.atlassian.com/cloud/trello/rest/",
+        "https://trello.com/power-ups/admin"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Trello API v1 (`members/me` verified as `@dottab`), discovered 10 tools (6 read, 4 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live member, board, and card records. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Provide a Trello Power-Up 32-character API key and a member API token authorized for read/write board access."
+    },
+    {
+      "app": "customer-io",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "Customer.io hosted MCP authorization server advertises scopes_supported: null and grants workspace-scoped MCP access through its OAuth consent screen without explicit OAuth scope strings.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Customer.io workspaces, segments, campaigns, broadcasts, and customer profiles via Customer.io hosted MCP.",
+      "evidence": [
+        "https://mcp.customer.io/mcp",
+        "https://docs.customer.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.customer.io/mcp`, discovered 10 MCP tools (7 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live segments and customer profile data.",
+      "evidenceLimit": "Live verification matrix (local Paperclip test-drive + Chrome, base 5f11f83e7): OAuth DCR consent=pass; MCP tool discovery (10 tools: 7 read, 3 write)=pass; live read calls (workspace 244166, 9 segments, person c6f30e000001)=pass; write execution=not run (avoiding live customer broadcast side effects); token refresh/reconnect & disconnect=not run; denied-call & secret-redaction checks=covered by unit suites."
+    },
+    {
+      "app": "figma",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Figma user profile, files, nodes, version history, rendered node images, project files, and read/post file comments via the reviewed Figma REST adapter.",
+      "evidence": [
+        "https://www.figma.com/developers/api",
+        "https://www.figma.com/developers/api#access-tokens"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Figma REST API v1 (`GET /v1/me` verified), discovered 8 tools (7 read, 1 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live user and Figma file metadata. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Figma Personal Access Token (figd_...) in Settings -> Security -> Personal access tokens with current_user:read, file_content:read, file_comments:read/write, and folders:read scopes."
+    },
+    {
+      "app": "hubspot",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect HubSpot portal info and list, search, create, and update CRM contacts, companies, deals, and notes via the reviewed HubSpot REST adapter.",
+      "evidence": [
+        "https://developers.hubspot.com/docs/api/crm/understanding-the-crm",
+        "https://developers.hubspot.com/docs/api/private-apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against HubSpot CRM v3 (`account-info/v3/details` verified), discovered 10 tools (5 read, 5 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live portal, contact, and company records. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with crm.objects.contacts, crm.objects.companies, and crm.objects.deals scopes."
+    },
+    {
+      "app": "dropbox",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Dropbox account info and storage usage, list/search folders and metadata, create folders, move files, and create shared links via the reviewed Dropbox REST adapter.",
+      "evidence": [
+        "https://www.dropbox.com/developers/documentation/http/documentation",
+        "https://www.dropbox.com/developers/apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Dropbox API v2 (`POST /2/users/get_current_account` verified), discovered 8 tools (5 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and root folder listings. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Dropbox Scoped Access app token in the Dropbox App Console (Settings -> OAuth 2 -> Generated access token) with account_info.read, files.metadata.read/write, files.content.read/write, and sharing.write."
+    },
+    {
+      "app": "attio",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "offline_access",
+        "mcp",
+        "email"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and manage Attio CRM records, lists, notes, tasks, and workspace objects via Attio hosted MCP.",
+      "evidence": [
+        "https://mcp.attio.com/mcp",
+        "https://docs.attio.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
       "app": "canva",
       "method": "mcp-oauth",
       "auth": "oauth",

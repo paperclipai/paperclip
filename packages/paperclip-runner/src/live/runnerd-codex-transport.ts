@@ -22,7 +22,7 @@ import { configuredEnvironment } from "../configured-environment.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
 import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import { NATIVE_ASSET_PROVIDERS } from "../drivers/acpx/provider-assets-root.js";
-import { preconfiguredHomeEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
+import { normalizeTransportHomeEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
 import { isAcpxCanonicalInputMethod } from "../drivers/acpx/profile-extensions.js";
 import { RunnerdTraceFrameIndex } from "./runnerd-trace-frame-index.js";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
@@ -1805,6 +1805,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   providerNodeCommandSha256?: string;
   /** Digest of the build-owned provider-pack manifest that authorized remote artifacts. */
   providerPackAuthorityDigest?: string;
+  providerPackRoot?: string;
   acpxRuntimeDirectory?: string;
   harnessStateDirectory?: string;
   managedProfile?: {
@@ -3789,6 +3790,7 @@ function acpxRunnerLaunchProfile(
       options.acpxSidecarPath !== undefined ||
       options.acpxSidecarSha256 !== undefined ||
       options.providerPackAuthorityDigest !== undefined ||
+      options.providerPackRoot !== undefined ||
       command !== buildCommand ||
       !buildSidecarCandidates.includes(sidecarScript)
     ) {
@@ -3880,6 +3882,37 @@ function opencodeRunnerLaunchProfile(
     executable,
     executableSha256,
   };
+}
+
+function assertRemoteProviderPathsNotControllerHost(
+  admittedPackRoot: string | undefined,
+  providerPaths: readonly (readonly [string, string])[],
+): void {
+  const normalizedPackRoot = admittedPackRoot
+    ? posix.normalize(admittedPackRoot).replace(/\/+$/, "")
+    : "";
+  const packRootPrefix =
+    normalizedPackRoot.length > 1 && posix.isAbsolute(normalizedPackRoot)
+      ? `${normalizedPackRoot}/`
+      : null;
+  for (const [label, candidate] of providerPaths) {
+    const normalizedCandidate = posix.normalize(candidate);
+    const insidePackRoot = packRootPrefix !== null && (
+      normalizedCandidate === normalizedPackRoot ||
+      normalizedCandidate.startsWith(packRootPrefix)
+    );
+    if (
+      !insidePackRoot && (
+        candidate.startsWith("/Users/") ||
+        normalizedCandidate.startsWith("/Users/") ||
+        /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
+      )
+    ) {
+      throw new Error(
+        `runner_remote_provider_artifact_incompatible: ${label} path belongs to the controller host`,
+      );
+    }
+  }
 }
 
 function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions): string {
@@ -4016,14 +4049,20 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
     const providerPackageAuthority = acpxProviderPackageAuthority(
       sidecarPath, packageRoot, input.options.acpxAgent,
     );
+    const acpxAgent = input.options.acpxAgent ?? "codex";
+    const acpxEnvironment = normalizeTransportHomeEnvironment({
+      ...input.options,
+      provider: "acpx",
+      acpxAgent,
+    });
     const credentialBinding = createAcpxCredentialBinding(
-      input.options.environment, input.options.acpxAgent ?? "codex", input.identity.normalizedSessionId,
+      acpxEnvironment, acpxAgent, input.identity.normalizedSessionId,
     );
-    const credentialFile = assertAcpxCredentialFileAdmissible(input.options.environment, input.options.acpxAgent ?? "codex");
+    const credentialFile = assertAcpxCredentialFileAdmissible(acpxEnvironment, acpxAgent);
     return {
       ...createSanitizedAcpxSpawnInput(
-        input.options.environment,
-        input.options.acpxAgent ?? "codex",
+        acpxEnvironment,
+        acpxAgent,
       ).env,
       ...(credentialBinding === undefined ? {} : { [ACPX_CREDENTIAL_BINDING_ENV]: credentialBinding }),
       ...(input.options.acpxAgent === "grok" && input.options.environment?.PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET
@@ -4440,25 +4479,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("acpxMode requires the ACPX provider");
     }
     if (options.provider === "acpx") resolveAcpxProviderMode(options.acpxAgent ?? "codex", options.acpxMode);
-    if (options.homeMode === "preconfigured") {
-      if ((options.provider ?? "codex") !== "codex" && !(options.provider === "acpx" && ["claude", "codex"].includes(options.acpxAgent ?? "codex"))) {
-        throw new Error("preconfigured_home_unsupported_provider");
-      }
-      const source = options.environment ?? process.env;
-      const homes = options.runnerFilesystemRoot ? Object.fromEntries(
-        ["HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
-          .flatMap(key => source[key] === undefined ? [] : [[key, source[key]!]]),
-      ) : preconfiguredHomeEnvironment(source);
-      if (!homes.HOME) throw new Error("preconfigured_home_unavailable");
-      this.options = { ...options, environment: { ...source, ...homes,
-        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-        ...(options.acpxAgent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
-      } };
-    }
-    if (options.homeMode !== "preconfigured" && options.environment?.PAPERCLIP_RUNNER_HOME_MODE !== undefined) {
-      const environment = { ...options.environment };
-      delete environment.PAPERCLIP_RUNNER_HOME_MODE;
-      this.options = { ...options, environment };
+    const normalizedEnvironment = normalizeTransportHomeEnvironment(options);
+    if (normalizedEnvironment !== options.environment) {
+      this.options = { ...options, environment: normalizedEnvironment };
     }
     if (options.adoptExistingRunner && !options.stateDirectory?.trim()) {
       throw new Error("native_adopted_runner_state_directory_required");
@@ -6578,16 +6601,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? [["OpenCode proxy", opencodeProxyPath], ["OpenCode executable", opencodeExecutable!]] as const
           : [["ACPX sidecar", acpxSidecarPath]] as const),
       ] as const;
-      for (const [label, candidate] of providerPaths) {
-        if (
-          candidate.startsWith("/Users/") ||
-          /^[A-Za-z]:\\\\Users\\\\/.test(candidate)
-        ) {
-          throw new Error(
-            `runner_remote_provider_artifact_incompatible: ${label} path belongs to the controller host`,
-          );
-        }
-      }
+      assertRemoteProviderPathsNotControllerHost(
+        this.options.providerPackRoot,
+        providerPaths,
+      );
       if (!this.options.providerNodeCommand) {
         throw new Error(
           "runner_remote_provider_launch_unprepared: remote JS provider omitted its provider-pack Node executable",
@@ -10079,6 +10096,7 @@ export const runnerdLaunchProfileInternals = Object.freeze({
   openedThreadModelProvider,
   acpxProviderPackageAuthority,
   acpxRunnerLaunchProfile,
+  assertRemoteProviderPathsNotControllerHost,
   resolveBuildOwnedCliArtifact,
   resolveRunnerOpenCodeExecutable,
   maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,

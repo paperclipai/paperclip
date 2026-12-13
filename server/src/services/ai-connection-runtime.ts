@@ -42,6 +42,14 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
 
+/** The remote project authentication check could not finish; no conflict was found or ruled out. */
+export class ManagedProjectAuthCheckUnavailableError extends Error {
+  constructor(readonly outcome: string) {
+    super(`Paperclip could not check the environment's project authentication settings (${outcome}). The run did not start; it can be retried.`);
+    this.name = "ManagedProjectAuthCheckUnavailableError";
+  }
+}
+
 function projectAuthConflict(files: string[]) {
   return unprocessable(
     `This agent's managed AI connection conflicts with project authentication settings in ${files.join(" or ")}. Remove the API key, token or apiKeyHelper settings from that project file, or choose a different AI connection for this agent.`,
@@ -196,8 +204,8 @@ done`,
     if (result.exitCode === 42) throw projectAuthConflict(files);
     // The check fails closed, but an unfinished check is not a found conflict.
     if (result.exitCode !== 0)
-      throw new Error(
-        `Paperclip could not check the environment's project authentication settings (${result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`}). The run did not start; it can be retried.`,
+      throw new ManagedProjectAuthCheckUnavailableError(
+        result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`,
       );
     return;
   }

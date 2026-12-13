@@ -620,7 +620,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const f = await fixture(), scope = { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId };
     expect(await liveVoiceExecutionGuidance(db, scope)).toBeNull();
     await f.store.runTool(f.toolInput("submit_request", { text: "Inspect disk space" }));
-    expect(await liveVoiceExecutionGuidance(db, scope)).toContain("Get a useful spoken response to them as quickly as possible");
+    const liveGuidance = await liveVoiceExecutionGuidance(db, scope);
+    expect(liveGuidance).toContain("Get a useful spoken response to them as quickly as possible");
+    expect(liveGuidance).toContain("every 10 to 20 seconds");
     await db.update(chatEndpoints).set({status: "verifying"}).where(eq(chatEndpoints.id, f.endpointId));
     expect(await liveVoiceExecutionGuidance(db, scope)).toContain("Live voice request");
     await db.update(chatEndpoints).set({status: "active"}).where(eq(chatEndpoints.id, f.endpointId));
@@ -1669,6 +1671,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(task).toMatchObject({status: "todo", assigneeAgentId: f.agentId, responsibleUserId: null, sourceTrust: {disposition: "quarantined", preset: "low_trust_review"}, executionPolicy: {authorizationPolicy: {trustBoundary: {issueIds: [task.id], allowedAgentIds: [f.agentId], allowedToolClasses: [], allowedSecretBindingIds: []}}}});
     const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.issueId, task.id));
     expect(conversation.communicationGuidance).toContain("Keep your existing identity, runtime, tools");
+    expect(conversation.communicationGuidance).toContain("every 10 to 20 seconds");
     expect(conversation.communicationGuidance).toContain("own low-trust task");
     expect(await f.tool("submit_request", {text: "Help me draft a public inquiry"}, toolId)).toEqual(first);
     await expect(f.tool("submit_request", {text: "Changed replay"}, toolId)).rejects.toMatchObject({status: 409});
