@@ -182,6 +182,12 @@ describe("Nhost Track B REST/GraphQL connector", () => {
     expect(queryRes.data.todos[0]?.title).not.toContain(ADMIN_SECRET);
     expect(queryRes.data.todos[0]?.title).not.toContain(encodeURIComponent(ADMIN_SECRET));
 
+    // Valid query named "mutation" must be allowed on read-only query tool
+    const namedQueryRes = await client.invoke("nhost_query_graphql", {
+      query: "query mutation { __typename }",
+    }) as { data: unknown };
+    expect(namedQueryRes.data).toBeTruthy();
+
     const mutRes = await client.invoke("nhost_mutate_graphql", {
       mutation: "mutation InsertTodo { insert_todos_one(object: { title: \"hi\" }) { id } }",
     }) as { data: unknown };
@@ -212,14 +218,24 @@ describe("Nhost Track B REST/GraphQL connector", () => {
       return jsonResponse({});
     }, SUBDOMAIN, REGION);
 
-    // Block GraphQL mutation and subscription on read-only tool
+    // Block GraphQL mutation and subscription on read-only tool (including CR line-ending comment bypass)
     await expect(guardClient.invoke("nhost_query_graphql", {
       query: "mutation DeleteAll { delete_todos(where: {}) { affected_rows } }",
     })).rejects.toMatchObject({ status: 422, details: { code: "nhost_mutation_not_allowed" } });
 
     await expect(guardClient.invoke("nhost_query_graphql", {
+      query: "# comment\rmutation DeleteAll { delete_todos(where: {}) { affected_rows } }",
+    })).rejects.toMatchObject({ status: 422, details: { code: "nhost_mutation_not_allowed" } });
+
+    await expect(guardClient.invoke("nhost_query_graphql", {
       query: "subscription Watch { todos { id } }",
     })).rejects.toMatchObject({ status: 422, details: { code: "nhost_mutation_not_allowed" } });
+
+    // Oversized variables on read-only POST rejected with 413 nhost_input_limit and 0 upstream calls
+    await expect(guardClient.invoke("nhost_query_graphql", {
+      query: "query Big($blob: String) { __typename }",
+      variables: { blob: "x".repeat(4 * 1024 * 1024 + 128) },
+    })).rejects.toMatchObject({ status: 413, details: { code: "nhost_input_limit" } });
 
     // Require mutation keyword on write tool
     await expect(guardClient.invoke("nhost_mutate_graphql", {

@@ -11,8 +11,13 @@ export function stripGraphqlCommentsAndStrings(source: string): string {
   let i = 0;
   while (i < source.length) {
     const ch = source[i];
+    if (ch === "\uFEFF") {
+      out += " ";
+      i += 1;
+      continue;
+    }
     if (ch === "#") {
-      while (i < source.length && source[i] !== "\n") i += 1;
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i += 1;
       out += " ";
       continue;
     }
@@ -24,7 +29,7 @@ export function stripGraphqlCommentsAndStrings(source: string): string {
             i += 4;
             continue;
           }
-          if (source.slice(i, i + 3) === "\"\"\"") {
+          if (source[i] === "\"\"\"".charAt(0) && source.slice(i, i + 3) === "\"\"\"") {
             i += 3;
             break;
           }
@@ -56,23 +61,75 @@ export function stripGraphqlCommentsAndStrings(source: string): string {
 
 export function extractTopLevelGraphqlKeywords(source: string): Set<string> {
   const cleaned = stripGraphqlCommentsAndStrings(source);
-  let depth = 0;
-  let topLevel = "";
-  for (const ch of cleaned) {
-    if (ch === "{") {
-      depth += 1;
-      topLevel += " ";
-    } else if (ch === "}") {
-      depth = Math.max(0, depth - 1);
-      topLevel += " ";
-    } else if (depth === 0) {
-      topLevel += ch;
+  const keywords = new Set<string>();
+  let i = 0;
+  const len = cleaned.length;
+
+  const skipIgnored = () => {
+    while (i < len && /[\s,]/.test(cleaned[i]!)) i += 1;
+  };
+
+  const skipSelectionSet = () => {
+    let depth = 0;
+    while (i < len) {
+      const ch = cleaned[i]!;
+      if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth <= 0) {
+          i += 1;
+          return;
+        }
+      }
+      i += 1;
+    }
+  };
+
+  while (i < len) {
+    skipIgnored();
+    if (i >= len) break;
+
+    if (cleaned[i] === "{") {
+      keywords.add("query");
+      skipSelectionSet();
+      continue;
+    }
+
+    const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(cleaned.slice(i));
+    if (!match) {
+      keywords.add("unknown");
+      i += 1;
+      continue;
+    }
+    const word = match[0].toLowerCase();
+    i += match[0].length;
+
+    if (word === "query" || word === "mutation" || word === "subscription") {
+      keywords.add(word);
+    } else if (word !== "fragment") {
+      keywords.add("unknown");
+    }
+
+    // Advance past operation/fragment header (name, variable defs, directives) to its selection set `{ ... }`
+    let parenDepth = 0;
+    while (i < len) {
+      const ch = cleaned[i]!;
+      if (ch === "(") {
+        parenDepth += 1;
+        i += 1;
+      } else if (ch === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+        i += 1;
+      } else if (ch === "{" && parenDepth === 0) {
+        skipSelectionSet();
+        break;
+      } else {
+        i += 1;
+      }
     }
   }
-  const keywords = new Set<string>();
-  for (const match of topLevel.matchAll(/\b(query|mutation|subscription)\b/gi)) {
-    keywords.add(match[1].toLowerCase());
-  }
+
   return keywords;
 }
 

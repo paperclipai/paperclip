@@ -223,8 +223,14 @@ export function nhostClient(
     path: string,
     payload: Record<string, unknown>,
   ): Promise<unknown> {
+    const serialized = JSON.stringify(payload);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_RESPONSE_BYTES) {
+      throw httpError(413, "Nhost request payload exceeds the 4 MiB limit.", {
+        code: "nhost_input_limit",
+      });
+    }
     const token = `rp_${++tokenCounter}`;
-    pendingPostBodies.set(token, JSON.stringify(payload));
+    pendingPostBodies.set(token, serialized);
     try {
       const response = await transport.send({
         path,
