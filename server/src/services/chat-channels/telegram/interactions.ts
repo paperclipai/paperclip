@@ -37,6 +37,7 @@ import {
 } from "./callback-dedupe.js";
 import {
   createTelegramCardState,
+  TelegramCardRenderPersistError,
   type TelegramCardCallbackUpdate,
 } from "./card-state.js";
 import { telegramIgnoresInboundMessage } from "./messages.js";
@@ -122,27 +123,58 @@ export function createTelegramInteractions(
 
   const { claimCallback } = createTelegramCallbackDedupe(persistence);
   const {
-    loadCardState,
+    loadConfirmedSelection,
+    isCardCallbackRendered,
     applyCardCallbackCas,
     rollbackCardCallback,
     syncCardMessage,
   } = createTelegramCardState(persistence);
 
   async function resolveTelegramSelectionValues(input: {
-    companyId: string;
-    endpointId: string;
+    endpoint: EndpointRow;
+    event: ChatSdkCallbackEvent<ActionEvent>;
+    conversation: typeof chatConversations.$inferSelect;
     publication: typeof chatPublications.$inferSelect;
     principalId: string;
-  }): Promise<string[]> {
+  }): Promise<string[] | null> {
     const payload = input.publication.payload as SafeChatPublicationPayload;
     const selection = payload.card?.selection;
     if (!selection) return [];
-    const { state: saved } = await loadCardState(
-      input.companyId,
-      input.endpointId,
+    const resolved = await loadConfirmedSelection(
+      input.endpoint.companyId,
+      input.endpoint.id,
       input.publication.id,
+      defaultSelectionTokens(selection),
     );
-    return saved?.selectedActionIds ?? defaultSelectionTokens(selection);
+    if (resolved.status === "ready") {
+      return resolved.selectedActionIds;
+    }
+    const messageId =
+      input.event.event.messageId || input.publication.providerMessageId;
+    if (messageId && telegramPublicationCard(payload, resolved.targetState)) {
+      await runtimeFor(input.endpoint)
+        .then((endpointRuntime) =>
+          syncCardMessage({
+            companyId: input.endpoint.companyId,
+            endpointId: input.endpoint.id,
+            publicationId: input.publication.id,
+            payload,
+            runtimeThread: endpointRuntime.thread(
+              input.conversation.externalThreadId,
+            ),
+            messageId,
+            initialState: resolved.targetState,
+            initialVersion: resolved.targetVersion,
+          }),
+        )
+        .catch(() => undefined);
+    }
+    await sendTelegramCallbackAlert(
+      input.endpoint,
+      input.event,
+      TELEGRAM_CARD_EDIT_FAILED_NOTICE,
+    );
+    return null;
   }
 
   async function sendTelegramCallbackAlert(
@@ -329,12 +361,30 @@ export function createTelegramInteractions(
               onRenderFailure: rollback,
             });
             await callbackClaim.complete();
-          } catch {
-            if (rolledBack === null) await rollback();
-            if (rolledBack) {
+          } catch (error) {
+            if (error instanceof TelegramCardRenderPersistError) {
               await callbackClaim.release();
-            } else {
+              await sendTelegramCallbackAlert(
+                record.endpoint,
+                event,
+                TELEGRAM_CARD_EDIT_FAILED_NOTICE,
+              );
+              return;
+            }
+            if (rolledBack === null) await rollback();
+            const rendered =
+              !rolledBack && casResult.appliedEntry
+                ? await isCardCallbackRendered(
+                    record.endpoint.companyId,
+                    record.endpoint.id,
+                    publication.id,
+                    casResult.appliedEntry,
+                  ).catch(() => false)
+                : false;
+            if (rendered) {
               await callbackClaim.complete();
+            } else {
+              await callbackClaim.release();
             }
             await sendTelegramCallbackAlert(
               record.endpoint,
