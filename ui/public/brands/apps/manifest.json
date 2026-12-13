@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "tmdb",
+      "provider": "TMDB",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tmdb.svg",
+      "sourceUrl": "https://cdn.simpleicons.org/themoviedatabase/01B4E4"
     }
   ]
 }
