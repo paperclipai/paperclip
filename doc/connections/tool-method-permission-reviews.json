@@ -3267,6 +3267,39 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "deepnote",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect, edit, and run Deepnote projects, notebooks, blocks, files, integrations, schedules, and data apps via Deepnote hosted MCP (53 reviewed tools: 25 read, 19 write, 9 destructive).",
+      "evidence": [
+        "https://deepnote.com/docs/deepnote-mcp",
+        "https://deepnote.com/.well-known/oauth-protected-resource/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via workspace API key against https://deepnote.com/mcp, discovered all 53 MCP tools (25 read, 19 write, 9 destructive) with 0 quarantined and all Read/Write defaulted to Allowed, and executed real Paperclip agent task CON-5 invoking get_me and list_projects returning live workspace Paperclip Sandbox (541b6280-1da9-41f2-97c9-34a51fe1a265) and 3 projects including Daily stock price dashboard. (write/notebook-run mutations not exercised)",
+      "keyPermissions": "Create a workspace API key in Deepnote under Settings & members -> API keys."
+    },
+    {
+      "app": "deepnote",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "deepnote.mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect, edit, and run Deepnote projects, notebooks, blocks, files, integrations, schedules, and data apps via Deepnote hosted MCP OAuth.",
+      "evidence": [
+        "https://deepnote.com/docs/deepnote-mcp",
+        "https://deepnote.com/.well-known/oauth-protected-resource/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "protocol-probed: Verified OAuth metadata at https://deepnote.com/.well-known/oauth-protected-resource/mcp and live DCR registration (POST https://deepnote.com/mcp/oauth/reg returned HTTP 201); primary workspace API key flow live-verified end-to-end."
     }
   ]
 }

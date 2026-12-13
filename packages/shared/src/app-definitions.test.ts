@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(104);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2035,5 +2035,28 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/attio.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Deepnote in the app store with API-key primary, OAuth DCR secondary, and Allowed read/write defaults", () => {
+  const app = getAppStoreDefinition("deepnote");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/deepnote.svg");
+  expect(app!.redirectConstraints).toBe("https-or-loopback-http");
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read?.length).toBe(25);
+  expect(app!.reviewedTools?.write?.length).toBe(19);
+  expect(app!.reviewedTools?.destructive?.length).toBe(9);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["get_me", "list_projects", "get_notebook", "read_file"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["create_project", "create_notebook", "create_run", "write_file"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["delete_project", "delete_notebook", "delete_file", "stop_machine"]));
+  expect(app!.agentInstructions).toMatchObject({
+    id: "deepnote-default-v1",
+    version: 1,
+  });
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
