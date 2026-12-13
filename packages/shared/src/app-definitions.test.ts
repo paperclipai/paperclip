@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(109);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2059,5 +2059,25 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Cronitor in the app store with Allowed defaults and reviewed tools", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "cronitor");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/cronitor.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.reviewedTools).toEqual({
+    reviewedAt: "2026-12-13",
+    quarantineNewEntries: true,
+    read: [
+      "cronitor_list_monitors",
+      "cronitor_get_monitor",
+      "cronitor_list_issues",
+      "cronitor_list_notification_templates",
+    ],
+    write: ["cronitor_upsert_monitor", "cronitor_pause_monitor"],
+    destructive: ["cronitor_delete_monitor"],
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
