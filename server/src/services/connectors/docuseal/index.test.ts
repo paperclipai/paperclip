@@ -115,7 +115,6 @@ describe("DocuSeal reviewed REST connector", () => {
     })) as Record<string, unknown>;
     expect(archived).toMatchObject({ id: 1, archived_at: "2026-12-13T00:00:00Z" });
 
-    // Also verify object-shaped 2xx create_submission response
     const objClient = docusealClient(headers, async () =>
       jsonResponse({ id: 42, status: "pending", submitters: [{ id: 99 }] }, 201),
     );
