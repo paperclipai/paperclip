@@ -1036,13 +1036,30 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       }
-      livenessRun =
-        (await measureRunPhase("completion.liveness", () =>
-          classifyAndPersistRunLiveness(
-            livenessRun,
-            persistedResultJson,
-          ),
-        )) ?? livenessRun;
+      if (
+        resolvedPresentationDecision?.reasonCodes.includes(
+          "resolved_response_materialized",
+        )
+      ) {
+        try {
+          livenessRun =
+            (await measureRunPhase("completion.liveness", () =>
+              classifyAndPersistRunLiveness(
+                livenessRun,
+                persistedResultJson,
+              ),
+            )) ?? livenessRun;
+        } catch (err) {
+          logger.warn(
+            { err, runId: livenessRun.id },
+            "failed to re-classify run liveness after presentation",
+          );
+          await onLog(
+            "stderr",
+            `[paperclip] Failed to re-classify run liveness after presentation: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+      }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);
         if (policy.enabled && policy.maxAttempts > 0) {
