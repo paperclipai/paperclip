@@ -237,6 +237,31 @@ describe("Semantic Scholar REST connector", () => {
     );
     await expect(stalled.invoke("semantic_scholar_get_paper", { paperId: "p1" })).rejects.toMatchObject({ status: 504 });
 
+    let longRetryAttempts = 0;
+    const longRetryAfter = semanticScholarClient({}, async () => {
+      longRetryAttempts += 1;
+      return jsonResponse({ message: "Too Many Requests" }, 429, { "retry-after": "60" });
+    });
+    await expect(longRetryAfter.probe()).rejects.toMatchObject({ status: 429 });
+    expect(longRetryAttempts).toBe(1);
+
+    let readerCancelled = false;
+    const stalledBody = semanticScholarClient(
+      {},
+      async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"paperId":"p1"'));
+        },
+        cancel() {
+          readerCancelled = true;
+        },
+      }), { status: 200 }),
+      AbortSignal.timeout(5_000),
+      Date.now() + 60,
+    );
+    await expect(stalledBody.invoke("semantic_scholar_get_paper", { paperId: "p1" })).rejects.toMatchObject({ status: 504 });
+    expect(readerCancelled).toBe(true);
+
     const interrupted = semanticScholarClient({}, async () => new Response(new ReadableStream({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('{"paperId":'));

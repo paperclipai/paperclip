@@ -23,6 +23,7 @@ export type SemanticScholarRequest = GovernedRestRequest;
 
 const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_RATE_LIMIT_RETRIES = 4;
+const MAX_RETRY_WAIT_MS = 5_000;
 const PAPER_SUMMARY_FIELDS = "paperId,title,year,citationCount,influentialCitationCount,venue,url,authors,openAccessPdf,abstract";
 const PAPER_DETAIL_FIELDS = "paperId,corpusId,externalIds,title,year,publicationDate,venue,citationCount,referenceCount,influentialCitationCount,isOpenAccess,openAccessPdf,fieldsOfStudy,publicationTypes,url,authors,tldr,abstract";
 const EDGE_PAPER_FIELDS = "paperId,title,year,citationCount,venue,url,authors";
@@ -46,15 +47,14 @@ function parseRetryDelayMs(retryAfter: string | null, attempt: number): number {
   if (retryAfter) {
     const seconds = Number(retryAfter);
     if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(Math.ceil(seconds * 1000), 5_000);
+      return Math.ceil(seconds * 1000);
     }
     const parsedDate = Date.parse(retryAfter);
     if (Number.isFinite(parsedDate)) {
-      const delta = parsedDate - Date.now();
-      if (delta > 0) return Math.min(delta, 5_000);
+      return Math.max(0, parsedDate - Date.now());
     }
   }
-  return Math.min(1_500 + attempt * 1_000, 5_000);
+  return Math.min(1_500 + attempt * 1_000, MAX_RETRY_WAIT_MS);
 }
 
 export function semanticScholarClient(
@@ -111,23 +111,37 @@ export function semanticScholarClient(
     });
   }
 
-  async function readBoundedText(response: Response): Promise<string> {
+  async function readBoundedText(response: Response, bodySignal: AbortSignal): Promise<string> {
     const contentLength = Number(response.headers.get("content-length"));
     if (Number.isFinite(contentLength) && contentLength > MAX_BYTES) {
       await response.body?.cancel().catch(() => {});
       throw outputLimitError;
     }
     if (!response.body) {
+      if (bodySignal.aborted || signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
       const text = await response.text();
       if (Buffer.byteLength(text, "utf8") > MAX_BYTES) throw outputLimitError;
       return text;
     }
     const reader = response.body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+    if (bodySignal.aborted) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+      throw deadlineError;
+    }
+    bodySignal.addEventListener("abort", onAbort, { once: true });
     const chunks: Uint8Array[] = [];
     let total = 0;
     try {
       while (true) {
         const { done, value } = await reader.read();
+        if (bodySignal.aborted || signal.aborted || Date.now() >= deadlineAt) {
+          await reader.cancel().catch(() => {});
+          throw deadlineError;
+        }
         if (done) break;
         if (!value) continue;
         total += value.byteLength;
@@ -139,9 +153,10 @@ export function semanticScholarClient(
       }
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      if (signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
+      if (bodySignal.aborted || signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
       throw failure(502, "semantic_scholar_response_interrupted", "Semantic Scholar's response stream was interrupted.");
     } finally {
+      bodySignal.removeEventListener("abort", onAbort);
       reader.releaseLock();
     }
     return Buffer.concat(chunks, total).toString("utf8");
@@ -193,9 +208,9 @@ export function semanticScholarClient(
 
       if (response.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
         const delayMs = parseRetryDelayMs(response.headers.get("retry-after"), attempt);
-        await response.body?.cancel().catch(() => {});
         const remaining = deadlineAt - Date.now();
-        if (!signal.aborted && remaining > delayMs + 250) {
+        if (delayMs <= MAX_RETRY_WAIT_MS && !signal.aborted && remaining > delayMs + 250) {
+          await response.body?.cancel().catch(() => {});
           await sleepWithinDeadline(delayMs);
           continue;
         }
@@ -217,7 +232,7 @@ export function semanticScholarClient(
         );
       }
 
-      const text = await withinDeadline(() => readBoundedText(response));
+      const text = await withinDeadline((controller) => readBoundedText(response, controller.signal));
       try {
         return JSON.parse(text);
       } catch {
