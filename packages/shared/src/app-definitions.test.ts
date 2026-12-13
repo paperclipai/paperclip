@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1606,6 +1606,7 @@ describe("AppDefinition catalog", () => {
       "aws:aws-access-key:endpointRegion",
       "aws:aws-role:accessLevel",
       "aws:aws-role:endpointRegion",
+      "checkly:rest-api-key:accountId",
       "clickhouse:mcp-oauth:serviceId",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
@@ -2059,5 +2060,15 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Checkly in the app store with Allowed read/write defaults and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "checkly");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/checkly.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("checkly-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

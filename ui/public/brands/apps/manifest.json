@@ -855,6 +855,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "checkly",
+      "provider": "Checkly",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/checkly.png"
     }
   ]
 }

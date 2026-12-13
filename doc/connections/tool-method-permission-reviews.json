@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "checkly",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List and inspect Checkly synthetic checks, results, check groups, alert channels, and dashboards, and create or update API checks via Checkly v1 REST API (destructive deletion excluded in v1).",
+      "evidence": [
+        "https://developers.checklyhq.com/reference/getting-started",
+        "https://api.checklyhq.com/v1"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified",
+      "keyPermissions": "Create a Checkly API key in Account Settings -> API Keys and copy your Account ID UUID from Account Settings -> General. Paperclip scopes every call to that Account ID and excludes destructive deletion in v1."
     }
   ]
 }
