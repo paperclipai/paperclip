@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { PROSPEO_TOOLS, isProspeoConnection, isCurrentProspeoCatalogEntry, prospeoClient, prospeoRisk } from "./prospeo/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "prospeo", name: "Prospeo",
+    matches: isProspeoConnection, tools: PROSPEO_TOOLS,
+    risk: prospeoRisk, isCurrent: isCurrentProspeoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      prospeoClient(headers, request, signal, deadlineAt),
   },
 ];
 

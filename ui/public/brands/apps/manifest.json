@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "prospeo",
+      "provider": "Prospeo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/prospeo.png",
+      "sourceUrl": "https://prospeo.io/favicon/apple-touch-icon.png"
     }
   ]
 }
