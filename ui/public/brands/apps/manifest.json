@@ -855,6 +855,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "alpha-vantage",
+      "provider": "Alpha Vantage",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/alpha-vantage.svg",
+      "darkAsset": "/brands/apps/alpha-vantage-dark.svg"
     }
   ]
 }

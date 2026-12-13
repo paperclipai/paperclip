@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "alpha-vantage",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only stock quotes, symbol search, daily OHLCV time series, company fundamentals overview, currency/crypto exchange rates, financial news sentiment, and global market open/close status via the Alpha Vantage REST API.",
+      "keyPermissions": "Obtain an Alpha Vantage API key at https://www.alphavantage.co/support/#api-key. All actions are strictly read-only market data queries subject to the key's plan quota (25 requests/day on the free tier).",
+      "evidence": [
+        "https://www.alphavantage.co/documentation/",
+        "https://www.alphavantage.co/query"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with a vaulted Alpha Vantage API key against `https://www.alphavantage.co/query`, discovered 7 reviewed read-only REST actions all defaulted to Allowed with Track D agent instructions enabled, and executed a quota-frugal Paperclip Runner agent task (`CON-30`) making two sequential read-only calls (`alpha_vantage_get_quote` for `IBM` and `alpha_vantage_get_market_status`) — returning IBM price `275.3000` (latest trading day `2026-12-11`), `16` global markets, and United States equity market `closed`."
     }
   ]
 }
