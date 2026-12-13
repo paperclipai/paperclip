@@ -83,8 +83,15 @@ export function wakeMustNotJoinActiveRun(
 ): boolean {
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
-  return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
-    Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
+  const active = parseObject(activeRunContext);
+  const incomingReason = readNonEmptyString(wakeContext.wakeReason);
+  const incomingCommentWake =
+    ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(incomingReason ?? "") &&
+    Boolean(readNonEmptyString(wakeContext.commentId) ?? readNonEmptyString(wakeContext.wakeCommentId));
+  const activeDispositionRepair = Boolean(readNonEmptyString(parseObject(active.legacyDispositionEpisode).id));
+  return (activeDispositionRepair && incomingCommentWake) || hasRetainedExternalChatRetry(activeRunContext) ||
+    interactionReceipt || Boolean(active.interactionId) ||
+    Boolean(readNonEmptyString(active.contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);
 }

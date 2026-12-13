@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -9,6 +9,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issueWorkProducts,
+  issueComments,
   issues,
 } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
@@ -84,6 +85,36 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
     DISPOSITION_REPAIR_BASE_DELAYS_MS,
     "disposition repair",
   );
+}
+
+export async function hasUserCommentAfterRun(
+  db: Db,
+  input: { companyId: string; issueId: string; sourceRunId: string },
+): Promise<boolean> {
+  const [source] = await db
+    .select({ finishedAt: heartbeatRuns.finishedAt })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, input.sourceRunId),
+      eq(heartbeatRuns.companyId, input.companyId),
+    ))
+    .limit(1);
+  if (!source?.finishedAt) return false;
+
+  const [comment] = await db
+    .select({ id: issueComments.id })
+    .from(issueComments)
+    .where(and(
+      eq(issueComments.companyId, input.companyId),
+      eq(issueComments.issueId, input.issueId),
+      eq(issueComments.authorType, "user"),
+      isNotNull(issueComments.authorUserId),
+      isNull(issueComments.createdByRunId),
+      isNull(issueComments.deletedAt),
+      gt(issueComments.createdAt, source.finishedAt),
+    ))
+    .limit(1);
+  return Boolean(comment);
 }
 
 type DurableWaitingFacts = {
