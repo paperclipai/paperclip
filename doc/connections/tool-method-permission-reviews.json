@@ -3376,6 +3376,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "npm-registry",
+      "method": "public-api",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search public npm packages (npm_registry_search_packages), inspect package version manifests and dist-tags (npm_registry_get_package_version, npm_registry_get_dist_tags), and query aggregate or daily package download analytics (npm_registry_get_downloads_point, npm_registry_get_downloads_range) via registry.npmjs.org and api.npmjs.org.",
+      "evidence": [
+        "https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md",
+        "https://api.npmjs.org/downloads/point/last-week/react"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with zero credentials (`auth: none`, `Authorization` stripped) against `https://registry.npmjs.org` and `https://api.npmjs.org`, verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-62 across 4 tools (`npm_registry_search_packages` `react`: `total: 575,157` / `react@19.3.1`; `npm_registry_get_package_version` `@types/node` `latest`: `26.6.12` / `MIT`; `npm_registry_get_dist_tags` `react`: `latest: 19.3.1`; `npm_registry_get_downloads_point` `react` `last-week`: `292,772,599` downloads). (`npm_registry_get_downloads_range` and error/abort paths verified by unit tests)"
     }
   ]
 }

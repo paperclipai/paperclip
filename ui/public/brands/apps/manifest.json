@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "npm-registry",
+      "provider": "npm Registry",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/npm-registry.svg"
     }
   ]
 }
