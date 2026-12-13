@@ -3293,6 +3293,37 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "semantic-scholar",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only academic paper search, paper details, citations, references, related recommendations, author search, author profiles, and author paper listings via Semantic Scholar's public Academic Graph and Recommendations APIs.",
+      "evidence": [
+        "https://api.semanticscholar.org/api-docs/",
+        "https://www.semanticscholar.org/product/api"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
+    },
+    {
+      "app": "semantic-scholar",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only academic paper search, paper details, citations, references, related recommendations, author search, author profiles, and author paper listings with dedicated API-key rate limits via x-api-key.",
+      "evidence": [
+        "https://api.semanticscholar.org/api-docs/",
+        "https://www.semanticscholar.org/product/api#api-key"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "not-run",
+      "keyPermissions": "Semantic Scholar API keys (x-api-key) grant dedicated rate limits on the read-only Academic Graph and Recommendations APIs."
     }
   ]
 }

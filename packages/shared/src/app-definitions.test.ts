@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(105);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2043,5 +2043,19 @@ it("exposes Canva in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/canva.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Semantic Scholar in the app store with public & API-key REST methods and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "semantic-scholar");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/semantic-scholar.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/semantic-scholar-dark.svg");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-public", "rest-api-key"]);
+  expect(app!.methods[0]?.auth).toBe("none");
+  expect(app!.methods[1]?.auth).toBe("api_key");
+  expect(app!.methods[1]?.keyPlacement).toEqual({ location: "header", name: "x-api-key", prefix: "" });
+  expect(app!.agentInstructions?.id).toBe("semantic-scholar-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

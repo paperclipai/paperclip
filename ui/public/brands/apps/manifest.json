@@ -843,6 +843,13 @@
       "provider": "Canva",
       "catalogVisible": true,
       "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "semantic-scholar",
+      "provider": "Semantic Scholar",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/semantic-scholar.svg",
+      "darkAsset": "/brands/apps/semantic-scholar-dark.svg"
     }
   ]
 }
