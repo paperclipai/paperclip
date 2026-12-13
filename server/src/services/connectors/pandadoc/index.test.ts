@@ -244,5 +244,30 @@ describe("PandaDoc REST connector", () => {
       status: 504,
       details: { code: "pandadoc_deadline_exceeded" },
     });
+
+    const controller = new AbortController();
+    let dispatched = false;
+    let fetchSignalAborted = false;
+    const inFlight = pandadocClient(
+      { Authorization: `API-Key ${secret}` },
+      async (_url, init) => {
+        dispatched = true;
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            fetchSignalAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+          controller.abort();
+        });
+      },
+      controller.signal,
+      Date.now() + 5_000,
+    );
+    await expect(inFlight.invoke("pandadoc_list_documents", {})).rejects.toMatchObject({
+      status: 504,
+      details: { code: "pandadoc_deadline_exceeded" },
+    });
+    expect(dispatched).toBe(true);
+    expect(fetchSignalAborted).toBe(true);
   });
 });
