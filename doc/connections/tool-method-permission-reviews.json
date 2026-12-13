@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "jina",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Read URLs and PDFs as markdown, search the web/arXiv/SSRN/images/Jina blog, rerank passages, deduplicate strings, and capture screenshots via Jina AI's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.jina.ai/v1",
+        "https://jina.ai/mcp/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against https://mcp.jina.ai/v1, discovered all 12 read-only MCP tools defaulted to Allowed, and executed a real Paperclip agent task receiving live Jina AI MCP responses. Not run: reconnect and revocation flows; image screenshot and PDF extraction tools.",
+      "keyPermissions": "Create or copy a Jina AI API key from https://jina.ai/api-dashboard/."
     }
   ]
 }

@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "jina",
+      "provider": "Jina AI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/jina.png"
     }
   ]
 }
