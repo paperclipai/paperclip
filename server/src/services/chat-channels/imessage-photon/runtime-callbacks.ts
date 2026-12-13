@@ -149,7 +149,7 @@ export async function hasActivePhotonConversationWork(
         eq(chatActions.endpointId, chatConversations.endpointId),
         eq(chatActions.conversationId, chatConversations.id),
         eq(chatActions.kind, "inbound_wakeup"),
-        inArray(chatActions.status, ["issued", "processing"]),
+        inArray(chatActions.status, ["preparing", "issued", "processing"]),
       ),
     )
     .where(

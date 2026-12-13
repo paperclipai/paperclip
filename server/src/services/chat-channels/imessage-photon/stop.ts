@@ -1,6 +1,14 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
+import {
+  agentWakeupRequests,
+  chatActions,
+  chatConversations,
+  heartbeatRuns,
+  issues,
+} from "@paperclipai/db";
+import { canActorReadIssuePrivacy } from "../../authorization.js";
+import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
 export type StopActiveConversationWorkHeartbeat = {
   cancelRun?: (
@@ -18,31 +26,146 @@ export type StopActiveConversationWorkHeartbeat = {
 export async function stopActiveConversationWork(
   db: Db,
   input: {
-    companyId: string;
+    endpoint: EndpointRow;
+    conversationId: string;
     issueId: string;
-    assignedAgentId: string;
+    principalId: string;
     reason?: string;
+    lockCurrentPrincipalAuthorization: (
+      tx: DbOrTransaction,
+      endpoint: EndpointRow,
+      principalId: string,
+    ) => Promise<{ allowed: boolean; userId: string | null }>;
     heartbeat?: StopActiveConversationWorkHeartbeat;
   },
-): Promise<{ stoppedRuns: number; cancelledWakeups: number }> {
+): Promise<
+  | { authorized: false; stoppedRuns: 0; cancelledWakeups: 0; cancelledInboundActions: 0 }
+  | { authorized: true; stoppedRuns: number; cancelledWakeups: number; cancelledInboundActions: number }
+> {
   const reason = input.reason ?? "Stopped from chat";
-  const activeRuns = await db
-    .select({ id: heartbeatRuns.id })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.agentId, input.assignedAgentId),
-        eq(
-          sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`,
-          input.issueId,
+  const prepared = await db.transaction(async (tx) => {
+    const [conversation] = await tx
+      .select({ id: chatConversations.id, issueId: chatConversations.issueId })
+      .from(chatConversations)
+      .where(
+        and(
+          eq(chatConversations.companyId, input.endpoint.companyId),
+          eq(chatConversations.endpointId, input.endpoint.id),
+          eq(chatConversations.id, input.conversationId),
         ),
-        inArray(heartbeatRuns.status, ["queued", "running"]),
-      ),
+      )
+      .for("update");
+    if (!conversation || conversation.issueId !== input.issueId) {
+      return { authorized: false as const };
+    }
+
+    const authorization = await input.lockCurrentPrincipalAuthorization(
+      tx,
+      input.endpoint,
+      input.principalId,
     );
+    if (!authorization.allowed || !authorization.userId) {
+      return { authorized: false as const };
+    }
+
+    const [issue] = await tx
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, input.endpoint.companyId),
+          eq(issues.id, input.issueId),
+        ),
+      )
+      .limit(1);
+    if (
+      !issue ||
+      !(await canActorReadIssuePrivacy(
+        tx,
+        { type: "board", userId: authorization.userId },
+        issue,
+      ))
+    ) {
+      return { authorized: false as const };
+    }
+
+    const cancelledInbound = await tx
+      .update(chatActions)
+      .set({
+        status: "expired",
+        result: { code: "stopped_by_user", reason },
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(chatActions.companyId, input.endpoint.companyId),
+          eq(chatActions.endpointId, input.endpoint.id),
+          eq(chatActions.conversationId, input.conversationId),
+          eq(chatActions.kind, "inbound_wakeup"),
+          inArray(chatActions.status, ["preparing", "issued", "processing"]),
+        ),
+      )
+      .returning({ id: chatActions.id });
+
+    const cancelledWakeups = await tx
+      .update(agentWakeupRequests)
+      .set({
+        status: "cancelled",
+        error: reason,
+        finishedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, input.endpoint.companyId),
+          eq(agentWakeupRequests.agentId, input.endpoint.assignedAgentId),
+          eq(
+            sql<string>`${agentWakeupRequests.payload}->>'issueId'`,
+            input.issueId,
+          ),
+          inArray(agentWakeupRequests.status, [
+            "queued",
+            "claimed",
+            "deferred_issue_execution",
+          ]),
+        ),
+      )
+      .returning({ id: agentWakeupRequests.id });
+
+    const activeRuns = await tx
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, input.endpoint.companyId),
+          eq(heartbeatRuns.agentId, input.endpoint.assignedAgentId),
+          eq(
+            sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`,
+            input.issueId,
+          ),
+          inArray(heartbeatRuns.status, ["queued", "running"]),
+        ),
+      );
+
+    return {
+      authorized: true as const,
+      activeRuns,
+      cancelledWakeups: cancelledWakeups.length,
+      cancelledInboundActions: cancelledInbound.length,
+    };
+  });
+
+  if (!prepared.authorized) {
+    return {
+      authorized: false,
+      stoppedRuns: 0,
+      cancelledWakeups: 0,
+      cancelledInboundActions: 0,
+    };
+  }
 
   let stoppedRuns = 0;
-  for (const run of activeRuns) {
+  for (const run of prepared.activeRuns) {
     if (input.heartbeat?.cancelRun) {
       try {
         await input.heartbeat.cancelRun(run.id, reason, {
@@ -85,26 +208,10 @@ export async function stopActiveConversationWork(
     }
   }
 
-  const cancelledWakeups = await db
-    .update(agentWakeupRequests)
-    .set({
-      status: "cancelled",
-      error: reason,
-      finishedAt: new Date(),
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(agentWakeupRequests.companyId, input.companyId),
-        eq(agentWakeupRequests.agentId, input.assignedAgentId),
-        eq(
-          sql<string>`${agentWakeupRequests.payload}->>'issueId'`,
-          input.issueId,
-        ),
-        inArray(agentWakeupRequests.status, ["queued", "claimed"]),
-      ),
-    )
-    .returning({ id: agentWakeupRequests.id });
-
-  return { stoppedRuns, cancelledWakeups: cancelledWakeups.length };
+  return {
+    authorized: true,
+    stoppedRuns,
+    cancelledWakeups: prepared.cancelledWakeups,
+    cancelledInboundActions: prepared.cancelledInboundActions,
+  };
 }

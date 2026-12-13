@@ -61,7 +61,8 @@ export function telegramGuidanceCommand(
     !command ||
     command === "new" ||
     command === "close" ||
-    command === "status"
+    command === "status" ||
+    command === "stop"
   )
     return null;
   if (command === "start") return "start";

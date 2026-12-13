@@ -2220,15 +2220,28 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
-        let stopOutcome: { stoppedRuns: number; cancelledWakeups: number } | null = null;
+        let stopOutcome: Awaited<ReturnType<typeof stopActiveConversationWork>> | null = null;
         if (controlCommand === "stop" && existingConversation && existingIssue) {
           stopOutcome = await stopActiveConversationWork(db, {
-            companyId: endpoint.companyId,
+            endpoint,
+            conversationId: existingConversation.id,
             issueId: existingIssue.id,
-            assignedAgentId: endpoint.assignedAgentId,
+            principalId: principalResolution.principal.id,
             reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
+            lockCurrentPrincipalAuthorization,
             heartbeat: options.heartbeat,
           });
+          if (!stopOutcome.authorized) {
+            await db
+              .update(chatDeliveries)
+              .set({
+                state: "filtered",
+                redactedError: "Not authorized to stop work on this task",
+                updatedAt: new Date(),
+              })
+              .where(eq(chatDeliveries.id, activeDelivery.id));
+            return;
+          }
           if (endpoint.provider === "imessage-photon") {
             const adapter = runtime.get(endpoint.id)?.getProviderAdapter();
             if (adapter && "endTyping" in adapter && typeof adapter.endTyping === "function") {
@@ -2243,7 +2256,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               : taskLabel
             : controlCommand === "stop"
               ? existingIssue
-                ? stopOutcome && (stopOutcome.stoppedRuns > 0 || stopOutcome.cancelledWakeups > 0)
+                ? stopOutcome &&
+                  (stopOutcome.stoppedRuns > 0 ||
+                    stopOutcome.cancelledWakeups > 0 ||
+                    stopOutcome.cancelledInboundActions > 0)
                   ? `Stopped active work on ${existingIssue.identifier}.`
                   : `No active run to stop on ${existingIssue.identifier}.`
                 : "No task is active in this conversation."
