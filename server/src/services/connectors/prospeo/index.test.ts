@@ -159,11 +159,14 @@ describe("Prospeo Track B REST connector", () => {
     expect(upstreamCalls).toBe(0);
     await expect(client.probe()).rejects.toMatchObject({ status: 401 });
 
-    const apiError = prospeoClient(AUTH_HEADERS, async () => jsonResponse({ error: true, error_code: "NO_MATCH" }, 200));
-    await expect(apiError.invoke("prospeo_enrich_company", { companyWebsite: "none.invalid" })).rejects.toMatchObject({
-      status: 422,
-      details: { code: "prospeo_request_failed" },
-    });
+    const apiError = prospeoClient(AUTH_HEADERS, async () =>
+      jsonResponse({ error: true, error_code: `NO_MATCH_${SECRET}_${"x".repeat(200)}` }, 200),
+    );
+    const apiErr = await apiError.invoke("prospeo_enrich_company", { companyWebsite: "none.invalid" }).catch((e) => e);
+    expect(apiErr).toMatchObject({ status: 422, details: { code: "prospeo_request_failed" } });
+    expect(String(apiErr.message)).not.toContain(SECRET);
+    expect(String(apiErr.message)).toContain("[REDACTED]");
+    expect(String(apiErr.message).length).toBeLessThan(140);
 
     const malformed = prospeoClient(AUTH_HEADERS, async () => jsonResponse({ message: "Unavailable" }, 200));
     await expect(malformed.invoke("prospeo_enrich_company", { companyWebsite: "stripe.com" })).rejects.toMatchObject({

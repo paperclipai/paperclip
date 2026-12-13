@@ -112,7 +112,8 @@ export function prospeoClient(
       });
       const body = record(response.body);
       if (body.error === true) {
-        const errorCode = typeof body.error_code === "string" ? body.error_code : "prospeo_request_failed";
+        const rawCode = typeof body.error_code === "string" ? String(sanitize(body.error_code)).trim().slice(0, 80) : "";
+        const errorCode = rawCode || "prospeo_request_failed";
         throw failure(422, "prospeo_request_failed", `Prospeo returned an error (${errorCode}).`);
       }
       if (body.error !== false) {
