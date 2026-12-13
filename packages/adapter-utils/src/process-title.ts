@@ -11,8 +11,9 @@ export function providerProcessTitle(command: string): string {
 }
 
 function resolveExecutable(command: string, searchPath: string | undefined): string | null {
+  if (command.includes("/") && !path.isAbsolute(command)) return null;
   const candidates = command.includes("/")
-    ? [path.resolve(command)]
+    ? [command]
     : (searchPath ?? "").split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, command));
   for (const candidate of candidates) {
     try {
@@ -25,24 +26,43 @@ function resolveExecutable(command: string, searchPath: string | undefined): str
   return null;
 }
 
-function readNodeShebang(file: string): string[] | null {
+function readHead(file: string): Buffer {
   const fd = fs.openSync(file, "r");
   try {
     const head = Buffer.alloc(256);
     const bytes = fs.readSync(fd, head, 0, head.length, 0);
-    const firstLine = head.subarray(0, bytes).toString("utf8").split("\n")[0] ?? "";
-    if (!firstLine.startsWith("#!")) return null;
-    let tokens = firstLine.slice(2).trim().split(/\s+/);
-    if (path.basename(tokens[0] ?? "") === "env") tokens = tokens.slice(tokens[1] === "-S" ? 2 : 1);
-    return path.basename(tokens[0] ?? "") === "node" ? tokens : null;
+    return head.subarray(0, bytes);
   } finally {
     fs.closeSync(fd);
   }
 }
 
+function isElf(head: Buffer): boolean {
+  return head.length >= 4 && head[0] === 0x7f && head.subarray(1, 4).toString("latin1") === "ELF";
+}
+
+function nodeShebang(head: Buffer): string[] | null {
+  const firstLine = head.toString("utf8").split("\n")[0] ?? "";
+  if (!firstLine.startsWith("#!")) return null;
+  let tokens = firstLine.slice(2).trim().split(/\s+/);
+  if (path.basename(tokens[0] ?? "") === "env") tokens = tokens.slice(tokens[1] === "-S" ? 2 : 1);
+  return path.basename(tokens[0] ?? "") === "node" ? tokens : null;
+}
+
+function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  const uid = process.getuid?.();
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) {
+    throw new Error(`Refusing to use ${dir} for process names: it is not a private directory of this user.`);
+  }
+}
+
 function linkUnderTitle(executable: string, title: string): string {
-  const digest = createHash("sha256").update(executable).digest("hex").slice(0, 16);
-  const dir = path.join(os.tmpdir(), `paperclip-process-names-${process.getuid?.() ?? "user"}`, digest);
+  const root = path.join(os.tmpdir(), `paperclip-process-names-${process.getuid?.() ?? "user"}`);
+  const dir = path.join(root, createHash("sha256").update(executable).digest("hex").slice(0, 16));
+  ensurePrivateDir(root);
+  ensurePrivateDir(dir);
   const link = path.join(dir, title);
   let current: string | null;
   try {
@@ -51,7 +71,6 @@ function linkUnderTitle(executable: string, title: string): string {
     current = null;
   }
   if (current === executable) return link;
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temporary = `${link}.${process.pid}.tmp`;
   fs.rmSync(temporary, { force: true });
   fs.symlinkSync(executable, temporary);
@@ -66,7 +85,7 @@ export function namedLocalProviderExecutable(
   if (process.platform !== "linux") return command;
   try {
     const executable = resolveExecutable(command, env?.PATH ?? process.env.PATH);
-    if (!executable || readNodeShebang(executable)) return command;
+    if (!executable || !isElf(readHead(executable))) return command;
     return linkUnderTitle(executable, providerProcessTitle(command));
   } catch {
     return command;
@@ -95,8 +114,10 @@ export function nameLocalProviderCommand(
     const executable = resolveExecutable(command, searchPath);
     if (!executable) return { command, args };
     const title = providerProcessTitle(command);
-    const shebang = readNodeShebang(executable);
-    if (!shebang) return { command: linkUnderTitle(executable, title), args };
+    const head = readHead(executable);
+    if (isElf(head)) return { command: linkUnderTitle(executable, title), args };
+    const shebang = nodeShebang(head);
+    if (!shebang) return { command, args };
     const [interpreter, ...interpreterArgs] = shebang;
     const node = resolveExecutable(interpreter!, searchPath);
     if (!node) return { command, args };

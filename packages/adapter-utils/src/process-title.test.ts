@@ -55,6 +55,36 @@ describe.skipIf(process.platform !== "linux")("nameLocalProviderCommand", () => 
       args: ["a"],
     });
   });
+
+  it("keeps shell wrappers and relative paths unchanged", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-process-title-"));
+    roots.push(root);
+    const wrapper = path.join(root, "codex");
+    fs.writeFileSync(wrapper, "#!/bin/sh\nexec \"$(dirname \"$0\")/real-codex\" \"$@\"\n", { mode: 0o755 });
+    const env = { PATH: `${root}${path.delimiter}${process.env.PATH ?? ""}` };
+
+    expect(nameLocalProviderCommand("codex", ["exec"], env)).toEqual({ command: "codex", args: ["exec"] });
+    expect(namedLocalProviderExecutable(wrapper, env)).toBe(wrapper);
+    expect(nameLocalProviderCommand("./bin/sleep", ["1"], env)).toEqual({ command: "./bin/sleep", args: ["1"] });
+  });
+
+  it("keeps the command when the link directory is not private to this user", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-process-title-tmp-"));
+    roots.push(root);
+    const shared = path.join(root, `paperclip-process-names-${process.getuid?.() ?? "user"}`);
+    fs.mkdirSync(shared);
+    fs.chmodSync(shared, 0o777);
+    const previous = process.env.TMPDIR;
+    process.env.TMPDIR = root;
+    try {
+      const env = { PATH: process.env.PATH ?? "" };
+      expect(nameLocalProviderCommand("sleep", ["1"], env)).toEqual({ command: "sleep", args: ["1"] });
+      expect(namedLocalProviderExecutable("sleep", env)).toBe("sleep");
+    } finally {
+      if (previous === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previous;
+    }
+  });
 });
 
 describe("providerProcessTitle", () => {
