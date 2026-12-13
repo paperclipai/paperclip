@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "rocket-reach",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Read account credit balances, search people and companies (zero-credit previews), check person lookup status, and enrich person/company profiles via RocketReach REST API v2.",
+      "evidence": [
+        "https://api.rocketreach.co/api/v2",
+        "https://rocketreach.co/api/docs"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (rewritten to Api-Key header) against https://api.rocketreach.co/api/v2, verified all 6 read-only REST tools defaulted to Allowed, and executed a real Paperclip agent task calling rocket_reach_get_account, rocket_reach_search_people, and rocket_reach_search_companies with zero credits consumed. Not run: credit-consuming lookup endpoints (rocket_reach_lookup_person, rocket_reach_lookup_company), reconnect, and revocation flows.",
+      "keyPermissions": "Copy your API key from RocketReach Account Settings -> API."
     }
   ]
 }
