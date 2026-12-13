@@ -17,6 +17,49 @@
   "redirectConstraints": "https-or-loopback-http",
   "methods": [
     {
+      "key": "rest-api-key",
+      "label": "Use a Zep API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect immediately using a Zep Cloud project API key stored in Paperclip's encrypted vault.",
+      "defaults": {
+        "serverUrl": "https://api.getzep.com/api/v2"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Zep API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Zep project API key (z_...)",
+          "secret": true,
+          "helperMd": "Create or copy a project API key in Zep Cloud -> Project Settings -> API Keys. Paperclip encrypts this key in your vault and sends it as `Authorization: Api-Key <key>` to `https://api.getzep.com/api/v2`."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Api-Key "
+      },
+      "guidanceMd": "Paste your Zep Cloud project API key to connect immediately without enterprise OIDC setup. Agents can list users, graphs, and threads, search knowledge graph facts/entities/episodes, and ingest new graph episodes.",
+      "warnings": [
+        "A Zep Cloud project API key. Write actions (`zep_add_graph_data`) can ingest new episodes into your project's user or shared graphs."
+      ],
+      "consoleLinks": {
+        "keys": "https://app.getzep.com",
+        "docs": "https://help.getzep.com"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "List Zep users, graphs, and threads, search temporal knowledge graphs, and add graph episodes."
+      }
+    },
+    {
       "key": "mcp-oauth",
       "transport": "mcp_remote",
       "auth": "oauth",
