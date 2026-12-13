@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(109);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1614,6 +1614,7 @@ describe("AppDefinition catalog", () => {
       "supabase:management-api:projectRef",
       "trello:rest-api-key:consumerKey",
       "vercel:rest-api-key:teamId",
+      "weaviate:rest-api-key:clusterHost",
     ]);
   });
   it("limits Vercel Connect setup to the reviewed pilot methods", () => {
@@ -2059,5 +2060,27 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Weaviate Cloud REST API v1 in the app store with clusterHost and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "weaviate");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/weaviate.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.weaviate.cloud/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[0]!.tenantFields).toHaveLength(1);
+  expect(app!.methods[0]!.tenantFields![0]!.key).toBe("clusterHost");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("weaviate-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
