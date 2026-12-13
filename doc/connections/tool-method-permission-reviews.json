@@ -3247,6 +3247,26 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live against Dropbox API v2 (`POST /2/users/get_current_account` verified), discovered 8 tools (5 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and root folder listings. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Generate a Dropbox Scoped Access app token in the Dropbox App Console (Settings -> OAuth 2 -> Generated access token) with account_info.read, files.metadata.read/write, files.content.read/write, and sharing.write."
+    },
+    {
+      "app": "attio",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "offline_access",
+        "mcp",
+        "email"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and manage Attio CRM records, lists, notes, tasks, and workspace objects via Attio hosted MCP.",
+      "evidence": [
+        "https://mcp.attio.com/mcp",
+        "https://docs.attio.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
     }
   ]
 }
