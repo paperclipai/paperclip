@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "newsdata-io",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search latest global, cryptocurrency, and financial market news articles and list NewsData.io publishers via read-only REST calls.",
+      "evidence": [
+        "https://newsdata.io/api/1/sources",
+        "https://newsdata.io/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted `X-ACCESS-KEY` against `https://newsdata.io`, verified all 4 read tools defaulted to Allowed with Track D `newsdata-io-default-v1` ON, and executed a live Paperclip agent task invoking `newsdata_search_latest`, `newsdata_search_crypto`, `newsdata_search_market`, and `newsdata_list_sources` returning real live articles and publishers. Not run: reconnect and revocation.",
+      "keyPermissions": "Copy your API key from the NewsData.io dashboard."
     }
   ]
 }
