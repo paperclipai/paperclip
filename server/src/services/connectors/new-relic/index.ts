@@ -112,7 +112,9 @@ export function newRelicClient(
       outputLimit: { code: "new_relic_output_limit", message: "New Relic's response exceeded 4 MiB. Narrow your NRQL or entity search query." },
       outcomeUnknown: {
         code: "new_relic_outcome_unknown",
-        transportMessage: () => "New Relic did not return a result. Inspect its state before retrying.",
+        transportMessage: (isWrite) => isWrite
+          ? "New Relic did not return a result. Inspect its state before retrying."
+          : "The New Relic request timed out or failed before returning a result.",
         serverErrorMessage: "New Relic reported an error after this write. Inspect its state before retrying.",
         interruptedMessage: "New Relic's response was interrupted.",
         unparseableWriteMessage: "New Relic returned an unreadable response after the write was submitted.",
@@ -136,9 +138,6 @@ export function newRelicClient(
   const { sanitize } = transport;
 
   async function graphql(query: string, variables: Record<string, unknown> = {}, readOnly = true): Promise<Record<string, unknown>> {
-    // NerdGraph uses HTTP POST for both queries and mutations. Pass method: "GET"
-    // to createGovernedRestTransport for read-only queries so 4 MiB output-limit
-    // and timeout errors are preserved; newRelicRequest always sends HTTP POST.
     const response = await transport.send({
       path: "",
       method: readOnly ? "GET" : "POST",
@@ -233,7 +232,11 @@ export function newRelicClient(
           guid: args.guid,
           tags: args.tags,
         }, false);
-        result = record(data.taggingAddTagsToEntity);
+        const mutationResult = record(data.taggingAddTagsToEntity);
+        if (Array.isArray(mutationResult.errors) && mutationResult.errors.length > 0) {
+          throw failure(422, "new_relic_mutation_error", "New Relic rejected adding entity tags. Check the entity GUID and tag values.");
+        }
+        result = mutationResult;
         break;
       }
       case "new_relic_create_dashboard": {
@@ -249,7 +252,11 @@ export function newRelicClient(
             pages,
           },
         }, false);
-        result = record(data.dashboardCreate);
+        const mutationResult = record(data.dashboardCreate);
+        if (Array.isArray(mutationResult.errors) && mutationResult.errors.length > 0) {
+          throw failure(422, "new_relic_mutation_error", "New Relic rejected creating the dashboard. Check the account ID and dashboard fields.");
+        }
+        result = mutationResult;
         break;
       }
       default:

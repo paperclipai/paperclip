@@ -163,7 +163,7 @@
     "packages/shared/src/app-definitions/monday.json": "fa8e7d607faae9b4cbc13ea48d857829ce2d07eb",
     "packages/shared/src/app-definitions/neon.json": "8e9f20eaa1290aba14c18c822c666a17a36e3762",
     "packages/shared/src/app-definitions/netlify.json": "b94365447e8f890ea9534dfa455cd122b5f5cb71",
-    "packages/shared/src/app-definitions/new-relic.json": "7afc6a8e66570bb447bb10df2f8454cac24eaf65",
+    "packages/shared/src/app-definitions/new-relic.json": "4041fbe039b55a8f2b68c95f20666c1b36642dce",
     "packages/shared/src/app-definitions/notion.json": "54d07923fc2f79fc95c6bbf0098eb3c179af3a7d",
     "packages/shared/src/app-definitions/oauth-generic.json": "b9a7ece3c237bd152c6870e0df1e286b822d3b91",
     "packages/shared/src/app-definitions/okara.json": "f5c8d89f192887564e33b75524e17b0d9838c29c",

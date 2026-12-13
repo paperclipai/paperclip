@@ -131,5 +131,56 @@ describe("new-relic NerdGraph REST connector", () => {
       headers: { "Content-Type": "application/json" },
     }));
     await expect(huge.invoke("new_relic_list_accounts", {})).rejects.toThrow(/exceeded 4 MiB/);
+
+    const tagMutationErr = newRelicClient(AUTH_HEADERS, async () => jsonResponse({
+      data: { taggingAddTagsToEntity: { errors: [{ message: "Invalid tag key", type: "INVALID_DOMAIN" }] } },
+    }));
+    await expect(tagMutationErr.invoke("new_relic_add_entity_tags", {
+      guid: GUID,
+      tags: [{ key: "team", values: ["platform"] }],
+    })).rejects.toThrow(/rejected adding entity tags/);
+
+    const dashMutationErr = newRelicClient(AUTH_HEADERS, async () => jsonResponse({
+      data: { dashboardCreate: { entityResult: null, errors: [{ description: "Invalid dashboard", type: "INVALID_INPUT" }] } },
+    }));
+    await expect(dashMutationErr.invoke("new_relic_create_dashboard", {
+      accountId: ACCOUNT_ID,
+      name: "Broken Dashboard",
+    })).rejects.toThrow(/rejected creating the dashboard/);
+  });
+
+  it("handles stalled requests (timeout/abort) and interrupted responses for both read and write paths", async () => {
+    const stalledRequest = (_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => {
+        reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+      }, { once: true });
+    });
+
+    const stalledRead = newRelicClient(AUTH_HEADERS, stalledRequest, { deadlineAt: Date.now() + 25 });
+    await expect(stalledRead.invoke("new_relic_list_accounts", {})).rejects.toThrow(/timed out/i);
+
+    const stalledWrite = newRelicClient(AUTH_HEADERS, stalledRequest, { deadlineAt: Date.now() + 25 });
+    await expect(stalledWrite.invoke("new_relic_create_alert_policy", {
+      accountId: ACCOUNT_ID,
+      name: "Timeout Policy",
+    })).rejects.toThrow(/timed out|Inspect its state/i);
+
+    const interrupted = newRelicClient(AUTH_HEADERS, async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{\"data\":"));
+          controller.error(new Error("connection reset by peer"));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    await expect(interrupted.invoke("new_relic_list_accounts", {})).rejects.toThrow(/interrupted/i);
+    await expect(interrupted.invoke("new_relic_create_alert_policy", {
+      accountId: ACCOUNT_ID,
+      name: "Interrupted Policy",
+    })).rejects.toThrow(/interrupted/i);
   });
 });
