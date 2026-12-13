@@ -10,6 +10,7 @@ const statsigId = z
   .min(1)
   .max(128)
   .regex(/^[A-Za-z0-9._-]+$/, "Statsig resource ID must contain only letters, digits, dots, underscores, or hyphens.")
+  .refine((value) => value !== "." && value !== "..", "Statsig resource ID cannot be '.' or '..'.")
   .describe("Statsig gate, experiment, or config ID (e.g. 'paperclip_test_gate').");
 
 const pagination = {

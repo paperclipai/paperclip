@@ -108,13 +108,22 @@ describe("Statsig Console REST connector", () => {
   });
 
   it("rejects missing credentials, path traversal IDs, and invalid tool arguments", async () => {
-    const noop: StatsigRequest = async () => jsonResponse({ data: [] });
+    let calls = 0;
+    const noop: StatsigRequest = async () => {
+      calls += 1;
+      return jsonResponse({ data: [] });
+    };
     expect(() => statsigClient({}, noop)).toThrow(/Reconnect Statsig/);
 
     const client = statsigClient(HEADERS, noop);
     await expect(client.invoke("statsig_unknown", {})).rejects.toMatchObject({ status: 404 });
     await expect(client.invoke("statsig_get_gate", { id: "../experiments" })).rejects.toMatchObject({ status: 422 });
+    await expect(client.invoke("statsig_get_gate", { id: "." })).rejects.toMatchObject({ status: 422 });
+    await expect(client.invoke("statsig_get_gate", { id: ".." })).rejects.toMatchObject({ status: 422 });
+    await expect(client.invoke("statsig_get_experiment", { id: ".." })).rejects.toMatchObject({ status: 422 });
+    await expect(client.invoke("statsig_update_gate", { id: ".", isEnabled: true })).rejects.toMatchObject({ status: 422 });
     await expect(client.invoke("statsig_update_gate", { id: "paperclip_test_gate" })).rejects.toMatchObject({ status: 422 });
+    expect(calls).toBe(0);
   });
 
   it("handles HTTP errors, non-array lists, incomplete 2xx writes, 4 MiB limit, and deadline exceeded", async () => {
