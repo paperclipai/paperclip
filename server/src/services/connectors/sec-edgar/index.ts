@@ -276,6 +276,7 @@ export function secEdgarClient(
             const normalized = rawFacts
               .filter(isPlainObject)
               .map((fact) => ({
+                start: optionalString(fact.start),
                 end: optionalString(fact.end),
                 val: optionalNumber(fact.val),
                 accn: optionalString(fact.accn),
@@ -284,7 +285,12 @@ export function secEdgarClient(
                 form: optionalString(fact.form),
                 filed: optionalString(fact.filed),
               }))
-              .sort((a, b) => (b.end ?? "").localeCompare(a.end ?? "") || (b.filed ?? "").localeCompare(a.filed ?? ""))
+              .sort(
+                (a, b) =>
+                  (b.end ?? "").localeCompare(a.end ?? "") ||
+                  (b.start ?? "").localeCompare(a.start ?? "") ||
+                  (b.filed ?? "").localeCompare(a.filed ?? ""),
+              )
               .slice(0, limit);
             factsByUnit[unitKey] = normalized;
           }
@@ -322,6 +328,7 @@ export function secEdgarClient(
               entityName: optionalString(entry.entityName),
               accn: optionalString(entry.accn),
               loc: optionalString(entry.loc),
+              start: optionalString(entry.start),
               end: optionalString(entry.end),
               val: optionalNumber(entry.val),
             }));

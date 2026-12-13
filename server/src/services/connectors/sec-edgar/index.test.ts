@@ -106,6 +106,21 @@ describe("sec-edgar REST connector", () => {
           },
         });
       }
+      if (parsed.origin === "https://data.sec.gov" && parsed.pathname === "/api/xbrl/companyconcept/CIK0000320193/us-gaap/EarningsPerShareBasic.json") {
+        return jsonResponse({
+          cik: 320193,
+          entityName: "Apple Inc.",
+          taxonomy: "us-gaap",
+          tag: "EarningsPerShareBasic",
+          label: "Earnings Per Share, Basic",
+          units: {
+            "USD/shares": [
+              { start: "2023-10-01", end: "2024-09-28", val: 6.11, accn: "0000320193-24-000123", fy: 2024, fp: "FY", form: "10-K", filed: "2024-11-01" },
+              { start: "2024-06-30", end: "2024-09-28", val: 0.97, accn: "0000320193-24-000123", fy: 2024, fp: "FY", form: "10-K", filed: "2024-11-01" },
+            ],
+          },
+        });
+      }
       if (parsed.origin === "https://data.sec.gov" && parsed.pathname === "/api/xbrl/frames/us-gaap/Assets/USD/CY2024Q4I.json") {
         return jsonResponse({
           taxonomy: "us-gaap",
@@ -114,7 +129,7 @@ describe("sec-edgar REST connector", () => {
           ccp: "CY2024Q4I",
           label: "Assets",
           pts: 6287,
-          data: [{ cik: 320193, entityName: "Apple Inc.", accn: "0000320193-24-000123", loc: "US-CA", end: "2024-09-28", val: 364980000000 }],
+          data: [{ cik: 320193, entityName: "Apple Inc.", accn: "0000320193-24-000123", loc: "US-CA", start: "2024-01-01", end: "2024-09-28", val: 364980000000 }],
         });
       }
       if (parsed.origin === "https://efts.sec.gov" && parsed.pathname === "/LATEST/search-index") {
@@ -174,14 +189,27 @@ describe("sec-edgar REST connector", () => {
     expect(conceptRes.units.USD[0]?.end).toBe("2025-09-27");
     expect(conceptRes.units.USD[0]?.val).toBe(380000000000);
 
+    const epsRes = (await client.invoke("sec_edgar_get_company_concept", {
+      cik: "320193",
+      taxonomy: "us-gaap",
+      tag: "EarningsPerShareBasic",
+      unit: "USD/shares",
+    })) as { units: { "USD/shares": Array<{ start: string | null; end: string; val: number }> } };
+    expect(epsRes.units["USD/shares"]).toHaveLength(2);
+    expect(epsRes.units["USD/shares"].map((f) => [f.start, f.end, f.val])).toEqual([
+      ["2024-06-30", "2024-09-28", 0.97],
+      ["2023-10-01", "2024-09-28", 6.11],
+    ]);
+
     const frameRes = (await client.invoke("sec_edgar_get_xbrl_frame", {
       taxonomy: "us-gaap",
       tag: "Assets",
       unit: "USD",
       period: "CY2024Q4I",
-    })) as { totalPoints: number; entries: Array<{ cik: string }> };
+    })) as { totalPoints: number; entries: Array<{ cik: string; start: string | null }> };
     expect(frameRes.totalPoints).toBe(6287);
     expect(frameRes.entries[0]?.cik).toBe("0000320193");
+    expect(frameRes.entries[0]?.start).toBe("2024-01-01");
 
     const searchRes = (await client.invoke("sec_edgar_search_filings", {
       query: "Apple",
@@ -191,7 +219,7 @@ describe("sec-edgar REST connector", () => {
     })) as { total: number; hits: Array<{ form: string }> };
     expect(searchRes.total).toBe(42);
     expect(searchRes.hits[0]?.form).toBe("10-K");
-    expect(calls).toHaveLength(6);
+    expect(calls).toHaveLength(7);
   });
 
   it("rejects invalid contact email, invalid inputs, and unknown keys for all 5 tools with zero network calls", async () => {
@@ -212,6 +240,7 @@ describe("sec-edgar REST connector", () => {
       ["sec_edgar_get_company_submissions", { cik: "320193", unexpected: true }],
       ["sec_edgar_get_company_concept", { cik: "320193", taxonomy: "us-gaap", tag: "../bad" }],
       ["sec_edgar_get_company_concept", { cik: "320193", taxonomy: "us-gaap", tag: "Assets", unexpected: true }],
+      ["sec_edgar_get_xbrl_frame", { taxonomy: "us-gaap", tag: "Assets", unit: "USD/shares", period: "CY2024Q4I" }],
       ["sec_edgar_get_xbrl_frame", { taxonomy: "us-gaap", tag: "Assets", unit: "USD", period: "BAD" }],
       ["sec_edgar_get_xbrl_frame", { taxonomy: "us-gaap", tag: "Assets", unit: "USD", period: "CY2024Q4I", unexpected: true }],
       ["sec_edgar_search_filings", { query: "Apple", startDate: "2026-02-30" }],

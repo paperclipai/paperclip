@@ -12,7 +12,8 @@ const cikSchema = z
   .regex(/^\d{1,10}$/, "CIK must be 1 to 10 digits");
 const taxonomySchema = z.enum(["us-gaap", "ifrs-full", "dei", "srt"]);
 const tagSchema = z.string().trim().regex(/^[A-Za-z][A-Za-z0-9_]{0,127}$/, "Invalid XBRL tag");
-const unitSchema = z.string().trim().regex(/^[A-Za-z0-9_-]{1,32}$/, "Invalid unit");
+const conceptUnitSchema = z.string().trim().regex(/^[A-Za-z0-9_/-]{1,32}$/, "Invalid concept unit");
+const frameUnitSchema = z.string().trim().regex(/^[A-Za-z0-9_-]{1,32}$/, "Invalid frame unit");
 const periodSchema = z.string().trim().regex(/^CY\d{4}(?:Q[1-4]I?)?$/, "Period must match CY####, CY####Q#, or CY####Q#I");
 const formSchema = z.string().trim().regex(/^[A-Za-z0-9/-]{1,20}$/, "Invalid SEC form code");
 const isoDateSchema = z
@@ -73,7 +74,7 @@ export const secEdgarOperations = [
       cik: cikSchema.describe("SEC Central Index Key (1 to 10 digits)."),
       taxonomy: taxonomySchema.describe("XBRL taxonomy (us-gaap, ifrs-full, dei, or srt)."),
       tag: tagSchema.describe("XBRL concept tag (e.g. Assets, Revenues, NetIncomeLoss)."),
-      unit: unitSchema.optional().describe("Optional unit filter (e.g. USD, shares)."),
+      unit: conceptUnitSchema.optional().describe("Optional unit filter (e.g. USD, shares, USD/shares)."),
       limit: z.number().int().min(1).max(50).optional().describe("Maximum most-recent facts to return (1-50, default 12)."),
     }).strict(),
   ),
@@ -85,7 +86,7 @@ export const secEdgarOperations = [
     z.object({
       taxonomy: taxonomySchema.describe("XBRL taxonomy (us-gaap, ifrs-full, dei, or srt)."),
       tag: tagSchema.describe("XBRL concept tag (e.g. Assets, Revenues)."),
-      unit: unitSchema.describe("Unit of measure (e.g. USD, shares)."),
+      unit: frameUnitSchema.describe("Unit of measure path segment (e.g. USD, shares, USD-per-shares)."),
       period: periodSchema.describe("Reporting period (e.g. CY2024, CY2024Q4, CY2024Q4I)."),
       limit: z.number().int().min(1).max(50).optional().describe("Maximum company entries to return (1-50, default 20)."),
     }).strict(),
