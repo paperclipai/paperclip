@@ -11362,11 +11362,15 @@ export function createToolGatewayService(
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
       }
-      const resultArtifactId = await saveToolInvocationResultArtifact(db, {
-        companyId: invocation.companyId,
-        invocationId: invocation.id,
-        value: resultValidation.value,
-      });
+      // The agent caller receives the full result live, so only an approver-run
+      // execution keeps a copy for the agent's later replay.
+      const resultArtifactId = input.consumeResultArtifact
+        ? null
+        : await saveToolInvocationResultArtifact(db, {
+          companyId: invocation.companyId,
+          invocationId: invocation.id,
+          value: resultValidation.value,
+        });
       const now = new Date();
       await db
         .update(toolInvocations)
