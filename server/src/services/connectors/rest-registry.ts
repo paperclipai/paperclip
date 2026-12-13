@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { PINECONE_TOOLS, isPineconeConnection, isCurrentPineconeCatalogEntry, pineconeClient, pineconeRisk } from "./pinecone/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "pinecone", name: "Pinecone",
+    matches: isPineconeConnection, tools: PINECONE_TOOLS,
+    risk: pineconeRisk, isCurrent: isCurrentPineconeCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      pineconeClient(headers, request, signal, deadlineAt),
   },
 ];
 

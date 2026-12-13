@@ -3293,6 +3293,22 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "pinecone",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List and describe Pinecone indexes and collections, inspect index stats, query and fetch vectors, upsert or update vectors, and create serverless indexes via the reviewed Pinecone REST adapter (9 tools: 6 read, 3 write).",
+      "evidence": [
+        "https://docs.pinecone.io/reference/api/introduction",
+        "https://app.pinecone.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Pinecone project API key in Paperclip Chrome UI (probe GET https://api.pinecone.io/indexes succeeded, 9 actions loaded with Read 6 / Write 3 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking pinecone_list_indexes, pinecone_describe_index_stats, and pinecone_fetch_vectors against live index paperclip-test.",
+      "keyPermissions": "Use a Pinecone project API key from the Pinecone Console (API Keys). The key scopes access to its Pinecone project."
     }
   ]
 }
