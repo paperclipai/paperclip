@@ -43,8 +43,7 @@
           "openid",
           "profile",
           "email",
-          "project:all",
-          "organization:all"
+          "all"
         ]
       },
       "guidanceMd": "Sign in to Appwrite Cloud and approve access. Agents can inspect and manage projects, databases, tables, rows, users, teams, storage, functions, and sites in your authorized Appwrite account.",

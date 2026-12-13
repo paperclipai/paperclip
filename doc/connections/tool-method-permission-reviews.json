@@ -3321,8 +3321,7 @@
         "openid",
         "profile",
         "email",
-        "project:all",
-        "organization:all"
+        "all"
       ],
       "capability": "write",
       "supportedActions": "Read and manage Appwrite organizations, projects, databases, tables, rows, users, teams, storage buckets, files, functions, and sites via Appwrite's official hosted MCP server.",
