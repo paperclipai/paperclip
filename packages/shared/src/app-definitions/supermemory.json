@@ -8,14 +8,86 @@
   ],
   "featured": false,
   "branding": {
-    "logoUrl": "/brands/apps/supermemory.png"
+    "logoUrl": "/brands/apps/supermemory.png",
+    "darkLogoUrl": "/brands/apps/supermemory-dark.png"
   },
   "urlPatterns": [
-    "https://mcp.supermemory.ai/*"
+    "https://mcp.supermemory.ai/*",
+    "https://console.supermemory.ai/*"
   ],
   "docsUrl": "https://supermemory.ai/docs/supermemory-mcp/mcp",
   "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "sourceUrl": "https://mcp.supermemory.ai/mcp",
+    "read": [
+      "search_memory",
+      "get_profile",
+      "list_documents",
+      "listDocuments",
+      "get_document",
+      "getDocument",
+      "list_memories",
+      "listMemories",
+      "list_spaces",
+      "listSpaces",
+      "who_am_i",
+      "whoAmI",
+      "select-space",
+      "memory-graph",
+      "fetch-graph-data",
+      "guided-save",
+      "upload-file"
+    ],
+    "write": [
+      "set-active-tag",
+      "add_memory",
+      "save-memory",
+      "prepare-file-upload"
+    ],
+    "destructive": [
+      "forget_memory"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
   "methods": [
+    {
+      "key": "mcp-api-key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly with a vaulted Supermemory API key (no browser OAuth redirect).",
+      "defaults": {
+        "serverUrl": "https://mcp.supermemory.ai/mcp"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Supermemory API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sm_...",
+          "secret": true,
+          "helperMd": "Create or copy an API key from the Supermemory Console (https://console.supermemory.ai). Paperclip sends it as an Authorization: Bearer header to https://mcp.supermemory.ai/mcp."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Paste your Supermemory API key below to connect directly to `https://mcp.supermemory.ai/mcp`.",
+      "riskTier": "S3",
+      "askFirstRiskLevels": [],
+      "label": "Use an API key",
+      "consoleLinks": {
+        "keys": "https://console.supermemory.ai",
+        "docs": "https://supermemory.ai/docs/supermemory-mcp/mcp"
+      }
+    },
     {
       "key": "mcp-oauth",
       "transport": "mcp_remote",
@@ -35,12 +107,13 @@
       },
       "guidanceMd": "Sign in to Supermemory, then choose a workspace, read or write access, and optional tags. Use a separate space for unrelated work.",
       "riskTier": "S3",
+      "askFirstRiskLevels": [],
       "label": "Sign in with Supermemory",
       "consoleLinks": {
         "docs": "https://supermemory.ai/docs/supermemory-mcp/mcp"
       },
       "warnings": [
-        "Sign in to Supermemory and select the spaces this connection may access. The hosted MCP uses OAuth, not a developer API key."
+        "Sign in to Supermemory and select the spaces this connection may access."
       ],
       "grantKinds": [
         "user"

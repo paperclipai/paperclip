@@ -2339,6 +2339,22 @@
       "liveProof": "not-run"
     },
     {
+      "app": "supermemory",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search, list, read, save, and forget memories, documents, spaces, and profiles via the official Supermemory hosted MCP (22 tools: 17 read, 4 write, 1 destructive).",
+      "evidence": [
+        "https://supermemory.ai/docs/supermemory-mcp/mcp",
+        "https://mcp.supermemory.ai/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Supermemory API key against https://mcp.supermemory.ai/mcp in Paperclip Chrome UI (22 actions discovered, Read 17 / Write 5 defaulting to Allowed, Track D agent instructions ON, crisp supermemory-dark.png) and real Paperclip agent task invoking who_am_i and list_spaces against the live Supermemory account.",
+      "keyPermissions": "Create or copy a Supermemory API key from the Supermemory Console (https://console.supermemory.ai)."
+    },
+    {
       "app": "telem",
       "method": "mcp-api-key",
       "auth": "api_key",
