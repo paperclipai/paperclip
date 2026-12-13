@@ -5,7 +5,32 @@ export const BETTER_STACK_API_URL = "https://uptime.betterstack.com/api/v2";
 export const BETTER_STACK_METHOD = "rest-api-key";
 
 const NUMERIC_ID_RE = /^[0-9]{1,25}$/;
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2}))?$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2})))?$/;
+
+function isValidIsoDate(value: string): boolean {
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    return false;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    if (hour > 23 || minute > 59 || second > 59) return false;
+    if (match[9] !== undefined) {
+      const tzHour = Number(match[9]);
+      const tzMinute = Number(match[10]);
+      if (tzHour > 23 || tzMinute > 59) return false;
+    }
+  }
+  return true;
+}
 
 const monitorIdSchema = z.string().trim().regex(
   NUMERIC_ID_RE,
@@ -17,9 +42,9 @@ const incidentIdSchema = z.string().trim().regex(
   "Incident ID must be a numeric Better Stack incident ID.",
 );
 
-const isoDateSchema = z.string().trim().regex(
-  ISO_DATE_RE,
-  "Date must be YYYY-MM-DD or an ISO-8601 timestamp.",
+const isoDateSchema = z.string().trim().refine(
+  isValidIsoDate,
+  "Date must be a valid calendar YYYY-MM-DD or ISO-8601 timestamp.",
 );
 
 function operation(
