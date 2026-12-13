@@ -804,3 +804,23 @@ test("an install that hangs is stopped at the deadline", { skip: !hasTimeoutComm
   assert.notEqual(hung.status, 0);
   assert.ok(hung.seconds < 20, `a hung install outlived the deadline: ${hung.seconds}s`);
 });
+
+test("the publish loop leaves the deleted bundled publish dir before polling npm", () => {
+  // A bundled package is published from a temp dir that is deleted right after
+  // the publish. Polling npm from that deleted cwd fails with ENOENT uv_cwd and
+  // reports every already-published package as not registry-visible.
+  const releaseScript = readFileSync(new URL("./release.sh", import.meta.url), "utf8");
+  const publishStep = releaseScript.split('release_info "==> Step 5/7: Publishing packages to npm..."')[1] ?? "";
+  const afterLoop = publishStep.split('done <<< "$VERSIONED_PACKAGE_INFO"')[1] ?? "";
+  const beforePoll = afterLoop.split("wait_for_npm_package_versions")[0];
+  assert.ok(publishStep.includes('rm -rf "$publish_dir"'), "fixture: publish loop deletes its temp dir");
+  assert.match(beforePoll, /^\s*cd "\$REPO_ROOT"\s*$/m);
+
+  const dir = mkdtempSync(join(tmpdir(), "paperclip-release-cwd-"));
+  const result = spawnSync(
+    "bash",
+    ["-c", 'cd "$1"; rm -rf "$1"; cd "$2"; node -e "process.cwd()"', "cwd-check", dir, repoRoot],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});

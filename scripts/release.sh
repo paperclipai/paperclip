@@ -435,6 +435,11 @@ else
     fi
     release_info "    ✓ npm accepted the publish"
   done <<< "$VERSIONED_PACKAGE_INFO"
+  # A bundled (npm-published) package leaves the shell inside its temporary
+  # publish directory, which is deleted above. Every later npm call (the
+  # visibility poll, dist-tag checks) would then fail with ENOENT uv_cwd and
+  # report fully visible packages as missing. Return to a directory that exists.
+  cd "$REPO_ROOT"
   release_info "  ✓ npm accepted every package publish under dist-tag $DIST_TAG"
   if [ "$defer_registry_confirmation" = false ]; then
     release_info "  Waiting for registry visibility of all packages concurrently..."
