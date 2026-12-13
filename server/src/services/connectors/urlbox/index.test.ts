@@ -216,6 +216,18 @@ describe("Urlbox REST connector", () => {
       details: { code: "urlbox_outcome_unknown" },
     });
 
+    for (const makeResponse of [
+      () => new Response(null, { status: 204 }),
+      () => jsonResponse(null, 200),
+      () => jsonResponse([], 200),
+    ]) {
+      const weirdWrite = urlboxClient({ Authorization: `Bearer ${TEST_KEY}` }, async () => makeResponse());
+      await expect(weirdWrite.invoke("urlbox_render_async", { url: "https://example.com" })).rejects.toMatchObject({
+        status: 502,
+        details: { code: "urlbox_outcome_unknown" },
+      });
+    }
+
     const leakySuccess = urlboxClient({ Authorization: `Bearer ${TEST_KEY}` }, async () =>
       jsonResponse({
         renderId: SAMPLE_UUID,

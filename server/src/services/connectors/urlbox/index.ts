@@ -299,8 +299,9 @@ export function urlboxClient(
           }
           throw sanitizeError(error);
         }
-        const data = sanitizeAndRedact(response.body);
-        if (typeof data.renderId !== "string" || data.renderId.length === 0 || typeof data.status !== "string") {
+        const cleaned = transport.sanitize(redactValue(response.body, apiKey));
+        const data = record(cleaned);
+        if (!data || typeof data.renderId !== "string" || data.renderId.length === 0 || typeof data.status !== "string") {
           throw failure(
             502,
             "urlbox_outcome_unknown",
