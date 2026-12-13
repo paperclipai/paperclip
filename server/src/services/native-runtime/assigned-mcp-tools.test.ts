@@ -523,14 +523,18 @@ describe("assigned MCP runner tools", () => {
     const first = fixture([]).gateway;
     const second = fixture([]).gateway;
     expect(() => getAssignedMcpGateway(firstDb)).toThrow("assigned_mcp_gateway_unavailable");
-    registerAssignedMcpGateway(firstDb, first);
+    const releaseFirst = registerAssignedMcpGateway(firstDb, first);
     expect(getAssignedMcpGateway(firstDb)).toBe(first);
     expect(() => getAssignedMcpGateway(secondDb)).toThrow("assigned_mcp_gateway_unavailable");
     registerAssignedMcpGateway(secondDb, second);
     expect(getAssignedMcpGateway(secondDb)).toBe(second);
     expect(getAssignedMcpGateway(firstDb)).toBe(first);
-    registerAssignedMcpGateway(firstDb, second);
+    const releaseReplacement = registerAssignedMcpGateway(firstDb, second);
+    releaseFirst();
     expect(getAssignedMcpGateway(firstDb)).toBe(second);
+    releaseReplacement();
+    expect(() => getAssignedMcpGateway(firstDb)).toThrow("assigned_mcp_gateway_unavailable");
+    expect(getAssignedMcpGateway(secondDb)).toBe(second);
   });
 
   it("never compiles an app schema over the Runner byte limit and serves that tool only through search", async () => {

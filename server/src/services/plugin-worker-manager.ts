@@ -832,7 +832,7 @@ export interface WorkerDiagnostics {
  */
 export interface PluginWorkerManager {
   /** Installs the loader's on-demand re-activation for plugins errored by activation timeouts. */
-  setActivationTimeoutRecovery?(handler: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null): void;
+  setActivationTimeoutRecovery?(handler: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null): (() => void) | void;
   /** Whether a re-activation of a plugin errored by activation timeouts is now in flight. */
   requestActivationTimeoutRecovery?(plugin: { id: string; status: string; lastError: string | null }): boolean;
   drainStartup?(contextId: string): Promise<void>;
@@ -4106,6 +4106,7 @@ export function createPluginWorkerManager(
   return {
     setActivationTimeoutRecovery(handler) {
       activationTimeoutRecovery = handler;
+      return () => { if (activationTimeoutRecovery === handler) activationTimeoutRecovery = null; };
     },
     requestActivationTimeoutRecovery(plugin) {
       return activationTimeoutRecovery?.(plugin) ?? false;

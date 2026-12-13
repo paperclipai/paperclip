@@ -53,8 +53,9 @@ function object(value: unknown): Record<string, unknown> {
 // isolated gateway whose defaults differ from the running instance.
 const assignedMcpGateways = new WeakMap<Db, ToolGatewayService>();
 
-export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService): void {
+export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService) {
   assignedMcpGateways.set(db, gateway);
+  return () => { if (assignedMcpGateways.get(db) === gateway) assignedMcpGateways.delete(db); };
 }
 
 export function getAssignedMcpGateway(db: Db): ToolGatewayService {
