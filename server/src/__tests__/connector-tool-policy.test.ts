@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { companies, companyMemberships, createDb, toolPolicies } from "@paperclipai/db";
+import { companies, companyMemberships, createDb, toolConnections, toolPolicies } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
@@ -177,6 +177,42 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
     expect(refreshed.connection.config?.sourceTemplateKey).toBe("custom");
     expect(request).toHaveBeenCalled();
+  });
+
+  it("quarantines newly discovered tools on first refresh when an existing Honcho connection had quarantineNewEntries: false", async () => {
+    const [company] = await db.insert(companies).values({ name: "Honcho upgrade fixture", issuePrefix: `HU${randomUUID().slice(0, 6)}` }).returning();
+    let tools: McpToolDescriptor[] = [{ name: "inspect_workspace", annotations: { readOnlyHint: true } }];
+    const request = vi.fn(async (_url: string, init: RequestInit) => {
+      const rpc = JSON.parse(String(init.body));
+      if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Honcho fixture", version: "3.4.0" } } });
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+    });
+    const service = toolAccessService(db, { remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] });
+    const actor = { actorType: "user" as const, actorId: "policy-reviewer" };
+    // Simulate a pre-upgrade Honcho connection whose persisted config had quarantineNewEntries: false.
+    const connection = await service.createConnection(company.id, {
+      name: "Legacy Honcho", connectionPurpose: "tool", transport: "mcp_remote", authKind: "none", ownership: "customer", connectionKind: "managed",
+      transportConfig: { quarantineNewEntries: false }, credentialSecretRefs: [], enabled: true, status: "active",
+      config: { sourceTemplateKey: "honcho", url: "https://mcp.honcho.dev", quarantineNewEntries: false },
+    }, actor);
+    const initial = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(initial.catalog).toEqual([expect.objectContaining({ toolName: "inspect_workspace", riskLevel: "read", status: "active" })]);
+    // Reset saved flag to false directly in DB to simulate a pre-upgrade connection before its first post-upgrade refresh.
+    await db.update(toolConnections).set({
+      config: { sourceTemplateKey: "honcho", url: "https://mcp.honcho.dev", quarantineNewEntries: false },
+      transportConfig: { quarantineNewEntries: false },
+    }).where(eq(toolConnections.id, connection.id));
+    tools = [...tools, { name: "provider_added_honcho_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find(tool => tool.toolName === "provider_added_honcho_tool")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
   });
 
   it.each([
