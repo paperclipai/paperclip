@@ -366,6 +366,28 @@ describe("copper connector", () => {
       details: { code: "copper_output_limit" },
     });
 
+    const networkErrorClient = copperClient({ Authorization: "Bearer ops@example.com:ok" }, async () => {
+      throw new Error("socket hang up");
+    });
+    let readErrMsg = "";
+    try {
+      await networkErrorClient.invoke("copper_get_account", {});
+    } catch (err) {
+      expect(err).toMatchObject({ status: 502, details: { code: "copper_outcome_unknown" } });
+      readErrMsg = (err as Error).message;
+    }
+    expect(readErrMsg).toContain("read request failed");
+    expect(readErrMsg).not.toContain("write failed");
+
+    let writeErrMsg = "";
+    try {
+      await networkErrorClient.invoke("copper_create_task", { name: "Test" });
+    } catch (err) {
+      expect(err).toMatchObject({ status: 502, details: { code: "copper_outcome_unknown" } });
+      writeErrMsg = (err as Error).message;
+    }
+    expect(writeErrMsg).toContain("write failed");
+
     const controller = new AbortController();
     controller.abort();
     const aborted = copperClient(

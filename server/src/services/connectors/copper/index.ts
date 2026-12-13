@@ -389,7 +389,10 @@ export function copperClient(
       },
       outcomeUnknown: {
         code: "copper_outcome_unknown",
-        transportMessage: () => "Copper write failed with an unknown transport outcome; verify before retrying.",
+        transportMessage: isWrite =>
+          isWrite
+            ? "Copper write failed with an unknown transport outcome; verify before retrying."
+            : "Copper read request failed due to a network or transport error.",
         serverErrorMessage: "Copper returned a server error during write; verify before retrying.",
         interruptedMessage: "Copper response stream was interrupted.",
         unparseableWriteMessage: "Copper returned an unparseable write response; verify before retrying.",
