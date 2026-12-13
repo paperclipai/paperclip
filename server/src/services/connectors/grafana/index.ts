@@ -17,6 +17,12 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const failure = (status: number, code: string, message: string) => new HttpError(status, message, { code });
+const requireArray = (value: unknown, resource: string): unknown[] => {
+  if (!Array.isArray(value)) {
+    throw failure(502, "grafana_invalid_response", `Grafana did not return a valid ${resource} list.`);
+  }
+  return value;
+};
 const pick = (value: unknown, fields: string[]) =>
   Object.fromEntries(Object.entries(record(value)).filter(([key]) => fields.includes(key)));
 
@@ -110,11 +116,11 @@ export function grafanaClient(
     let result: unknown;
     switch (name) {
       case "grafana_list_folders": {
-        const folders = await send("/folders", "GET", undefined, {
+        const folders = requireArray(await send("/folders", "GET", undefined, {
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
           ...(args.page !== undefined ? { page: args.page } : {}),
-        });
-        result = { folders: Array.isArray(folders) ? folders : [] };
+        }), "folders");
+        result = { folders };
         break;
       }
       case "grafana_search": {
@@ -131,8 +137,8 @@ export function grafanaClient(
           for (const u of args.folderUIDs) searchParams.append("folderUIDs", String(u));
         }
         const qs = searchParams.toString();
-        const items = await send(qs ? `/search?${qs}` : "/search");
-        result = { items: Array.isArray(items) ? items : [] };
+        const items = requireArray(await send(qs ? `/search?${qs}` : "/search"), "search");
+        result = { items };
         break;
       }
       case "grafana_get_dashboard": {
@@ -140,9 +146,9 @@ export function grafanaClient(
         break;
       }
       case "grafana_list_datasources": {
-        const sources = await send("/datasources");
+        const sources = requireArray(await send("/datasources"), "datasources");
         result = {
-          datasources: Array.isArray(sources) ? sources.map(s => pick(s, datasourceFields)) : [],
+          datasources: sources.map(s => pick(s, datasourceFields)),
         };
         break;
       }
@@ -156,18 +162,18 @@ export function grafanaClient(
           for (const t of args.tags) searchParams.append("tags", String(t));
         }
         const qs = searchParams.toString();
-        const annotations = await send(qs ? `/annotations?${qs}` : "/annotations");
-        result = { annotations: Array.isArray(annotations) ? annotations : [] };
+        const annotations = requireArray(await send(qs ? `/annotations?${qs}` : "/annotations"), "annotations");
+        result = { annotations };
         break;
       }
       case "grafana_list_alert_rules": {
-        const rules = await send("/v1/provisioning/alert-rules");
-        result = { rules: Array.isArray(rules) ? rules : [] };
+        const rules = requireArray(await send("/v1/provisioning/alert-rules"), "alert rules");
+        result = { rules };
         break;
       }
       case "grafana_list_firing_alerts": {
-        const alerts = await send("/alertmanager/grafana/api/v2/alerts");
-        result = { alerts: Array.isArray(alerts) ? alerts : [] };
+        const alerts = requireArray(await send("/alertmanager/grafana/api/v2/alerts"), "alerts");
+        result = { alerts };
         break;
       }
       case "grafana_create_folder": {

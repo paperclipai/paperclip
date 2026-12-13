@@ -118,9 +118,25 @@ describe("grafana REST connector", () => {
     expect((await client.invoke("grafana_list_annotations", { dashboardUID: "dash-1", tags: ["deploy"], limit: 5 }) as { annotations: unknown[] }).annotations).toHaveLength(1);
     expect((await client.invoke("grafana_list_alert_rules", {}) as { rules: unknown[] }).rules).toHaveLength(1);
     expect((await client.invoke("grafana_list_firing_alerts", {}) as { alerts: unknown[] }).alerts).toHaveLength(1);
-    expect((await client.invoke("grafana_create_folder", { title: "Paperclip QA" }) as { uid: string }).uid).toBe("qa-folder");
-    expect((await client.invoke("grafana_create_annotation", { text: "Release 1.2", tags: ["release"] }) as { id: number }).id).toBe(11);
-    expect((await client.invoke("grafana_save_dashboard", { dashboard: { title: "QA Board" }, folderUid: "qa-folder", overwrite: true }) as { uid: string }).uid).toBe("dash-2");
+    expect((await client.invoke("grafana_create_folder", {
+      title: "Paperclip QA",
+      uid: "qa-folder",
+      parentUid: "sharedwithme",
+    }) as { uid: string }).uid).toBe("qa-folder");
+    expect((await client.invoke("grafana_create_annotation", {
+      text: "Release 1.2",
+      dashboardUID: "dash-1",
+      panelId: 2,
+      time: 1700000000000,
+      timeEnd: 1700000060000,
+      tags: ["release"],
+    }) as { id: number }).id).toBe(11);
+    expect((await client.invoke("grafana_save_dashboard", {
+      dashboard: { title: "QA Board" },
+      folderUid: "qa-folder",
+      message: "Initial QA dashboard",
+      overwrite: true,
+    }) as { uid: string }).uid).toBe("dash-2");
 
     expect(calls.map(c => `${c.method} ${c.url}`)).toEqual([
       `GET ${STACK_URL}/folders`,
@@ -135,6 +151,42 @@ describe("grafana REST connector", () => {
       `POST ${STACK_URL}/annotations`,
       `POST ${STACK_URL}/dashboards/db`,
     ]);
+    expect(calls[8]?.body).toEqual({
+      title: "Paperclip QA",
+      uid: "qa-folder",
+      parentUid: "sharedwithme",
+    });
+    expect(calls[9]?.body).toEqual({
+      text: "Release 1.2",
+      dashboardUID: "dash-1",
+      panelId: 2,
+      time: 1700000000000,
+      timeEnd: 1700000060000,
+      tags: ["release"],
+    });
+    expect(calls[10]?.body).toEqual({
+      dashboard: { title: "QA Board" },
+      folderUid: "qa-folder",
+      message: "Initial QA dashboard",
+      overwrite: true,
+    });
+  });
+
+  it("rejects non-array JSON responses on list actions with grafana_invalid_response", async () => {
+    const badClient = grafanaClient(AUTH_HEADERS, async () => jsonResponse({ unexpected: true }), STACK_URL);
+    for (const toolName of [
+      "grafana_list_folders",
+      "grafana_search",
+      "grafana_list_datasources",
+      "grafana_list_annotations",
+      "grafana_list_alert_rules",
+      "grafana_list_firing_alerts",
+    ]) {
+      await expect(badClient.invoke(toolName, {})).rejects.toMatchObject({
+        status: 502,
+        details: { code: "grafana_invalid_response" },
+      });
+    }
   });
 
   it("rejects invalid stack URL, missing token, invalid arguments, HTTP errors, and >4 MiB responses", async () => {
