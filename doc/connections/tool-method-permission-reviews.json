@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "screenshotone",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Inspect account screenshot quota and concurrency limits (screenshotone_get_usage), capture screenshots/PDFs/metadata (screenshotone_take), and extract rendered page Markdown (screenshotone_extract_md) via ScreenshotOne REST API.",
+      "evidence": [
+        "https://screenshotone.com/docs/options/",
+        "https://api.screenshotone.com/usage"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Access Key (sent in `X-Access-Key` header against `https://api.screenshotone.com`), verified all 3 read-only tools default to Allowed, and executed live Paperclip Runner task CON-53 invoking all 3 tools (`screenshotone_get_usage` returned 100 total / 94 available / 6 used; `screenshotone_take` captured `https://example.com` as 800x600 jpg with `metadata.page_title` `Example%20Domain`; `screenshotone_extract_md` returned hosted Markdown URL). (reconnect/revocation not separately exercised live; unit tests cover 401/429/502, SSRF private-IP rejection, and secret redaction)",
+      "keyPermissions": "Copy your Access Key from https://dash.screenshotone.com/access."
     }
   ]
 }
