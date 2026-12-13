@@ -6,6 +6,7 @@ import { TRELLO_TOOLS, isTrelloConnection, isCurrentTrelloCatalogEntry, trelloCl
 import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
+import { IPGEOLOCATION_TOOLS, isIpGeolocationConnection, isCurrentIpGeolocationCatalogEntry, ipgeolocationClient, ipgeolocationRisk } from "./ipgeolocation/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "ipgeolocation", name: "IPGeolocation",
+    matches: isIpGeolocationConnection, tools: IPGEOLOCATION_TOOLS,
+    risk: ipgeolocationRisk, isCurrent: isCurrentIpGeolocationCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      ipgeolocationClient(headers, request, signal, deadlineAt),
   },
 ];
 

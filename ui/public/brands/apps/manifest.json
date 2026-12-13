@@ -865,6 +865,12 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "ipgeolocation",
+      "provider": "IPGeolocation",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ipgeolocation.png"
     }
   ]
 }
