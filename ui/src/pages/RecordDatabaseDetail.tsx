@@ -829,7 +829,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           }}
         />
 
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           <RecordViewToolbarActions
             columns={activeColumns}
             search={search}
