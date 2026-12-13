@@ -13095,6 +13095,111 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     }
   });
 
+  it("re-classifies a succeeded run to 'advanced' after its attributed issue comment is persisted", async () => {
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+    });
+    mockAdapterExecute.mockImplementationOnce(async () => ({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      errorMessage: null,
+      summary: "Fixed the failing tests and updated the implementation.",
+      provider: "test",
+      model: "test-model",
+    }));
+    const heartbeat = heartbeatService(db);
+
+    await heartbeat.reconcileStrandedAssignedIssues();
+    const scheduledRun = (await selectRecoveryRunsByAgent(agentId))
+      .find((row) => row.status === "scheduled_retry");
+    expect(scheduledRun?.scheduledRetryAt).toBeInstanceOf(Date);
+    await heartbeat.promoteDueScheduledRetries(scheduledRun!.scheduledRetryAt!);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+
+    const newRun = await waitForValue(async () => {
+      const rows = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, agentId),
+            eq(heartbeatRuns.status, "succeeded"),
+          ),
+        );
+      return rows.find((row) => row.id !== runId) ?? null;
+    });
+    expect(newRun).toBeTruthy();
+
+    await waitForRunToSettle(heartbeat, newRun!.id, 5_000);
+    const settledRun = await waitForValue(async () => {
+      const run = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, newRun!.id))
+        .then((rows) => rows[0] ?? null);
+      return run?.livenessState === "advanced" ? run : null;
+    }, 5_000);
+    expect(settledRun?.livenessState).toBe("advanced");
+
+    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(comments.some((comment) => comment.createdByRunId === newRun!.id)).toBe(true);
+  });
+
+  it.each([
+    {
+      expectedState: "plan_only" as const,
+      summary: "I will inspect the repository next and implement the fix.",
+    },
+    {
+      expectedState: "needs_followup" as const,
+      summary: "",
+    },
+  ])(
+    "keeps $expectedState run unchanged after run.presentation.resolved is emitted",
+    async ({ expectedState, summary }) => {
+      const { issueId, runId } = await seedQueuedIssueRunFixture();
+      mockAdapterExecute.mockImplementationOnce(async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        errorMessage: null,
+        summary,
+        provider: "test",
+        model: "test-model",
+      }));
+      const heartbeat = heartbeatService(db);
+
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      await waitForRunToSettle(heartbeat, runId, 5_000);
+
+      const settledRun = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .then((rows) => rows[0] ?? null);
+      expect(settledRun?.livenessState).toBe(expectedState);
+
+      const presentationEvents = await db
+        .select()
+        .from(heartbeatRunEvents)
+        .where(
+          and(
+            eq(heartbeatRunEvents.runId, runId),
+            eq(heartbeatRunEvents.eventType, "run.presentation.resolved"),
+          ),
+        );
+      expect(presentationEvents).toHaveLength(1);
+
+      const comments = await selectRecoveryCommentsForIssue(issueId);
+      expect(comments.some((comment) => comment.createdByRunId === runId)).toBe(false);
+    },
+  );
+
   it("treats a plan document update as progress and does not enqueue liveness continuation", async () => {
     const { agentId, companyId, issueId, runId } =
       await seedStrandedIssueFixture({

@@ -376,6 +376,28 @@ describe("buildHeartbeatRunIssueComment", () => {
       }),
     ).toBe(summary);
   });
+
+  it("suppresses future-tense 'I will' narration openers while keeping deliverable summaries", () => {
+    for (const opener of [
+      "I will inspect the repository next.",
+      "Now I will push the follow-up commit.",
+      "Next, I will re-run the suite.",
+      "Next I will check the logs.",
+    ]) {
+      expect(buildHeartbeatRunIssueComment({ summary: opener })).toBeNull();
+      expect(resolveHeartbeatRunResponse({ resultJson: { summary: opener } })).toMatchObject({
+        text: null,
+        decision: { commentAction: "none" },
+      });
+    }
+
+    const deliverable = "Fixed the failing tests and verified the full suite passes.";
+    expect(buildHeartbeatRunIssueComment({ summary: deliverable })).toBe(deliverable);
+    expect(resolveHeartbeatRunResponse({ resultJson: { summary: deliverable } })).toMatchObject({
+      text: deliverable,
+      decision: { commentAction: "create" },
+    });
+  });
 });
 
 describe("resolveHeartbeatRunResponse", () => {

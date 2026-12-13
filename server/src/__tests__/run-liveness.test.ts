@@ -258,4 +258,37 @@ describe("run liveness classifier", () => {
     expect(classification.actionability).toBe("unknown");
     expect(classification.nextAction).toBeNull();
   });
+
+  it("classifies a final-output run as advanced when its attributed issue comment is visible", () => {
+    const latestEvidenceAt = new Date("2026-09-25T12:00:00Z");
+    const classification = classifyRunLiveness({
+      ...baseInput,
+      resultJson: {
+        summary: "I investigated the repository and here is my findings report.",
+      },
+      evidence: {
+        issueCommentsCreated: 1,
+        latestEvidenceAt,
+      },
+    });
+
+    expect(classification.livenessState).toBe("advanced");
+    expect(classification.lastUsefulActionAt).toBe(latestEvidenceAt);
+  });
+
+  it("classifies a final-output run before its comment is persisted as needs_followup", () => {
+    const classification = classifyRunLiveness({
+      ...baseInput,
+      resultJson: {
+        summary: "I investigated the repository and here is my findings report.",
+      },
+      evidence: {
+        issueCommentsCreated: 0,
+        latestEvidenceAt: null,
+      },
+    });
+
+    expect(classification.livenessState).toBe("needs_followup");
+    expect(classification.lastUsefulActionAt).toBeNull();
+  });
 });
