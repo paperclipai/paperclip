@@ -46,7 +46,7 @@ export function cannyClient(
     }
     const mergedBody = JSON.stringify({ ...bodyPayload, apiKey: token });
     outgoingHeaders["Content-Type"] = "application/json";
-    return request(url, { ...init, headers: outgoingHeaders, body: mergedBody });
+    return request(url, { ...init, method: "POST", headers: outgoingHeaders, body: mergedBody });
   };
 
   const transport = createGovernedRestTransport({
@@ -90,8 +90,12 @@ export function cannyClient(
 
   const { sanitize } = transport;
 
-  async function post(path: string, body: Record<string, unknown> = {}): Promise<unknown> {
-    const response = await transport.send({ path, method: "POST", jsonBody: body });
+  async function post(path: string, body: Record<string, unknown> = {}, readOnly = true): Promise<unknown> {
+    // Canny API v1 uses HTTP POST for all endpoints, including reads. Pass
+    // method: "GET" to the governed transport for read-only operations so
+    // size-limit and timeout errors are preserved instead of being wrapped as
+    // ambiguous write outcomes; cannyRequest always sends HTTP POST on the wire.
+    const response = await transport.send({ path, method: readOnly ? "GET" : "POST", jsonBody: body });
     return response.body;
   }
 
@@ -162,22 +166,22 @@ export function cannyClient(
         break;
       }
       case "canny_create_post": {
-        result = record(await post("/posts/create", args));
+        result = record(await post("/posts/create", args, false));
         break;
       }
       case "canny_change_post_status": {
         result = record(await post("/posts/change_status", {
           ...args,
           shouldNotifyVoters: args.shouldNotifyVoters ?? false,
-        }));
+        }, false));
         break;
       }
       case "canny_create_comment": {
-        result = record(await post("/comments/create", args));
+        result = record(await post("/comments/create", args, false));
         break;
       }
       case "canny_create_vote": {
-        result = record(await post("/votes/create", args));
+        result = record(await post("/votes/create", args, false));
         break;
       }
       default:
