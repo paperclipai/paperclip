@@ -1,7 +1,12 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import { claimOnboardingOffer } from "../lib/onboarding-auto-open";
-import { canContinueWithoutAgent, continueWithoutAgentPath } from "../lib/onboarding-continue-without-agent";
+import {
+  canContinueWithoutAgent,
+  continueWithoutAgentPath,
+  heldSetupAgentIdFor,
+  heldSetupDraft,
+} from "../lib/onboarding-continue-without-agent";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
@@ -752,8 +757,13 @@ function OnboardingWizardInner({
       if (routeCompanyId !== createdCompanyIdRef.current
         || (initialRequest && typeof saved?.createdCompanyId === "string"
           && routeCompanyId !== saved.createdCompanyId)) {
+        // Read before the persist effect below rewrites the draft for this open.
+        const heldSetupAgentId = heldSetupAgentIdFor(routeCompanyId, onboardingDraftStorage.read());
         setCreatedCompanyId(routeCompanyId);
         clearCompanyScopedState();
+        // A skip kept this company's held setup record; resume it rather than
+        // creating a second agent. The naming step re-checks it on the server.
+        if (heldSetupAgentId) setSetupAgentId(heldSetupAgentId);
       }
       // Ownership is recorded either way, including when the route merely
       // names the company already in hand. Only the clearing above is
@@ -1633,9 +1643,19 @@ function OnboardingWizardInner({
     if (!createdCompanyId || !canContinueWithoutAgent({ step, createdCompanyId, createdAgentId, loading })) return;
     const companyId = createdCompanyId;
     const prefix = createdCompanyPrefix;
+    const heldSetupAgentId = setupAgentId;
+    const heldAgentName = agentName.trim();
     claimOnboardingOffer(companyId);
     setSelectedCompanyId(companyId, { source: "route_sync" });
     handleClose();
+    // handleClose() discards the draft, but a provisional agent saved by the
+    // naming step stays on the server. Keep its id so adding an agent later
+    // resumes that record instead of stranding it.
+    if (heldSetupAgentId) {
+      onboardingDraftStorage.write(heldSetupDraft({
+        companyId, companyPrefix: prefix, setupAgentId: heldSetupAgentId, agentName: heldAgentName,
+      }));
+    }
     if (routeOnboardingOptions !== null) {
       navigate(continueWithoutAgentPath(prefix));
     }
