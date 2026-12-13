@@ -312,5 +312,17 @@ describe("Mailboxlayer Track B REST connector", () => {
       details: { code: "mailboxlayer_rate_limited" },
     });
     expect(deadlineAttempts).toBe(1);
+
+    // (d) Retry-After: 3600 during probe() (no outer signal/deadlineAt) fails fast with 429 and 1 attempt
+    let longRetryAttempts = 0;
+    const longRetryClient = mailboxlayerClient(HEADERS, async () => {
+      longRetryAttempts += 1;
+      return jsonResponse({ message: "Too many requests" }, 429, { "retry-after": "3600" });
+    });
+    await expect(longRetryClient.probe()).rejects.toMatchObject({
+      status: 429,
+      details: { code: "mailboxlayer_rate_limited" },
+    });
+    expect(longRetryAttempts).toBe(1);
   });
 });

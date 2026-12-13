@@ -237,13 +237,13 @@ export function mailboxlayerClient(
       await response.body?.cancel().catch(() => {});
       const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
       const delayMs = retryAfterMs !== null ? retryAfterMs : DEFAULT_RETRY_DELAY_MS * (attempt + 1);
-      if (retryAfterMs === null && delayMs > MAX_RETRY_DELAY_MS) {
+      if (delayMs > MAX_RETRY_DELAY_MS) {
         return response;
       }
       if (deadlineAt !== undefined && Date.now() + delayMs >= deadlineAt) {
         return response;
       }
-      await sleepWithAbort(delayMs, signal);
+      await sleepWithAbort(delayMs, init.signal ?? signal);
     }
   };
 
