@@ -222,6 +222,17 @@ describe("ipgeolocation REST connector", () => {
       status: 502,
       details: { code: "ipgeolocation_invalid_response" },
     });
+    for (const [tool, params] of [
+      ["ipgeolocation_lookup_ip", { ip: "8.8.8.8" }],
+      ["ipgeolocation_get_timezone", { tz: "America/New_York" }],
+      ["ipgeolocation_get_astronomy", { location: "San Francisco, US" }],
+      ["ipgeolocation_parse_user_agent", { userAgent: "Mozilla/5.0" }],
+    ] as const) {
+      await expect(emptyProbeClient.invoke(tool, params)).rejects.toMatchObject({
+        status: 502,
+        details: { code: "ipgeolocation_invalid_response" },
+      });
+    }
 
     const malformedClient = ipgeolocationClient(
       { Authorization: `Bearer ${TEST_SECRET}` },

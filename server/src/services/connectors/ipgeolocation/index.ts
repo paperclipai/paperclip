@@ -214,6 +214,10 @@ export function ipgeolocationClient(
           if (typeof args.lang === "string") params.set("lang", args.lang);
           const qs = params.toString();
           const body = expectObject(await sendRead(`/ipgeo${qs ? `?${qs}` : ""}`), "ipgeo");
+          const ip = optionalString(body.ip);
+          if (!ip) {
+            throw failure(502, "ipgeolocation_invalid_response", "IPGeolocation ipgeo response is missing ip.");
+          }
           const tz = isPlainObject(body.time_zone)
             ? {
                 name: optionalString(body.time_zone.name),
@@ -230,7 +234,7 @@ export function ipgeolocationClient(
               }
             : null;
           return sanitize({
-            ip: optionalString(body.ip),
+            ip,
             continentCode: optionalString(body.continent_code),
             continentName: optionalString(body.continent_name),
             countryCode2: optionalString(body.country_code2),
@@ -259,8 +263,12 @@ export function ipgeolocationClient(
           }
           const qs = params.toString();
           const body = expectObject(await sendRead(`/timezone${qs ? `?${qs}` : ""}`), "timezone");
+          const timezone = optionalString(body.timezone);
+          if (!timezone) {
+            throw failure(502, "ipgeolocation_invalid_response", "IPGeolocation timezone response is missing timezone.");
+          }
           return sanitize({
-            timezone: optionalString(body.timezone),
+            timezone,
             timezoneOffset: optionalNumber(body.timezone_offset),
             timezoneOffsetWithDst: optionalNumber(body.timezone_offset_with_dst),
             date: optionalString(body.date),
@@ -289,6 +297,10 @@ export function ipgeolocationClient(
           if (typeof args.date === "string") params.set("date", args.date);
           const qs = params.toString();
           const body = expectObject(await sendRead(`/astronomy${qs ? `?${qs}` : ""}`), "astronomy");
+          const date = optionalString(body.date);
+          if (!date) {
+            throw failure(502, "ipgeolocation_invalid_response", "IPGeolocation astronomy response is missing date.");
+          }
           return sanitize({
             location: isPlainObject(body.location)
               ? {
@@ -300,7 +312,7 @@ export function ipgeolocationClient(
                   longitude: optionalNumber(body.location.longitude),
                 }
               : null,
-            date: optionalString(body.date),
+            date,
             currentTime: optionalString(body.current_time),
             sunrise: optionalString(body.sunrise),
             sunset: optionalString(body.sunset),
@@ -318,9 +330,14 @@ export function ipgeolocationClient(
             await sendRead("/user-agent", { "User-Agent": userAgent }),
             "user-agent",
           );
+          const userAgentString = optionalString(body.userAgentString);
+          const uaName = optionalString(body.name);
+          if (!userAgentString && !uaName) {
+            throw failure(502, "ipgeolocation_invalid_response", "IPGeolocation user-agent response is missing identity fields.");
+          }
           return sanitize({
-            userAgentString: optionalString(body.userAgentString),
-            name: optionalString(body.name),
+            userAgentString,
+            name: uaName,
             type: optionalString(body.type),
             version: optionalString(body.version),
             versionMajor: optionalString(body.versionMajor),
