@@ -54,5 +54,10 @@
         "docs": "https://developers.printify.com/"
       }
     }
-  ]
+  ],
+  "agentInstructions": {
+    "id": "printify-default-v1",
+    "version": 1,
+    "text": "When using Printify REST API tools, start with printify_list_shops to discover valid numeric shopId values before calling printify_list_products, printify_get_product, printify_list_orders, or printify_get_order. Use printify_list_print_providers and printify_get_blueprint to inspect catalog print providers and individual blueprint metadata. Keep limit small when paging through products or orders. Confirm title, pricing, variants, and sales-channel status before calling printify_create_product or printify_publish_product. If a call fails with 401/403, report that the Printify Personal Access Token is invalid or lacks scopes; if printify_create_product fails with printify_outcome_unknown or a timeout, inspect printify_list_products before retrying so you do not create duplicate products."
+  }
 }
