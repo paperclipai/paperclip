@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { BUTTONDOWN_TOOLS, isButtondownConnection, isCurrentButtondownCatalogEntry, buttondownClient, buttondownRisk } from "./buttondown/index.js";
 import { DROPBOX_TOOLS, isDropboxConnection, isCurrentDropboxCatalogEntry, dropboxClient, dropboxRisk } from "./dropbox/index.js";
 import { HUBSPOT_TOOLS, isHubspotConnection, isCurrentHubspotCatalogEntry, hubspotClient, hubspotRisk } from "./hubspot/index.js";
 import { FIGMA_TOOLS, isFigmaConnection, isCurrentFigmaCatalogEntry, figmaClient, figmaRisk } from "./figma/index.js";
@@ -79,6 +80,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: dropboxRisk, isCurrent: isCurrentDropboxCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       dropboxClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "buttondown", name: "Buttondown",
+    matches: isButtondownConnection, tools: BUTTONDOWN_TOOLS,
+    risk: buttondownRisk, isCurrent: isCurrentButtondownCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      buttondownClient(headers, request, signal, deadlineAt),
   },
 ];
 

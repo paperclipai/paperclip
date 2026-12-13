@@ -106,6 +106,12 @@
       "darkAsset": "/brands/apps/brex-dark.svg"
     },
     {
+      "slug": "buttondown",
+      "provider": "Buttondown",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/buttondown.png"
+    },
+    {
       "slug": "candid",
       "provider": "Candid",
       "catalogVisible": false,
