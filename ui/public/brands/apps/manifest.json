@@ -195,6 +195,12 @@
       "localAsset": "/brands/apps/executor.png"
     },
     {
+      "slug": "finnhub",
+      "provider": "Finnhub",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/finnhub.png"
+    },
+    {
       "slug": "gauge",
       "provider": "Gauge",
       "catalogVisible": true,
