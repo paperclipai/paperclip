@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import {
   chatActions,
@@ -422,13 +422,39 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       }
 
       expect(await card.savedSelection()).toEqual([card.usToken, card.euToken]);
+      peer.providerRuntime.editError = new Error(
+        "Telegram editMessageText timed out",
+      );
+      try {
+        const pendingWhileDown = await card.submitOn(
+          peer.callbacks,
+          "cb-abandoned-submit-down-1",
+        );
+        expect(pendingWhileDown.status).toBe("pending");
+      } finally {
+        peer.providerRuntime.editError = null;
+      }
+
+      peer.providerRuntime.edits.length = 0;
+      const pendingReconcile = await card.submitOn(
+        peer.callbacks,
+        "cb-abandoned-submit-reconcile-1",
+      );
+      expect(pendingReconcile.status).toBe("pending");
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ US East",
+      );
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain(
+        "☑ EU West",
+      );
+
       const answered = await card.submitOn(
         peer.callbacks,
         "cb-abandoned-submit-1",
       );
       expect(answered.status).toBe("answered");
       expect(JSON.stringify(answered.result)).toContain('"us"');
-      expect(JSON.stringify(answered.result)).not.toContain('"eu"');
+      expect(JSON.stringify(answered.result)).toContain('"eu"');
     } finally {
       hung.release();
       await Promise.resolve(abandonedDelivery).catch(() => undefined);
@@ -452,22 +478,21 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       );
       try {
         await peer.callbacks.onAction!(card.tap("cb-cross-live-1"));
+        expect(await card.savedSelection()).toEqual([card.usToken]);
+        ctx.providerRuntime.posts.length = 0;
+        const pending = await card.submitOn(
+          peer.callbacks,
+          "cb-cross-early-submit-1",
+        );
+        expect(pending.status).toBe("pending");
+        expect(
+          ctx.providerRuntime.posts.some((m) =>
+            m.text.includes("Could not update the card in Telegram"),
+          ),
+        ).toBe(true);
       } finally {
         peer.providerRuntime.editError = null;
       }
-
-      expect(await card.savedSelection()).toEqual([card.usToken]);
-      ctx.providerRuntime.posts.length = 0;
-      const pending = await card.submitOn(
-        peer.callbacks,
-        "cb-cross-early-submit-1",
-      );
-      expect(pending.status).toBe("pending");
-      expect(
-        ctx.providerRuntime.posts.some((m) =>
-          m.text.includes("Choose at least one option"),
-        ),
-      ).toBe(true);
 
       slow.release();
       await firstDelivery;
@@ -505,15 +530,14 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       );
       try {
         await peer.callbacks.onAction!(card.tap("cb-retry-recover-1"));
+        const pending = await card.submitOn(
+          peer.callbacks,
+          "cb-retry-recover-early-submit-1",
+        );
+        expect(pending.status).toBe("pending");
       } finally {
         peer.providerRuntime.editError = null;
       }
-
-      const pending = await card.submitOn(
-        peer.callbacks,
-        "cb-retry-recover-early-submit-1",
-      );
-      expect(pending.status).toBe("pending");
 
       peer.providerRuntime.edits.length = 0;
       await peer.callbacks.onAction!(card.tap("cb-retry-recover-1"));
@@ -679,6 +703,89 @@ describeEmbeddedPostgres("chat channels: telegram checkbox redelivery", () => {
       ctx.providerRuntime.editHook = undefined;
       releaseFirstEdit();
       await Promise.resolve(olderDelivery).catch(() => undefined);
+    }
+  });
+
+  it("blocks Submit and reconciles instead of omitting a newly checked option when saving the confirmed render snapshot fails", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const card = await seedRegionsCard(ctx);
+    const peer = await attachPeerInstance(ctx);
+
+    await ctx.callbacks.onAction!(card.tap("cb-add-persist-us-1"));
+    expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+
+    const renderedKey = cardRenderedStorageKey(card.pub.id);
+    const fnName = `fail_tg_render_${card.pub.id.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+    const trigName = `trg_${fnName}`;
+    const installPersistFault = async () => {
+      await db.execute(
+        sql.raw(`
+          CREATE OR REPLACE FUNCTION ${fnName}() RETURNS trigger AS $$
+          BEGIN
+            IF NEW.state_key = '${renderedKey}' THEN
+              RAISE EXCEPTION 'simulated confirmed render write failure';
+            END IF;
+            RETURN NEW;
+          END;
+          $$ LANGUAGE plpgsql;
+        `),
+      );
+      await db.execute(
+        sql.raw(`
+          CREATE TRIGGER ${trigName}
+          BEFORE INSERT OR UPDATE ON chat_sdk_state
+          FOR EACH ROW EXECUTE FUNCTION ${fnName}();
+        `),
+      );
+    };
+    const clearPersistFault = async () => {
+      await db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${trigName} ON chat_sdk_state;`));
+      await db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${fnName}();`));
+    };
+
+    try {
+      ctx.providerRuntime.editHook = async () => {
+        await installPersistFault();
+      };
+      ctx.providerRuntime.posts.length = 0;
+      await ctx.callbacks.onAction!(card.tapEu("cb-add-persist-eu-1"));
+      ctx.providerRuntime.editHook = undefined;
+
+      expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+      expect(ctx.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ EU West");
+      expect(await card.savedSelection()).toEqual([card.usToken, card.euToken]);
+      expect(
+        ctx.providerRuntime.posts.some((m) =>
+          m.text.includes("Could not update the card in Telegram"),
+        ),
+      ).toBe(true);
+
+      const blockedWhileStoreDown = await card.submitOn(
+        peer.callbacks,
+        "cb-add-persist-submit-down-1",
+      );
+      expect(blockedWhileStoreDown.status).toBe("pending");
+
+      await clearPersistFault();
+      peer.providerRuntime.edits.length = 0;
+      const blockedReconcile = await card.submitOn(
+        peer.callbacks,
+        "cb-add-persist-submit-reconcile-1",
+      );
+      expect(blockedReconcile.status).toBe("pending");
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ US East");
+      expect(peer.providerRuntime.edits.at(-1)?.text ?? "").toContain("☑ EU West");
+
+      const answered = await card.submitOn(
+        peer.callbacks,
+        "cb-add-persist-submit-final-1",
+      );
+      expect(answered.status).toBe("answered");
+      expect(JSON.stringify(answered.result)).toContain('"us"');
+      expect(JSON.stringify(answered.result)).toContain('"eu"');
+    } finally {
+      ctx.providerRuntime.editHook = undefined;
+      await clearPersistFault().catch(() => undefined);
     }
   });
 });

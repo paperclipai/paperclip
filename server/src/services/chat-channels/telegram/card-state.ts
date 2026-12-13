@@ -332,6 +332,16 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     return left.every((value, index) => value === right[index]);
   }
 
+  function sameSelectionSet(left: string[], right: string[]): boolean {
+    const leftSet = new Set(left);
+    const rightSet = new Set(right);
+    if (leftSet.size !== rightSet.size) return false;
+    for (const token of leftSet) {
+      if (!rightSet.has(token)) return false;
+    }
+    return true;
+  }
+
   async function updateRenderRecord(
     companyId: string,
     endpointId: string,
@@ -559,23 +569,36 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
         targetVersion: Math.max(savedVersion ?? 0, record.renderedVersion ?? 0),
       };
     }
+    const legacyAppliedCallbacks = saved?.appliedCallbacks ?? [];
+    const hasUnrenderedLegacyCallback =
+      record.renderedSelectedActionIds === undefined &&
+      legacyAppliedCallbacks.length > 0 &&
+      !legacyAppliedCallbacks.every((entry) => record.entries.includes(entry));
+    if (hasUnrenderedLegacyCallback && saved && savedVersion !== null) {
+      return {
+        status: "pending_reconcile",
+        targetState: saved,
+        targetVersion: savedVersion,
+      };
+    }
     const legacyFullyRendered =
       record.renderedSelectedActionIds === undefined &&
       saved?.selectedActionIds !== undefined &&
-      (saved.appliedCallbacks?.length ?? 0) > 0 &&
-      saved.appliedCallbacks!.every((entry) => record.entries.includes(entry));
+      legacyAppliedCallbacks.length > 0 &&
+      legacyAppliedCallbacks.every((entry) => record.entries.includes(entry));
     const confirmed = legacyFullyRendered
       ? saved!.selectedActionIds!
       : (record.renderedSelectedActionIds ?? defaultSelection);
-    if (saved?.selectedActionIds !== undefined && savedVersion !== null) {
-      const active = new Set(saved.selectedActionIds);
-      if (confirmed.some((token) => !active.has(token))) {
-        return {
-          status: "pending_reconcile",
-          targetState: saved,
-          targetVersion: savedVersion,
-        };
-      }
+    if (
+      saved?.selectedActionIds !== undefined &&
+      savedVersion !== null &&
+      !sameSelectionSet(confirmed, saved.selectedActionIds)
+    ) {
+      return {
+        status: "pending_reconcile",
+        targetState: saved,
+        targetVersion: savedVersion,
+      };
     }
     return { status: "ready", selectedActionIds: confirmed };
   }

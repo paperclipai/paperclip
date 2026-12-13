@@ -530,6 +530,99 @@ describe("Telegram card state under overlapping callback delivery", () => {
       ).toEqual({ status: "ready", selectedActionIds: [] });
     });
 
+    it("blocks Submit instead of omitting a newly checked option when saving the confirmed snapshot fails", async () => {
+      let writeMode: "throw" | "cas_conflict" | false = false;
+      const persistence = createMemoryPersistence({
+        failRenderedWrites: () => writeMode,
+      });
+      const card = instance(persistence);
+
+      const checkFirst = await card.apply("pub-add-first-persist", "cb-af-1", "tok_a");
+      writeMode = "cas_conflict";
+      await expect(
+        card.render("pub-add-first-persist", checkFirst, okThread),
+      ).rejects.toBeInstanceOf(TelegramCardRenderPersistError);
+      expect(await card.selected("pub-add-first-persist")).toEqual(["tok_a"]);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-add-first-persist",
+          [],
+        ),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: checkFirst.nextState,
+        targetVersion: checkFirst.writtenVersion,
+      });
+
+      writeMode = false;
+      const checkA = await card.apply("pub-add-persist", "cb-a-1", "tok_a");
+      await card.render("pub-add-persist", checkA, okThread);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-add-persist",
+          [],
+        ),
+      ).toEqual({ status: "ready", selectedActionIds: ["tok_a"] });
+
+      const checkB = await card.apply("pub-add-persist", "cb-a-2", "tok_b");
+      writeMode = "cas_conflict";
+      await expect(
+        card.render("pub-add-persist", checkB, okThread),
+      ).rejects.toBeInstanceOf(TelegramCardRenderPersistError);
+
+      expect(await card.selected("pub-add-persist")).toEqual(["tok_a", "tok_b"]);
+      expect(await card.renderedSelection("pub-add-persist")).toEqual(["tok_a"]);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-add-persist",
+          [],
+        ),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: checkB.nextState,
+        targetVersion: checkB.writtenVersion,
+      });
+
+      writeMode = "throw";
+      const retryCheckB = await card.apply("pub-add-persist", "cb-a-2", "tok_b");
+      await expect(
+        card.render("pub-add-persist", retryCheckB, okThread),
+      ).rejects.toBeInstanceOf(TelegramCardRenderPersistError);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-add-persist",
+          [],
+        ),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: retryCheckB.nextState,
+        targetVersion: retryCheckB.writtenVersion,
+      });
+
+      writeMode = false;
+      await card.render("pub-add-persist", retryCheckB, okThread);
+      expect(await card.renderedSelection("pub-add-persist")).toEqual([
+        "tok_a",
+        "tok_b",
+      ]);
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-add-persist",
+          [],
+        ),
+      ).toEqual({ status: "ready", selectedActionIds: ["tok_a", "tok_b"] });
+    });
+
     it("blocks Submit instead of dropping a visible check when an uncheck edit hangs", async () => {
       const persistence = createMemoryPersistence();
       const first = instance(persistence);
@@ -802,10 +895,37 @@ describe("Telegram card state under overlapping callback delivery", () => {
         await card.cardState.loadConfirmedSelection("c1", "e1", "pub-legacy", []),
       ).toEqual({ status: "ready", selectedActionIds: ["tok_a"] });
 
-      await card.apply("pub-legacy", "cb-leg-2", "tok_b");
+      const tapB = await card.apply("pub-legacy", "cb-leg-2", "tok_b");
       expect(
         await card.cardState.loadConfirmedSelection("c1", "e1", "pub-legacy", []),
-      ).toEqual({ status: "ready", selectedActionIds: [] });
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: tapB.nextState,
+        targetVersion: tapB.writtenVersion,
+      });
+
+      const uncheckA = await card.apply("pub-legacy-uncheck", "cb-lu-1", "tok_a");
+      await persistence.compareAndSet({
+        companyId: "c1",
+        endpointId: "e1",
+        key: cardRenderedStorageKey("pub-legacy-uncheck"),
+        expectedVersion: null,
+        value: { entries: [uncheckA.appliedEntry!], attempts: [] },
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      const uncheckB = await card.apply("pub-legacy-uncheck", "cb-lu-2", "tok_a");
+      expect(
+        await card.cardState.loadConfirmedSelection(
+          "c1",
+          "e1",
+          "pub-legacy-uncheck",
+          [],
+        ),
+      ).toEqual({
+        status: "pending_reconcile",
+        targetState: uncheckB.nextState,
+        targetVersion: uncheckB.writtenVersion,
+      });
     });
   });
 });
