@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "rollbar",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Rollbar error items, occurrences, deploys, and environments, and update item status, severity, or assignment via the Rollbar v1 REST API.",
+      "evidence": [
+        "https://api.rollbar.com/api/1",
+        "https://docs.rollbar.com/reference/introduction"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (read-only): Connected live via vaulted Project Access Token (X-Rollbar-Access-Token) against https://api.rollbar.com/api/1, verified all 7 reviewed REST tools default to Allowed with Track D rollbar-default-v1 enabled, and ran real Paperclip Runner agent task executing rollbar_list_items, rollbar_get_item, rollbar_list_item_instances, rollbar_list_deploys, and rollbar_list_environments returning live item 1821587271 (Paperclip Test Error). Not run live: rollbar_update_item, reconnect, and revocation (write response handling and secret redaction are covered by unit tests).",
+      "keyPermissions": "Copy a Project Access Token with read (and optional write) scope from Rollbar Project Settings -> Project Access Tokens. The token stays encrypted in the Paperclip vault."
     }
   ]
 }
