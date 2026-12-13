@@ -2048,6 +2048,9 @@ it("ships live-verified reviewedTools, agentInstructions, and Allowed read/write
   expect(app!.reviewedTools?.read?.length).toBe(60);
   expect(app!.reviewedTools?.write?.length).toBe(22);
   expect(app!.reviewedTools?.destructive?.length).toBe(61);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["list_projects", "describe_project", "list_branches", "get_database_tables"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["create_project", "create_branch", "prepare_database_migration"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["run_sql", "run_sql_transaction", "call_api", "delete_branch"]));
   expect(app!.agentInstructions).toMatchObject({
     id: "neon-default-v1",
     version: 1,
