@@ -161,7 +161,7 @@
       ],
       "consoleLinks": {
         "docs": "https://buildkite.com/docs/apis/mcp-server",
-        "tokens": "https://buildkite.com/user/api-access-tokens"
+        "keys": "https://buildkite.com/user/api-access-tokens"
       },
       "riskTier": "S3",
       "capabilityProfile": {
