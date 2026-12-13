@@ -3311,6 +3311,25 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "featurebase",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and manage Featurebase feedback posts, boards, comments, changelogs, and help articles via Featurebase hosted MCP.",
+      "evidence": [
+        "https://mcp.featurebase.app/.well-known/oauth-protected-resource",
+        "https://auth.featurebase.app/.well-known/oauth-authorization-server",
+        "https://help.featurebase.app/en/articles/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.featurebase.app/mcp`, discovered all MCP tools with explicit reviewedTools classification and quarantineNewEntries enabled, confirmed all actions default to Allowed, and executed a real Paperclip Runner agent task returning live workspace feedback posts. (write mutations and token refresh not separately exercised in automated run)"
     }
   ]
 }

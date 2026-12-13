@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(106);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(107);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2052,4 +2052,27 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.branding?.logoUrl).toBe("/brands/apps/otter-ai.png");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Featurebase in the app store with OAuth DCR, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "featurebase");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/featurebase.png");
+  expect(app!.agentInstructions?.id).toBe("featurebase-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: { serverUrl: "https://mcp.featurebase.app/mcp", scopesHint: ["mcp:read", "mcp:write"] },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(152);
+  expect(app!.reviewedTools?.write).toHaveLength(21);
+  expect(app!.reviewedTools?.destructive).toHaveLength(111);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["featurebase_whoami", "feedback_boards_list", "feedback_posts_list"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["feedback_posts_voters_add", "helpCenter_articles_create", "webhooks_create"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["feedback_posts_delete", "outbound_changelogs_publish", "webhooks_delete"]));
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
