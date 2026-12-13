@@ -229,11 +229,16 @@ export function finnhubClient(
           throw failure(502, "finnhub_invalid_response", "Finnhub returned an invalid market news payload.");
         }
         const articles = response.body.map(summarizeArticle);
-        const lastArticle = articles[articles.length - 1];
+        let maxId: number | null = null;
+        for (const article of articles) {
+          if (typeof article.id === "number" && (maxId === null || article.id > maxId)) {
+            maxId = article.id;
+          }
+        }
         result = {
           category,
           count: articles.length,
-          lastId: typeof lastArticle?.id === "number" ? lastArticle.id : null,
+          lastId: maxId,
           articles,
         };
         break;

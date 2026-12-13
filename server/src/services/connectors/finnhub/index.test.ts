@@ -97,7 +97,11 @@ describe("Finnhub REST connector", () => {
         return jsonResponse([{ id: 101, category: "company", datetime: 1797131812, headline: "Apple update", source: "Reuters", summary: "Details", url: "https://example.com/news", related: "AAPL" }]);
       }
       if (url === `${FINNHUB_API_URL}/news?category=general&minId=500`) {
-        return jsonResponse([{ id: 501, category: "business", datetime: 1797131812, headline: "Market open", source: "Reuters", summary: "Summary", url: "https://example.com/m", related: "" }]);
+        return jsonResponse([
+          { id: 503, category: "business", datetime: 1797131900, headline: "Newest item", source: "Reuters", summary: "Summary", url: "https://example.com/m3", related: "" },
+          { id: 502, category: "business", datetime: 1797131850, headline: "Middle item", source: "Reuters", summary: "Summary", url: "https://example.com/m2", related: "" },
+          { id: 501, category: "business", datetime: 1797131812, headline: "Oldest item", source: "Reuters", summary: "Summary", url: "https://example.com/m1", related: "" },
+        ]);
       }
       if (url === `${FINNHUB_API_URL}/stock/recommendation?symbol=AAPL`) {
         return jsonResponse([{ period: "2026-12-01", strongBuy: 12, buy: 21, hold: 13, sell: 3, strongSell: 2 }]);
@@ -113,7 +117,7 @@ describe("Finnhub REST connector", () => {
     expect(await client.invoke("finnhub_search_symbols", { query: "apple", exchange: "us" })).toMatchObject({ count: 1 });
     expect(await client.invoke("finnhub_get_market_status", { exchange: "us" })).toMatchObject({ exchange: "US", isOpen: false });
     expect(await client.invoke("finnhub_list_company_news", { symbol: "aapl", from: "2026-12-01", to: "2026-12-13" })).toMatchObject({ count: 1 });
-    expect(await client.invoke("finnhub_list_market_news", { category: "general", minId: 500 })).toMatchObject({ count: 1, lastId: 501 });
+    expect(await client.invoke("finnhub_list_market_news", { category: "general", minId: 500 })).toMatchObject({ count: 3, lastId: 503 });
     expect(await client.invoke("finnhub_get_recommendation_trends", { symbol: "aapl" })).toMatchObject({ symbol: "AAPL", count: 1 });
 
     expect(calls).toHaveLength(8);
