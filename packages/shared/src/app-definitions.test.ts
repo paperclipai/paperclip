@@ -2053,3 +2053,14 @@ it("exposes Otter.ai in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("exposes Zep with reviewed REST API key primary + Memory MCP OAuth secondary and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "zep");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/zep.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]!.transport).toBe("rest_api");
+  expect(app!.methods[0]!.keyPlacement).toEqual({ location: "header", name: "Authorization", prefix: "Api-Key " });
+  expect(recommendedDefaultsForApp(app!, "rest-api-key")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
