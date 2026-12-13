@@ -124,8 +124,11 @@ describe("Gumroad REST connector", () => {
       if (url.endsWith("/products")) {
         return jsonResponse({ success: true, products: [{ id: prodId, name: "Paperclip Test Product", price: 0 }] });
       }
+      if (url.includes("/sales") && url.includes("page_key=")) {
+        return jsonResponse({ success: true, sales: [{ id: "sale2", price: 500 }] });
+      }
       if (url.includes("/sales")) {
-        return jsonResponse({ success: true, sales: [{ id: "sale1", price: 0 }], next_page_key: "cursor_2" });
+        return jsonResponse({ success: true, sales: [{ id: "sale1", price: 0 }], next_page_key: "cursor/2+a=b" });
       }
       return jsonResponse({ success: false, message: "unexpected" }, 404);
     };
@@ -145,9 +148,16 @@ describe("Gumroad REST connector", () => {
     expect(
       await client.invoke("gumroad_list_subscribers", { productId: prodId, email: "buyer@example.com" }),
     ).toMatchObject({ count: 1 });
-    expect(
-      await client.invoke("gumroad_list_sales", { after: "2026-01-01", before: "2026-12-31", productId: prodId }),
-    ).toEqual({ count: 1, sales: [{ id: "sale1", price: 0 }], nextPageKey: "cursor_2" });
+    const salesPage1 = (await client.invoke("gumroad_list_sales", {
+      after: "2026-01-01",
+      before: "2026-12-31",
+      productId: prodId,
+    })) as { count: number; sales: unknown[]; nextPageKey?: string };
+    expect(salesPage1).toEqual({ count: 1, sales: [{ id: "sale1", price: 0 }], nextPageKey: "cursor/2+a=b" });
+    expect(await client.invoke("gumroad_list_sales", { pageKey: salesPage1.nextPageKey })).toEqual({
+      count: 1,
+      sales: [{ id: "sale2", price: 500 }],
+    });
     expect(await client.invoke("gumroad_enable_product", { productId: prodId })).toEqual({
       product: { id: prodId, published: true },
     });
@@ -155,7 +165,7 @@ describe("Gumroad REST connector", () => {
       product: { id: prodId, published: false },
     });
 
-    expect(captured).toHaveLength(9);
+    expect(captured).toHaveLength(10);
     for (const req of captured) {
       expect(req.auth).toBe("Bearer gumroad_access_secret_98765");
     }
@@ -164,8 +174,9 @@ describe("Gumroad REST connector", () => {
     expect(captured[6]!.url).toBe(
       `${GUMROAD_API_URL}/sales?after=2026-01-01&before=2026-12-31&product_id=${encodedId}`,
     );
-    expect(captured[7]).toMatchObject({ method: "PUT", url: `${GUMROAD_API_URL}/products/${encodedId}/enable` });
-    expect(captured[8]).toMatchObject({ method: "PUT", url: `${GUMROAD_API_URL}/products/${encodedId}/disable` });
+    expect(captured[7]!.url).toBe(`${GUMROAD_API_URL}/sales?page_key=${encodeURIComponent("cursor/2+a=b")}`);
+    expect(captured[8]).toMatchObject({ method: "PUT", url: `${GUMROAD_API_URL}/products/${encodedId}/enable` });
+    expect(captured[9]).toMatchObject({ method: "PUT", url: `${GUMROAD_API_URL}/products/${encodedId}/disable` });
   });
 
   it("rejects missing credentials and invalid IDs or dates with zero upstream requests", async () => {
