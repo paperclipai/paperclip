@@ -12,6 +12,7 @@ import { gatewaysQueryKey } from "../NewGatewayDialog";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { appPath } from "@/lib/deployment-base-path";
 
 /**
  * Advanced tab — raw protocol/transport details, config JSON and the archive
@@ -31,7 +32,7 @@ export function GatewayAdvancedPanel({
   const [confirming, setConfirming] = useState(false);
   const [confirmName, setConfirmName] = useState("");
 
-  const endpoint = `${typeof window !== "undefined" ? window.location.origin : ""}${gateway.endpointPath}`;
+  const endpoint = `${typeof window !== "undefined" ? window.location.origin : ""}${appPath(gateway.endpointPath)}`;
   const rawConfig = JSON.stringify(
     {
       gatewayPublicId: gateway.gatewayPublicId,
@@ -41,7 +42,7 @@ export function GatewayAdvancedPanel({
       defaultProfileMode: gateway.defaultProfileMode,
       contextScopeType: gateway.contextScopeType,
       contextScopeId: gateway.contextScopeId,
-      endpointPath: gateway.endpointPath,
+      endpointPath: appPath(gateway.endpointPath),
       authConfig: gateway.authConfig,
       headerPolicy: gateway.headerPolicy,
       metadataPolicy: gateway.metadataPolicy,

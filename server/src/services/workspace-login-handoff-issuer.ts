@@ -1,4 +1,3 @@
-import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 /**
  * Issues signed workspace login handoff tickets (PAP-17572).
  *
@@ -159,7 +158,9 @@ export async function issueWorkspaceLoginHandoff(input: {
   const readinessResult = await probe({
     // Probe the origin the user will actually be sent to, so a stale row or a
     // reassigned port is caught before a ticket exists rather than after.
-    healthUrl: new URL(withDeploymentBasePath("/api/health", normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH)), origin).toString(),
+    // The runtime origin points to a separate workspace service. It does not
+    // inherit the control plane's deployment path.
+    healthUrl: new URL("/api/health", origin).toString(),
     identity,
     handoffSubject: boardIdentity,
   });

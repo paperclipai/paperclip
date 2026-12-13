@@ -31,6 +31,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useToast } from "@/context/ToastContext";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
+import { appPath } from "@/lib/deployment-base-path";
 import {
   defaultGatewayTokenName,
   formatHydratedSnippetConfig,
@@ -78,10 +79,11 @@ export function ConnectClientDialog({
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
   const snippets = useMemo(() => orderedSnippets(gateway.clientSnippets ?? []), [gateway.clientSnippets]);
+  const endpointPath = appPath(gateway.endpointPath);
   const endpoint = useMemo(() => {
     const origin = typeof window !== "undefined" ? window.location.origin : "";
-    return `${origin}${gateway.endpointPath}`;
-  }, [gateway.endpointPath]);
+    return `${origin}${endpointPath}`;
+  }, [endpointPath]);
 
   const availableTokens = useMemo(
     () => createdTokens.filter((createdToken) => {
@@ -160,14 +162,14 @@ export function ConnectClientDialog({
   const activeSnippet = snippets.find((snippet) => snippet.client === active) ?? null;
   const displayConfigText = activeSnippet
     ? formatHydratedSnippetConfig(activeSnippet.config, {
-        endpointPath: gateway.endpointPath,
+        endpointPath,
         endpoint,
         token: selectedToken ? maskedTokenLabel(selectedToken) : "pcgw_•••",
       })
     : "";
   const copyConfigText = activeSnippet && selectedToken
     ? formatHydratedSnippetConfig(activeSnippet.config, {
-        endpointPath: gateway.endpointPath,
+        endpointPath,
         endpoint,
         token: selectedToken.token,
       })

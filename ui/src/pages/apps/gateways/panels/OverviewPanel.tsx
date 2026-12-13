@@ -6,6 +6,7 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useToast } from "@/context/ToastContext";
 import { cn } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { appPath } from "@/lib/deployment-base-path";
 import {
   activeTokenCount,
   allowedToolsLabel,
@@ -34,7 +35,7 @@ export function OverviewPanel({
   onToggle: () => void;
 }) {
   const { pushToast } = useToast();
-  const endpoint = `${typeof window !== "undefined" ? window.location.origin : ""}${gateway.endpointPath}`;
+  const endpoint = `${typeof window !== "undefined" ? window.location.origin : ""}${appPath(gateway.endpointPath)}`;
   const active = activeTokenCount(gateway);
   const expiring = expiringTokenCount(gateway);
   const needsAttention = apps.filter((app) => app.needsAttention);

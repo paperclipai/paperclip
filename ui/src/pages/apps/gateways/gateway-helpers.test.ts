@@ -139,6 +139,26 @@ describe("gateway client snippets", () => {
       },
     )).toContain('"Authorization": "Bearer pcgw_full_secret"');
   });
+
+  it("replaces a subpath-prefixed gateway endpoint with its absolute URL", () => {
+    const hydrated = formatHydratedSnippetConfig(
+      {
+        mcpServers: {
+          Paperclip: {
+            url: "/paperclip/mcp/gateways/public-id",
+          },
+        },
+      },
+      {
+        endpointPath: "/paperclip/mcp/gateways/public-id",
+        endpoint: "https://board.example/paperclip/mcp/gateways/public-id",
+        token: "pcgw_full_secret",
+      },
+    );
+
+    expect(hydrated).toContain('"url": "https://board.example/paperclip/mcp/gateways/public-id"');
+    expect(hydrated).not.toContain("/papercliphttps://");
+  });
 });
 
 describe("isGatewayOn", () => {
