@@ -41,7 +41,7 @@
           "required": true,
           "placeholder": "Paste your Printify Personal Access Token",
           "secret": true,
-          "helperMd": "Generate a Personal Access Token in Printify under Account -> Connections. The token stays encrypted in the Paperclip vault."
+          "helperMd": "Generate a Printify Personal Access Token under Account -> Connections with the scopes needed for shops, products, orders, and catalog access."
         }
       ],
       "keyPlacement": {
