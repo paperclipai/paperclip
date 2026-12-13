@@ -2037,3 +2037,20 @@ it("exposes Attio in the app store with Allowed read/write defaults", () => {
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
+
+it("ships live-verified reviewedTools, agentInstructions, and Allowed read/write defaults for Neon", () => {
+  const app = getAppStoreDefinition("neon");
+  expect(app).toBeDefined();
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read?.length).toBe(60);
+  expect(app!.reviewedTools?.write?.length).toBe(22);
+  expect(app!.reviewedTools?.destructive?.length).toBe(61);
+  expect(app!.agentInstructions).toMatchObject({
+    id: "neon-default-v1",
+    version: 1,
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});

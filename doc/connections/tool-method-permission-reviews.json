@@ -1694,8 +1694,8 @@
         "https://mcp.neon.tech/.well-known/oauth-protected-resource/mcp",
         "https://mcp.neon.tech/.well-known/oauth-authorization-server"
       ],
-      "reviewedAt": "2026-10-02",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "metadata-verified: Same live-verified https://mcp.neon.tech/mcp endpoint with 143 reviewed tools; browser live proof executed via project-scoped API key to maintain sandbox isolation."
     },
     {
       "app": "neon",
@@ -1710,8 +1710,8 @@
         "https://neon.com/docs/manage/api-keys",
         "https://mcp.neon.tech/.well-known/oauth-protected-resource/mcp"
       ],
-      "reviewedAt": "2026-10-02",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via project-scoped Bearer API key against https://mcp.neon.tech/mcp, discovered all 143 MCP tools (60 read, 22 write, 61 destructive) with 0 quarantined and all Read/Write defaulted to Allowed, and executed real Paperclip agent task CON-4 invoking describe_project and list_branches returning live sandbox project paperclip-sandbox (dry-band-66600777) and branches production (br-solitary-bread-be6befts) and paperclip-test (br-wandering-mouse-be82zkfq). (write/SQL mutations not exercised)",
       "keyPermissions": "Project, branch, compute, snapshot, SQL and schema changes within the key’s reach. A project-scoped key limits access to one project with Editor rights; personal and organization keys reach every project they can access. Paperclip cannot increase an existing key’s permissions."
     },
     {
