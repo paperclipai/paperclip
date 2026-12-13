@@ -3346,6 +3346,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "capsule-crm",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and inspect Capsule CRM contacts, organisations, opportunities, tasks, and projects, and create parties or follow-up tasks via the Capsule CRM v2 REST API.",
+      "evidence": [
+        "https://api.capsulecrm.com/api/v2",
+        "https://developer.capsulecrm.com/v2/overview/getting-started"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (read-only): Connected live via vaulted Personal Access Token against https://api.capsulecrm.com/api/v2, verified all 9 reviewed REST tools default to Allowed with Track D capsule-crm-default-v1 enabled, and ran real Paperclip Runner agent task executing capsule_crm_get_current_user, capsule_crm_search_parties, capsule_crm_get_party, capsule_crm_list_opportunities, capsule_crm_list_tasks, and capsule_crm_list_projects returning live contact 290997043 (Paperclip Test Contact). Not run live: capsule_crm_create_party, capsule_crm_create_task, reconnect, and revocation (write response handling and secret redaction are covered by unit tests).",
+      "keyPermissions": "Create a Personal Access Token in Capsule CRM My Preferences -> API Authentication Tokens. The token stays encrypted in the Paperclip vault."
     }
   ]
 }
