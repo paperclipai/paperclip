@@ -101,6 +101,7 @@ const DEFAULT_ROLE = "operator";
 const SENSITIVE_LOG_KEY_PATTERN =
   /(^|[_-])(auth|authorization|token|secret|password|api[_-]?key|private[_-]?key)([_-]|$)|^x-openclaw-(auth|token)$/i;
 
+const CLI_LIVE_SESSION_LIMIT_RE = /cli_live_session_limit/i;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1381,15 +1382,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
 
         if (waitStatus === "error") {
+          const errorMessage =
+            nonEmpty(waitPayload?.error) ??
+            lifecycleError ??
+            "OpenClaw gateway run failed";
           return {
             exitCode: 1,
             signal: null,
             timedOut: false,
-            errorMessage:
-              nonEmpty(waitPayload?.error) ??
-              lifecycleError ??
-              "OpenClaw gateway run failed",
+            errorMessage,
             errorCode: "openclaw_gateway_wait_error",
+            // The gateway's CLI backend was at its live-session cap. That clears
+            // as soon as another session ends, so let the bounded transient
+            // retry pick the run up instead of leaving the issue stuck.
+            ...(CLI_LIVE_SESSION_LIMIT_RE.test(errorMessage)
+              ? { errorFamily: "transient_upstream" as const }
+              : {}),
             resultJson: waitPayload,
           };
         }
