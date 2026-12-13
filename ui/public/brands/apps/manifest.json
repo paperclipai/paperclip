@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "instatus",
+      "provider": "Instatus",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/instatus.png",
+      "sourceUrl": "https://github.com/instatushq.png?size=256"
     }
   ]
 }

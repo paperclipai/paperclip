@@ -3376,6 +3376,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "instatus",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "List Instatus status pages, components, incidents, and maintenances, and publish incident updates or component status changes via Instatus's REST API.",
+      "evidence": [
+        "https://api.instatus.com",
+        "https://instatus.com/help/api"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against https://api.instatus.com, discovered all 8 REST tools (5 read, 3 write) defaulted to Allowed, and verified read-only actions (instatus_list_pages, instatus_list_components, instatus_list_incidents, instatus_list_maintenances) live; write mutations, reconnect, and revocation not-run live.",
+      "keyPermissions": "Create an API key in Instatus Dashboard -> Developer -> API Keys. Paperclip stores the key in its encrypted vault and sends it as a Bearer token to https://api.instatus.com."
     }
   ]
 }
