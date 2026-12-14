@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -3822,8 +3823,7 @@ export function secretService(db: Db | DbTransaction) {
   }
 
   function lockSecretRemovalAgents(tx: DbTransaction, companyId: string) {
-    return tx.select({ id: agents.id }).from(agents)
-      .where(eq(agents.companyId, companyId)).orderBy(agents.id).for("no key update");
+    return lockAgentRuntimeEvents(tx, companyId, { includeAllStatuses: true });
   }
 
   async function claimSecretRemoval(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions) {
