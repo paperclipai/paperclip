@@ -6257,7 +6257,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
-  const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
+  const missingConversationAgentId = !conversation?.agent && issue?.conversationAgentId
+    && !agents?.some((agent) => agent.id === issue.conversationAgentId)
+    ? issue.conversationAgentId
+    : null;
+  const conversationAgentFallback = useQuery({
+    queryKey: queryKeys.agents.detail(missingConversationAgentId ?? ""),
+    queryFn: () => agentsApi.get(missingConversationAgentId!, issue!.companyId),
+    enabled: Boolean(missingConversationAgentId && issue?.companyId),
+  });
+  const conversationAgent = conversation?.agent
+    ?? agents?.find(agent => agent.id === issue?.conversationAgentId)
+    ?? (conversationAgentFallback.data?.companyId === issue?.companyId ? conversationAgentFallback.data : undefined);
   const breadcrumbParent = issue?.ancestors?.[0];
   const breadcrumbParentRef = breadcrumbParent && !isLockedIssueStub(breadcrumbParent)
     ? breadcrumbParent.identifier ?? breadcrumbParent.id
@@ -9118,11 +9129,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
                       ? "Agent Chat is disabled in Experimental settings."
-                      : cloudTrial.llmBlocked
-                        ? "Connect a model provider to send messages."
-                        : treeControlStateError
-                          ? "Couldn’t check whether this task is paused. Refresh to try again."
-                          : null
+                      : conversationAgent?.status === "terminated"
+                        ? "This agent is terminated. Restore it to continue the conversation."
+                        : cloudTrial.llmBlocked
+                          ? "Connect a model provider to send messages."
+                          : treeControlStateError
+                            ? "Couldn’t check whether this task is paused. Refresh to try again."
+                            : null
                   }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}

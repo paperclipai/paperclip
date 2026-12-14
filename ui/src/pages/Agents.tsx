@@ -93,10 +93,10 @@ function matchesSearch(agent: Pick<Agent, "name" | "role" | "title">, query: str
   return words.every(word => text.includes(word));
 }
 
-export function filterAgents(agents: Agent[], tab: FilterTab, builtInAgentIds: Set<string>, query = ""): Agent[] {
+export function filterAgents(agents: Agent[], tab: FilterTab, builtInAgentIds: Set<string>, query = "", includeTerminated = false): Agent[] {
   return agents
     .filter((a) => {
-      if (HIDDEN_AGENT_STATUSES.has(a.status) || !matchesSearch(a, query)) return false;
+      if (a.status === "pending_approval" || (!includeTerminated && HIDDEN_AGENT_STATUSES.has(a.status)) || !matchesSearch(a, query)) return false;
       // The `builtin` filter keys on the built-in marker, not agent status.
       if (tab === "builtin") return builtInAgentIds.has(a.id);
       return matchesFilter(a.status, tab);
@@ -242,10 +242,11 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   }, [builtInAgents, builtInAgentsEnabled]);
   const builtInAgentIds = useMemo(() => new Set(builtInByAgentId.keys()), [builtInByAgentId]);
   const [configureState, setConfigureState] = useState<BuiltInAgentState | null>(null);
+  const [showTerminated, setShowTerminated] = useState(false);
 
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    queryKey: queryKeys.agents.list(selectedCompanyId!, { includeTerminated: showTerminated }),
+    queryFn: () => agentsApi.list(selectedCompanyId!, { includeTerminated: showTerminated }),
     enabled: !!selectedCompanyId,
   });
   const { data: agents, isLoading } = agentsQuery;
@@ -336,9 +337,11 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     }
   }, [navigate, requestedTab]);
 
-  const eligibleAgents = useMemo(() => (agents ?? []).filter(agent => !HIDDEN_AGENT_STATUSES.has(agent.status)), [agents]);
-  const filtered = useMemo(() => filterAgents(eligibleAgents, tab, builtInAgentIds, query)
-    .filter(rosterFilters.matches), [eligibleAgents, tab, builtInAgentIds, query, rosterFilters.matches]);
+  const eligibleAgents = useMemo(() => (agents ?? []).filter(agent =>
+    agent.status !== "pending_approval" && (showTerminated || !HIDDEN_AGENT_STATUSES.has(agent.status)),
+  ), [agents, showTerminated]);
+  const filtered = useMemo(() => filterAgents(eligibleAgents, tab, builtInAgentIds, query, showTerminated)
+    .filter(rosterFilters.matches), [eligibleAgents, tab, builtInAgentIds, query, showTerminated, rosterFilters.matches]);
   // Keep hierarchy placement stable while search/filter only changes card emphasis.
   const visibleOrg = useMemo(() => filterOrgTree(orgTree ?? [], "all", builtInAgentIds), [orgTree, builtInAgentIds]);
   const matchingAgentIds = useMemo(() => new Set(filtered.map(agent => agent.id)), [filtered]);
@@ -415,9 +418,10 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
         ) : (
           <AgentAvatar agent={agent} size={32} />
         )}
-        secondaryRowClassName={cn("pl-11", !builtInCluster && !showEnvironmentColumn && !agent.lastHeartbeatAt && "sm:hidden")}
-        secondaryRow={(agent.status === "paused" || builtInCluster || showEnvironmentColumn || agent.lastHeartbeatAt) && (
+        secondaryRowClassName={cn("pl-11", agent.status !== "terminated" && !builtInCluster && !showEnvironmentColumn && !agent.lastHeartbeatAt && "sm:hidden")}
+        secondaryRow={(agent.status === "paused" || agent.status === "terminated" || builtInCluster || showEnvironmentColumn || agent.lastHeartbeatAt) && (
           <div className="flex flex-wrap items-center gap-2">
+            {agent.status === "terminated" && <AgentStatusBadge status="terminated" />}
             {builtInCluster}
             {showEnvironmentColumn && <span className="text-xs text-muted-foreground" title={resolveRenderedEnvironment(agent.id).title}>
               {resolveRenderedEnvironment(agent.id).label} · {resolveRenderedEnvironment(agent.id).detail}
@@ -452,7 +456,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
       <div className={effectiveView === "org" ? "agents-org-toolbar" : undefined}>
         <AgentsToolbar orgActions={visibleOrg.length ? chartActions : undefined} orgControlsRef={setOrgControlsContainer} query={query} onQueryChange={setQuery} view={effectiveView} onViewChange={setView}
           hideViewToggle={forceListView} onNewAgent={openNewAgent}
-          filters={<AgentRosterFilters {...rosterFilters} count={filtered.length} compact />} />
+          filters={<AgentRosterFilters {...rosterFilters} count={filtered.length} compact showTerminated={effectiveView === "list" ? showTerminated : false} onShowTerminatedChange={effectiveView === "list" ? setShowTerminated : undefined} />} />
       </div>
 
       <div className={cn("min-h-0 space-y-4", effectiveView === "org" && "agents-org-content flex flex-1 flex-col")}>

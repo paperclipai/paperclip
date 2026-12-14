@@ -602,10 +602,13 @@ export function AgentDetail() {
   // Invoke / pause / resume / terminate / duplicate / reset live in the shared
   // AgentActionButtons component. Approval and lifecycle retry stay in the detail header.
   const agentAction = useMutation({
-    mutationFn: async (action: "approve" | "retryLifecycle") => {
+    mutationFn: async (action: "approve" | "retryLifecycle" | "restore") => {
       if (!agentLookupRef) return Promise.reject(new Error("No agent reference"));
       if (action === "approve") {
         return agentsApi.approve(agentLookupRef, resolvedCompanyId ?? undefined);
+      }
+      if (action === "restore") {
+        return agentsApi.restore(agentLookupRef, resolvedCompanyId ?? undefined);
       }
       return agentsApi.retryLifecycle(agentLookupRef, resolvedCompanyId ?? undefined);
     },
@@ -1000,6 +1003,29 @@ export function AgentDetail() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {currentAgent.status === "terminated" && (
+        <InlineBanner
+          tone="warning"
+          title="Agent terminated"
+          actions={
+            currentAgent.lifecycleState === "terminated" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => agentAction.mutate("restore")}
+                disabled={agentAction.isPending || hasInvalidOrgChain}
+                title={hasInvalidOrgChain ? "Repair this agent's reporting chain before restoring it" : undefined}
+              >
+                {agentAction.isPending ? "Restoring…" : "Restore agent"}
+              </Button>
+            ) : undefined
+          }
+        >
+          This agent is terminated and cannot accept new work or chat messages. Its run history and
+          configuration are preserved.
+        </InlineBanner>
+      )}
 
       {builtInState && (
         <InlineBanner

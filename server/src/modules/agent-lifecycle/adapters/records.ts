@@ -31,6 +31,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           throw conflict("Agent setup is no longer available");
         }
         if (options?.setupAgentId && !setup) throw notFound("Agent setup not found");
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`agent-shortname:${companyId}`}, 0))`);
         const prepared = await effects.prepareHire(txDb, companyId, data, options);
         const status = options?.setupOnly ? "paused" : data.status;
         const pauseReason = options?.setupOnly ? "setup" : data.pauseReason;

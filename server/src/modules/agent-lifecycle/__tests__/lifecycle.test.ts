@@ -1338,6 +1338,65 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await store.change(agent.id, "complete", { owner: "first", version: claim!.lifecycleVersion })).toBeNull();
     expect(await store.claim(agent.id, "second", new Date())).not.toBeNull();
   });
+
+  it("restores a terminated agent for board actors, rejects agent actors, and supports includeTerminated", async () => {
+    const agent = await hire("terminated");
+    function app(actor: Express.Request["actor"]) {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = actor; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler); return app;
+    }
+    const board: Express.Request["actor"] = { type: "board", source: "session", userId: "board", companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "admin" })
+      .onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey => ({
+      companyId, principalType: "user", principalId: "board", permissionKey,
+    }))).onConflictDoNothing();
+
+    const defaultList = await request(app(board)).get(`/api/companies/${companyId}/agents`);
+    expect(defaultList.status).toBe(200);
+    expect(defaultList.body.some((row: { id: string }) => row.id === agent.id)).toBe(false);
+
+    const terminatedList = await request(app(board)).get(`/api/companies/${companyId}/agents?includeTerminated=true`);
+    expect(terminatedList.status).toBe(200);
+    expect(terminatedList.body.some((row: { id: string }) => row.id === agent.id)).toBe(true);
+
+    await request(app(board)).get(`/api/companies/${companyId}/agents?includeTerminated=invalid`).expect(400);
+
+    await request(app({ type: "agent", source: "agent_key", companyId, agentId: agent.id }))
+      .post(`/api/agents/${agent.id}/restore`).send({}).expect(403);
+
+    const restored = await request(app(board)).post(`/api/agents/${agent.id}/restore`).send({});
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(restored.body.lifecycleState).toBe("preparing");
+    expect(restored.body.status).toBe("paused");
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.restored"))))
+      .toEqual([expect.objectContaining({ actorType: "user", actorId: "board" })]);
+  });
+
+  it("rejects restoring a terminated agent when another active agent owns its shortname", async () => {
+    const original = await hire("terminated");
+    await db.update(agents).set({ name: "Worker" }).where(eq(agents.id, original.id));
+    const replacement = await hire("ready");
+    await db.update(agents).set({ name: "Worker" }).where(eq(agents.id, replacement.id));
+    function app(actor: Express.Request["actor"]) {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = actor; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler); return app;
+    }
+    const board: Express.Request["actor"] = { type: "board", source: "session", userId: "board", companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "admin" })
+      .onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey => ({
+      companyId, principalType: "user", principalId: "board", permissionKey,
+    }))).onConflictDoNothing();
+    const collision = await request(app(board)).post(`/api/agents/${original.id}/restore`).send({});
+    expect(collision.status).toBe(409);
+    expect(collision.body.error).toContain("shortname 'worker'");
+    expect((await current(original.id)).lifecycleState).toBe("terminated");
+  });
 });
 
 describe("lifecycle transition rules", () => {
@@ -1347,6 +1406,9 @@ describe("lifecycle transition rules", () => {
     expect(transition("terminating", "complete")).toBe("cleaning_up");
     expect(transition("cleaning_up", "complete")).toBe("terminated");
     expect(() => transition("terminated", "resume")).toThrow();
+    expect(transition("terminated", "restore")).toBe("preparing");
+    expect(transition("ready", "restore")).toBe("ready");
+    expect(() => transition("rejected", "restore")).toThrow();
     expect(transition("terminating", "terminate")).toBe("terminating");
   });
 });

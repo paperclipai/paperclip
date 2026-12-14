@@ -30,7 +30,7 @@ export function useAgentRosterFilters(companyId: string | null, agents: Agent[] 
   };
 }
 
-export function AgentRosterFilters({ filters, options, onChange, activeCount, count, connectionError, retryConnections, compact = false }: {
+export function AgentRosterFilters({ filters, options, onChange, activeCount, count, connectionError, retryConnections, compact = false, showTerminated = false, onShowTerminatedChange }: {
   filters: FilterState;
   options: Record<AgentRosterFilterField, AgentRosterOption[]>;
   onChange: (filters: FilterState) => void;
@@ -39,20 +39,23 @@ export function AgentRosterFilters({ filters, options, onChange, activeCount, co
   compact?: boolean;
   connectionError?: unknown;
   retryConnections: () => void;
+  showTerminated?: boolean;
+  onShowTerminatedChange?: (show: boolean) => void;
 }) {
+  const totalActiveCount = activeCount + (showTerminated ? 1 : 0);
   return <div data-canonical-toolbar="agent-filters" role="toolbar" aria-label="Agent filters" className={cn("flex flex-wrap items-center gap-3", !compact && "justify-between")}>
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant={compact ? "outline" : "ghost"} size="icon" aria-label="Filter agents" title={activeCount ? `Filters: ${activeCount}` : "Filter agents"}
-          className={cn("relative shrink-0", compact && "design-toolbar-icon", activeCount > 0 && "text-blue-600 dark:text-blue-400")}>
+        <Button variant={compact ? "outline" : "ghost"} size="icon" aria-label="Filter agents" title={totalActiveCount ? `Filters: ${totalActiveCount}` : "Filter agents"}
+          className={cn("relative shrink-0", compact && "design-toolbar-icon", totalActiveCount > 0 && "text-blue-600 dark:text-blue-400")}>
           <Filter className="size-3.5" aria-hidden />
-          {activeCount > 0 && <span aria-hidden className="absolute -right-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">{activeCount}</span>}
+          {totalActiveCount > 0 && <span aria-hidden className="absolute -right-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">{totalActiveCount}</span>}
         </Button>
       </PopoverTrigger>
       <PopoverContent aria-label="Agent filter choices" align="start" className="max-h-96 w-72 space-y-3 overflow-y-auto p-3">
         <div className="flex items-center justify-between">
           <span className="text-sm font-medium">Filters</span>
-          {activeCount > 0 && <Button variant="ghost" size="sm" onClick={() => onChange(emptyAgentRosterFilters)}>Clear filters</Button>}
+          {totalActiveCount > 0 && <Button variant="ghost" size="sm" onClick={() => { onChange(emptyAgentRosterFilters); onShowTerminatedChange?.(false); }}>Clear filters</Button>}
         </div>
         {agentRosterFilterFields.map(field => <label key={field} className="block space-y-1 text-xs font-medium text-muted-foreground">
           <span>{labels[field]}</span>
@@ -63,6 +66,17 @@ export function AgentRosterFilters({ filters, options, onChange, activeCount, co
             {options[field].map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
           </NativeSelect>
         </label>)}
+        {onShowTerminatedChange && (
+          <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs font-medium text-muted-foreground">
+            <input
+              type="checkbox"
+              className="h-4 w-4 rounded border-border accent-primary"
+              checked={showTerminated}
+              onChange={(event) => onShowTerminatedChange(event.target.checked)}
+            />
+            <span>Show terminated agents</span>
+          </label>
+        )}
       </PopoverContent>
     </Popover>
     {!compact && <span className="text-xs text-muted-foreground">{count} {count === 1 ? "agent" : "agents"}</span>}
