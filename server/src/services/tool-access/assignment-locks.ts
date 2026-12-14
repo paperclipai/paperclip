@@ -1,6 +1,7 @@
 import { currentPluginInteractionOrigin } from "../plugin-interaction-context.js";
+import { lockAgentRuntimeEvents } from "../agent-runtime-locks.js";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { agents, toolApplications, toolCatalogEntries, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
+import { toolApplications, toolCatalogEntries, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
 import type { CreateToolProfileEntryForProfile } from "@paperclipai/shared";
 import type { ToolAccessMutationDb } from "./types.js";
 export async function lockConnectionManagedProfiles(client: ToolAccessMutationDb, companyId: string, connectionId: string) {
@@ -33,10 +34,7 @@ export async function lockToolAssignmentAgents(client: ToolAccessMutationDb, com
   const sourceAgentId = currentPluginInteractionOrigin()?.agentId ?? actorAgentId;
   if (sourceAgentId) ids.push(sourceAgentId);
   if (!allAgents && !ids.length) return;
-  await client.select({ id: agents.id }).from(agents)
-    .where(and(eq(agents.companyId, companyId), or(sql`${agents.status} NOT IN ('pending_approval', 'terminated')`, ids.length ? inArray(agents.id, ids) : undefined),
-      allAgents ? undefined : inArray(agents.id, ids)))
-    .orderBy(agents.id).for("no key update");
+  await lockAgentRuntimeEvents(client, companyId, { allActive: allAgents, agentIds: ids });
 }
 
 export async function lockToolConnectionRuntimeInputs(client: ToolAccessMutationDb, companyId: string, connectionId: string) {

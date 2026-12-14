@@ -1,4 +1,5 @@
 import { canActorReadIssuePrivacy } from "./authorization.js";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "./connection-management.js";
@@ -1411,9 +1412,7 @@ export function connectionIntentService(db: Db) {
         if (payload.purpose !== "ai") throw conflict("AI authentication cannot satisfy a tool connection request");
         let managed;
         if (options.validatedAdoption) {
-          await tx.select({ id: agents.id }).from(agents)
-            .where(and(eq(agents.companyId, loaded.issue.companyId), sql`${agents.status} NOT IN ('pending_approval', 'terminated')`))
-            .orderBy(agents.id).for("no key update");
+          await lockAgentRuntimeEvents(tx, loaded.issue.companyId, { allActive: true });
           const [agent] = await tx.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId))).for("no key update");
           if (!agent || agent.runtimeConfig.aiConnection || agent.updatedAt.getTime() !== options.validatedAdoption.agentUpdatedAt.getTime()) {
             throw conflict("The agent changed during validation. Reload the task and try again.");

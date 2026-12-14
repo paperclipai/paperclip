@@ -142,7 +142,19 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
   }, 30_000);
 
   it("serializes concurrent runtime invalidations for the same agent so a higher event ID cannot commit before a lower one", async () => {
-    const commitOrder: string[] = [];
+    const beforeEvents = await db
+      .select({ id: resourceLifecycleEvents.id })
+      .from(resourceLifecycleEvents)
+      .where(
+        and(
+          eq(resourceLifecycleEvents.companyId, companyId),
+          eq(resourceLifecycleEvents.resourceType, "agent_runtime"),
+          eq(resourceLifecycleEvents.resourceId, agentId),
+        ),
+      );
+    const maxBeforeId = beforeEvents.reduce((max, row) => (row.id > max ? row.id : max), 0);
+
+    const committedOrder: string[] = [];
     let markFirstInserted!: () => void;
     const firstInserted = new Promise<void>((resolve) => {
       markFirstInserted = resolve;
@@ -159,30 +171,58 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
         .where(eq(toolConnections.id, connectionId));
       markFirstInserted();
       await firstCanCommit;
-      commitOrder.push("tx1");
+    }).then(() => {
+      committedOrder.push("tx1");
     });
 
     await firstInserted;
 
-    let tx2FinishedBeforeTx1 = false;
+    let tx2Pid: number | null = null;
     const tx2 = db.transaction(async (tx) => {
+      const [row] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+      tx2Pid = Number(row!.pid);
       await tx
         .update(toolConnections)
         .set({ name: "Concurrent Update 2", updatedAt: new Date() })
         .where(eq(toolConnections.id, secondConnectionId));
-      if (commitOrder.length === 0) tx2FinishedBeforeTx1 = true;
-      commitOrder.push("tx2");
+    }).then(() => {
+      committedOrder.push("tx2");
     });
 
-    // Give tx2 time to hit the per-agent advisory lock while tx1 is still uncommitted.
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(tx2FinishedBeforeTx1).toBe(false);
-    expect(commitOrder).toEqual([]);
+    // Wait until PostgreSQL explicitly reports tx2 blocked on the per-agent advisory lock
+    // while tx1 is still uncommitted, proving tx2 cannot bypass tx1 and commit out of order.
+    let tx2BlockedOnAdvisory = false;
+    for (let poll = 0; poll < 500 && !tx2BlockedOnAdvisory; poll++) {
+      if (tx2Pid !== null) {
+        const [activity] = await db.execute<{ wait_event_type: string | null; wait_event: string | null }>(
+          sql`SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = ${tx2Pid}`,
+        );
+        if (activity?.wait_event_type === "Lock" && activity?.wait_event === "advisory") {
+          tx2BlockedOnAdvisory = true;
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(tx2BlockedOnAdvisory).toBe(true);
+    expect(committedOrder).toEqual([]);
 
     allowFirstCommit();
     await Promise.all([tx1, tx2]);
 
-    expect(tx2FinishedBeforeTx1).toBe(false);
-    expect(commitOrder).toEqual(["tx1", "tx2"]);
+    expect(committedOrder).toEqual(["tx1", "tx2"]);
+    const committedEvents = await db
+      .select({ id: resourceLifecycleEvents.id })
+      .from(resourceLifecycleEvents)
+      .where(
+        and(
+          eq(resourceLifecycleEvents.companyId, companyId),
+          eq(resourceLifecycleEvents.resourceType, "agent_runtime"),
+          eq(resourceLifecycleEvents.resourceId, agentId),
+          gt(resourceLifecycleEvents.id, maxBeforeId),
+        ),
+      );
+    expect(committedEvents.length).toBeGreaterThanOrEqual(2);
   }, 30_000);
 });
