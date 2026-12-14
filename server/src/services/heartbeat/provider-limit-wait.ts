@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
@@ -211,7 +211,9 @@ export type ProviderLimitWaitRelease =
  * Makes waiting provider limit retries due now, so each rechecks availability
  * through the normal dispatch path. The recheck reads only saved evidence and
  * holds the run again, with no provider work, when the same account is still
- * out of allowance. A user reply also rechecks a connection pool wait.
+ * out of allowance. A user reply also rechecks a connection pool wait. A
+ * connection change or revocation also releases transient retries scheduled
+ * for a provider quota reset.
  */
 export async function releaseProviderLimitWaits(db: Db, input: {
   companyId: string;
@@ -250,7 +252,33 @@ export async function releaseProviderLimitWaits(db: Db, input: {
         ? inArray(waitRun.errorCode, ["provider_limit_wait", "ai_connection_pool_exhausted"])
         : eq(waitRun.errorCode, "provider_limit_wait"),
     ));
-  let released = candidates;
+  // A provider quota failure also schedules an ordinary transient retry at the
+  // reported reset. That reset belongs to the account the failure came from,
+  // so a connection change or revocation makes those retries due now too.
+  const quotaRetries = input.reason === "user_reply" ? [] : await db
+    .select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+      limitGrantId: sql<string | null>`${waitRun.contextSnapshot} -> 'aiConnection' ->> 'grantId'`,
+      sourceRunId: sql<string | null>`null`,
+    })
+    .from(heartbeatRuns)
+    .innerJoin(waitRun, and(eq(waitRun.id, heartbeatRuns.retryOfRunId), eq(waitRun.companyId, heartbeatRuns.companyId)))
+    .where(and(
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.status, "scheduled_retry"),
+      sql`${heartbeatRuns.scheduledRetryReason} is distinct from ${AI_CONNECTION_POOL_WAIT_RETRY_REASON}`,
+      gt(heartbeatRuns.scheduledRetryAt, now),
+      ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
+      ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),
+      or(
+        eq(waitRun.errorCode, "provider_quota"),
+        sql`${waitRun.resultJson} ->> 'errorFamily' = 'provider_quota'`,
+        sql`${heartbeatRuns.contextSnapshot} ->> 'errorFamily' = 'provider_quota'`,
+      ),
+    ));
+  let released = [...candidates, ...quotaRetries];
   if (input.grantIds) {
     // Waits saved before the grant was recorded on them name their evidence run.
     const sourceRunIds = candidates.flatMap(row => !row.limitGrantId && row.sourceRunId && UUID.test(row.sourceRunId) ? [row.sourceRunId] : []);
@@ -261,7 +289,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       const credential = runProviderLimitCredential(source.contextSnapshot);
       return [source.id, credential.kind === "grants" ? credential.grantIds[0] : null] as const;
     }));
-    released = candidates.filter(row => {
+    released = released.filter(row => {
       const grantId = row.limitGrantId ?? (row.sourceRunId ? sourceGrant.get(row.sourceRunId) : null);
       return Boolean(grantId && input.grantIds!.includes(grantId));
     });
@@ -278,7 +306,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     const updated = await tx.update(heartbeatRuns)
       .set({
         scheduledRetryAt: now,
-        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ scheduledRetryAt: now.toISOString(), providerLimitRecheck: recheck })}::jsonb`,
+        // The old account's reset must not hold the retry again downstream.
+        contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'providerQuotaRetryNotBefore' - 'transientRetryNotBefore') || ${JSON.stringify({ scheduledRetryAt: now.toISOString(), providerLimitRecheck: recheck })}::jsonb`,
         updatedAt: now,
       })
       .where(and(
