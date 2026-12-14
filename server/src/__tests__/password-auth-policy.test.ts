@@ -80,7 +80,6 @@ describeEmbeddedPostgres("password auth switch against the real auth mount", () 
       port: 41998,
     } as unknown as Config, [ORIGIN]);
     const app = express();
-    // Mounted the way `createApp` mounts it.
     app.use("/api/auth", passwordAuthGuard({ disabled: isPasswordAuthDisabled() }));
     app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
     return { auth, app };
@@ -97,7 +96,6 @@ describeEmbeddedPostgres("password auth switch against the real auth mount", () 
       .send({ email, password: PASSWORD });
     expect(signIn.status).toBe(404);
 
-    // Belt and braces: the auth library itself has password auth turned off.
     const direct = await auth.handler(new Request(`${ORIGIN}/api/auth/sign-up/email`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: ORIGIN },
