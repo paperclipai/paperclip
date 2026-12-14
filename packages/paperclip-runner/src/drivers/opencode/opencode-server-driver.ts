@@ -2282,7 +2282,11 @@ class OpenCodeHarnessSession implements HarnessSession {
       ["tool", "tool-call", "tool_call"].includes(partType) &&
       text(record(part.state).status).toLowerCase() === "completed";
     const workspaceKey = `${turnId}:${partId}`;
-    if (partType === "patch" || (isCompletedToolPart && !this.#recordedWorkspaceToolParts.has(workspaceKey))) {
+    if (
+      turnId === this.#activeTurnId &&
+      (partType === "patch" ||
+        (isCompletedToolPart && !this.#recordedWorkspaceToolParts.has(workspaceKey)))
+    ) {
       const files = openCodeWorkspaceFilesFromPart(part, this.#workingRoots);
       const payload = mergeOpenCodeWorkspaceChange(
         this.#workspaceChangesByTurn.get(turnId),

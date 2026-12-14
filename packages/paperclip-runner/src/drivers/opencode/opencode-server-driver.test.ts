@@ -35,6 +35,10 @@ import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSA
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
 import { createSanitizedOpenCodeRunnerEnvironment } from "../../live/runnerd-codex-transport.js";
 import { localIntegrityBoundaryGolden } from "../../../test-support/local-integrity-boundary-golden.js";
+import {
+  collectTurnEvents,
+  TURN_TERMINAL_EVENT_TYPES,
+} from "../../../test-support/opencode-chat-upstream.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import {
   OpenCodeServerDriver,
@@ -67,29 +71,6 @@ beforeAll(async () => {
   // Tests launch the fixture directly; it must not depend on run order.
   await chmod(fixture, 0o755);
 });
-
-const TURN_TERMINAL_EVENT_TYPES = new Set([
-  "turn.completed",
-  "turn.failed",
-  "turn.interrupted",
-  "turn.cancelled",
-]);
-
-/**
- * The session event stream stays open past a turn boundary so a session can
- * run more turns. Read one turn's events by stopping at its terminal event,
- * the same rule the production consumer applies.
- */
-async function collectTurnEvents(
-  events: AsyncIterable<PrpEvent>,
-): Promise<PrpEvent[]> {
-  const collected: PrpEvent[] = [];
-  for await (const event of events) {
-    collected.push(event);
-    if (TURN_TERMINAL_EVENT_TYPES.has(event.eventType)) break;
-  }
-  return collected;
-}
 
 function runtimeContext(
   skillRoot: string,
