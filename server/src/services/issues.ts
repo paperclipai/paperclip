@@ -1979,7 +1979,7 @@ export interface IssueFilters {
    * five-way `touchedByUserCondition`. Same rows and order. Requires
    * `touchedByUserId`; ignored with search or `oneChildPerParent`.
    */
-  touchedCandidates?: "participation";
+  touchedCandidates?: "participation" | "scan";
   inboxArchivedByUserId?: string;
   inboxArchive?: { userId: string; mode: IssueInboxArchiveFilter };
   unreadForUserId?: string;
@@ -8943,10 +8943,12 @@ export function issueService(db: Db) {
       const rawSearch = filters?.q?.trim() ?? "";
       const hasSearch = rawSearch.length > 0;
       const taskSearch = parseTaskSearch(rawSearch);
-      // Rank page ids from the user's participation set, then load full rows
-      // only for that page (see IssueFilters.touchedCandidates).
-      const participationCandidates = filters?.touchedCandidates === "participation"
-        && touchedByUserId !== undefined && !hasSearch && !filters?.oneChildPerParent
+      const participationUserId = touchedByUserId ?? unreadForUserId;
+      const participationCandidates = filters?.touchedCandidates !== "scan"
+        && participationUserId !== undefined
+        && !hasSearch
+        && !filters?.oneChildPerParent
+        && (!filters?.issueIds || filters?.touchedCandidates === "participation")
         && options?.rows !== "blocker_attention_roots";
       const agentParticipationCandidates = Boolean(filters?.participantAgentId)
         && !participationCandidates && !hasSearch && !filters?.oneChildPerParent
@@ -8993,7 +8995,7 @@ export function issueService(db: Db) {
       if (filters?.assigneeUserId) {
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
       }
-      if (touchedByUserId && !participationCandidates) {
+      if (touchedByUserId && !(participationCandidates && participationUserId === touchedByUserId)) {
         conditions.push(touchedByUserCondition(companyId, touchedByUserId));
       }
       if (inboxArchivedByUserId && !participationCandidates) {
@@ -9002,7 +9004,11 @@ export function issueService(db: Db) {
         );
       }
       if (unreadForUserId) {
-        conditions.push(unreadForUserCondition(companyId, unreadForUserId));
+        conditions.push(
+          unreadForUserCondition(companyId, unreadForUserId, undefined, {
+            alreadyTouched: participationCandidates && participationUserId === unreadForUserId,
+          }),
+        );
       }
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
@@ -9127,7 +9133,7 @@ export function issueService(db: Db) {
         participationCandidates,
         agentParticipationCandidates,
         participantAgentId: filters?.participantAgentId,
-        touchedByUserId,
+        touchedByUserId: participationUserId,
         inboxArchivedByUserId,
         hasSearch,
         taskSearch,
@@ -9175,7 +9181,7 @@ export function issueService(db: Db) {
           contextUserId
             ? timePhase("user_stats", () =>
                 userCommentStatsForIssues(db, companyId, contextUserId, targetIds, {
-                  alreadyTouched: participationCandidates && contextUserId === touchedByUserId,
+                  alreadyTouched: participationCandidates && contextUserId === participationUserId,
                 }),
               )
             : Promise.resolve([]),
