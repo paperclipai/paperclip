@@ -53,7 +53,7 @@ describe("issue_recovery_actions query plans under force_generic_plan", () => {
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-recovery-plan-");
-    db = createDb(temporary.connectionString, { maxConnections: 4, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    db = createDb(temporary.connectionString, { maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
     companyId = randomUUID();
     otherCompanyId = randomUUID();
     agentId = randomUUID();
