@@ -79,6 +79,7 @@ export interface RecordToolStreamedFile {
   filePath: string;
   filename: string;
   contentType: string;
+  spoolLeaseToken?: string;
   cleanup: () => Promise<void>;
 }
 
@@ -836,12 +837,14 @@ async function attachRecordFile(ctx: RecordToolContext) {
     let filename: string;
     let sourceContentType: string | undefined;
     let fileBlob: Blob;
+    let spoolLeaseToken: string | undefined;
 
     if (ctx.openFile) {
       const streamed = await ctx.openFile(sourceRef);
       cleanup = streamed.cleanup;
       filename = streamed.filename;
       sourceContentType = streamed.contentType;
+      spoolLeaseToken = streamed.spoolLeaseToken;
       const ext = extname(filename).toLowerCase();
       const contentType =
         parsed.contentType ||
@@ -869,12 +872,16 @@ async function attachRecordFile(ctx: RecordToolContext) {
     }
     form.set("file", fileBlob, filename);
 
+    const headers: Record<string, string> = {};
+    if (ctx.runId) headers["X-Paperclip-Run-Id"] = ctx.runId;
+    if (spoolLeaseToken) headers["X-Paperclip-Spool-Lease"] = spoolLeaseToken;
+
     const response = await fetchPaperclipApiMultipart({
       apiUrl: ctx.apiUrl,
       token: ctx.token,
       path: recordApiPath(ctx.companyId, recordId, "/attachments"),
       form,
-      headers: ctx.runId ? { "X-Paperclip-Run-Id": ctx.runId } : undefined,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       timeoutMs: RECORD_ATTACHMENT_UPLOAD_TIMEOUT_MS,
       fetcher: ctx.fetcher,
     });

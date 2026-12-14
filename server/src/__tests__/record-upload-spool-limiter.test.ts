@@ -36,6 +36,35 @@ describe("createRecordUploadSpoolLimiter", () => {
     b1.release();
     expect(limiter.snapshot()).toEqual({ activeCount: 0, activeBytes: 0, activeCompanies: 0 });
   });
+
+  it("shares the parent concurrency slot across loopback uploads even when limit is 1 while counting both copies' bytes", () => {
+    const limiter = createRecordUploadSpoolLimiter(() => ({
+      maxConcurrent: 1,
+      maxPerCompany: 1,
+      maxTotalBytes: 1000,
+    }));
+
+    const parent = limiter.acquire("company-a");
+    parent.recordBytes(400);
+
+    // Child lease with valid same-company parent token inherits the concurrency slot
+    const child = limiter.acquire("company-a", parent.token);
+    expect(limiter.snapshot()).toEqual({ activeCount: 1, activeBytes: 400, activeCompanies: 1 });
+
+    // Both copies still count toward the aggregate byte budget
+    child.recordBytes(400);
+    expect(limiter.snapshot()).toEqual({ activeCount: 1, activeBytes: 800, activeCompanies: 1 });
+    expect(() => child.recordBytes(201)).toThrow(/spool capacity exceeded/);
+
+    // Spoofed or cross-company tokens cannot bypass concurrency limits
+    expect(() => limiter.acquire("company-a", "forged-token")).toThrow(/Too many concurrent record uploads/);
+    expect(() => limiter.acquire("company-b", parent.token)).toThrow(/Too many concurrent record uploads/);
+
+    child.release();
+    expect(limiter.snapshot()).toEqual({ activeCount: 1, activeBytes: 400, activeCompanies: 1 });
+    parent.release();
+    expect(limiter.snapshot()).toEqual({ activeCount: 0, activeBytes: 0, activeCompanies: 0 });
+  });
 });
 
 describe("openWorkspaceUploadFile", () => {

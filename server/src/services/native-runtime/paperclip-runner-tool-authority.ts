@@ -2008,7 +2008,7 @@ export class PaperclipRunnerToolAuthority {
    */
   async #openRecordUploadFile(
     file: RunnerApiFile,
-  ): Promise<{ filePath: string; filename: string; contentType: string; cleanup: () => Promise<void> }> {
+  ): Promise<{ filePath: string; filename: string; contentType: string; spoolLeaseToken: string; cleanup: () => Promise<void> }> {
     const maxBytes = MAX_RECORD_ATTACHMENT_BYTES;
     await this.#assertDotApiFileAccess("", { files: [file] });
     const spoolLease = recordUploadSpoolLimiter.acquire(this.binding.companyId);
@@ -2088,6 +2088,7 @@ export class PaperclipRunnerToolAuthority {
           filePath: temp.filePath,
           filename: basename(file.path),
           contentType: "application/octet-stream",
+          spoolLeaseToken: spoolLease.token,
           cleanup: wrapCleanup(temp.cleanup),
         };
       }
@@ -2134,6 +2135,7 @@ export class PaperclipRunnerToolAuthority {
           filePath: temp.filePath,
           filename: asset.originalFilename ?? "file",
           contentType: asset.contentType,
+          spoolLeaseToken: spoolLease.token,
           cleanup: wrapCleanup(temp.cleanup),
         };
       }
@@ -2157,6 +2159,7 @@ export class PaperclipRunnerToolAuthority {
             filePath: streamed.filePath,
             filename: streamed.filename,
             contentType: "application/octet-stream",
+            spoolLeaseToken: spoolLease.token,
             cleanup: wrapCleanup(streamed.cleanup),
           };
         }
@@ -2180,6 +2183,7 @@ export class PaperclipRunnerToolAuthority {
             filePath: temp.filePath,
             filename: basename(file.path!),
             contentType: "application/octet-stream",
+            spoolLeaseToken: spoolLease.token,
             cleanup: wrapCleanup(temp.cleanup),
           };
         } catch (error) {
@@ -2197,6 +2201,7 @@ export class PaperclipRunnerToolAuthority {
             filePath: temp.filePath,
             filename: resolved.resource.title,
             contentType: resolved.resource.contentType ?? "application/octet-stream",
+            spoolLeaseToken: spoolLease.token,
             cleanup: wrapCleanup(temp.cleanup),
           };
         } finally {
@@ -2221,6 +2226,7 @@ export class PaperclipRunnerToolAuthority {
           filePath: temp.filePath,
           filename: basename(resolved.realPath),
           contentType: "application/octet-stream",
+          spoolLeaseToken: spoolLease.token,
           cleanup: wrapCleanup(temp.cleanup),
         };
       } finally {

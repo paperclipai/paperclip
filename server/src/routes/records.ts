@@ -669,7 +669,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
 
     let spoolLease: RecordUploadSpoolLease;
     try {
-      spoolLease = recordUploadSpoolLimiter.acquire(companyId);
+      spoolLease = recordUploadSpoolLimiter.acquire(
+        companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
     } catch (err) {
       if (err instanceof HttpError && err.status === 429) {
         res.setHeader("Retry-After", "5");
