@@ -235,7 +235,7 @@ export async function executionProjectionsForRuns(
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
           inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
-          eq(heartbeatRuns.status, "running"),
+          sql`${heartbeatRuns.status} = 'running'`,
         ))
         .groupBy(heartbeatRuns.agentId))
       : Promise.resolve([]),
