@@ -1,6 +1,6 @@
 import { receiptFingerprint } from "./receipt-fingerprint.js";
 import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport } from "@paperclipai/shared";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, authUsers, companies, companyMemberships, costEvents, heartbeatRuns, issues, projects, goals, aiSubscriptions } from "@paperclipai/db";
@@ -147,42 +147,78 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return event;
     },
 
-    summary: async (companyId: string, range?: CostDateRange) => withAccountingReadSnapshot(db, companyId, async (db) => {
-      const company = await db
-        .select()
-        .from(companies)
-        .where(eq(companies.id, companyId))
-        .then((rows) => rows[0] ?? null);
+    summary: async (companyId: string, range?: CostDateRange) => {
+      const resolvedRange = resolveCostDateRange(range);
+      const eventFrom = resolvedRange?.from
+        ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
+        : sql``;
+      const eventTo = resolvedRange?.to
+        ? sql`and ${costEvents.occurredAt} <= ${resolvedRange.to.toISOString()}::timestamptz`
+        : sql``;
+      const runFrom = resolvedRange?.from
+        ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) >= ${resolvedRange.from.toISOString()}::timestamptz`
+        : sql``;
+      const runTo = resolvedRange?.to
+        ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) <= ${resolvedRange.to.toISOString()}::timestamptz`
+        : sql``;
 
-      if (!company) throw notFound("Company not found");
+      const rows = await db.execute<{
+        budgetMonthlyCents: number;
+        eventCount: number;
+        estimatedEventCount: number;
+        unknownBillingEventCount: number;
+        unpricedEventCount: number;
+        total: number;
+        totalExact: string;
+        pendingRunCount: number;
+      }>(sql`
+        select
+          ${companies.budgetMonthlyCents} as "budgetMonthlyCents",
+          e.event_count as "eventCount",
+          e.estimated_event_count as "estimatedEventCount",
+          e.unknown_billing_event_count as "unknownBillingEventCount",
+          e.unpriced_event_count as "unpricedEventCount",
+          e.total_numeric::double precision as "total",
+          e.total_numeric::text as "totalExact",
+          p.pending_run_count as "pendingRunCount"
+        from ${companies}
+        cross join lateral (
+          select
+            count(*)::int as event_count,
+            count(*) filter (where ${costEvents.costStatus} = 'estimated')::int as estimated_event_count,
+            count(*) filter (where ${costEvents.billingType} = 'unknown')::int as unknown_billing_event_count,
+            count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int as unpriced_event_count,
+            coalesce(sum(${costEvents.costCents}), 0) as total_numeric
+          from ${costEvents}
+          where ${costEvents.companyId} = ${companies.id}
+            ${eventFrom}
+            ${eventTo}
+        ) e
+        cross join lateral (
+          select count(*)::int as pending_run_count
+          from ${heartbeatRuns}
+          where ${heartbeatRuns.companyId} = ${companies.id}
+            and ${heartbeatRuns.costAccountingPending} = true
+            and ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+            ${runFrom}
+            ${runTo}
+        ) p
+        where ${companies.id} = ${companyId}
+      `);
 
-      range = resolveCostDateRange(range);
-      const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
-      if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
-      if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
+      const row = Array.from(rows)[0];
+      if (!row) throw notFound("Company not found");
 
-      const [{ total, totalExact, eventCount, unpricedEventCount, estimatedEventCount, unknownBillingEventCount }] = await db
-        .select({
-          eventCount: sql<number>`count(*)::int`,
-          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`,
-          unknownBillingEventCount: sql<number>`count(*) filter (where ${costEvents.billingType} = 'unknown')::int`,
-          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
-          total: sumAsNumber(costEvents.costCents),
-          totalExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-        })
-        .from(costEvents)
-        .where(and(...conditions));
-
-      const pendingConditions = [eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.costAccountingPending, true),
-        inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "cancelled", "interrupted"])];
-      if (range?.from) pendingConditions.push(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) >= ${range.from.toISOString()}::timestamptz`);
-      if (range?.to) pendingConditions.push(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) <= ${range.to.toISOString()}::timestamptz`);
-      const [pending] = await db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(...pendingConditions));
-      const pendingRunCount = pending?.count ?? 0;
-      const spendCents = Number(total);
+      const eventCount = Number(row.eventCount);
+      const unpricedEventCount = Number(row.unpricedEventCount);
+      const unknownBillingEventCount = Number(row.unknownBillingEventCount);
+      const estimatedEventCount = Number(row.estimatedEventCount);
+      const pendingRunCount = Number(row.pendingRunCount);
+      const budgetCents = Number(row.budgetMonthlyCents);
+      const spendCents = Number(row.total);
       const utilization =
-        company.budgetMonthlyCents > 0
-          ? (spendCents / company.budgetMonthlyCents) * 100
+        budgetCents > 0
+          ? (spendCents / budgetCents) * 100
           : 0;
 
       return {
@@ -194,11 +230,11 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         pendingRunCount,
         pricingComplete: unpricedEventCount === 0 && pendingRunCount === 0,
         spendCents,
-        spendCentsExact: normalizeCents(totalExact),
-        budgetCents: company.budgetMonthlyCents,
+        spendCentsExact: normalizeCents(row.totalExact),
+        budgetCents,
         utilizationPercent: Number(utilization.toFixed(2)),
       };
-    }),
+    },
 
     issueTreeSummary: async (
       companyId: string,
