@@ -555,8 +555,16 @@ export async function openAntigravitySwarmRuntime(
       if (cancelled || stopReason === "cancelled") return stopped();
       const refusal = classifyAntigravityRefusalText(transcript);
       if (refusal) {
-        input.onTerminalSessionFailure?.({ category: refusal.kind === "authentication" ? "access" : "limit", title: refusal.message,
-          provider: { kind: refusal.kind, ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}), ...(refusal.status ? { status: refusal.status } : {}) } });
+        input.onTerminalSessionFailure?.({
+          category: refusal.kind === "authentication" ? "access" : "limit",
+          title: refusal.message,
+          provider: {
+            kind: refusal.kind,
+            ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}),
+            ...(refusal.status ? { status: refusal.status } : {}),
+            ...(refusal.retryAfterSeconds !== undefined ? { retryAfterSeconds: refusal.retryAfterSeconds } : {}),
+          },
+        });
         return failed(refusal.kind === "authentication" ? "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED" : "ANTIGRAVITY_SWARM_PROVIDER_REFUSED", refusal.message);
       }
       // The CLI reports its own failures (for example a toolbox it could not build)

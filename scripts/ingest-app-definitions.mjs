@@ -2239,6 +2239,7 @@ apps.push({
     }
   ]
 });
+apps.push(JSON.parse(fs.readFileSync(path.join(out, "google-workspace-closed-beta.json"), "utf8")));
 apps.push(JSON.parse(fs.readFileSync(path.join(out, "sparkmaas.json"), "utf8")));
 const captureFiles = definitionsOnly ? [] : fs
   .readdirSync(corpus)

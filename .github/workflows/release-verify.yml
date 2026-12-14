@@ -17,6 +17,11 @@ on:
         required: false
         default: true
         type: boolean
+      vitest_retry:
+        description: Number of Vitest retries for transient contention flakes (0 for release tags, 1 for Cloud readiness)
+        required: false
+        default: "0"
+        type: string
     outputs:
       runner_artifact_prefix:
         value: ${{ jobs.runner_binaries.outputs.artifact_prefix }}
@@ -26,7 +31,7 @@ on:
         value: ${{ jobs.runner_binary_targets.outputs.native_consumers }}
 
 env:
-  PAPERCLIP_VITEST_RETRY: "0"
+  PAPERCLIP_VITEST_RETRY: ${{ inputs.vitest_retry }}
   PAPERCLIP_CI_FULL: "1"
 
 # Caller-provided refs may name unmerged PR code. AWS is eligible only when

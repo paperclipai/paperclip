@@ -66,8 +66,11 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { claimReviseDraftWork, clearReviseDraft, getReviseDraft, releaseReviseDraftWork, reviseDraftKey, updateReviseDraft, useReviseDraft } from "@/lib/revise-draft-store";
 import { cn } from "@/lib/utils";
+import { questionResponseForInteraction, questionSetForInteraction } from "@/lib/question-card";
+import { QuestionAnswerValue } from "./QuestionAnswerValue";
+import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
-import { InteractionQuestionForm, questionSetForInteraction, questionResponseForInteraction } from "./InteractionQuestionForm";
+import { InteractionQuestionForm } from "./InteractionQuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { CoordinatorInteractionReceipt } from "@/components/coordinator/CoordinatorInteractionReceipt";
@@ -454,9 +457,6 @@ function ReceiptDisclosure({
               question.options?.find((option) => option.id === optionId)
                 ?.label ?? optionId,
           );
-          const values = [...selected, answer?.text, answer?.customText].filter(
-            (value): value is string => Boolean(value),
-          );
           return (
             <div key={question.id}>
               {question.header ? (
@@ -470,9 +470,10 @@ function ReceiptDisclosure({
                   {question.helpText}
                 </p>
               ) : null}
-              <p className="mt-1 text-sm font-medium text-foreground">
-                Answer: {values.length > 0 ? values.join(", ") : "No answer"}
-              </p>
+              <div className="mt-1 text-sm text-foreground">
+                <span className="font-medium">Answer: </span>
+                <QuestionAnswerValue choices={selected} written={answer?.text ?? answer?.customText} plain={hasTextConstraints(question)} />
+              </div>
             </div>
           );
         })}

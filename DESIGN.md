@@ -125,10 +125,14 @@ historical preparation sentence as a fallback. Authored progress text stays visi
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**
 reference. Cards have 20px padding, 12px spacing, a 16px medium ask, an inset
 context panel, and 32px actions, expressed through the existing tokens. The
-header puts the imperative at the left and the requester, time, and menu at the
-right. Prefix another assignee's name before the imperative; omit the viewer's
-own name. Keep the task status icon and link at the footer's left and the primary
-action at its far right. Keep 20px above, below, and to the right of the primary
+header groups the action and requester on the left, and the recipient, time, and
+menu on the right. Use the same header type style for the recipient: “For you,”
+“For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
+Keep the task status icon and link at the footer's left and the primary action at
+its far right. Keep 20px above, below, and to the right of the primary
 action, including on cards with nested forms. Decisions stay neutral; problem
 context uses the shared error icon and semantic destructive color. Opening an
 artifact highlights its

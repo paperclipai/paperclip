@@ -1,13 +1,23 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb, toolPolicies, type Db as DbClient } from "@paperclipai/db";
-import { toolPolicyConditionsSchema, type ToolAccessDecisionInput } from "@paperclipai/shared";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  createDb,
+  toolPolicies,
+  toolProfileBindings,
+  toolProfileEntries,
+  toolProfiles,
+  type Db as DbClient,
+} from "@paperclipai/db";
+import { toolPolicyConditionsSchema, type ToolAccessDecisionInput, type ToolPolicyConditions } from "@paperclipai/shared";
 import {
   createToolAccessDecisionCache,
   evaluatePolicyConditions,
   indexEnabledToolPolicies,
+  indexProfileEntriesByProfile,
   matchEnabledToolPolicies,
   policyConditions,
+  profilePermitsTool,
+  selectPermittingProfiles,
   selectorMatches,
   toolAccessPolicyService,
   type EnabledToolPolicyMatch,
@@ -290,6 +300,160 @@ describe("tool policy index", () => {
   });
 });
 
+type ProfileRow = typeof toolProfiles.$inferSelect;
+type ProfileEntryRow = typeof toolProfileEntries.$inferSelect;
+
+function profileRow(index: number, values: Partial<ProfileRow>): ProfileRow {
+  return {
+    id: randomUUID(),
+    companyId: "company",
+    profileKey: `profile-${index}`,
+    name: `Profile ${index}`,
+    description: null,
+    status: "active",
+    defaultAction: "deny",
+    metadata: {},
+    newToolsReviewedAt: null,
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)),
+    updatedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)),
+    ...values,
+  };
+}
+
+function profileEntryRow(index: number, profileId: string, values: Partial<ProfileEntryRow>): ProfileEntryRow {
+  return {
+    id: randomUUID(),
+    companyId: "company",
+    profileId,
+    selectorType: "catalog_entry",
+    effect: "include",
+    applicationId: null,
+    connectionId: null,
+    catalogEntryId: null,
+    toolName: null,
+    riskLevel: null,
+    conditions: null,
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)),
+    updatedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)),
+    ...values,
+  };
+}
+
+function unindexedProfileEntryMatches(entry: ProfileEntryRow, ctx: ToolAccessContext): boolean {
+  const selected = entry.selectorType === "application" ? entry.applicationId === ctx.applicationId
+    : entry.selectorType === "connection" ? entry.connectionId === ctx.connectionId
+    : entry.selectorType === "catalog_entry" ? entry.catalogEntryId === ctx.catalogEntryId
+    : entry.selectorType === "tool_name" ? entry.toolName === ctx.toolName
+    : entry.selectorType === "risk_level" ? entry.riskLevel === ctx.riskLevel : false;
+  if (!selected) return false;
+  const conditions = entry.conditions && typeof entry.conditions === "object" && !Array.isArray(entry.conditions)
+    ? entry.conditions as ToolPolicyConditions
+    : null;
+  return evaluatePolicyConditions(conditions, ctx).matched;
+}
+
+function unindexedPermittingProfiles(
+  profiles: ReadonlyArray<ProfileRow>,
+  entries: ReadonlyArray<ProfileEntryRow>,
+  ctx: ToolAccessContext,
+): ProfileRow[] {
+  return profiles.filter((profile) => {
+    const matchingEntries = entries.filter((entry) => entry.profileId === profile.id && unindexedProfileEntryMatches(entry, ctx));
+    return !matchingEntries.some((entry) => entry.effect === "exclude")
+      && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
+  });
+}
+
+describe("tool profile entry index", () => {
+  it("handles empty entries, defaultAction allow vs deny, and exclude overriding include in any order", () => {
+    const ctx = randomContext(seeded(19));
+    const allowDefault = profileRow(0, { defaultAction: "allow" });
+    const denyDefault = profileRow(1, { defaultAction: "deny" });
+
+    const emptyIndex = indexProfileEntriesByProfile([]);
+    expect(selectPermittingProfiles([allowDefault, denyDefault], emptyIndex, ctx).map((p) => p.id))
+      .toEqual([allowDefault.id]);
+    expect(profilePermitsTool(allowDefault, undefined, ctx)).toBe(true);
+    expect(profilePermitsTool(denyDefault, undefined, ctx)).toBe(false);
+
+    const includeThenExclude = profileRow(2, { defaultAction: "deny" });
+    const excludeThenInclude = profileRow(3, { defaultAction: "deny" });
+    const allowWithExclude = profileRow(4, { defaultAction: "allow" });
+    const includeOnly = profileRow(5, { defaultAction: "deny" });
+    const conditionalExclude = profileRow(6, { defaultAction: "allow" });
+
+    const entries: ProfileEntryRow[] = [
+      profileEntryRow(0, includeThenExclude.id, { selectorType: "tool_name", toolName: ctx.toolName, effect: "include" }),
+      profileEntryRow(1, includeThenExclude.id, { selectorType: "tool_name", toolName: ctx.toolName, effect: "exclude" }),
+      profileEntryRow(2, excludeThenInclude.id, { selectorType: "tool_name", toolName: ctx.toolName, effect: "exclude" }),
+      profileEntryRow(3, excludeThenInclude.id, { selectorType: "tool_name", toolName: ctx.toolName, effect: "include" }),
+      profileEntryRow(4, allowWithExclude.id, { selectorType: "tool_name", toolName: ctx.toolName, effect: "exclude" }),
+      profileEntryRow(5, includeOnly.id, { selectorType: "tool_name", toolName: ctx.toolName, effect: "include" }),
+      profileEntryRow(6, conditionalExclude.id, {
+        selectorType: "tool_name",
+        toolName: ctx.toolName,
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "never_matches" } } },
+      }),
+    ];
+
+    const profiles = [includeThenExclude, excludeThenInclude, allowWithExclude, includeOnly, conditionalExclude];
+    const indexed = indexProfileEntriesByProfile(entries);
+    expect(selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id))
+      .toEqual([includeOnly.id, conditionalExclude.id]);
+    expect(selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id))
+      .toEqual(unindexedPermittingProfiles(profiles, entries, ctx).map((p) => p.id));
+  });
+
+  it("matches unindexed permitting profile selection across randomized profiles, entries, and contexts", () => {
+    const selectorTypes = ["application", "connection", "catalog_entry", "tool_name", "risk_level"] as const;
+    const conditionChoices: Array<Record<string, unknown> | null> = [
+      null,
+      null,
+      null,
+      { risk: { max: "read" } },
+      { arguments: { fieldEquals: { mode: "dry_run" } } },
+      { context: { requireIssue: true } },
+    ];
+    let totalPermitted = 0;
+    let totalDenied = 0;
+
+    for (const seed of [13, 29, 47]) {
+      const random = seeded(seed);
+      const profiles = Array.from({ length: 4 }, (_, index) =>
+        profileRow(index, { defaultAction: seed === 47 && index === 0 ? "allow" : "deny" }),
+      );
+      const entries: ProfileEntryRow[] = Array.from({ length: 16 }, (_, index) => {
+        const profile = random.pick(profiles);
+        const selectorType = random.pick(selectorTypes);
+        return profileEntryRow(index, profile.id, {
+          selectorType,
+          effect: random.next() < 0.3 ? "exclude" : "include",
+          applicationId: selectorType === "application" ? random.pick(applicationIds) : null,
+          connectionId: selectorType === "connection" ? random.pick(connectionIds) : null,
+          catalogEntryId: selectorType === "catalog_entry" ? random.pick(catalogIds) : null,
+          toolName: selectorType === "tool_name" ? random.pick(toolNames) : null,
+          riskLevel: selectorType === "risk_level" ? random.pick(["read", "write", "destructive"] as const) : null,
+          conditions: random.pick(conditionChoices),
+        });
+      });
+
+      const indexed = indexProfileEntriesByProfile(entries);
+      for (let call = 0; call < 200; call += 1) {
+        const ctx = randomContext(random);
+        const expected = unindexedPermittingProfiles(profiles, entries, ctx).map((p) => p.id);
+        const actual = selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id);
+        expect(actual).toEqual(expected);
+        if (actual.length > 0) totalPermitted += 1;
+        else totalDenied += 1;
+      }
+    }
+
+    expect(totalPermitted).toBeGreaterThan(100);
+    expect(totalDenied).toBeGreaterThan(20);
+  });
+});
+
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
@@ -416,6 +580,119 @@ describeEmbeddedPostgres("tool policy index decisions", () => {
       const writeDecision = await policy.decide(decisionInput(fixture, written), { cache });
       expect(writeDecision).toMatchObject({ decision: "require_approval", reasonCode: "requires_approval_policy" });
       expect(writeDecision.matchedPolicyIds).not.toContain(byToolName!.id);
+    }
+  }, 30_000);
+
+  it("evaluates multi-profile include, exclude, and defaultAction identically with and without cache", async () => {
+    const fixture = await createListingFixture(db, 8);
+    const readEntries = fixture.entries.filter((entry, index) => entry.riskLevel === "read" && index !== 2);
+    const [includedEntry, excludedEntry, defaultAllowedEntry] = [readEntries[0]!, readEntries[1]!, readEntries[2]!];
+    const [denyProfile] = await db.insert(toolProfiles).values({
+      companyId: fixture.company.id,
+      profileKey: `deny-profile-${randomUUID()}`,
+      name: "Deny Default Profile",
+      status: "active",
+      defaultAction: "deny",
+    }).returning();
+    const [allowProfile] = await db.insert(toolProfiles).values({
+      companyId: fixture.company.id,
+      profileKey: `allow-profile-${randomUUID()}`,
+      name: "Allow Default Profile",
+      status: "active",
+      defaultAction: "allow",
+    }).returning();
+    await db.insert(toolProfileBindings).values([
+      { companyId: fixture.company.id, profileId: denyProfile!.id, targetType: "agent", targetId: fixture.agent.id, priority: 10 },
+      { companyId: fixture.company.id, profileId: allowProfile!.id, targetType: "agent", targetId: fixture.agent.id, priority: 20 },
+    ]);
+    await db.insert(toolProfileEntries).values([
+      { companyId: fixture.company.id, profileId: denyProfile!.id, selectorType: "catalog_entry", catalogEntryId: includedEntry.id, effect: "include" },
+      { companyId: fixture.company.id, profileId: denyProfile!.id, selectorType: "catalog_entry", catalogEntryId: excludedEntry.id, effect: "include" },
+      { companyId: fixture.company.id, profileId: denyProfile!.id, selectorType: "catalog_entry", catalogEntryId: excludedEntry.id, effect: "exclude" },
+      { companyId: fixture.company.id, profileId: allowProfile!.id, selectorType: "catalog_entry", catalogEntryId: excludedEntry.id, effect: "exclude" },
+    ]);
+
+    const policy = toolAccessPolicyService(db);
+    const cache = createToolAccessDecisionCache();
+    const targets = [includedEntry, excludedEntry, defaultAllowedEntry];
+    const cachedDecisions = [];
+    const uncachedDecisions = [];
+    for (const target of targets) {
+      const input = {
+        ...decisionInput(fixture, target),
+        runContext: { heartbeatRunId: fixture.run.id, issueId: fixture.issue.id, projectId: fixture.project.id, gatewayId: null },
+      };
+      cachedDecisions.push(await policy.decide(input, { cache }));
+      uncachedDecisions.push(await policy.decide(input));
+    }
+
+    expect(cachedDecisions).toEqual(uncachedDecisions);
+    expect(cachedDecisions[0]!.decision).toBe("allow");
+    expect(cachedDecisions[0]!.reasonCode).toBe("allow_profile");
+    expect(cachedDecisions[1]!.decision).toBe("deny");
+    expect(cachedDecisions[1]!.reasonCode).toBe("deny_default");
+    expect(cachedDecisions[2]!.decision).toBe("allow");
+    expect(cachedDecisions[2]!.reasonCode).toBe("allow_profile");
+  }, 30_000);
+
+  it("rechecks timeWindow profile conditions when the clock expires during an intervening read", async () => {
+    const fixture = await createListingFixture(db, 4);
+    const target = fixture.entries.find((entry, index) => entry.riskLevel === "read" && index !== 2)!;
+    const [timedProfile] = await db.insert(toolProfiles).values({
+      companyId: fixture.company.id,
+      profileKey: `timed-profile-${randomUUID()}`,
+      name: "Timed Profile",
+      status: "active",
+      defaultAction: "deny",
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: fixture.company.id,
+      profileId: timedProfile!.id,
+      targetType: "agent",
+      targetId: fixture.agent.id,
+      priority: 10,
+    });
+    await db.insert(toolProfileEntries).values({
+      companyId: fixture.company.id,
+      profileId: timedProfile!.id,
+      selectorType: "catalog_entry",
+      catalogEntryId: target.id,
+      effect: "include",
+      conditions: { timeWindow: { endAt: "2026-06-01T12:01:00Z" } },
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
+      const clockAdvancingDb = new Proxy(db, {
+        get(dbTarget, key) {
+          if (key !== "select") return Reflect.get(dbTarget, key);
+          return (...fields: Parameters<DbClient["select"]>) => {
+            const builder = dbTarget.select(...fields);
+            const from = builder.from.bind(builder);
+            builder.from = ((...args: Parameters<typeof from>) => {
+              const selection = from(...args);
+              if (args[0] !== toolPolicies) return selection;
+              const execute = selection.execute.bind(selection);
+              selection.execute = (async (...executeArgs: Parameters<typeof execute>) => {
+                vi.setSystemTime(new Date("2026-06-01T12:05:00Z"));
+                return execute(...executeArgs);
+              }) as typeof execute;
+              return selection;
+            }) as typeof builder.from;
+            return builder;
+          };
+        },
+      });
+      const input = {
+        ...decisionInput(fixture, target),
+        runContext: { heartbeatRunId: fixture.run.id, issueId: fixture.issue.id, projectId: fixture.project.id, gatewayId: null },
+      };
+      const result = await toolAccessPolicyService(clockAdvancingDb).decide(input);
+      expect(result.decision).toBe("deny");
+      expect(result.reasonCode).toBe("deny_default");
+    } finally {
+      vi.useRealTimers();
     }
   }, 30_000);
 });

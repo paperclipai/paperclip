@@ -475,13 +475,16 @@ describe("Codex ACPX runtime adapter", () => {
       .toThrow(expect.objectContaining({ code: "COPILOT_DETACHED_WORK_UNSUPPORTED" }));
     await port.close({ reason: "test complete" });
   });
-  it.each(["claude"] as const)("rejects approvals without a workflow in preconfigured %s sessions", async (agent) => {
+  it.each(["claude"] as const)("honors approve-all in preconfigured %s sessions while keeping session and plan fences", async (agent) => {
+    const pending = pendingExtensionTurn("preconfigured-turn");
     const runtime = fakeRuntime();
     runtime.setMode = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent };
     options.permissionMode = "approve-all";
+    options.permissionPolicy = { defaultAction: "approve" };
     options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
     options.mcpServers = [
       { name: "paperclip_runner_fixture", url: "http://127.0.0.1:3211/mcp", bearerToken: "runner-fixture", runnerOwned: true },
@@ -491,18 +494,32 @@ describe("Codex ACPX runtime adapter", () => {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     const sessionOptions = vi.mocked(runtime.ensureSession).mock.calls[0]?.[0].sessionOptions;
-    if (agent === "claude") expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
-    else expect(sessionOptions?.allowedTools).toBeUndefined();
-    expect(created.nonInteractivePermissions).toBe("deny");
-    expect(created.permissionPolicy).toMatchObject({ defaultAction: "deny", autoApprove: undefined, escalate: undefined });
+    expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
+    expect(created.nonInteractivePermissions).toBe("fail");
+    expect(created.permissionPolicy).toMatchObject({ defaultAction: "approve", autoApprove: undefined, escalate: undefined });
     expect(spawnedAgentEnvironment(created, options.command)!.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
-    if (agent === "claude") expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
+    expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
       ANTHROPIC_MODEL: options.profile.reportedModelId, ANTHROPIC_CUSTOM_MODEL_OPTION: options.profile.reportedModelId,
     });
-    else expect(spawnedAgentEnvironment(created, options.command)!.ANTHROPIC_CUSTOM_MODEL_OPTION).toBeUndefined();
-    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: {}, inferredKind: "execute" } as never,
-      { signal: new AbortController().signal })).resolves.toEqual({ outcome: "reject_once" });
+    const onPlanProposal = vi.fn();
+    const turn = port.startTurn({ text: "Run curl", requestId: "preconfigured-turn", onPlanProposal });
+    await turn.promptStarted;
+    const signal = new AbortController().signal;
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "allow_once" });
+    await expect(created.onPermissionRequest!({ sessionId: "forged", raw: { sessionId: "forged" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "reject_once" });
+    await expect(created.onPermissionRequest!({
+      sessionId: "backend-1",
+      raw: { sessionId: "backend-1", toolCall: { toolCallId: "toolu_plan", title: "Approve Plan", kind: "switch_mode", rawInput: { plan: "# Plan" } } },
+      inferredKind: "other",
+    } as never, { signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(onPlanProposal).toHaveBeenCalledWith({ markdown: "# Plan", toolCallId: "toolu_plan" });
     expect(runtime.setMode).not.toHaveBeenCalled();
+    pending.settle();
+    await turn.result;
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "cancel" });
     await port.close({ reason: "verified" });
   });
 

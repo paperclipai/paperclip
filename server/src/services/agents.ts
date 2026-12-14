@@ -28,7 +28,8 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     normalizeAgentRows,
     listCompanyAgentRows,
     hydrateAgentSpend,
-    getById
+    getById,
+    getIdentityById,
   } = agentRecordQueries(db);
   const updateAgent = (...args: Parameters<ReturnType<typeof createAgentLifecycle>["updateConfiguration"]>) =>
     createAgentLifecycle(db, budgetHooks).updateConfiguration(...args);
@@ -43,6 +44,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     },
 
     getById,
+    getIdentityById,
 
     updatePermissions: async (id: string, permissions: Record<string, unknown> & { canCreateAgents: boolean }, options?: { actorAgentId?: string | null }) => {
       const existing = await getById(id);

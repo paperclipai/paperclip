@@ -416,7 +416,7 @@ test.describe("Board send delivery refresh", () => {
       for (const action of [
         banner.getByRole("link", { name: "Open Discord", exact: true }),
         banner.getByRole("button", { name: "Send to channel", exact: true }),
-        banner.getByRole("link", { name: "Connection", exact: true }),
+        banner.getByRole("link", { name: "Connection settings", exact: true }),
       ]) {
         await expect(action).toBeVisible();
         const box = await action.boundingBox();

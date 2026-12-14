@@ -191,34 +191,6 @@ Dependencies, recovery, pause, budgets and ownership still apply. Provider-usage
 recovery stays paused until the task resumes. A check that
 cannot start reports that result instead of claiming it was queued.
 
-The experimental Cases feature also supports persistent work records and
-prompt-driven agent handoffs. Native case creation requires kickoff and creates
-one primary task; later handoffs move that same task
-between agents with a phase and instructions. The case retains facts, document references,
-and history while normal task assignments form each agent's queue. Task sessions,
-workspaces, private access, review rules, and human intervention remain part of
-the ordinary execution model. Ordinary task completion leaves case status unchanged.
-An explicit handoff to `done` closes the case when primary-task completion is
-accepted through the existing gates; review and human waits keep it open.
-
-Native agents can create, read and update case facts through dedicated tools.
-Creation always includes a kickoff and either `workflowId` or explicit `workflow_document_text`.
-The latter becomes the primary task's Markdown `workflow` document, describing
-phase owners, routing, evidence and completion rules. Agents read it before
-choosing their next step. Recommended authoring includes both a Mermaid
-`stateDiagram-v2` map and prose explaining each transition's conditions, evidence,
-destination agent, human waits and correction limits. Transitions remain advisory. Initial documents belong to
-the first task and are saved before its agent wakes; the case displays documents
-from its primary and accessible linked tasks without copying them. Agents use
-ordinary task document tools; historical case-owned documents remain readable.
-Each phase receives its current handoff instructions;
-compatible resumed sessions receive changed facts without repeating unchanged
-case contents. Agents can read current persisted data whenever they need it.
-
-Case pages are a lightweight read-only view: search or filter the list, open a
-record, read its findings and documents, and follow its current task and handoff
-history. Agents and APIs author the records; the pages have no editing controls.
-
 When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
 the latest other commenter, or leaves the recipient empty. A manual recipient
@@ -592,7 +564,7 @@ Coordinator navigation uses **Chat**, **Tasks**, and **Inbox**. Inbox uses the
 inbox icon and keeps the existing decision feed, its count, and decision history
 at `/decisions`. The previous Inbox destination under More is removed.
 
-Inbox opens to **Needs you** with **Assigned to you** selected. The assignee,
+Inbox opens to **Needs attention** with **Assigned to you** selected. The assignee,
 agent, project, and grouping choices are saved per person and company, so the
 next visit opens the same way (a board member who picks **All assignees** keeps
 it); a link that names a view still opens that view. Its badge counts
@@ -603,16 +575,18 @@ reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
 retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
-return to Needs you when someone must act. Resumed or closed tasks leave the
+return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
 **Archive for me**. The confirmation offers **Undo**. Archiving a provider episode covers later failures in the same
 window until the required action changes. Personal archive leaves approvals pending.
 The assignee filter can show all accessible
-assignees, a particular person, ownerless requests, or company alerts. Cards for
-someone else prepend that person's name to the action label; your own cards omit
-your name. Routing validates who may reassign a request and whether its recipient
-may answer it.
+assignees, a particular person, ownerless requests, or company alerts. Cards
+show what to do and who asked on the left, and **For you**, **For [name]**, or
+**No owner yet** alongside the timestamp when applicable. Company-wide notices
+are distinct from ownerless requests. On mobile, ownership, time, and the menu
+come before the action and requester. Routing validates who may reassign a request
+and whether its recipient may answer it.
 
 Decision, problem, and update cards use the compact Paper design. Each type keeps
 its own context and supported actions, with the primary action at the right of

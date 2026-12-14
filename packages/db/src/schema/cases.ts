@@ -20,7 +20,12 @@ import { issues } from "./issues.js";
 import { labels } from "./labels.js";
 import { projects } from "./projects.js";
 import { workflows } from "./workflows.js";
-import type { CaseWorkflowTransition } from "@paperclipai/shared";
+
+export interface CaseWorkflowTransition {
+  from: { workflowId: string | null; name: string | null; phase: string | null };
+  to: { workflowId: string | null; name: string | null; phase: string };
+  documentRevisionId: string | null;
+}
 
 export const cases = pgTable(
   "cases",

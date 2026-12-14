@@ -4413,4 +4413,98 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       expect(new URL(directConnected.body.auth.startUrl as string).searchParams.get("redirect_uri")).toBe(REDIRECT_URI);
     });
   });
+
+  describe("manual OAuth code / callback URL completion", () => {
+    it("completes custom MCP OAuth from a raw authorization code and active state", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: false });
+      const app = createRouteApp(db);
+
+      const started = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Circleback-like MCP" })
+        .expect(201);
+      const connectionId = started.body.connectionId as string;
+      const startUrl = started.body.auth.startUrl as string;
+      const state = new URL(startUrl).searchParams.get("state")!;
+      const code = fixture.issueAuthorizationCode(startUrl);
+      expect(state).toBeTruthy();
+
+      // Reject mismatched state without consuming the active state.
+      await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: `${REDIRECT_URI}?code=${encodeURIComponent(code)}&state=different-state`,
+          state,
+        })
+        .expect(400);
+
+      // Complete with raw authorization code + active state.
+      const completed = await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: code,
+          state,
+        })
+        .expect(200);
+
+      expect(completed.body.connection.id).toBe(connectionId);
+      expect(completed.body.connection.status).toBe("active");
+      expect(completed.body.catalog.length).toBeGreaterThanOrEqual(2);
+
+      const events = await db
+        .select()
+        .from(activityLog)
+        .where(and(eq(activityLog.companyId, company.id), eq(activityLog.entityId, connectionId)));
+      expect(
+        events.some(
+          (event) =>
+            event.action === "tool_app.oauth_connected"
+            && (event.details as Record<string, unknown> | null)?.completionMode === "manual_code",
+        ),
+      ).toBe(true);
+    });
+
+    it("preserves OAuth state when RFC 9207 iss is missing from a raw code, then succeeds with full callback URL", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: true, cimd: false, issParameterSupported: true });
+      const app = createRouteApp(db);
+
+      const started = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({ link: MCP_URL, name: "Notion-like MCP" })
+        .expect(201);
+      const connectionId = started.body.connectionId as string;
+      const startUrl = started.body.auth.startUrl as string;
+      const state = new URL(startUrl).searchParams.get("state")!;
+      const code = fixture.issueAuthorizationCode(startUrl);
+
+      // Raw code without iss is rejected cleanly before consuming state.
+      const missingIss = await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: code,
+          state,
+        })
+        .expect(400);
+      expect(missingIss.body).toMatchObject({
+        details: { code: "oauth_issuer_missing" },
+      });
+
+      // Pasting the full callback URL (with iss) succeeds on the same state.
+      const completed = await request(app)
+        .post(`/api/tools/oauth/${connectionId}/complete-code`)
+        .send({
+          input: `${REDIRECT_URI}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(ISSUER)}`,
+          state,
+        })
+        .expect(200);
+
+      expect(completed.body.connection.id).toBe(connectionId);
+      expect(completed.body.connection.status).toBe("active");
+      expect(completed.body.catalog.length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

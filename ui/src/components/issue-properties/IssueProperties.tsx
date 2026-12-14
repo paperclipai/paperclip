@@ -20,7 +20,6 @@ import {
   isArtifactReviewDocumentKey,
   type ExecutionWorkspace,
   type Issue,
-  type IssueLabel,
 } from "@paperclipai/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accessApi } from "../../api/access";
@@ -79,7 +78,7 @@ import { SHOW_TASK_PRIORITY_UI } from "../../lib/ui-flags";
 import { Identity } from "../Identity";
 import { ProjectTile } from "../ProjectTile";
 import { IssueReferencePill } from "../IssueReferencePill";
-import { formatDate, formatDateTime, cn, projectUrl, agentUrl } from "../../lib/utils";
+import { formatDate, formatDateTime, cn, projectUrl, agentUrl, issueOriginRoutineId } from "../../lib/utils";
 import { AgentRateLimitPropertyValue } from "../AgentRateLimitGauge";
 import type { IssueExternalObjectGroup } from "../../hooks/useIssueExternalObjects";
 import { timeAgo } from "../../lib/timeAgo";
@@ -117,11 +116,11 @@ import { ExternalObjectRows } from "./external-object-rows";
 import {
   IssueChannelRow,
   IssueClaimLeaseRow,
-  IssueKvLabelsRow,
   IssueProfileAttributionRow,
   IssueResultSchemaRow,
   type KvLabelMutationPayload,
 } from "./structured-task-rows";
+import { IssueUnifiedLabelsRow } from "../UnifiedLabels";
 import {
   asRecord,
   compactRecord,
@@ -146,7 +145,6 @@ import {
   reusableWorkspaceOptionMatches,
 } from "../../lib/reusable-execution-workspaces";
 import { issueReviewPolicyBadge } from "../../lib/review-policy";
-import { IssueCasesPanel } from "../IssueCasesPanel";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
 import { Badge } from "@/components/ui/badge";
@@ -431,12 +429,7 @@ export function IssueProperties({
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [monitorDetailsOpen, setMonitorDetailsOpen] = useState(false);
   const [scheduledRetryOpen, setScheduledRetryOpen] = useState(false);
-  const [labelsOpen, setLabelsOpen] = useState(false);
   const [assigneeOptionsOpen, setAssigneeOptionsOpen] = useState(false);
-  const [labelSearch, setLabelSearch] = useState("");
-  const [newLabelName, setNewLabelName] = useState("");
-  // token-extraction: allowlisted — color-picker seed state, persisted into label-create payload; a var() string would break that payload.
-  const [newLabelColor, setNewLabelColor] = useState("#6366f1");
   const [monitorAtInput, setMonitorAtInput] = useState(() => toDateTimeLocalValue(executionPolicy?.monitor?.nextCheckAt));
   const [monitorNotesInput, setMonitorNotesInput] = useState(executionPolicy?.monitor?.notes ?? "");
   const [monitorServiceInput, setMonitorServiceInput] = useState(executionPolicy?.monitor?.serviceName ?? "");
@@ -530,23 +523,6 @@ export function IssueProperties({
     enabled: !!companyId && parentOpen && normalizedParentSearch.length > 0,
   });
 
-  const createLabel = useMutation({
-    mutationFn: (data: { name: string; color: string }) => issuesApi.createLabel(companyId!, data),
-    onSuccess: async (created) => {
-      queryClient.setQueryData<IssueLabel[] | undefined>(
-        queryKeys.issues.labels(companyId!),
-        (current) => {
-          if (!current) return [created];
-          if (current.some((label) => label.id === created.id)) return current;
-          return [...current, created];
-        },
-      );
-      onUpdate({ labelIds: [...(issue.labelIds ?? []), created.id] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.labels(companyId!) });
-      setNewLabelName("");
-    },
-  });
-
   const unarchiveFromInbox = useMutation({
     mutationFn: () => issuesApi.unarchiveFromInbox(issue.id),
     onMutate: () => {
@@ -567,14 +543,6 @@ export function IssueProperties({
     },
   });
 
-  const toggleLabel = (labelId: string) => {
-    const ids = issue.labelIds ?? [];
-    const next = ids.includes(labelId)
-      ? ids.filter((id) => id !== labelId)
-      : [...ids, labelId];
-    onUpdate({ labelIds: next });
-  };
-
   const agentName = (id: string | null) => {
     if (!id || !agents) return null;
     const agent = agents.find((a) => a.id === id);
@@ -590,6 +558,7 @@ export function IssueProperties({
     ? orderedProjects.find((project) => project.id === issue.projectId) ?? null
     : null;
   const issueProject = issue.project ?? currentProject;
+  const originRoutineId = issueOriginRoutineId(issue);
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
   const workspacePickerEligible = workspaceIsolationControlsVisible && experimentalSettings?.enableIsolatedWorkspaces === true
     && Boolean(issueProject?.executionWorkspacePolicy?.enabled);
@@ -1241,18 +1210,6 @@ export function IssueProperties({
   ) : (
     <span className="text-sm text-muted-foreground">None</span>
   );
-  const labelsExtra = !streamlinedPropertiesEnabled && (issue.labelIds ?? []).length > 0 ? (
-    <button
-      type="button"
-      className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-      onClick={() => setLabelsOpen(true)}
-      aria-label="Add label"
-      title="Add label"
-    >
-      <Plus className="h-3 w-3" />
-      Add label
-    </button>
-  ) : undefined;
   const watchdogContent = (
     <div className="space-y-3 p-2">
       <div className="space-y-1.5">
@@ -1681,107 +1638,6 @@ export function IssueProperties({
         </div>
       </div>
     </div>
-  );
-
-  const selectedIssueLabels = useMemo(() => {
-    const selectedIds = issue.labelIds ?? [];
-    if (selectedIds.length === 0) return issue.labels ?? [];
-
-    const labelById = new Map<string, IssueLabel>();
-    for (const label of labels ?? []) labelById.set(label.id, label);
-    for (const label of issue.labels ?? []) labelById.set(label.id, label);
-
-    return selectedIds
-      .map((id) => labelById.get(id))
-      .filter((label): label is IssueLabel => Boolean(label));
-  }, [issue.labelIds, issue.labels, labels]);
-
-  const labelsTrigger = selectedIssueLabels.length > 0 ? (
-    <div className="flex min-w-0 flex-col items-start gap-1">
-      {selectedIssueLabels.slice(0, 3).map((label) => (
-        <PropertyChip
-          key={label.id}
-          className="border-0"
-          style={{
-            backgroundColor: `${label.color}22`,
-            color: label.color,
-          }}
-        >
-          {label.name}
-        </PropertyChip>
-      ))}
-      {selectedIssueLabels.length > 3 && (
-        <Badge variant="outline" className="border-border text-muted-foreground">
-          +{selectedIssueLabels.length - 3} more
-        </Badge>
-      )}
-    </div>
-  ) : (
-    <span className="text-sm text-muted-foreground">None</span>
-  );
-  const labelsContent = (
-    <>
-      <input
-        className="w-full px-2 py-1.5 text-xs bg-transparent outline-none border-b border-border mb-1 placeholder:text-muted-foreground/50"
-        placeholder="Search labels..."
-        value={labelSearch}
-        onChange={(e) => setLabelSearch(e.target.value)}
-        autoFocus={!inline}
-      />
-      <div className="max-h-44 overflow-y-auto overscroll-contain space-y-0.5">
-        {(labels ?? [])
-          .filter((label) => {
-            if (!labelSearch.trim()) return true;
-            return label.name.toLowerCase().includes(labelSearch.toLowerCase());
-          })
-          .map((label) => {
-            const selected = (issue.labelIds ?? []).includes(label.id);
-            return (
-              <button
-                key={label.id}
-                className={cn(
-                  "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-left",
-                  selected && "bg-accent"
-                )}
-                onClick={() => toggleLabel(label.id)}
-              >
-                <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: label.color }} />
-                <span className="truncate flex-1">{label.name}</span>
-                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-foreground" aria-hidden="true" />}
-              </button>
-            );
-          })}
-      </div>
-      <div className="mt-2 border-t border-border pt-2 space-y-1">
-        <div className="flex items-center gap-1">
-          <input
-            className="h-7 w-7 p-0 rounded bg-transparent"
-            type="color"
-            value={newLabelColor}
-            onChange={(e) => setNewLabelColor(e.target.value)}
-          />
-          <input
-            className="flex-1 px-2 py-1.5 text-xs bg-transparent outline-none rounded placeholder:text-muted-foreground/50"
-            placeholder="New label"
-            value={newLabelName}
-            onChange={(e) => setNewLabelName(e.target.value)}
-          />
-        </div>
-        <button
-          className="flex items-center justify-center gap-1.5 w-full px-2 py-1.5 text-xs rounded border border-border hover:bg-accent/50 disabled:opacity-50"
-          disabled={!newLabelName.trim() || createLabel.isPending}
-          onClick={() =>
-            createLabel.mutate({
-              name: newLabelName.trim(),
-              color: newLabelColor,
-            })
-          }
-        >
-          <Plus className="h-3 w-3" />
-          {createLabel.isPending ? "Creating…" : "Create label"}
-        </button>
-      </div>
-    </>
   );
 
   const assigneeTrigger = assignee ? (
@@ -2506,27 +2362,16 @@ export function IssueProperties({
           {projectContent}
         </PropertyPicker>
 
-        <PropertyPicker
-          inline={inline}
-          label="Labels"
-          open={labelsOpen}
-          onOpenChange={(open) => { setLabelsOpen(open); if (!open) setLabelSearch(""); }}
-          triggerContent={labelsTrigger}
-          triggerClassName="min-w-0 max-w-full"
-          popoverClassName="w-64"
-          extra={labelsExtra}
-          stacked
-        >
-          {labelsContent}
-        </PropertyPicker>
-
-        <IssueChannelRow issue={issue} />
-
-        <IssueKvLabelsRow
+        <IssueUnifiedLabelsRow
           issue={issue}
+          companyId={companyId}
+          catalog={labels}
           canEdit={canEditKvLabels}
           onUpdateKvLabels={onUpdateKvLabels}
+          onUpdateLegacyIssue={onUpdate}
         />
+
+        <IssueChannelRow issue={issue} />
       </PropertySection>
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
@@ -2546,8 +2391,8 @@ export function IssueProperties({
           {parentContent}
         </PropertyPicker>
 
-        {issue.originKind === "routine_execution" && issue.originId ? (
-          <RoutineOriginRow routineId={issue.originId} />
+        {originRoutineId ? (
+          <RoutineOriginRow routineId={originRoutineId} />
         ) : null}
 
         {streamlinedPropertiesEnabled ? (
@@ -2813,6 +2658,14 @@ export function IssueProperties({
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "environment_provider_wait" ? (
           <PropertyRow label="Sandbox">
             <span className="text-sm text-muted-foreground">Waiting for the provider</span>
+          </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runtime_update_wait" ? (
+          <PropertyRow label="Computer">
+            <span className="text-sm text-muted-foreground">Waiting for update</span>
+          </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runner_revision_wait" ? (
+          <PropertyRow label="Runner">
+            <span className="text-sm text-muted-foreground">Waiting for update</span>
           </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetryContent ? (
           <PropertyPicker
@@ -3155,12 +3008,6 @@ export function IssueProperties({
           </PropertyRow>
         )}
       </PropertySection>
-
-      {/* Experimental Cases rail (PAP-12969) — self-gates on the flag and
-          renders nothing when no cases are linked. */}
-      <div className="pt-3">
-        <IssueCasesPanel issueId={issue.id} />
-      </div>
     </div>
   );
 

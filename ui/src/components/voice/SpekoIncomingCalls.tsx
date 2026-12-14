@@ -3,6 +3,7 @@ import { describeError } from "@/api/errors";
 import { Link } from "react-router-dom";
 import { useState, useEffect, useRef } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { PhoneIncoming } from "lucide-react";
 import type { VoiceInboundCall } from "@paperclipai/shared";
 import { voicePhoneApi } from "@/api/voicePhone";
 import { issuesApi } from "@/api/issues";
@@ -14,15 +15,15 @@ export function SpekoIncomingCallCard({call, tasks = [], busy, error, onDecide}:
   const heading = useRef<HTMLHeadingElement>(null);
   const pending = ["guest_intake", "awaiting_approval", "approving"].includes(call.state);
   useEffect(() => { if (!pending) heading.current?.focus(); }, [pending]);
-  if (call.state === "guest_intake") return <section className="max-w-xl space-y-3 rounded-md border border-border p-3" aria-label="Incoming conversation">
-    <h3 className="text-sm font-semibold">Incoming conversation</h3>
+  if (call.state === "guest_intake") return <section className="max-w-xl space-y-3 rounded-md border border-primary/40 bg-primary/5 p-4 shadow-sm" aria-label="Incoming conversation">
+    <h3 className="flex items-center gap-2 text-sm font-semibold"><PhoneIncoming className="size-4 text-primary" aria-hidden="true" />Incoming conversation</h3>
     {call.intakeIssueId && <Link className="text-sm text-primary underline" to={`/issues/${call.intakeIssueId}`}>Open conversation task</Link>}
     <p className="text-sm text-muted-foreground">This caller is talking to the agent in a new low-trust task.</p>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <Button variant="outline" disabled={busy} onClick={() => onDecide({approve: false, approvalCode: call.approvalCode})}>End call</Button>
   </section>;
-  return <section className="max-w-xl space-y-3 rounded-md border border-border p-3" aria-label="Incoming call approval">
-    <h3 ref={heading} tabIndex={-1} className="text-sm font-semibold">{call.state === "approved" ? "Call approved" : call.state === "denied" ? "Call denied" : call.state === "expired" ? "Call expired" : call.state === "ended" ? "Caller hung up" : "Incoming call awaiting approval"}</h3>
+  return <section className={pending ? "max-w-xl space-y-3 rounded-md border border-primary/50 bg-primary/5 p-4 shadow-sm" : "max-w-xl space-y-3 rounded-md border border-border p-4"} aria-label="Incoming call approval">
+    <h3 ref={heading} tabIndex={-1} className="flex items-center gap-2 text-sm font-semibold">{pending && <PhoneIncoming className="size-4 text-primary" aria-hidden="true" />}{call.state === "approved" ? "Call approved" : call.state === "denied" ? "Call denied" : call.state === "expired" ? "Call expired" : call.state === "ended" ? "Caller hung up" : "Incoming call awaiting approval"}</h3>
     {call.intakeIssueId && <Link className="text-sm text-primary underline" to={`/issues/${encodeURIComponent(call.intakeIssueId)}`}>Review phone intake</Link>}
     {pending ? <form className="space-y-3" onSubmit={event => {event.preventDefault(); if (code !== call.approvalCode) {setInvalid(true); return;} setInvalid(false); onDecide({approve: true, approvalCode: code, ...(issueId ? {issueId} : {})});}}>
       <p className="text-sm text-muted-foreground">Approve only the call you are currently on. Enter the six-digit code spoken on the phone. Approval gives this call your access to the selected task.</p>
@@ -57,5 +58,7 @@ export function SpekoIncomingCalls({companyId, endpointId, agentId}: {companyId:
     }
   }, [tasks.data, tasks.isFetching, (tasksView.kind === "error")]);
   const mutation = useMutation({mutationFn: ({id, ...input}: {id: string; approve: boolean; approvalCode: string; issueId?: string}) => voicePhoneApi.decide(companyId, endpointId, id, input), onSuccess: result => { setDecision(result); return query.refetch(); }});
-  return <div ref={host} className="space-y-3">{needsTaskSelection && (tasksView.kind === "error") && <div role="alert" className="space-y-2 text-sm"><p>Task list could not be loaded. Retry to choose an existing task.</p><Button variant="outline" disabled={tasks.isFetching} onClick={() => { restoreTaskFocus.current = true; void tasks.refetch().then(result => { if (result.status === "error") restoreTaskFocus.current = false; }); }}>Retry tasks</Button></div>}{queryView.kind === "error" && <p role="alert" className="text-sm text-destructive">Incoming call approval is unavailable. {describeError(query.error).body}</p>}{queryView.kind !== "error" && [...(query.data ?? []).filter(call => call.id !== decision?.id), ...(decision ? [decision] : [])].map(call => <SpekoIncomingCallCard key={call.id} call={call} tasks={tasks.data?.filter(task => !["done", "cancelled"].includes(task.status)).map(task => ({id: task.id, label: `${task.identifier ?? "Task"} · ${task.title}`}))} busy={mutation.isPending && mutation.variables?.id === call.id} error={mutation.variables?.id === call.id ? mutation.error?.message : undefined} onDecide={input => mutation.mutate({id: call.id, ...input})} />)}</div>;
+  const calls = [...(query.data ?? []).filter(call => call.id !== decision?.id), ...(decision ? [decision] : [])];
+  if (queryView.kind !== "error" && !calls.length && !(needsTaskSelection && tasksView.kind === "error")) return null;
+  return <div ref={host} className="space-y-3">{needsTaskSelection && (tasksView.kind === "error") && <div role="alert" className="space-y-2 text-sm"><p>Task list could not be loaded. Retry to choose an existing task.</p><Button variant="outline" disabled={tasks.isFetching} onClick={() => { restoreTaskFocus.current = true; void tasks.refetch().then(result => { if (result.status === "error") restoreTaskFocus.current = false; }); }}>Retry tasks</Button></div>}{queryView.kind === "error" && <p role="alert" className="text-sm text-destructive">Incoming call approval is unavailable. {describeError(query.error).body}</p>}{queryView.kind !== "error" && calls.map(call => <SpekoIncomingCallCard key={call.id} call={call} tasks={tasks.data?.filter(task => !["done", "cancelled"].includes(task.status)).map(task => ({id: task.id, label: `${task.identifier ?? "Task"} · ${task.title}`}))} busy={mutation.isPending && mutation.variables?.id === call.id} error={mutation.variables?.id === call.id ? mutation.error?.message : undefined} onDecide={input => mutation.mutate({id: call.id, ...input})} />)}</div>;
 }

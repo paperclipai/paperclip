@@ -19,9 +19,6 @@ vi.mock("../services/heartbeat-run-privacy.js", () => ({
   getHeartbeatRunReadDecisions: async (_db: unknown, _access: unknown, _actor: unknown, runs: { issueId?: string }[]) =>
     runs.map(run => run.issueId !== "hidden"),
 }));
-vi.mock("../services/case-access.js", () => ({
-  canActorReadCase: async (_db: unknown, _actor: unknown, record: { id: string }) => record.id !== "hidden-case",
-}));
 function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}, conversationAgentId: string | null = null) {
   return { select: (fields: Record<string, unknown> = {}) => {
     let table = "";
@@ -184,9 +181,9 @@ describe("authenticated activity notifications", () => {
     }
   });
 
-  it("preserves only an authorized handoff task identity for empty case-panel refresh", async () => {
+  it.each(["authenticated", "local_trusted"] as const)("withholds retired case activity events on %s sockets", async deploymentMode => {
     const server = createServer();
-    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode: "authenticated",
+    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode,
       resolveCloudActor: async () => ({ userId: "viewer", companyIds: ["company"] }) });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -195,23 +192,31 @@ describe("authenticated activity notifications", () => {
       await once(socket, "open");
       const messages: Array<{ payload: Record<string, unknown> }> = [];
       socket.on("message", data => messages.push(JSON.parse(data.toString())));
-      const activity = (entityId: string, issueId: string, action = "case.handoff_applied") => publishLiveEvent({
-        companyId: "company", type: "activity.logged", payload: {
-          action, entityType: "case", entityId, issueId,
-          details: { instructions: "private handoff instructions", phase: "verification" },
+      publishLiveEvent({
+        companyId: "company",
+        type: "activity.logged",
+        payload: {
+          action: "case.updated",
+          entityType: "case",
+          entityId: "visible-case",
+          issueId: "visible",
+          details: { phase: "verification" },
         },
       });
-      activity("hidden-case", "visible");
-      activity("visible-case", "hidden");
-      const first = once(socket, "message");
-      activity("visible-case", "visible");
-      await first;
+      const next = once(socket, "message");
+      publishLiveEvent({
+        companyId: "company",
+        type: "activity.logged",
+        payload: {
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: "visible",
+          actorType: "system",
+        },
+      });
+      await next;
       expect(messages).toHaveLength(1);
-      expect(messages[0].payload).toEqual({ action: "case.handoff_applied", entityType: "case", entityId: "visible-case", issueId: "visible", actorType: null, actorId: null });
-      const second = once(socket, "message");
-      activity("visible-case", "visible", "case.updated");
-      await second;
-      expect(messages[1].payload).toEqual({ action: "case.updated", entityType: "case", entityId: "visible-case", actorType: null, actorId: null });
+      expect(messages[0].payload).toMatchObject({ action: "issue.updated", entityType: "issue", entityId: "visible" });
     } finally {
       socket.terminate();
       await new Promise<void>(resolve => server.close(() => resolve()));

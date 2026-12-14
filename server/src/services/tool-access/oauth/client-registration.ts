@@ -15,7 +15,7 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 import { singleFlight } from "../single-flight.js";
 import { configuredOAuthClientForConnection, manualOAuthClientRequiredError, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
 import { addOAuthProviderFailureConnector } from "./provider-failure-diagnostics.js";
-import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { getConnectableAppDefinition, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 const oauthRegistrationFlights = new Map<string, Promise<unknown>>();
 
 export function oauthProviderFailureConnector(sourceTemplateKey: unknown): string {
@@ -39,7 +39,7 @@ export function assertOAuthClientBindingUnchanged(
   endpoints: OAuthProviderEndpoints,
   redirectUri: string,
 ) {
-  const changedSetup = expected.config.sourceTemplateKey === "google-workspace" && expected.status === "draft"
+  const changedSetup = isGoogleWorkspaceUnifiedSlug(expected.config.sourceTemplateKey) && expected.status === "draft"
     && (current.status !== "draft" || (["credentialPolicy", "credentialSource", "authKind", "transport", "createdByUserId"] as const)
       .some(key => current[key] !== expected[key])
       || ["sourceTemplateKey", "connectionMethodKey"].some(key => current.config[key] !== expected.config[key]

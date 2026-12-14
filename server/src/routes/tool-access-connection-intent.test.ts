@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cloudConnectorEnrollmentContinueUrl,
   cloudConnectorEnrollmentReturnPath,
   cloudConnectorEnrollmentOutcomeHtml,
   connectionIntentOAuthOutcomeHtml,
@@ -59,6 +60,35 @@ describe("Cloud connector enrollment return path", () => {
       .toBe("/GIT/apps/chat/connect?provider=github&purpose=chat&resume=draft-1&cloud_connector=enrolled");
     expect(cloudConnectorEnrollmentReturnPath("GIT", "https://evil.example/apps/chat/connect?resume=draft-1"))
       .toBe("/GIT/apps/connections?cloud_connector=enrolled");
+  });
+});
+
+describe("Cloud connector enrollment completion page", () => {
+  const broker = "https://broker.example";
+
+  it("follows a completion page on the provider's own origin", () => {
+    expect(cloudConnectorEnrollmentContinueUrl("https://broker.example/connections/enroll/done", broker))
+      .toBe("https://broker.example/connections/enroll/done");
+    expect(cloudConnectorEnrollmentContinueUrl("http://localhost:4000/done?x=1", "http://localhost:4000"))
+      .toBe("http://localhost:4000/done?x=1");
+  });
+
+  it.each([
+    "https://evil.example/connections/enroll/done",
+    "https://broker.example.evil.example/done",
+    "http://broker.example/done",
+    "https://user:pass@broker.example/done",
+    "javascript:alert(1)",
+    "/connections/enroll/done",
+    "",
+  ])("ignores anything else: %s", (continueUrl) => {
+    expect(cloudConnectorEnrollmentContinueUrl(continueUrl, broker)).toBeNull();
+  });
+
+  it("ignores a completion page when there is no provider or the value is not text", () => {
+    expect(cloudConnectorEnrollmentContinueUrl("https://broker.example/done", null)).toBeNull();
+    expect(cloudConnectorEnrollmentContinueUrl(["https://broker.example/done"], broker)).toBeNull();
+    expect(cloudConnectorEnrollmentContinueUrl(`https://broker.example/${"x".repeat(2_100)}`, broker)).toBeNull();
   });
 });
 

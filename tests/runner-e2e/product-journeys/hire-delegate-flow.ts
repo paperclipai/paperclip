@@ -78,12 +78,8 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   if (project.companyId !== context.company.id || !project.id || project.name !== names.project) throw new JourneyError("failed", "hire_project_binding_mismatch");
   await session.own({ kind: "project", name: names.project, id: project.id, journeyId: "hire-delegate-reuse" });
   const chatPath = `/api/companies/${context.company.id}/chats/${agent.id}`;
-  if (await api.get(chatPath)) throw new JourneyError("unsupported", "fresh_lead_chat_required");
   const freshChat = { companyId: context.company.id, userId: context.user.id, leadAgentId: agent.id, absent: true as const };
-  await session.own({ kind: "issue", name: `Chat with ${lead.name}`, journeyId: "hire-delegate-reuse", freshChat });
   const chatUrl = `${api.origin}/${context.company.issuePrefix}/chats/${agent.id}`;
-  await page.goto(chatUrl, { waitUntil: "domcontentloaded" });
-  await expect(page.getByTestId("task-chat-composer-input")).toBeVisible();
   let scope: HireScope | undefined, hiredId: string | undefined;
   let hiredConnectionBinding: unknown;
   const known = new Set<string>();
@@ -197,14 +193,29 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   const bodyReceipt = (body: unknown) => typeof body === "string" ? {
     byteSize: Buffer.byteLength(body), sha256: createHash("sha256").update(body).digest("hex"),
   } : null;
-  const turn = async (text: string, count: number, handoff?: { references: ReturnType<typeof hireHandoffMentions>; taskName: string }) => {
-    await page.goto(chatUrl, { waitUntil: "domcontentloaded" });
+  const remaining = () => {
+    const ms = options.deadlineAt - Date.now();
+    if (ms <= 0) throw new JourneyError("failed", "hire_chat_deadline_exceeded");
+    return ms;
+  };
+  const turn = async (text: string, count: number, submission: { kind: "hire" } |
+    { kind: "handoff"; references: ReturnType<typeof hireHandoffMentions>; taskName: string }) => {
+    const timeout = remaining();
+    try {
+      await page.goto(chatUrl, { waitUntil: "domcontentloaded", timeout });
+    } catch {
+      throw new JourneyError("failed", "hire_chat_navigation_failed");
+    }
     const before = await api.get<Row | null>(chatPath);
+    if (submission.kind === "hire" && before) throw new JourneyError("unsupported", "fresh_lead_chat_required");
     const prior = before ? await api.get<Row[]>(`/api/issues/${before.id}/comments?order=asc`) : [];
-    if (handoff) await sendHireHandoffMessage(page, text, handoff.references, options.deadlineAt, async () => {
-      await session.own({ kind: "issue", name: handoff.taskName, journeyId: "hire-delegate-reuse" });
+    if (submission.kind === "handoff") await sendHireHandoffMessage(page, text, submission.references, options.deadlineAt, async () => {
+      await session.own({ kind: "issue", name: submission.taskName, journeyId: "hire-delegate-reuse" });
     });
-    else await sendChatMessage(page, text);
+    else await sendChatMessage(page, text, remaining, async () => {
+      await session.own({ kind: "issue", name: `Chat with ${lead.name}`, journeyId: "hire-delegate-reuse", freshChat });
+      await session.own({ kind: "agent", name: names.hire, journeyId: "hire-delegate-reuse" });
+    });
     const state = await waitForIdle(count);
     const comments = await api.get<Row[]>(`/api/issues/${state.chat.id}/comments?order=asc`);
     const added = comments.filter(row => row.authorUserId === context.user.id && !prior.some(old => old.id === row.id));
@@ -217,13 +228,12 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
     check("hire-user-messages-stored-once", matches);
     return state;
   };
-  await session.own({ kind: "agent", name: names.hire, journeyId: "hire-delegate-reuse" });
-  let state = await turn(`Hire exactly one teammate named ${names.hire}, reporting to you, using your native runner, model, and available AI connection. Do not create or start any tasks yet. Tell me when this teammate is ready.`, 1);
+  let state = await turn(`Hire exactly one teammate named ${names.hire}, reporting to you, using your native runner, model, and available AI connection. Do not create or start any tasks yet. Tell me when this teammate is ready.`, 1, { kind: "hire" });
   const hired = assertHireBinding(scope!, state.agents);
   check("one-attributed-native-hire", state.tasks.length === 0);
   const handoff = hireHandoffMentions(scope!, hiredId!, hired, project);
   const marker = `HIRE${campaignId.replace(/[^a-z0-9]/gi, "")}`;
-  state = await turn(`Have the existing ${handoff.teammate} write a concise launch checklist as a saved Paperclip document with the line "Reference: ${marker}". Create exactly one task titled ${names.checklist} in ${handoff.project}, already assigned to that teammate when it is created. Link the result here and let the teammate complete it. Do not hire another agent.`, 4, { references: handoff, taskName: names.checklist });
+  state = await turn(`Have the existing ${handoff.teammate} write a concise launch checklist as a saved Paperclip document with the line "Reference: ${marker}". Create exactly one task titled ${names.checklist} in ${handoff.project}, already assigned to that teammate when it is created. Link the result here and let the teammate complete it. Do not hire another agent.`, 4, { kind: "handoff", references: handoff, taskName: names.checklist });
   const first = state.tasks.find(task => task.title === names.checklist);
   check("first-delegated-task-complete", typeof first?.identifier === "string" && state.tasks.length === 1);
   const readOutput = async (task: Row, token: string, runs: Row[]) => {
@@ -235,7 +245,7 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   const firstOutput = await readOutput(first!, marker, state.runs);
   const originalTask = mutableIssueSnapshot(await api.get<Task>(`/api/issues/${first!.id}`));
   check("checklist-authored-by-hired-run");
-  state = await turn(`Have the existing ${handoff.teammate} review the checklist on ${first!.identifier} and write a separate saved review document with the line "Reference: REVIEW${marker}". Create exactly one task titled ${names.review} in ${handoff.project}, already assigned to that same teammate when it is created. Include the actual checklist in the handoff. Preserve the original checklist and task. Link the completed review here. Do not hire another agent.`, 7, { references: handoff, taskName: names.review });
+  state = await turn(`Have the existing ${handoff.teammate} review the checklist on ${first!.identifier} and write a separate saved review document with the line "Reference: REVIEW${marker}". Create exactly one task titled ${names.review} in ${handoff.project}, already assigned to that same teammate when it is created. Include the actual checklist in the handoff. Preserve the original checklist and task. Link the completed review here. Do not hire another agent.`, 7, { kind: "handoff", references: handoff, taskName: names.review });
   const second = state.tasks.find(task => task.title === names.review);
   check("same-teammate-reused", typeof second?.identifier === "string" && state.tasks.length === 2 && state.tasks.every(task => taskNames.includes(task.title)));
   const reviewOutput = await readOutput(second!, `REVIEW${marker}`, state.runs);

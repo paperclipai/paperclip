@@ -7407,6 +7407,87 @@ describe("executeNativeSession recovery", () => {
     expect(openReplacementSession).toHaveBeenCalledOnce();
   });
 
+  it("refuses replacement recovery when controller shutdown aborts startup or closes the local runtime listener", async () => {
+    const checkpoint: PersistedNativeSession = {
+      backendKind: "mock",
+      sessionId: "driver-detach-guard",
+      identity,
+      providerSessionId: "provider-detach-guard",
+      providerRecoveryPolicy: "allow_replacement_after_resume_failure",
+      cursor: "0",
+      activeTurnId: null,
+      pendingRuntimeRequests: [],
+      lineage: [],
+    };
+    const listenerClosedCause = new Error("local runtime API listener closed");
+    listenerClosedCause.name = "LocalRuntimeApiListenerClosedError";
+    const openReplacementSession = vi.fn(async () => {
+      throw new Error("replacement must not run during controller detach");
+    });
+    const openRun = vi.fn(async () => undefined);
+    const listenerClosedBackend: NativeSessionBackend = {
+      descriptor: async () => ({
+        kind: "mock",
+        name: "detach-guard",
+        version: "1",
+        capabilities: {
+          resume: true,
+          typedEvents: true,
+          steering: false,
+          interruption: true,
+          structuredResult: true,
+        },
+      }),
+      openSession: vi.fn(),
+      openReplacementSession,
+      recoverSession: async () => ({
+        recovered: false,
+        reason: "LocalRuntimeApiListenerClosedError",
+        cause: listenerClosedCause,
+      }),
+    };
+    const port: ControlPlanePort = {
+      openRun,
+      appendEvent: vi.fn(),
+      completeRun: vi.fn(),
+      loadSessionCheckpoint: async () => structuredClone(checkpoint),
+      replayEvents: async () => ({ events: [], highestContiguousSourceSeq: 0 }),
+    };
+    await expect(
+      executeNativeSession({
+        input,
+        backend: listenerClosedBackend,
+        controlPlane: port,
+        runnerInstanceId: "runner-recovery",
+        controlPlaneInstanceId: "control-recovery",
+      }),
+    ).rejects.toBe(listenerClosedCause);
+    expect(openReplacementSession).not.toHaveBeenCalled();
+
+    const abortController = new AbortController();
+    abortController.abort(new Error("controller detaching"));
+    const transientCause = new Error("launch preparation interrupted");
+    const abortedBackend: NativeSessionBackend = {
+      ...listenerClosedBackend,
+      recoverSession: async () => ({
+        recovered: false,
+        reason: "launch preparation interrupted",
+        cause: transientCause,
+      }),
+    };
+    await expect(
+      executeNativeSession({
+        input,
+        backend: abortedBackend,
+        controlPlane: port,
+        runnerInstanceId: "runner-recovery",
+        controlPlaneInstanceId: "control-recovery",
+        startup: { deadlineAtMs: Date.now() + 60_000, signal: abortController.signal },
+      }),
+    ).rejects.toBe(transientCause);
+    expect(openReplacementSession).not.toHaveBeenCalled();
+  });
+
   it("bounds paginated recovery replay with one signal and observes a late rejection", async () => {
     vi.useFakeTimers();
     let rejectStalledReplay = (_error: Error) => {};

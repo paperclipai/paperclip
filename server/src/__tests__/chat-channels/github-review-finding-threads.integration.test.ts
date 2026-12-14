@@ -246,7 +246,7 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         return action?.status;
       }, { timeout: 15_000 }).toBe("processed");
       expect(f.responseComments.size).toBe(1);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
       expect(checks).toContainEqual(expect.objectContaining({ conclusion: "neutral", status: "completed" }));
       if (timeoutMs === undefined) {
         expect(result).toMatchObject({ value: { status: "completed", result: { data: { status: "processed", score: 5, conclusion: "neutral" } } } });
@@ -290,22 +290,27 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
       await expect(gateway.executeTool(input)).rejects.toThrow();
       expect(await f.action()).toBeUndefined();
       expect(metadataReads).toBe(failedReads);
-      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+      expect(f.responseWrites.map(write => write.method)).toEqual([]);
     });
 
     it("retries an ambiguous GitHub edit without creating another comment", async () => {
       const f = await toolReplyFixture();
+      const service = githubChatReviewService(db, f.providerFetch);
+      await service.execute(f.session, "update_comment", { body: "Checking details", idempotencyKey: "progress-before-edit" });
       let unavailable = true;
       f.setSupplementalProviderFetch(async (input, init) => {
         if (String(input).includes("/issues/comments/") && init?.method === "PATCH" && unavailable) throw new Error("Response lost");
         return undefined;
       });
-      const service = githubChatReviewService(db, f.providerFetch);
       const result = await service.execute(f.session, "comment", { body: "Here is your answer", idempotencyKey: "retry-reply" });
       expect(result.status).toBe("failed");
       await expect(githubRunReplyState(db, { ...f.session, endpointId: f.endpoint.id })).resolves.toBe("unsettled");
       unavailable = false;
-      const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication")));
+      const [action] = await db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"),
+        eq(chatActions.status, "failed"),
+      ));
       await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, action.id));
       await service.processPending();
       expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
@@ -338,8 +343,8 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         await enqueueChatRunMilestones(db); await f.service.processPendingPublications();
         const posts = f.runtime.endpoints.get(f.endpoint.id)?.posts ?? [];
         expect(posts).toHaveLength(0);
-        expect(f.responseWrites).toHaveLength(expected === "none" ? 2 : 1);
-        if (expected === "none") expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining(
+        expect(f.responseWrites).toHaveLength(expected === "none" ? 1 : 0);
+        if (expected === "none") expect(f.responseWrites[0]).toMatchObject({ method: "POST", body: expect.stringContaining(
           scenario === "different_run" ? "See the [latest response](https://github.com/paperclipai/paperclip/issues/418)" : "stopped before completing this turn") });
         const [fallback] = await db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, f.endpoint.id),
           eq(chatPublications.idempotencyKey, `run:${f.run.id}:failed:${f.endpoint.id}`)));
