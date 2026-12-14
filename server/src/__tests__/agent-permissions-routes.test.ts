@@ -130,6 +130,7 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
 }));
 
 const mockRunSshCommand = vi.hoisted(() => vi.fn());
+const mockAgentProviderLimits = vi.hoisted(() => vi.fn());
 
 function registerModuleMocks() {
   vi.doMock("../lib/agent-runner-platform.js", () => ({
@@ -212,6 +213,10 @@ function registerModuleMocks() {
 
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
+  }));
+
+  vi.doMock("../services/agent-provider-limit.js", () => ({
+    agentProviderLimits: mockAgentProviderLimits,
   }));
 
   vi.doMock("../services/instance-settings.js", () => ({
@@ -357,6 +362,7 @@ describe("agent permission routes", () => {
     mockInstanceSettingsService.getExperimental.mockReset().mockResolvedValue({});
     mockInstanceSettingsService.getGeneral.mockReset();
     mockEnvironmentService.listBoundCompanyIds.mockReset().mockResolvedValue([]);
+    mockAgentProviderLimits.mockReset().mockResolvedValue(new Map());
     mockRunSshCommand.mockReset().mockResolvedValue({ stdout: "Linux\nx86_64\n", stderr: "", code: 0 });
     mockEnvironmentService.getById.mockReset();
     mockEnsureOpenCodeModelConfiguredAndAvailable.mockReset();
@@ -671,6 +677,61 @@ describe("agent permission routes", () => {
     });
     expect(JSON.stringify(updateCallArgs?.adapterConfig ?? {})).not.toContain("***REDACTED***");
   }, 20_000);
+
+  describe("provider limit countdown", () => {
+    const providerLimit = {
+      resetAt: "2026-12-06T15:12:00.000Z",
+      reported: true,
+      category: "quota_exhausted",
+      since: "2026-12-06T12:00:00.000Z",
+    };
+
+    it("adds the derived provider limit to the company agent list with one batched read", async () => {
+      mockAgentService.list.mockResolvedValue([baseAgent]);
+      mockAgentProviderLimits.mockResolvedValue(new Map([[agentId, providerLimit]]));
+      const app = await createApp({
+        type: "board", userId: "board-user", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId],
+      });
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+      expect(res.status).toBe(200);
+      expect(res.body[0].providerLimit).toEqual(providerLimit);
+      expect(mockAgentProviderLimits).toHaveBeenCalledTimes(1);
+      expect(mockAgentProviderLimits.mock.calls[0]?.[1]).toBe(companyId);
+    });
+
+    it("shows the countdown to viewers without configuration access", async () => {
+      mockAgentService.list.mockResolvedValue([baseAgent]);
+      mockAgentProviderLimits.mockResolvedValue(new Map([[agentId, providerLimit]]));
+      mockAccessService.canUser.mockResolvedValue(false);
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action === "agent:read",
+        reason: input.action === "agent:read" ? "allow_test_read" : "deny_missing_grant",
+        explanation: input.action === "agent:read" ? "Allowed by test read grant." : "Missing test grant.",
+      }));
+      const app = await createApp({
+        type: "agent", agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId, source: "agent_key", runId: "run-1",
+      });
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+      expect(res.status).toBe(200);
+      expect(res.body[0].providerLimit).toEqual(providerLimit);
+    });
+
+    it("returns a null provider limit when the agent has none", async () => {
+      mockAgentService.list.mockResolvedValue([baseAgent]);
+      const app = await createApp({
+        type: "board", userId: "board-user", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId],
+      });
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+      expect(res.status).toBe(200);
+      expect(res.body[0].providerLimit).toBeNull();
+    });
+  });
 
   it("redacts company agent list for authenticated company members without agent admin permission", async () => {
     mockAccessService.canUser.mockResolvedValue(false);

@@ -83,6 +83,13 @@ export interface AgentAccessState {
   grants: PrincipalPermissionGrant[];
 }
 
+export interface AgentProviderLimit {
+  resetAt: string;
+  reported: boolean;
+  category: string;
+  since: string | null;
+}
+
 export interface AgentChainOfCommandEntry {
   id: string;
   name: string;
@@ -122,6 +129,7 @@ export interface Agent {
   metadata: Record<string, unknown> | null;
   orgChainHealth?: AgentOrgChainHealth;
   createdByUserId?: string | null;
+  providerLimit?: AgentProviderLimit | null;
   createdAt: Date;
   updatedAt: Date;
 }
