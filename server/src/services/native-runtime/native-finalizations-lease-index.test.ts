@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -10,11 +10,23 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
+import { registerLiveRecoveryWork } from "../heartbeat/live-recovery-work.js";
 import {
   nextAbandonedNativeOwnerReleaseAt,
   releaseAbandonedNativeOwners,
   resetAbandonedNativeOwnerReleaseForTests,
 } from "./native-failed-run-owner-release.js";
+
+type CapturedQuery = { query: string; params: unknown[] };
+
+function formatParam(p: unknown): string {
+  if (p === null || p === undefined) return "NULL";
+  if (p instanceof Date) return `'${p.toISOString()}'::timestamptz`;
+  if (typeof p === "number" || typeof p === "boolean") return String(p);
+  return `'${String(p).replaceAll("'", "''")}'`;
+}
 
 async function explainGenericPlan(
   client: ReturnType<typeof createDb>["$client"],
@@ -25,14 +37,7 @@ async function explainGenericPlan(
   await client.unsafe("SET plan_cache_mode = 'force_generic_plan'");
   await client.unsafe(`PREPARE ${prepName} AS ${queryText}`);
   try {
-    const paramList = params
-      .map((p) => {
-        if (p === null) return "NULL";
-        if (p instanceof Date) return `'${p.toISOString()}'::timestamptz`;
-        if (typeof p === "number") return `${p}`;
-        return `'${String(p).replaceAll("'", "''")}'`;
-      })
-      .join(", ");
+    const paramList = params.map(formatParam).join(", ");
     const execSql = params.length
       ? `EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${prepName}(${paramList})`
       : `EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${prepName}`;
@@ -41,6 +46,24 @@ async function explainGenericPlan(
   } finally {
     await client.unsafe(`DEALLOCATE ${prepName}`);
   }
+}
+
+async function captureQueries(
+  client: ReturnType<typeof createDb>["$client"],
+  fn: () => Promise<unknown>,
+): Promise<CapturedQuery[]> {
+  const captured: CapturedQuery[] = [];
+  const original = client.unsafe.bind(client);
+  const spy = vi.spyOn(client, "unsafe").mockImplementation(((query: string, params?: unknown[], options?: unknown) => {
+    captured.push({ query, params: Array.isArray(params) ? [...params] : [] });
+    return original(query, params as never, options as never);
+  }) as typeof client.unsafe);
+  try {
+    await fn();
+  } finally {
+    spy.mockRestore();
+  }
+  return captured;
 }
 
 describe("native_run_finalizations and live-recovery partial index plans", () => {
@@ -184,89 +207,101 @@ describe("native_run_finalizations and live-recovery partial index plans", () =>
     await temporary?.cleanup();
   });
 
-  it("uses native_run_finalizations_observed_lease_idx under force_generic_plan for abandoned owner queries", async () => {
-    const plan = await explainGenericPlan(
-      db.$client,
-      `
-      SELECT "native_run_finalizations"."lease_expires_at"
-      FROM "native_run_finalizations"
-      INNER JOIN "heartbeat_runs"
-        ON ("heartbeat_runs"."id" = "native_run_finalizations"."run_id"
-          AND "heartbeat_runs"."company_id" = "native_run_finalizations"."company_id")
-      WHERE ("heartbeat_runs"."runtime_mode" = $1
-        AND "heartbeat_runs"."status" IN ($2, $3, $4)
-        AND "native_run_finalizations"."phase" = 'observed'
-        AND "native_run_finalizations"."result_id" IS NULL
-        AND "native_run_finalizations"."lease_owner" IS NOT NULL
-        AND "native_run_finalizations"."lease_expires_at" IS NOT NULL)
-      ORDER BY "native_run_finalizations"."lease_expires_at" ASC
-      LIMIT 1
-      `,
-      ["native", "failed", "timed_out", "interrupted"],
-    );
+  it("explains production abandoned-owner queries using native_run_finalizations_observed_lease_idx", async () => {
+    let nextAt: Date | null = null;
+    const deadlineQueries = await captureQueries(db.$client, async () => {
+      nextAt = await nextAbandonedNativeOwnerReleaseAt(db);
+    });
+    expect(nextAt).toBeInstanceOf(Date);
+    expect(nextAt!.getTime()).toBe(past.getTime());
 
-    expect(plan).toContain("native_run_finalizations_observed_lease_idx");
-    expect(plan).not.toContain("Seq Scan on native_run_finalizations");
+    const leaseQueries = deadlineQueries.filter((entry) => entry.query.includes('"native_run_finalizations"'));
+    expect(leaseQueries).toHaveLength(3);
+    for (const entry of leaseQueries) {
+      const plan = await explainGenericPlan(db.$client, entry.query, entry.params);
+      expect(plan).toContain("native_run_finalizations_observed_lease_idx");
+      expect(plan).not.toContain("Seq Scan on native_run_finalizations");
+    }
 
-    const nextAt = await nextAbandonedNativeOwnerReleaseAt(db);
-    expect(nextAt?.getTime()).toBe(past.getTime());
-
-    const released = await releaseAbandonedNativeOwners(db, now, 50);
+    let released = 0;
+    const releaseQueries = await captureQueries(db.$client, async () => {
+      released = await releaseAbandonedNativeOwners(db, now, 50);
+    });
     expect(released).toBe(5);
     expect(await nextAbandonedNativeOwnerReleaseAt(db)).toBeNull();
+
+    const pageQuery = releaseQueries.find((entry) =>
+      entry.query.includes('order by "native_run_finalizations"."run_id" asc'),
+    );
+    expect(pageQuery).toBeDefined();
+    const pagePlan = await explainGenericPlan(db.$client, pageQuery!.query, pageQuery!.params);
+    expect(pagePlan).toContain("native_run_finalizations_observed_lease_idx");
+    expect(pagePlan).not.toContain("Seq Scan on native_run_finalizations");
   });
 
-  it("uses native_run_finalizations_retryable_failure_idx under force_generic_plan for live-recovery native query", async () => {
-    const plan = await explainGenericPlan(
-      db.$client,
-      `
-      SELECT "native_run_finalizations"."run_id", "native_run_finalizations"."company_id",
-             "native_run_finalizations"."next_attempt_at", "native_run_finalizations"."lease_expires_at"
-      FROM "native_run_finalizations"
-      INNER JOIN "heartbeat_runs"
-        ON ("heartbeat_runs"."id" = "native_run_finalizations"."run_id"
-          AND "heartbeat_runs"."company_id" = "native_run_finalizations"."company_id")
-      WHERE ("native_run_finalizations"."phase" = 'retryable_failure'
-        AND "native_run_finalizations"."result_id" IS NULL
-        AND "heartbeat_runs"."runtime_mode" = $1
-        AND "heartbeat_runs"."status" IN ($2, $3)
-        AND "heartbeat_runs"."runner_profile_json"->'legacyWorkspaceRecoveryMigration' IS NULL
-        AND "heartbeat_runs"."context_snapshot"->'nativeQuestionCancellation' IS NULL)
-      ORDER BY "native_run_finalizations"."run_id" ASC
-      LIMIT 100
-      `,
-      ["native", "running", "failed"],
+  it("explains production live-recovery queries using partial indexes without historical scans", async () => {
+    const tasks = new Map<DeliveryQueue, { run: (signal: AbortSignal) => Promise<void> }>();
+    const coordinator = {
+      register(queue: DeliveryQueue, task: { run: (signal: AbortSignal) => Promise<void> }) {
+        tasks.set(queue, task);
+        return {
+          invalidate() {},
+          async stop() {},
+          wake() {},
+        };
+      },
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+
+    const handle = registerLiveRecoveryWork(
+      db,
+      coordinator,
+      {
+        native: async () => null,
+        question: async () => null,
+        active: async () => null,
+        settled: async () => null,
+        orphanLease: async () => null,
+        shutdown: async () => null,
+        agent: async () => null,
+        enabled: async () => true,
+      },
+      () => true,
     );
 
-    expect(plan).toContain("native_run_finalizations_retryable_failure_idx");
-    expect(plan).not.toContain("Seq Scan on native_run_finalizations");
-    expect(plan).not.toContain("Seq Scan on heartbeat_runs");
-  });
+    try {
+      const controller = new AbortController();
 
-  it("uses heartbeat_runs_native_question_cancellation_idx under force_generic_plan for live-recovery question query", async () => {
-    const plan = await explainGenericPlan(
-      db.$client,
-      `
-      SELECT "heartbeat_runs"."id", "heartbeat_runs"."company_id"
-      FROM "heartbeat_runs"
-      WHERE ("heartbeat_runs"."context_snapshot"->'nativeQuestionCancellation' IS NOT NULL
-        AND "heartbeat_runs"."status" IN ('queued', 'running', 'scheduled_retry', 'failed')
-        AND ("heartbeat_runs"."status" IN ($1, $2, $3)
-          OR ("heartbeat_runs"."runtime_mode" = 'native' AND "heartbeat_runs"."status" = 'failed'
-            AND exists (select 1 from "native_run_finalizations"
-              where "native_run_finalizations"."run_id" = "heartbeat_runs"."id"
-                and "native_run_finalizations"."company_id" = "heartbeat_runs"."company_id"
-                and "native_run_finalizations"."issue_id" = "heartbeat_runs"."native_issue_id"
-                and "native_run_finalizations"."phase" = 'retryable_failure'
-                and "native_run_finalizations"."result_id" is null))))
-      ORDER BY "heartbeat_runs"."id" ASC
-      LIMIT 100
-      `,
-      ["queued", "running", "scheduled_retry"],
-    );
+      const nativeQueries = await captureQueries(db.$client, () =>
+        tasks.get(DELIVERY_QUEUES.nativeProcessSessions)!.run(controller.signal),
+      );
+      const nativeQuery = nativeQueries.find((entry) => entry.query.includes("'retryable_failure'"));
+      expect(nativeQuery).toBeDefined();
+      const nativePlan = await explainGenericPlan(db.$client, nativeQuery!.query, nativeQuery!.params);
+      expect(nativePlan).toContain("native_run_finalizations_retryable_failure_idx");
+      expect(nativePlan).not.toContain("Seq Scan on native_run_finalizations");
+      expect(nativePlan).not.toContain("Seq Scan on heartbeat_runs");
 
-    expect(plan).toContain("heartbeat_runs_native_question_cancellation_idx");
-    expect(plan).not.toContain("Seq Scan on heartbeat_runs");
-    expect(plan).not.toContain("Merge Left Join");
+      const questionQueries = await captureQueries(db.$client, () =>
+        tasks.get(DELIVERY_QUEUES.nativeQuestionCancellations)!.run(controller.signal),
+      );
+      const questionQuery = questionQueries.find((entry) => entry.query.includes("nativeQuestionCancellation"));
+      expect(questionQuery).toBeDefined();
+      const questionPlan = await explainGenericPlan(db.$client, questionQuery!.query, questionQuery!.params);
+      expect(questionPlan).toContain("heartbeat_runs_native_question_cancellation_idx");
+      expect(questionPlan).not.toContain("Seq Scan on heartbeat_runs");
+      expect(questionPlan).not.toContain("Merge Left Join");
+
+      const activeQueries = await captureQueries(db.$client, () =>
+        tasks.get(DELIVERY_QUEUES.activeExecutionRecovery)!.run(controller.signal),
+      );
+      const activeQuery = activeQueries.find((entry) => entry.query.includes("= 'running'"));
+      expect(activeQuery).toBeDefined();
+      expect(activeQuery!.query).not.toContain("native_run_finalizations");
+      const activePlan = await explainGenericPlan(db.$client, activeQuery!.query, activeQuery!.params);
+      expect(activePlan).not.toContain("Seq Scan on heartbeat_runs");
+      expect(activePlan).not.toContain("native_run_finalizations");
+    } finally {
+      await handle.stop();
+    }
   });
 });
