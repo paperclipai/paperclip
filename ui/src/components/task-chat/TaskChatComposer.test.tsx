@@ -419,6 +419,85 @@ describe("TaskChatComposer", () => {
     expect(pasteFiles([document]).defaultPrevented).toBe(true);
   });
 
+  describe("dictation", () => {
+    class FakeRecognition {
+      static instances: FakeRecognition[] = [];
+      lang = "";
+      continuous = false;
+      interimResults = false;
+      onresult: ((event: unknown) => void) | null = null;
+      onerror: ((event: { error: string }) => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn(() => this.onend?.());
+      abort = vi.fn();
+      constructor() { FakeRecognition.instances.push(this); }
+      say(transcript: string, isFinal: boolean) {
+        const result = Object.assign([{ transcript }], { isFinal });
+        act(() => this.onresult?.({ resultIndex: 0, results: [result] }));
+      }
+    }
+    const dictateButton = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-dictate"]');
+
+    beforeEach(() => {
+      FakeRecognition.instances = [];
+      vi.stubGlobal("webkitSpeechRecognition", FakeRecognition);
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("hides the microphone when the browser has no speech recognition", () => {
+      vi.unstubAllGlobals();
+      renderComposer({ onAdd: vi.fn(), workMode: "standard" });
+      expect(dictateButton()).toBeNull();
+    });
+
+    it("types finished phrases after the draft and sends them", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", draftKey: "dictation-send" });
+      typeText("Fix the");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      expect(recognition.start).toHaveBeenCalledOnce();
+      expect(recognition.continuous).toBe(true);
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("true");
+
+      recognition.say("login", false);
+      expect(container.querySelector('[data-testid="task-chat-composer-dictation-status"]')?.textContent).toBe("login");
+      recognition.say("login bug", true);
+      await flushAsync();
+      expect(editable().textContent).toBe("Fix the login bug");
+
+      await act(async () => sendButton().click());
+      expect(recognition.abort).toHaveBeenCalled();
+      expect(onAdd).toHaveBeenCalledWith("Fix the login bug", undefined, undefined, undefined, expect.any(String));
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    it("appends dictated text to a new task description", () => {
+      const creation = {
+        value: "Add dark mode",
+        onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined),
+        submitLabel: "Create task", onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
+      };
+      render(<TaskChatComposer creation={creation} workMode="standard" />);
+      flushSync(() => dictateButton()!.click());
+      FakeRecognition.instances[0]!.say("to settings", true);
+      expect(creation.onChange).toHaveBeenLastCalledWith("Add dark mode to settings");
+    });
+
+    it("stops on a second click and shows a denied-microphone message", () => {
+      renderComposer({ onAdd: vi.fn(), workMode: "standard" });
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      act(() => recognition.onerror?.({ error: "not-allowed" }));
+      flushSync(() => dictateButton()!.click());
+      expect(recognition.stop).toHaveBeenCalledOnce();
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+      expect(container.querySelector('[data-testid="task-chat-composer-dictation-error"]')?.textContent)
+        .toContain("Microphone access was denied");
+    });
+  });
+
   it("settles an acknowledged submission after navigating away", async () => {
     const key = "navigate-before-save";
     let resolveSend!: () => void;

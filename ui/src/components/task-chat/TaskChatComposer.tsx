@@ -2,6 +2,7 @@ import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
 import { ComposerStopButton } from "./ComposerStopButton";
+import { ComposerDictationButton } from "./ComposerDictationButton";
 import { AgentAvatar } from "../AgentAvatar";
 import {
   useEffect,
@@ -41,6 +42,8 @@ import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
+import { useSpeechDictation } from "@/hooks/useSpeechDictation";
+import { appendDictatedText } from "@/lib/speech-dictation";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
@@ -908,8 +911,19 @@ export function TaskChatComposer({
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
+  const editorReadOnly = disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly));
+  const dictation = useSpeechDictation({
+    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
+  });
+  const cancelDictation = dictation.cancel;
+  useEffect(() => {
+    if (editorReadOnly) cancelDictation();
+  }, [cancelDictation, editorReadOnly]);
+
   async function submit() {
     if (disabled || (pause && !canResetPausedConversation)) return;
+    // Late speech results must not land in the composer after the draft is sent.
+    cancelDictation();
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (parseSwarmCommand(bodyRef.current)) {
@@ -1553,7 +1567,7 @@ export function TaskChatComposer({
                   ? (disabledReason ?? "Composer disabled")
                   : effectivePlaceholder
               }
-              readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
+              readOnly={editorReadOnly}
               mentions={mentions}
               actionCommands={conversationMode ? [{
                 id: "action:new", kind: "action", command: "new", name: "New session",
@@ -1574,6 +1588,32 @@ export function TaskChatComposer({
               }
             />
           </div>
+
+          {dictation.listening ? (
+            <p
+              className="truncate px-1 text-xs text-muted-foreground"
+              aria-live="polite"
+              data-testid="task-chat-composer-dictation-status"
+            >
+              {dictation.interimText ? <span className="italic">{dictation.interimText}</span> : "Listening…"}
+            </p>
+          ) : dictation.error ? (
+            <div className="flex items-start gap-1 px-1">
+              <p className="min-w-0 flex-1 text-xs text-destructive" role="alert" data-testid="task-chat-composer-dictation-error">
+                {dictation.error}
+              </p>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="shrink-0 text-muted-foreground"
+                aria-label="Dismiss"
+                onClick={dictation.clearError}
+              >
+                <X aria-hidden />
+              </Button>
+            </div>
+          ) : null}
 
           {actionError ? (
             <div className="flex items-start gap-1 px-1">
@@ -1803,6 +1843,14 @@ export function TaskChatComposer({
               >
                 Cancel
               </button>
+            ) : null}
+            {dictation.supported ? (
+              <ComposerDictationButton
+                listening={dictation.listening}
+                disabled={editorReadOnly}
+                onToggle={dictation.toggle}
+                testId="task-chat-composer-dictate"
+              />
             ) : null}
             {showSecondaryStop ? (
               <ComposerStopButton
