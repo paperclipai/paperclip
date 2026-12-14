@@ -1002,6 +1002,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0533_cultured_praxagora.sql",
   "0534_lively_living_lightning.sql",
   "0536_real_adam_warlock.sql",
+  "0537_lumpy_warhawk.sql",
 ]);
 
 async function applyPendingMigrationsManually(

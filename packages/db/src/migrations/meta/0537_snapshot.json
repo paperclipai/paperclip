@@ -1,5 +1,5 @@
 {
-  "id": "13bf98ba-defe-4549-b34c-28a5289d4866",
+  "id": "fee85b5c-c2c9-4dfb-a6fc-5e7aaf2159ec",
   "prevId": "8785bed9-e3f5-49f1-8669-f8cd88faeda2",
   "version": "7",
   "dialect": "postgresql",
@@ -43954,6 +43954,66 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "issue_recovery_actions_held_fresh_continuation_idx": {
+          "name": "issue_recovery_actions_held_fresh_continuation_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"evidence\"->'executionReconciliation' is null and \"issue_recovery_actions\".\"evidence\"->'freshContinuation' is null and \"issue_recovery_actions\".\"owner_user_id\" is null and (\"issue_recovery_actions\".\"status\" in ('active', 'escalated') or \"issue_recovery_actions\".\"evidence\"->'automaticRecovery'->>'replay' = 'blocked' or \"issue_recovery_actions\".\"evidence\"#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_legacy_reconciliation_hold_idx": {
+          "name": "issue_recovery_actions_legacy_reconciliation_hold_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"cause\" = 'legacy_execution_requires_reconciliation' and not (\"issue_recovery_actions\".\"evidence\" ? 'systemRecovery') and (\"issue_recovery_actions\".\"status\" in ('active', 'escalated') or \"issue_recovery_actions\".\"evidence\"->'automaticRecovery'->>'replay' = 'blocked')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_pending_continuation_delivery_idx": {
+          "name": "issue_recovery_actions_pending_continuation_delivery_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"status\" = 'resolved' and \"issue_recovery_actions\".\"evidence\"->>'continuationDelivery' = 'pending'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -67150,109 +67210,6 @@
             "id"
           ],
           "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.tool_invocation_result_artifacts": {
-      "name": "tool_invocation_result_artifacts",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "invocation_id": {
-          "name": "invocation_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "content": {
-          "name": "content",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "tool_invocation_result_artifacts_invocation_uq": {
-          "name": "tool_invocation_result_artifacts_invocation_uq",
-          "columns": [
-            {
-              "expression": "invocation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tool_invocation_result_artifacts_company_idx": {
-          "name": "tool_invocation_result_artifacts_company_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "tool_invocation_result_artifacts_company_id_companies_id_fk": {
-          "name": "tool_invocation_result_artifacts_company_id_companies_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk": {
-          "name": "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "tool_invocations",
-          "columnsFrom": [
-            "invocation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

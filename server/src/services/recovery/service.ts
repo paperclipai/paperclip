@@ -235,6 +235,7 @@ import {
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
+  type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
@@ -2671,8 +2672,9 @@ export function recoveryService(
       | "createdAt"
     >>,
     now = new Date(),
+    options?: BuildRunOutputSilencesOptions,
   ): Promise<RunOutputSilenceSummary[]> {
-    return watchdog.buildRunOutputSilences(runs, now);
+    return watchdog.buildRunOutputSilences(runs, now, options);
   }
 
   async function appendRecoveryRunEvent(
@@ -3843,7 +3845,7 @@ export function recoveryService(
           eq(issues.companyId, issueRecoveryActions.companyId),
         ),
       )
-      .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      .where(and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
 
     const classifiedRows = rows.map((row) => ({
