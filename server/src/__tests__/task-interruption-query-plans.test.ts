@@ -1075,6 +1075,64 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       expect(recoveryNodes.some((n) => n.index === "issue_recovery_actions_company_source_restore_hold_idx")).toBe(true);
       expect(recoveryNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
       expect(recoveryNodes.reduce((sum, node) => sum + node.removed, 0)).toBe(0);
+
+      const [olderQueuedIssue] = await db
+        .insert(issues)
+        .values({ companyId, projectId, title: "Older queued continuation", status: "in_progress", assigneeAgentId: agentId })
+        .returning();
+      const olderQueuedRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: olderQueuedRunId,
+        companyId,
+        agentId,
+        nativeIssueId: olderQueuedIssue!.id,
+        issueId: olderQueuedIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "queued",
+        createdAt: new Date(Date.now() - 20 * 60_000),
+        contextSnapshot: { issueId: olderQueuedIssue!.id },
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: olderQueuedIssue!.id,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        ownerType: "system",
+        cause: "native_restart_recovery_blocked",
+        fingerprint: `older-queued-cont:${olderQueuedRunId}`,
+        nextAction: "Continued",
+        evidence: {
+          runId: randomUUID(),
+          freshContinuation: { schema: "paperclip.fresh-continuation.v1", recordedAt: new Date(Date.now() - 20 * 60_000).toISOString() },
+          continuationDelivery: "delivered",
+          continuationRunId: olderQueuedRunId,
+        },
+      });
+      await db.$client`
+        insert into issue_recovery_actions (company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, next_action, evidence, created_at, updated_at)
+        select ${companyId}, ${olderQueuedIssue!.id}, 'active_run_watchdog', 'resolved', 'system', 'native_restart_recovery_blocked',
+          'hist-older-queued-' || g, 'Done',
+          jsonb_build_object('runId', gen_random_uuid()::text),
+          now() - (g * interval '1 hour'), now() - (g * interval '1 hour')
+        from generate_series(1, 50) g
+      `;
+      await db.$client`analyze issue_recovery_actions, heartbeat_runs`;
+
+      const queuedBatch = await captureClientQueries(planDb, () =>
+        taskInterruptionPresentations(planDb, companyId, [olderQueuedIssue!, failedWithSecret!]),
+      );
+      expect(queuedBatch.result.get(olderQueuedIssue!.id)).toMatchObject({
+        state: "working",
+        canRetry: true,
+        retryAction: "move_forward",
+      });
+      const queuedRecoveryQ = queuedBatch.queries.find(
+        (q) => q.query.includes("matched_recovery_actions") && q.query.includes("continuationRunId"),
+      );
+      expect(queuedRecoveryQ).toBeDefined();
+      const queuedRecoveryNodes = await explainGenericPlan(planDb, queuedRecoveryQ!);
+      expect(queuedRecoveryNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

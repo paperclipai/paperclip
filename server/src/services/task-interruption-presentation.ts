@@ -39,22 +39,24 @@ import type {
   ObservedSubphaseRunner,
 } from "./issue-list-timing.js";
 import {
+  loadActiveInterruptionContextAndGates,
+  loadAdmissionWaits,
+  loadInterruptWaits,
+  loadPersonRequestedRunIds,
+  loadWaitingOnOpenSubtasks,
+} from "./task-interruption-context-loader.js";
+import {
   boundedJsonString,
   clearUnheldDecisionWaits,
   deriveRecoveryActionViews,
   filterAdmittedNativeResumes,
   hasUnfinishedRepairedAiRecovery,
-  loadActiveInterruptionContextAndGates,
-  loadAdmissionWaits,
   loadBatchedRecoveryActions,
   loadDeniedProjectAccess,
-  loadInterruptWaits,
   loadLatestInterruptionRuns,
-  loadPersonRequestedRunIds,
   loadRepairedAiAuthRunKeys,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
-  loadWaitingOnOpenSubtasks,
   type RetryDependencies,
 } from "./task-interruption-loaders.js";
 
