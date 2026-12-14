@@ -83,6 +83,9 @@ describe("buildGoogleOAuthAgentSetupPrompt", () => {
     expect(prompt).toContain("Enable the Drive, Sheets, and Sheets MCP APIs");
     expect(prompt).toContain("https://www.googleapis.com/auth/spreadsheets");
     expect(prompt).toContain("Client ID and Client secret");
+    expect(prompt).toContain("non-technical user");
+    expect(prompt).toContain("ask for my permission first");
+    expect(prompt).toContain("Do everything you can for me automatically");
   });
 
   it("covers all self-hosted Google connectors", () => {

@@ -79,6 +79,11 @@ export function buildGoogleOAuthAgentSetupPrompt({
 
   const lines: string[] = [
     `Set up a Google Cloud OAuth 2.0 Web application client so my Paperclip server can connect to ${entry.name}${!hasWorkspaceSelection && capabilityLabel ? ` (${capabilityLabel})` : ""}.`,
+    "",
+    "How to work with me:",
+    "- Assume I am a non-technical user — I may have never used Google Cloud before and may not have the `gcloud` CLI installed. Guide me gently in plain, jargon-free language.",
+    "- Before installing the `gcloud` CLI (or any other tool on my computer), ask for my permission first and explain in plain language why it is needed (it lets you handle most of the Google Cloud setup automatically instead of making me click through lots of menus).",
+    "- Do everything you can for me automatically. For any part I must do myself (like signing in, creating a Google Cloud account, or clicking through Google Cloud Console), explain what it is and walk me through it carefully and plainly, one small step at a time.",
     ...(progressInstructions ? ["", progressInstructions] : []),
     "",
     "Details:",
@@ -122,7 +127,7 @@ export function buildGoogleOAuthAgentSetupPrompt({
   lines.push(
     "",
     "Steps:",
-    "1. Check if `gcloud` is installed and signed in (`gcloud auth list` and `gcloud config get-value project`). Tell me which Google Cloud project is active and confirm whether to use it or choose/create another.",
+    "1. Check if `gcloud` is installed and signed in (`gcloud auth list` and `gcloud config get-value project`). If `gcloud` is not installed, ask me before installing it and explain why it helps (or offer to walk me through Google Cloud Console in my browser if I prefer not to install anything). Once signed in, tell me in plain language which Google Cloud project is active and confirm whether to use it or choose/create another.",
     `2. Enable the required Google APIs in that project${enableApisInstruction}. Use \`gcloud services enable\` where supported, or walk me through enabling any preview or MCP APIs in Google Cloud Console.`,
     "3. Ensure the Google Auth Platform / OAuth consent screen is configured for that project, includes the OAuth scopes listed above, and lists my Google account as a test user if the app is in Testing mode.",
     `4. Create (or reuse) a Web application OAuth 2.0 client at ${registerUrl} with this exact Authorized redirect URI: ${redirectDisplay}. If the CLI cannot create Web OAuth clients directly, guide me step by step in Google Cloud Console.`,
