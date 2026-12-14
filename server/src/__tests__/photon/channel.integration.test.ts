@@ -1713,8 +1713,8 @@ describe("iMessage Photon channel control plane", () => {
     const [connectionBefore] = await db.select().from(toolConnections).where(eq(toolConnections.id, t.endpoint.connectionId));
     if (!before || !connectionBefore) throw new Error("Missing configured Photon endpoint");
     const wakeups = t.wakeup.mock.calls.length;
-    const deliveredBefore = await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
-      .where(eq(chatDeliveries.endpointId, t.endpoint.id));
+    const deliveredBefore = (await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
+      .where(eq(chatDeliveries.endpointId, t.endpoint.id))).map((row) => row.id).sort();
     await t.service.configure(t.endpoint.id, { action: "pause" }, t.userId);
     const [paused] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, t.endpoint.id));
     if (!paused) throw new Error("Missing paused Photon endpoint");
@@ -1738,8 +1738,8 @@ describe("iMessage Photon channel control plane", () => {
     // local receiver's catch-up cutoff is deliberately not the tested boundary.
     await t.deliver(duringPause);
     expect(t.wakeup.mock.calls.length, "pause-window input must not create useful work after resume").toBe(wakeups);
-    expect(await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
-      .where(eq(chatDeliveries.endpointId, t.endpoint.id))).toEqual(deliveredBefore);
+    expect((await db.select({ id: chatDeliveries.id }).from(chatDeliveries)
+      .where(eq(chatDeliveries.endpointId, t.endpoint.id))).map((row) => row.id).sort()).toEqual(deliveredBefore);
     expect(t.f.client.chats.get).toHaveBeenCalledTimes(providerReads);
     const boundary = { ...photonEvent(4, t.f.chat, "Exactly at the resumed boundary"), occurredAt: new Date(cutoff) };
     await t.deliver(boundary);
