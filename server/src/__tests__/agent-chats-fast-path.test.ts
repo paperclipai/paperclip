@@ -129,6 +129,8 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
   const unreadChatId = randomUUID();
   const terminatedAgentId = randomUUID();
   const freshAgentId = randomUUID();
+  const unicodeIrisAgentId = randomUUID();
+  const unicodeKelvinAgentId = randomUUID();
   const privateAgentId = randomUUID();
   const privateChatId = randomUUID();
   const otherAgentIds: string[] = [];
@@ -204,6 +206,22 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
         adapterType: "process",
         adapterConfig: bigConfig,
         runtimeConfig: { heartbeat: { enabled: true } },
+      },
+      {
+        id: unicodeIrisAgentId,
+        companyId,
+        name: "\u0130ris",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+      },
+      {
+        id: unicodeKelvinAgentId,
+        companyId,
+        name: "\u212aelvin",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
       },
       {
         id: privateAgentId,
@@ -657,6 +675,45 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
       .send({})
       .expect(200);
     expect(idempotent.body.id).toBe(created.body.id);
+
+    const irisBefore = await request(app)
+      .get(`/api/companies/${companyId}/chats/i-ris`)
+      .expect(200);
+    expect(irisBefore.body).toBeNull();
+    const irisCreated = await request(app)
+      .post(`/api/companies/${companyId}/chats/i-ris`)
+      .send({})
+      .expect(200);
+    expect(irisCreated.body.conversationAgentId).toBe(unicodeIrisAgentId);
+    const irisAfter = await request(app)
+      .get(`/api/companies/${companyId}/chats/i-ris`)
+      .expect(200);
+    expect(irisAfter.body.id).toBe(irisCreated.body.id);
+
+    const kelvinBefore = await request(app)
+      .get(`/api/companies/${companyId}/chats/kelvin`)
+      .expect(200);
+    expect(kelvinBefore.body).toBeNull();
+
+    activeActor = {
+      type: "board",
+      source: "mcp_oauth",
+      userId,
+      companyIds: [companyId],
+      isInstanceAdmin: true,
+    };
+    const mcpPrivateRes = await request(app)
+      .get(`/api/companies/${companyId}/chats/private-bot`)
+      .expect(404);
+    expect(mcpPrivateRes.body).toEqual({ error: "Issue not found" });
+
+    activeActor = {
+      type: "board",
+      source: "session",
+      userId,
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
 
     const [createdRow] = await db
       .select({ id: issues.id })

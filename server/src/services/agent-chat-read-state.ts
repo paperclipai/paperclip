@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, isNotNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
 
@@ -22,7 +22,7 @@ function toDateOrNull(value: unknown): Date | null {
 function buildConversationCommentLaterals(
   db: Db,
   companyId: string,
-  issueIdColumn: SQL.Aliased<string> | typeof issues.id,
+  issueIdColumn: SQL.Aliased<string> | typeof issues.id | SQL<string>,
   guardCondition?: SQL,
 ) {
   const baseCommentFilters = [
@@ -77,6 +77,10 @@ function attachReadState<T extends object>(
   };
 }
 
+function sqlNormalizedAgentUrlKey() {
+  return sql<string>`coalesce(nullif(trim(both '-' from regexp_replace(translate(replace(replace(${agents.name}, chr(304), 'i-'), chr(8490), 'k'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '[^a-z0-9]+', '-', 'g')), ''), ${agents.id}::text)`;
+}
+
 export async function withConversationReadState<T extends { id: string }>(
   db: Db,
   companyId: string,
@@ -85,48 +89,29 @@ export async function withConversationReadState<T extends { id: string }>(
 ): Promise<Array<T & ConversationReadStateFields>> {
   if (!conversations.length) return [];
   const uniqueIds = [...new Set(conversations.map((chat) => chat.id))];
-  const idArraySql = sql`ARRAY[${sql.join(uniqueIds.map((id) => sql`${id}::uuid`), sql`, `)}]`;
-  const rows = await db.execute<{
-    issueId: string;
-    latest: Date | string | null;
-    unreadMessageCount: number;
-  }>(sql`
-    select
-      chat_ids.issue_id as "issueId",
-      latest_comment.created_at as "latest",
-      coalesce(unread.unread_count, 0)::int as "unreadMessageCount"
-    from unnest(${idArraySql}) as chat_ids(issue_id)
-    left join ${issueReadStates} rs
-      on rs.company_id = ${companyId}
-      and rs.issue_id = chat_ids.issue_id
-      and rs.user_id = ${userId}
-    left join lateral (
-      select ic.created_at
-      from ${issueComments} ic
-      where ic.company_id = ${companyId}
-        and ic.issue_id = chat_ids.issue_id
-        and ic.deleted_at is null
-        and ic.author_agent_id is not null
-        and ic.author_type is distinct from 'system'
-        and ic.presentation ->> 'kind' is distinct from 'system_notice'
-        and ic.origin = 'comment'
-      order by ic.created_at desc
-      limit 1
-    ) latest_comment on true
-    left join lateral (
-      select count(*)::int as unread_count
-      from ${issueComments} ic
-      where latest_comment.created_at > coalesce(rs.last_read_at, to_timestamp(0))
-        and ic.company_id = ${companyId}
-        and ic.issue_id = chat_ids.issue_id
-        and ic.created_at > coalesce(rs.last_read_at, to_timestamp(0))
-        and ic.deleted_at is null
-        and ic.author_agent_id is not null
-        and ic.author_type is distinct from 'system'
-        and ic.presentation ->> 'kind' is distinct from 'system_notice'
-        and ic.origin = 'comment'
-    ) unread on true
-  `);
+  const { latestExternalComment, unreadMessages } = buildConversationCommentLaterals(
+    db,
+    companyId,
+    issues.id,
+  );
+  const rows = await db
+    .select({
+      issueId: issues.id,
+      latest: latestExternalComment.createdAt,
+      unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+    })
+    .from(issues)
+    .leftJoin(
+      issueReadStates,
+      and(
+        eq(issueReadStates.companyId, companyId),
+        eq(issueReadStates.issueId, issues.id),
+        eq(issueReadStates.userId, userId),
+      ),
+    )
+    .leftJoinLateral(latestExternalComment, sql`true`)
+    .leftJoinLateral(unreadMessages, sql`true`)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIds)));
   const byId = new Map(rows.map((row) => [row.issueId, row]));
   return conversations.map((chat) => {
     const state = byId.get(chat.id);
@@ -227,7 +212,7 @@ export async function getConversationByAgentRefWithReadState(
             and(
               eq(agents.companyId, companyId),
               ne(agents.status, "terminated"),
-              sql`coalesce(nullif(trim(both '-' from regexp_replace(lower(${agents.name}), '[^a-z0-9]+', '-', 'g')), ''), ${agents.id}::text) = ${urlKey}`,
+              eq(sqlNormalizedAgentUrlKey(), urlKey!),
             ),
           )
           .limit(2),
