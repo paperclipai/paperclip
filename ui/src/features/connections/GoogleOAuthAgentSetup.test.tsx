@@ -86,7 +86,8 @@ describe("buildGoogleOAuthAgentSetupPrompt", () => {
     expect(prompt).toContain("non-technical user");
     expect(prompt).toContain("ask for my permission first");
     expect(prompt).toContain("Always end every turn by telling me the exact one next step");
-    expect(prompt).toContain("just log in");
+    expect(prompt).toContain("USE YOUR BROWSER");
+    expect(prompt).toContain("only sign in to Google");
   });
 
   it("covers all self-hosted Google connectors", () => {
