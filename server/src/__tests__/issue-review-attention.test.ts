@@ -109,6 +109,7 @@ describeEmbeddedPostgres("issue review attention", () => {
     executionState?: Record<string, unknown> | null;
     monitorNextCheckAt?: Date | null;
     executionPolicy?: Record<string, unknown> | null;
+    lastStatusDecisionId?: string | null;
   }) {
     const id = randomUUID();
     await db.insert(issues).values({
@@ -123,6 +124,7 @@ describeEmbeddedPostgres("issue review attention", () => {
       executionState: input.executionState ?? null,
       monitorNextCheckAt: input.monitorNextCheckAt ?? null,
       executionPolicy: input.executionPolicy ?? null,
+      lastStatusDecisionId: input.lastStatusDecisionId ?? null,
     });
     return id;
   }
@@ -852,11 +854,15 @@ describeEmbeddedPostgres("issue review attention", () => {
     const approvalIssueId = await insertReview({ companyId, agentId, identifier: "RVA-C7" });
     const recoveryActionIssueId = await insertReview({ companyId, agentId, identifier: "RVA-C8" });
     const recoveryChildSourceId = await insertReview({ companyId, agentId, identifier: "RVA-C9" });
-    const externalWaitIssueId = await insertReview({ companyId, agentId, identifier: "RVA-C10" });
+    const fakeDecisionId = randomUUID();
+    const externalWaitIssueId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-C10",
+      lastStatusDecisionId: fakeDecisionId,
+    });
     const doneId = randomUUID();
     const cancelledId = randomUUID();
-
-    const fakeDecisionId = randomUUID();
     await db.insert(issues).values([
       { id: doneId, companyId, identifier: "RVA-D1", title: "Done", status: "done", priority: "medium", assigneeAgentId: agentId },
       { id: cancelledId, companyId, identifier: "RVA-D2", title: "Cancelled", status: "cancelled", priority: "medium", assigneeAgentId: agentId },
@@ -981,13 +987,14 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(consolidatedWithHints.get(doneId)).toEqual({ state: "none", paths: [], reason: null });
     expect(consolidatedWithHints.get(cancelledId)).toEqual({ state: "none", paths: [], reason: null });
 
-    const consolidatedWithoutExternalWaits = await svc.listReviewAttention(companyId, unhintedInputs, db, {
-      readExternalReviewWaits: async () => [],
+    const consolidatedWithoutHints = await svc.listReviewAttention(companyId, unhintedInputs, db, {
+      readExternalReviewWaits: mockReadExternalWaits,
     });
-    const tracedWithoutExternalWaits = await svc.listReviewAttention(companyId, unhintedInputs, db, {
-      readExternalReviewWaits: async () => [],
+    const tracedWithExternalWaits = await svc.listReviewAttention(companyId, unhintedInputs, db, {
+      readExternalReviewWaits: mockReadExternalWaits,
       traceSubPhase: async (_subPhase, work) => work(() => undefined),
     });
-    expect(consolidatedWithoutExternalWaits).toEqual(tracedWithoutExternalWaits);
+    expect(consolidatedWithHints).toEqual(consolidatedWithoutHints);
+    expect(consolidatedWithHints).toEqual(tracedWithExternalWaits);
   });
 });
