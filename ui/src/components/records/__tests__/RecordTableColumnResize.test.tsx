@@ -4,6 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanyRecord, RecordColumn } from "@paperclipai/shared";
+import {
+  clearBrowserDataForSignOut,
+  reconcileBrowserDataOwner,
+} from "@/lib/account-browser-data";
 import { RecordTableView } from "@/components/records/RecordTableView";
 import {
   DEFAULT_COLUMN_WIDTH,
@@ -450,5 +454,284 @@ describe("RecordTableView column resizing and persistence", () => {
       `${DEFAULT_TITLE_COLUMN_WIDTH}px`,
     );
     expect(getCol("col-query").style.width).toBe(`${DEFAULT_COLUMN_WIDTH}px`);
+  });
+
+  it("lets URL and email cell links expand to the resized column width without a 256px cap", async () => {
+    const linkColumns: RecordColumn[] = [
+      {
+        ...SAMPLE_COLUMNS[0]!,
+        id: "col-url",
+        key: "website",
+        name: "Website",
+        kind: "url",
+      },
+      {
+        ...SAMPLE_COLUMNS[1]!,
+        id: "col-email",
+        key: "contact",
+        name: "Contact",
+        kind: "email",
+        config: {},
+      },
+    ];
+    const linkRecord: CompanyRecord = {
+      ...makeRecord(1),
+      properties: {
+        website: "https://example.com/very/long/path/that/benefits/from/widening/the/column",
+        contact: "very.long.contact.address.for.testing@subdomain.example.com",
+      },
+      rawValues: {
+        "col-url": "https://example.com/very/long/path/that/benefits/from/widening/the/column",
+        "col-email": "very.long.contact.address.for.testing@subdomain.example.com",
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <RecordTableView
+            databaseId="db-links"
+            records={[linkRecord]}
+            columns={linkColumns}
+            primaryTitleLabel="Name"
+            onOpenRecord={() => {}}
+            onUpdateProperty={() => {}}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const urlHandle = getHandle("Website");
+    urlHandle.setPointerCapture = vi.fn();
+    await act(async () => {
+      urlHandle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 10,
+          button: 0,
+          pointerType: "mouse",
+          clientX: 180,
+        }),
+      );
+      urlHandle.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 10,
+          clientX: 600,
+        }),
+      );
+      urlHandle.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 10,
+          clientX: 600,
+        }),
+      );
+    });
+
+    const emailHandle = getHandle("Contact");
+    emailHandle.setPointerCapture = vi.fn();
+    await act(async () => {
+      emailHandle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 11,
+          button: 0,
+          pointerType: "mouse",
+          clientX: 180,
+        }),
+      );
+      emailHandle.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 11,
+          clientX: 500,
+        }),
+      );
+      emailHandle.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 11,
+          clientX: 500,
+        }),
+      );
+    });
+
+    expect(getCol("col-url").style.width).toBe(`${DEFAULT_COLUMN_WIDTH + 420}px`);
+    expect(getCol("col-email").style.width).toBe(`${DEFAULT_COLUMN_WIDTH + 320}px`);
+
+    const urlLink = container.querySelector<HTMLAnchorElement>(
+      'a[href="https://example.com/very/long/path/that/benefits/from/widening/the/column"]',
+    );
+    const emailLink = container.querySelector<HTMLAnchorElement>(
+      'a[href="mailto:very.long.contact.address.for.testing@subdomain.example.com"]',
+    );
+    expect(urlLink).not.toBeNull();
+    expect(emailLink).not.toBeNull();
+    expect(urlLink!.className).toContain("max-w-full");
+    expect(urlLink!.className).toContain("min-w-0");
+    expect(urlLink!.className).not.toContain("max-w-64");
+    expect(emailLink!.className).toContain("max-w-full");
+    expect(emailLink!.className).toContain("min-w-0");
+    expect(emailLink!.className).not.toContain("max-w-64");
+  });
+
+  it("does not leak column widths across account changes after a failed localStorage write", async () => {
+    const record = makeRecord(1);
+    await reconcileBrowserDataOwner("user-a");
+
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("QuotaExceededError");
+      });
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <RecordTableView
+            databaseId="db-shared"
+            records={[record]}
+            columns={SAMPLE_COLUMNS}
+            primaryTitleLabel="Name"
+            onOpenRecord={() => {}}
+            onUpdateProperty={() => {}}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const queryHandle = getHandle("Query");
+    queryHandle.setPointerCapture = vi.fn();
+    await act(async () => {
+      queryHandle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 21,
+          button: 0,
+          pointerType: "mouse",
+          clientX: 180,
+        }),
+      );
+      queryHandle.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 21,
+          clientX: 420,
+        }),
+      );
+      queryHandle.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 21,
+          clientX: 420,
+        }),
+      );
+    });
+
+    // Current view still reflects the drag in local component state
+    expect(getCol("col-query").style.width).toBe(`${DEFAULT_COLUMN_WIDTH + 240}px`);
+
+    // Account A signs out and Account B signs in on the same tab
+    setItemSpy.mockRestore();
+    await act(async () => {
+      root.unmount();
+    });
+    await clearBrowserDataForSignOut();
+    await reconcileBrowserDataOwner("user-b");
+
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <RecordTableView
+            databaseId="db-shared"
+            records={[record]}
+            columns={SAMPLE_COLUMNS}
+            primaryTitleLabel="Name"
+            onOpenRecord={() => {}}
+            onUpdateProperty={() => {}}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    // Account B starts with clean default widths, never inheriting Account A's failed-write layout
+    expect(getCol("col-query").style.width).toBe(`${DEFAULT_COLUMN_WIDTH}px`);
+
+    // Account B can persist its own widths cleanly without being shadowed
+    const accountBHandle = getHandle("Query");
+    accountBHandle.setPointerCapture = vi.fn();
+    await act(async () => {
+      accountBHandle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 22,
+          button: 0,
+          pointerType: "mouse",
+          clientX: 180,
+        }),
+      );
+      accountBHandle.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 22,
+          clientX: 310,
+        }),
+      );
+      accountBHandle.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 22,
+          clientX: 310,
+        }),
+      );
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <RecordTableView
+            databaseId="db-shared"
+            records={[record]}
+            columns={SAMPLE_COLUMNS}
+            primaryTitleLabel="Name"
+            onOpenRecord={() => {}}
+            onUpdateProperty={() => {}}
+          />
+        </MemoryRouter>,
+      );
+    });
+    expect(getCol("col-query").style.width).toBe(`${DEFAULT_COLUMN_WIDTH + 130}px`);
+  });
+
+  it("fills its container width when total column widths are narrower than the panel", async () => {
+    const record = makeRecord(1);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <RecordTableView
+            databaseId="db-sparse"
+            records={[record]}
+            columns={SAMPLE_COLUMNS}
+            primaryTitleLabel="Name"
+            onOpenRecord={() => {}}
+            onUpdateProperty={() => {}}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const table = container.querySelector<HTMLTableElement>("table");
+    expect(table).not.toBeNull();
+    expect(table!.style.width).toBe(
+      `${DEFAULT_TITLE_COLUMN_WIDTH + DEFAULT_COLUMN_WIDTH * SAMPLE_COLUMNS.length}px`,
+    );
+    expect(table!.style.minWidth).toBe("100%");
   });
 });

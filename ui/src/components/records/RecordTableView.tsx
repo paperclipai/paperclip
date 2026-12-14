@@ -324,7 +324,7 @@ export function RecordTableView({
     <RecordHorizontalScrollArea>
       <table
         className="table-fixed border-collapse border-t border-b border-border text-left text-sm"
-        style={{ width: `${totalTableWidth}px` }}
+        style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}
       >
         <colgroup>
           <col

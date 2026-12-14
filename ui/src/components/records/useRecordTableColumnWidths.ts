@@ -20,8 +20,6 @@ export const MAX_COLUMN_WIDTH = 800;
 const KEYBOARD_RESIZE_STEP = 16;
 const KEYBOARD_RESIZE_LARGE_STEP = 48;
 
-const fallbackColumnWidthsByDatabase = new Map<string, Record<string, number>>();
-
 export function getRecordTableColumnWidthsStorageKey(databaseId: string): string {
   return `${RECORD_TABLE_COLUMN_WIDTHS_KEY_PREFIX}${databaseId}`;
 }
@@ -46,10 +44,7 @@ export function clampRecordTableColumnWidth(columnKey: string, width: number): n
 export function readStoredRecordTableColumnWidths(
   databaseId: string | undefined,
 ): Record<string, number> {
-  if (!databaseId) return {};
-  const fallback = fallbackColumnWidthsByDatabase.get(databaseId);
-  if (fallback) return { ...fallback };
-  if (typeof window === "undefined") return {};
+  if (!databaseId || typeof window === "undefined") return {};
   try {
     const raw = window.localStorage.getItem(getRecordTableColumnWidthsStorageKey(databaseId));
     if (!raw) return {};
@@ -82,13 +77,8 @@ export function persistRecordTableColumnWidths(
     } else {
       window.localStorage.setItem(key, JSON.stringify(widths));
     }
-    fallbackColumnWidthsByDatabase.delete(databaseId);
   } catch {
-    if (entries.length === 0) {
-      fallbackColumnWidthsByDatabase.delete(databaseId);
-    } else {
-      fallbackColumnWidthsByDatabase.set(databaseId, { ...widths });
-    }
+    // Ignore storage write failures; in-component state still updates without leaking across accounts.
   }
 }
 
