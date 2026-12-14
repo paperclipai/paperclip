@@ -55,7 +55,14 @@ import {
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
-import { executionWorkspaceService } from "./execution-workspaces.js";
+import {
+  executionWorkspaceService,
+  selectEffectiveRuntimeServicesForExecutionWorkspace,
+  toExecutionWorkspace,
+  toExecutionWorkspaceRuntimeService,
+} from "./execution-workspaces.js";
+import { deriveProjectCodebase, toProjectWorkspace } from "./projects.js";
+import { selectCurrentRuntimeServiceRows } from "./workspace-runtime-read-model.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
@@ -160,13 +167,19 @@ import {
   toolInvocations,
   issues,
   labels,
+  pluginManagedResources,
+  plugins,
+  projectGoals,
   projectWorkspaces,
   projects,
   toolConnections,
   workspaceOperations,
+  workspaceRuntimeServices,
 } from "@paperclipai/db";
 import type {
   AcceptedPlanDecomposition,
+  ExecutionWorkspace,
+  IssueBlockerStalledWakeContext,
   IssueComment,
   IssueCommentAuthorType,
   IssueCommentDerivedAuthorSource,
@@ -181,14 +194,20 @@ import type {
   IssueWatchdogSummary,
   LabelFilterExpr,
   LowTrustBoundary,
+  ProjectExecutionWorkspacePolicy,
+  ProjectGoalRef,
+  ProjectManagedByPlugin,
+  ProjectWorkspace,
   SchemaBlock,
   SuccessfulRunHandoffState,
   CreateIssueLabel,
   UpdateIssueLabel,
+  WorkspaceRuntimeService,
 } from "@paperclipai/shared";
 import {
   clampIssueRequestDepth,
   deriveDefaultIssueScope,
+  deriveProjectUrlKey,
   effectiveLabelCatalogKey,
   extractAgentMentionIds,
   extractProjectMentionIds,
@@ -7242,6 +7261,64 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   return Boolean(issue);
 }
 
+export function issueStalledDependenciesQuery(companyId: string, issueId: string): SQL {
+  return sql`
+    with dep_children as (
+      select i.id as issue_id
+      from ${issues} i
+      where i.company_id = ${companyId}::uuid
+        and i.parent_id = ${issueId}::uuid
+        and i.hidden_at is null
+    ),
+    dep_blockers as (
+      select distinct r.issue_id as issue_id
+      from ${issueRelations} r
+      where r.company_id = ${companyId}::uuid
+        and r.type = 'blocks'
+        and r.related_issue_id = ${issueId}::uuid
+    ),
+    deps as (
+      select issue_id, 'child'::text as relation from dep_children
+      union all
+      select b.issue_id, 'blocker'::text as relation
+      from dep_blockers b
+      where not exists (select 1 from dep_children c where c.issue_id = b.issue_id)
+    )
+    select
+      ira.id as action_id,
+      ira.kind,
+      ira.cause,
+      ira.status,
+      ira.owner_type,
+      ira.next_action,
+      i.id as issue_id,
+      i.identifier,
+      i.title,
+      i.status as issue_status,
+      deps.relation
+    from deps
+    inner join ${issueRecoveryActions} ira
+      on ira.company_id = ${companyId}::uuid
+      and ira.source_issue_id = deps.issue_id
+    inner join ${issues} i
+      on i.id = ira.source_issue_id
+      and i.company_id = ira.company_id
+    where i.status not in ('done', 'cancelled')
+      and (
+        (ira.status in ('active', 'escalated') and (ira.owner_type = 'board' or ira.status = 'escalated'))
+        or (ira.status = 'resolved' and ira.outcome = 'blocked' and ira.owner_type = 'board' and i.status = 'blocked')
+      )
+      and not exists (
+        select 1 from ${issueRecoveryActions} newer
+        where newer.company_id = ira.company_id
+          and newer.source_issue_id = ira.source_issue_id
+          and newer.created_at > ira.created_at
+      )
+    order by ira.id
+    limit 50
+  `;
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -8110,9 +8187,10 @@ export function issueService(db: Db) {
     }
     if (uniqueIssueIds.length === 0) return empty;
 
-    const [blockedByRows, blockingRows] = await Promise.all([
+    const relationRows = await unionAll(
       dbOrTx
         .select({
+          direction: sql<"blockedBy" | "blocks">`'blockedBy'`,
           currentIssueId: issueRelations.relatedIssueId,
           relatedId: issues.id,
           identifier: issues.identifier,
@@ -8134,6 +8212,7 @@ export function issueService(db: Db) {
         ),
       dbOrTx
         .select({
+          direction: sql<"blockedBy" | "blocks">`'blocks'`,
           currentIssueId: issueRelations.issueId,
           relatedId: issues.id,
           identifier: issues.identifier,
@@ -8153,17 +8232,16 @@ export function issueService(db: Db) {
             inArray(issueRelations.issueId, uniqueIssueIds),
           ),
         ),
-    ]);
+    );
 
-    for (const row of blockedByRows) {
-      empty
-        .get(row.currentIssueId)
-        ?.blockedBy.push(summarizeIssueRelationRow(row));
-    }
-    for (const row of blockingRows) {
-      empty
-        .get(row.currentIssueId)
-        ?.blocks.push(summarizeIssueRelationRow(row));
+    for (const row of relationRows) {
+      const target = empty.get(row.currentIssueId);
+      if (!target) continue;
+      if (row.direction === "blockedBy") {
+        target.blockedBy.push(summarizeIssueRelationRow(row));
+      } else {
+        target.blocks.push(summarizeIssueRelationRow(row));
+      }
     }
 
     const terminalByRoot = await terminalExplicitBlockersByRoot(
@@ -16099,6 +16177,530 @@ export function issueService(db: Db) {
         goal: a.goalId ? (goalMap.get(a.goalId) ?? null) : null,
       }));
     },
+
+    getIssueProjectAndGoal: async (issue: {
+      companyId: string;
+      projectId: string | null;
+      goalId: string | null;
+    }) => {
+      const toDate = (value: string | Date): Date => (value instanceof Date ? value : new Date(value));
+      const toNullableDate = (value: string | Date | null | undefined): Date | null =>
+        value == null ? null : toDate(value);
+      type GoalJsonRow = {
+        id: string;
+        company_id: string;
+        title: string;
+        description: string | null;
+        level: string;
+        status: string;
+        parent_id: string | null;
+        owner_agent_id: string | null;
+        created_at: string | Date;
+        updated_at: string | Date;
+      };
+      const mapGoal = (row: GoalJsonRow | null | undefined): typeof goals.$inferSelect | null => {
+        if (!row) return null;
+        return {
+          id: row.id,
+          companyId: row.company_id,
+          title: row.title,
+          description: row.description ?? null,
+          level: row.level,
+          status: row.status,
+          parentId: row.parent_id ?? null,
+          ownerAgentId: row.owner_agent_id ?? null,
+          createdAt: toDate(row.created_at),
+          updatedAt: toDate(row.updated_at),
+        };
+      };
+
+      if (!issue.projectId) {
+        const goalRows = await db.execute<{ goal_row: GoalJsonRow | null }>(
+          issue.goalId
+            ? sql`
+                with resolved_goal as (
+                  select row_to_json(g) as goal_row, 0 as prio
+                  from ${goals} g
+                  where g.id = ${issue.goalId}::uuid
+                  union all
+                  select row_to_json(g) as goal_row, 1 as prio
+                  from (
+                    select g.*
+                    from ${goals} g
+                    where g.company_id = ${issue.companyId}::uuid
+                      and g.level = 'company'
+                    order by
+                      case
+                        when g.status = 'active' and g.parent_id is null then 0
+                        when g.parent_id is null then 1
+                        else 2
+                      end asc,
+                      g.created_at asc
+                    limit 1
+                  ) g
+                )
+                select goal_row from resolved_goal order by prio asc limit 1
+              `
+            : sql`
+                select row_to_json(g) as goal_row
+                from (
+                  select g.*
+                  from ${goals} g
+                  where g.company_id = ${issue.companyId}::uuid
+                    and g.level = 'company'
+                  order by
+                    case
+                      when g.status = 'active' and g.parent_id is null then 0
+                      when g.parent_id is null then 1
+                      else 2
+                    end asc,
+                    g.created_at asc
+                  limit 1
+                ) g
+              `,
+        );
+        return { project: null, goal: mapGoal(goalRows[0]?.goal_row) };
+      }
+
+      type ProjectJsonRow = {
+        id: string;
+        company_id: string;
+        goal_id: string | null;
+        name: string;
+        description: string | null;
+        visibility: string;
+        privacy_owner_user_id: string | null;
+        personal_owner_user_id: string | null;
+        status: string;
+        lead_agent_id: string | null;
+        decision_owner_user_id: string | null;
+        target_date: string | null;
+        color: string | null;
+        icon: string | null;
+        env: typeof projects.$inferSelect["env"];
+        git_authorization_grant_id: string | null;
+        git_authorized_by_user_id: string | null;
+        pause_reason: string | null;
+        paused_at: string | Date | null;
+        execution_workspace_policy: Record<string, unknown> | null;
+        archived_at: string | Date | null;
+        created_at: string | Date;
+        updated_at: string | Date;
+      };
+      type ProjectWorkspaceJsonRow = {
+        id: string;
+        company_id: string;
+        project_id: string;
+        name: string;
+        source_type: string;
+        cwd: string | null;
+        repo_url: string | null;
+        repo_ref: string | null;
+        default_ref: string | null;
+        visibility: string;
+        setup_command: string | null;
+        cleanup_command: string | null;
+        remote_provider: string | null;
+        remote_workspace_ref: string | null;
+        shared_workspace_key: string | null;
+        metadata: Record<string, unknown> | null;
+        is_primary: boolean;
+        created_at: string | Date;
+        updated_at: string | Date;
+      };
+      type ManagedPluginJsonRow = {
+        id: string;
+        plugin_id: string;
+        plugin_key: string;
+        plugin_display_name: string | null;
+        resource_kind: string;
+        resource_key: string;
+        defaults_json: Record<string, unknown> | null;
+        created_at: string | Date;
+        updated_at: string | Date;
+      };
+
+      const rows = await db.execute<{
+        project_row: ProjectJsonRow | null;
+        project_goals: ProjectGoalRef[] | null;
+        project_workspaces: ProjectWorkspaceJsonRow[] | null;
+        managed_by_plugin: ManagedPluginJsonRow | null;
+        goal_row: GoalJsonRow | null;
+      }>(sql`
+        with proj as (
+          select * from ${projects} where id = ${issue.projectId}::uuid
+        ),
+        proj_goals as (
+          select pg.goal_id as id, g.title
+          from ${projectGoals} pg
+          inner join ${goals} g on g.id = pg.goal_id
+          where pg.project_id = ${issue.projectId}::uuid
+        ),
+        proj_workspaces as (
+          select *
+          from ${projectWorkspaces}
+          where project_id = ${issue.projectId}::uuid
+          order by is_primary desc, created_at asc, id asc
+        ),
+        proj_managed as (
+          select
+            pmr.id,
+            pmr.plugin_id,
+            pmr.plugin_key,
+            p.manifest_json->>'displayName' as plugin_display_name,
+            pmr.resource_kind,
+            pmr.resource_key,
+            pmr.defaults_json,
+            pmr.created_at,
+            pmr.updated_at
+          from ${pluginManagedResources} pmr
+          inner join ${plugins} p on p.id = pmr.plugin_id
+          where pmr.resource_kind = 'project'
+            and pmr.resource_id = ${issue.projectId}::uuid
+          limit 1
+        ),
+        resolved_goal as (
+          select goal_row from (
+            ${issue.goalId ? sql`
+              select row_to_json(g) as goal_row, 1 as prio
+              from ${goals} g
+              where g.id = ${issue.goalId}::uuid
+              union all
+            ` : sql``}
+            select row_to_json(g) as goal_row, 2 as prio
+            from ${goals} g
+            where g.id = coalesce((select goal_id from proj), (select id from proj_goals limit 1))
+          ) candidates
+          order by prio asc
+          limit 1
+        )
+        select
+          (select row_to_json(proj) from proj) as project_row,
+          coalesce((select json_agg(row_to_json(proj_goals)) from proj_goals), '[]'::json) as project_goals,
+          coalesce((select json_agg(row_to_json(proj_workspaces)) from proj_workspaces), '[]'::json) as project_workspaces,
+          (select row_to_json(proj_managed) from proj_managed) as managed_by_plugin,
+          (select goal_row from resolved_goal) as goal_row
+      `);
+
+      const record = rows[0];
+      const goal = mapGoal(record?.goal_row);
+      const proj = record?.project_row;
+      if (!proj) {
+        return { project: null, goal };
+      }
+
+      const projectGoalRefs: ProjectGoalRef[] = Array.isArray(record?.project_goals) ? record.project_goals : [];
+      const workspaceRows = Array.isArray(record?.project_workspaces) ? record.project_workspaces : [];
+      const workspaces: ProjectWorkspace[] = workspaceRows.map((ws) =>
+        toProjectWorkspace({
+          id: ws.id,
+          companyId: ws.company_id,
+          projectId: ws.project_id,
+          name: ws.name,
+          sourceType: ws.source_type,
+          cwd: ws.cwd,
+          repoUrl: ws.repo_url,
+          repoRef: ws.repo_ref,
+          defaultRef: ws.default_ref,
+          visibility: ws.visibility,
+          setupCommand: ws.setup_command,
+          cleanupCommand: ws.cleanup_command,
+          remoteProvider: ws.remote_provider,
+          remoteWorkspaceRef: ws.remote_workspace_ref,
+          sharedWorkspaceKey: ws.shared_workspace_key,
+          metadata: ws.metadata,
+          isPrimary: ws.is_primary,
+          createdAt: toDate(ws.created_at),
+          updatedAt: toDate(ws.updated_at),
+        }),
+      );
+      const primaryWorkspace = workspaces.find((ws) => ws.isPrimary) ?? workspaces[0] ?? null;
+      const codebase = deriveProjectCodebase({
+        companyId: proj.company_id,
+        projectId: proj.id,
+        primaryWorkspace,
+        fallbackWorkspaces: workspaces,
+      });
+      const managedRow = record?.managed_by_plugin ?? null;
+      const managedByPlugin: ProjectManagedByPlugin | null = managedRow
+        ? {
+            id: managedRow.id,
+            pluginId: managedRow.plugin_id,
+            pluginKey: managedRow.plugin_key,
+            pluginDisplayName: managedRow.plugin_display_name ?? managedRow.plugin_key,
+            resourceKind: "project",
+            resourceKey: managedRow.resource_key,
+            defaultsJson: managedRow.defaults_json ?? {},
+            createdAt: toDate(managedRow.created_at),
+            updatedAt: toDate(managedRow.updated_at),
+          }
+        : null;
+
+      return {
+        project: {
+          id: proj.id,
+          companyId: proj.company_id,
+          urlKey: deriveProjectUrlKey(proj.name, proj.id),
+          goalId: proj.goal_id ?? null,
+          goalIds: projectGoalRefs.map((entry) => entry.id),
+          goals: projectGoalRefs,
+          name: proj.name,
+          description: proj.description ?? null,
+          visibility: proj.visibility,
+          privacyOwnerUserId: proj.privacy_owner_user_id ?? null,
+          personalOwnerUserId: proj.personal_owner_user_id ?? null,
+          status: proj.status,
+          leadAgentId: proj.lead_agent_id ?? null,
+          decisionOwnerUserId: proj.decision_owner_user_id ?? null,
+          targetDate: proj.target_date ?? null,
+          color: proj.color ?? null,
+          icon: proj.icon ?? null,
+          env: proj.env ?? null,
+          gitAuthorizationGrantId: proj.git_authorization_grant_id ?? null,
+          gitAuthorizedByUserId: proj.git_authorized_by_user_id ?? null,
+          pauseReason: proj.pause_reason ?? null,
+          pausedAt: toNullableDate(proj.paused_at),
+          executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(proj.execution_workspace_policy) as ProjectExecutionWorkspacePolicy | null,
+          codebase,
+          workspaces,
+          primaryWorkspace,
+          managedByPlugin,
+          taskCount: undefined as number | undefined,
+          budget: undefined as null | undefined,
+          archivedAt: toNullableDate(proj.archived_at),
+          createdAt: toDate(proj.created_at),
+          updatedAt: toDate(proj.updated_at),
+        },
+        goal,
+      };
+    },
+
+    listIssueStalledDependencies: async (
+      companyId: string,
+      issueId: string,
+    ): Promise<IssueBlockerStalledWakeContext[]> => {
+      const rows = await db.execute<{
+        action_id: string;
+        kind: string;
+        cause: string;
+        status: string;
+        owner_type: string;
+        next_action: string | null;
+        issue_id: string;
+        identifier: string | null;
+        title: string;
+        issue_status: string;
+        relation: "child" | "blocker";
+      }>(issueStalledDependenciesQuery(companyId, issueId));
+      return rows.map((row) => ({
+        stalledIssueId: row.issue_id,
+        stalledIssueIdentifier: row.identifier ?? null,
+        stalledIssueTitle: row.title,
+        stalledIssueStatus: row.issue_status,
+        relation: row.relation,
+        recoveryAction: {
+          id: row.action_id,
+          kind: row.kind,
+          cause: row.cause,
+          status: row.status,
+          ownerType: row.owner_type,
+          nextAction: row.next_action ?? "",
+        },
+      }));
+    },
+
+    getIssueExecutionWorkspace: async (
+      companyId: string,
+      executionWorkspaceId: string,
+    ): Promise<ExecutionWorkspace | null> => {
+      const toDate = (value: string | Date): Date => (value instanceof Date ? value : new Date(value));
+      const toNullableDate = (value: string | Date | null | undefined): Date | null =>
+        value == null ? null : toDate(value);
+
+      type ExecutionWorkspaceJsonRow = {
+        id: string;
+        company_id: string;
+        project_id: string | null;
+        project_workspace_id: string | null;
+        source_issue_id: string | null;
+        mode: string;
+        strategy_type: string;
+        name: string;
+        status: string;
+        cwd: string | null;
+        repo_url: string | null;
+        base_ref: string | null;
+        branch_name: string | null;
+        provider_type: string;
+        provider_ref: string | null;
+        derived_from_execution_workspace_id: string | null;
+        last_used_at: string | Date;
+        opened_at: string | Date;
+        closed_at: string | Date | null;
+        cleanup_eligible_at: string | Date | null;
+        cleanup_reason: string | null;
+        metadata: Record<string, unknown> | null;
+        created_at: string | Date;
+        updated_at: string | Date;
+      };
+      type RuntimeServiceJsonRow = {
+        id: string;
+        company_id: string;
+        project_id: string | null;
+        project_workspace_id: string | null;
+        execution_workspace_id: string | null;
+        issue_id: string | null;
+        scope_type: string;
+        scope_id: string | null;
+        service_name: string;
+        status: string;
+        lifecycle: string;
+        reuse_key: string | null;
+        command: string | null;
+        cwd: string | null;
+        port: number | null;
+        url: string | null;
+        provider: string;
+        provider_ref: string | null;
+        owner_agent_id: string | null;
+        started_by_run_id: string | null;
+        last_used_at: string | Date;
+        started_at: string | Date;
+        stopped_at: string | Date | null;
+        stop_policy: Record<string, unknown> | null;
+        exposure: WorkspaceRuntimeService["exposure"] | null;
+        exposure_handle: string | null;
+        backend_url: string | null;
+        health_status: string;
+        created_at: string | Date;
+        updated_at: string | Date;
+      };
+
+      const rows = await db.execute<{
+        workspace_row: ExecutionWorkspaceJsonRow | null;
+        project_workspace_metadata: Record<string, unknown> | null;
+        exec_runtime_services: RuntimeServiceJsonRow[] | null;
+        proj_runtime_services: RuntimeServiceJsonRow[] | null;
+      }>(sql`
+        with ew as (
+          select * from ${executionWorkspaces} where id = ${executionWorkspaceId}::uuid
+        ),
+        pw as (
+          select pw.id, pw.metadata
+          from ${projectWorkspaces} pw
+          inner join ew on ew.project_workspace_id = pw.id
+          where pw.company_id = ${companyId}::uuid
+            and ew.company_id = ${companyId}::uuid
+            and ew.mode = 'shared_workspace'
+        ),
+        exec_rs as (
+          select wrs.*
+          from ${workspaceRuntimeServices} wrs
+          inner join ew on wrs.execution_workspace_id = ew.id
+          where wrs.company_id = ${companyId}::uuid
+            and ew.company_id = ${companyId}::uuid
+          order by wrs.updated_at desc, wrs.created_at desc
+        ),
+        proj_rs as (
+          select wrs.*
+          from ${workspaceRuntimeServices} wrs
+          inner join pw on wrs.project_workspace_id = pw.id
+          where wrs.company_id = ${companyId}::uuid
+            and wrs.scope_type = 'project_workspace'
+          order by wrs.updated_at desc, wrs.created_at desc
+        )
+        select
+          (select row_to_json(ew) from ew) as workspace_row,
+          (select pw.metadata from pw limit 1) as project_workspace_metadata,
+          coalesce((select json_agg(row_to_json(exec_rs)) from exec_rs), '[]'::json) as exec_runtime_services,
+          coalesce((select json_agg(row_to_json(proj_rs)) from proj_rs), '[]'::json) as proj_runtime_services
+      `);
+
+      const record = rows[0];
+      const ew = record?.workspace_row;
+      if (!ew) return null;
+      if (ew.company_id !== companyId) {
+        throw forbidden("Task workspace access is no longer available");
+      }
+
+      const mapRuntimeRow = (row: RuntimeServiceJsonRow): typeof workspaceRuntimeServices.$inferSelect => ({
+        id: row.id,
+        companyId: row.company_id,
+        projectId: row.project_id ?? null,
+        projectWorkspaceId: row.project_workspace_id ?? null,
+        executionWorkspaceId: row.execution_workspace_id ?? null,
+        issueId: row.issue_id ?? null,
+        scopeType: row.scope_type,
+        scopeId: row.scope_id ?? null,
+        serviceName: row.service_name,
+        status: row.status,
+        lifecycle: row.lifecycle,
+        reuseKey: row.reuse_key ?? null,
+        command: row.command ?? null,
+        cwd: row.cwd ?? null,
+        port: row.port ?? null,
+        url: row.url ?? null,
+        provider: row.provider,
+        providerRef: row.provider_ref ?? null,
+        ownerAgentId: row.owner_agent_id ?? null,
+        startedByRunId: row.started_by_run_id ?? null,
+        lastUsedAt: toDate(row.last_used_at),
+        startedAt: toDate(row.started_at),
+        stoppedAt: toNullableDate(row.stopped_at),
+        stopPolicy: row.stop_policy ?? null,
+        exposure: row.exposure ?? null,
+        exposureHandle: row.exposure_handle ?? null,
+        backendUrl: row.backend_url ?? null,
+        healthStatus: row.health_status,
+        createdAt: toDate(row.created_at),
+        updatedAt: toDate(row.updated_at),
+      });
+
+      const workspaceRow: typeof executionWorkspaces.$inferSelect = {
+        id: ew.id,
+        companyId: ew.company_id,
+        projectId: ew.project_id ?? null,
+        projectWorkspaceId: ew.project_workspace_id ?? null,
+        sourceIssueId: ew.source_issue_id ?? null,
+        mode: ew.mode,
+        strategyType: ew.strategy_type,
+        name: ew.name,
+        status: ew.status,
+        cwd: ew.cwd ?? null,
+        repoUrl: ew.repo_url ?? null,
+        baseRef: ew.base_ref ?? null,
+        branchName: ew.branch_name ?? null,
+        providerType: ew.provider_type,
+        providerRef: ew.provider_ref ?? null,
+        derivedFromExecutionWorkspaceId: ew.derived_from_execution_workspace_id ?? null,
+        lastUsedAt: toDate(ew.last_used_at),
+        openedAt: toDate(ew.opened_at),
+        closedAt: toNullableDate(ew.closed_at),
+        cleanupEligibleAt: toNullableDate(ew.cleanup_eligible_at),
+        cleanupReason: ew.cleanup_reason ?? null,
+        metadata: ew.metadata ?? null,
+        createdAt: toDate(ew.created_at),
+        updatedAt: toDate(ew.updated_at),
+      };
+
+      const execRows = selectCurrentRuntimeServiceRows(
+        (Array.isArray(record?.exec_runtime_services) ? record.exec_runtime_services : []).map(mapRuntimeRow),
+      );
+      const projRows = selectCurrentRuntimeServiceRows(
+        (Array.isArray(record?.proj_runtime_services) ? record.proj_runtime_services : []).map(mapRuntimeRow),
+      );
+      const effectiveRows = selectEffectiveRuntimeServicesForExecutionWorkspace(
+        workspaceRow,
+        execRows,
+        projRows,
+        record?.project_workspace_metadata ?? null,
+      );
+      return toExecutionWorkspace(
+        workspaceRow,
+        effectiveRows.map(toExecutionWorkspaceRuntimeService),
+      );
+    },
+
     assertReassignmentStorageCompatible: (
       input: Parameters<typeof assertTaskReassignmentStorageCompatible>[1],
     ) => assertTaskReassignmentStorageCompatible(db, input),
