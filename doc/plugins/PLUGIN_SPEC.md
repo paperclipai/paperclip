@@ -401,6 +401,7 @@ export interface PaperclipPluginManifestV1 {
         | "contextMenuItem"
         | "commentAnnotation"
         | "commentContextMenuItem"
+        | "attachmentViewer"
         | "settingsPage"
         | "companySettingsPage";
       id: string;
@@ -420,6 +421,7 @@ export interface PaperclipPluginManifestV1 {
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };
       };
+      attachmentMatch?: { contentTypes?: string[]; extensions?: string[]; maxBytes?: number };
       /** For page and companySettingsPage: single route segment */
       routePath?: string;
     }>;
@@ -434,6 +436,18 @@ An agent with no explicit environment inherits the instance default. Missing or
 unavailable configuration hides the restricted view. A transient connection
 failure preserves the last known configuration. Eligibility does not depend
 on runtime readiness, agent lifecycle state, or automatic panel activation.
+
+An `attachmentViewer` slot shows issue attachments that the core preview does not
+support, such as office documents. It requires `issue.attachments.read` and an
+`attachmentMatch` with at least one lowercase content type (`type/subtype`) or
+extension (`.docx`). The host matches the attachment's content type without
+parameters, or the end of its filename, and skips files over `maxBytes`. When a
+viewer matches, the task side panel offers the file in a tab and mounts the
+first matching viewer by `order`. The host keeps the file name and the download
+control above the viewer. The viewer reads the file with the host-provided
+`attachment.readContent()`. A viewer that fails to render shows a host message,
+and the download control stays available. Images and videos keep the core
+gallery.
 
 A task side panel can declare an optional `closePath` with the same path rules as
 `availabilityPath`. The host sends a POST to it when the person closes the panel

@@ -521,6 +521,11 @@ export interface PluginUiSlotDeclaration {
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
   };
+  attachmentMatch?: {
+    contentTypes?: string[];
+    extensions?: string[];
+    maxBytes?: number;
+  };
 
   /**
    * Optional company-scoped route segment for page, routeSidebar, and
