@@ -1470,7 +1470,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
 
   if (unverifiedUsageAt) {
     entries.push({ kind: "provider_activity", ts: unverifiedUsageAt, family: "provider_notice", eventType: "accounting.unknown",
-      status: "completed", title: "Token usage unknown", summary: "Complete request usage is unavailable.", payload: {} });
+      status: "completed", title: "Token usage unknown",
+      summary: "Token usage unknown. Complete request usage is unavailable.",
+      payload: { category: "provider_informational", severity: "info" } });
   } else if (usageSummary) {
     entries.push({
       kind: "result",

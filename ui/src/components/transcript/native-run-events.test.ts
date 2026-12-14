@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import { nativeRunEventsToTranscript } from "./native-run-events";
 import { buildTurnTimelineRows, omitProgressRepeatedByResponse, paperclipRunnerFinalResponse, paperclipRunnerTimelineItems, settledRunChildren, transcriptToTaskChatItems } from "../task-chat/transcript-adapter";
+import { statusNoticePresentation } from "../task-chat/status-notice-presentation";
 
 const RUN_ID = "10000000-0000-4000-8000-000000000001";
 
@@ -80,6 +81,23 @@ it.each(["codex", "acpx"])('does not present %s last values as a run total', pro
   ]);
   expect(transcript.some(entry => entry.kind === "result")).toBe(false);
   expect(transcript).toContainEqual(expect.objectContaining({ kind: "provider_activity", title: "Token usage unknown" }));
+});
+
+it("shows unknown token usage in the live chat and the settled turn", () => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+    itemEvent(2, "item.completed", "answer", { kind: "agentMessage", channel: "final", text: "Here is the answer." }),
+  ]);
+  for (const running of [true, false]) {
+    const timeline = paperclipRunnerTimelineItems(transcriptToTaskChatItems(transcript, { runId: RUN_ID, running }));
+    const rows = running ? buildTurnTimelineRows(timeline, true) : settledRunChildren(timeline);
+    const notices = rows.flatMap(row =>
+      row.kind === "protocol" && row.surface === "provider_activity" && row.eventType === "accounting.unknown"
+        ? [statusNoticePresentation(row)] : []);
+    expect(notices).toEqual([expect.objectContaining({
+      detail: "Token usage unknown. Complete request usage is unavailable.",
+    })]);
+  }
 });
 
 it("preserves certified ACPX token usage while leaving an unavailable price unknown", () => {
