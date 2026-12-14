@@ -291,7 +291,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
           <AlertDialogTitle>{deleteTarget?.status === "terminated" ? `Delete ${deleteTarget.name} permanently?` : `Delete ${deleteTarget?.name}?`}</AlertDialogTitle>
           <AlertDialogDescription>
             {deleteTarget?.status === "terminated"
-              ? "This permanently deletes the agent with its chat messages, run history, and activity. This can’t be undone."
+              ? "This permanently deletes the agent, its replies, its run history, and its activity. Your own messages stay in a task. This can’t be undone."
               : "This terminates the agent: it stops working, its API keys are revoked, and it leaves active agent lists. Chat and run history are kept. The board has no restore action."}
           </AlertDialogDescription>
         </AlertDialogHeader>

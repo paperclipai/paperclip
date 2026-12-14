@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
@@ -29,6 +29,11 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const memberships = useResourceMemberships(companyId);
   const { isMobile, setSidebarOpen } = useSidebar();
   const { pathname } = useLocation();
+  const currentPath = useRef<string | undefined>(pathname);
+  useEffect(() => {
+    currentPath.current = pathname;
+    return () => { currentPath.current = undefined; };
+  }, [pathname]);
   const activeRef = pathname.split("/chats/")[1]?.split("/")[0];
   const roster = agents.data ?? EMPTY_AGENTS;
   const missingIds = useMemo(() => {
@@ -90,6 +95,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     onConfigureAgent={isMobile ? () => setSidebarOpen(false) : undefined}
     onDeleteAgent={async agent => {
       const purge = agent.status === "terminated";
+      const openPath = agent.id === activeId ? pathname : undefined;
       if (purge) await agentsApi.remove(agent.id, companyId!);
       else await agentsApi.terminate(agent.id, companyId!);
       await Promise.all([
@@ -98,7 +104,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       ]);
       if (purge) queryClient.removeQueries({ queryKey: queryKeys.agents.detail(agent.id) });
       else void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
-      if (agent.id === activeId) navigate(purge ? "/chats" : `/chats/${encodeURIComponent(agent.id)}`, { replace: true });
+      if (openPath && currentPath.current === openPath) navigate(purge ? "/chats" : `/chats/${encodeURIComponent(agent.id)}`, { replace: true });
     }}
     renderAgentAction={agent => <AgentChatPin agent={agent} pins={agentChatPins} inline />}
     // Loaded chats stay listed through an outage (the banner covers it); an

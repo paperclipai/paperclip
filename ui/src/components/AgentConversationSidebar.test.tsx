@@ -282,6 +282,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
     });
     const dialog = document.querySelector('[role="alertdialog"]');
     expect(dialog?.textContent).toContain("permanently");
+    expect(dialog?.textContent).toContain("Your own messages stay in a task.");
 
     await act(async () => {
       dialogButton("Delete permanently")!.click();
