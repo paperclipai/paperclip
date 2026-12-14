@@ -23,15 +23,88 @@ function stageBody(stageName: string): string {
   return dockerfile.slice(froms[startIdx].index ?? 0, froms[startIdx + 1]?.index ?? dockerfile.length);
 }
 
+function instructions(body: string, keyword: string): string[] {
+  return body
+    .replace(/\\\n\s*/g, " ")
+    .split("\n")
+    .filter((line) => line.toUpperCase().startsWith(`${keyword} `));
+}
+
+function copiesFrom(body: string, stage: string): string[] {
+  return instructions(body, "COPY").filter((line) => line.split(/\s+/).includes(`--from=${stage}`));
+}
+
 it("copies installed dependencies as their own linked layer, before the per-commit app files", () => {
   const production = stageBody("production");
-  const dependencies = production.search(/^COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=deps \/app\/node_modules \/app\/node_modules$/m);
-  const app = production.search(/^COPY --chown=node:node --exclude=node_modules --from=build \/app \/app$/m);
-  expect(dependencies, "dependencies must come from the deps stage with --link").toBeGreaterThanOrEqual(0);
-  expect(app, "the app copy must leave out the root node_modules").toBeGreaterThan(dependencies);
-  // A copy of all of /app from the build stage would put the dependencies
-  // back into the per-commit layer.
-  expect(production).not.toMatch(/^COPY (?!.*--exclude=node_modules).*--from=build \/app \/app$/m);
+  const copies = instructions(production, "COPY");
+  const dependencies = copies.findIndex((line) =>
+    line.includes("--link") && line.includes("--from=prod-deps") && / \/app\/node_modules \/app\/node_modules$/.test(line));
+  const app = copies.findIndex((line) => line.includes("--from=build") && / \/app \/app$/.test(line));
+  expect(dependencies, "the root node_modules must come from the prod-deps stage with --link").toBeGreaterThanOrEqual(0);
+  expect(app, "the app copy must come after the dependency layer").toBeGreaterThan(dependencies);
+  // A copy of all of /app from the build stage would put the build stage's
+  // full install back into the image, in the per-commit layer.
+  expect(copies[app]).toContain("--exclude=node_modules");
+  // Per-package node_modules from the build stage link to dev-only packages
+  // that the production install leaves out; they come from prod-deps instead.
+  expect(copies[app]).toContain("--exclude=**/node_modules");
+  const packageModules = copies.findIndex((line) => line.includes("--from=prod-deps") && line.includes("/package-modules/"));
+  expect(packageModules, "per-package node_modules must come from prod-deps").toBeGreaterThan(app);
+});
+
+it("ships runtime dependencies only, never the build and test tooling", () => {
+  // Development packages (Storybook, Vite, Vitest, ...) are not needed at
+  // runtime, and every one in the image shows up in a container scan.
+  const prodDeps = stageBody("prod-deps");
+  expect(prodDeps).toMatch(/^FROM deps AS prod-deps\s*$/m);
+  const installs = instructions(prodDeps, "RUN").filter((line) => /\bpnpm install\b/.test(line));
+  expect(installs).toHaveLength(1);
+  const flags = installs[0].slice(installs[0].indexOf("pnpm install")).split(/\s+/);
+  expect(flags).toEqual(expect.arrayContaining(["--prod", "--frozen-lockfile", "--offline"]));
+  // pnpm does not prune a workspace install in place, so the stage must start
+  // from no node_modules at all.
+  expect(installs[0].indexOf("rm -rf")).toBeGreaterThanOrEqual(0);
+  expect(installs[0].indexOf("rm -rf")).toBeLessThan(installs[0].indexOf("pnpm install"));
+
+  // Only the prod-deps stage supplies the production root node_modules.
+  const production = stageBody("production");
+  expect(copiesFrom(production, "deps")).toEqual([]);
+  const rootModules = instructions(production, "COPY").filter((line) => / \/app\/node_modules(\/)? /.test(`${line} `));
+  expect(rootModules.every((line) => line.includes("--from=prod-deps"))).toBe(true);
+});
+
+it("fails the image build when any link under /app dangles", () => {
+  // cloudBundledPackageDigest() follows every link of a bundled plugin, so a
+  // single dangling link makes Cloud package qualification fail.
+  for (const stage of ["production", "cloud"]) {
+    const body = stageBody(stage);
+    expect(body, `${stage} must check for dangling links`).toContain("find /app -xtype l");
+    // The check must run after every copy into /app.
+    const appCopies = [...body.matchAll(/^COPY .* (\/app\S*)$/gm)].map((match) => match.index ?? 0);
+    expect(appCopies.length).toBeGreaterThan(0);
+    expect(body.indexOf("find /app -xtype l")).toBeGreaterThan(Math.max(...appCopies));
+  }
+  expect(stageBody("prod-deps")).toContain("/package-modules");
+});
+
+it("checks that the managed plugin runtime loader resolves from the production install", () => {
+  // bundled-plugin-runtime.ts starts managed plugin workers with tsx's loader
+  // from server/node_modules. With a production-only install, tsx must be a
+  // declared runtime dependency, and the image build must prove it resolves.
+  const server = JSON.parse(readFileSync(path.join(repoRoot, "server/package.json"), "utf8"));
+  expect(server.dependencies?.tsx, "server must declare tsx as a runtime dependency").toBeTruthy();
+
+  // `pnpm paperclipai` runs the CLI source through tsx too; the CLI keeps tsx
+  // as a devDependency, so the script must use the server's runtime copy.
+  const root = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  expect(root.scripts.paperclipai).toMatch(/^node server\/node_modules\/tsx\/dist\/cli\.mjs /);
+
+  const production = stageBody("production");
+  expect(production).toContain("scripts.paperclipai");
+  const check = instructions(production, "RUN").find((line) => line.includes("resolveBundledPluginRuntimeLoader"));
+  expect(check, "the production stage must resolve the managed plugin loader").toBeTruthy();
+  const app = production.indexOf("--from=build /app /app");
+  expect(production.indexOf("resolveBundledPluginRuntimeLoader")).toBeGreaterThan(app);
 });
 
 it("copies the large provider-pack files as a linked layer with fixed timestamps", () => {

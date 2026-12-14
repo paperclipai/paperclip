@@ -109,6 +109,22 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 # private build tree, then install from that exact generated lock.
 RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
 
+# The production image ships runtime dependencies only. This stage reinstalls
+# the workspace with `--prod` from the same lockfile, offline from the store
+# the full install above filled, so every runtime package resolves to exactly
+# the version the build used. Build and test tooling (Storybook, Vite, Vitest,
+# TypeScript, ...) stays in the `build` stage. pnpm cannot prune a workspace
+# install in place, so the full install's node_modules trees go first.
+FROM deps AS prod-deps
+RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
+  && pnpm install --frozen-lockfile --prod --offline
+# Each workspace package's own node_modules (its links into the root store and
+# its .bin shims) comes from this install too, so no link in the production
+# image points at a dev-only package that is not there.
+RUN mkdir /package-modules \
+  && find . -path ./node_modules -prune -o -name node_modules -type d -prune -print \
+    | while read -r dir; do mkdir -p "/package-modules/${dir%/node_modules}" && cp -a "$dir" "/package-modules/$dir"; done
+
 # Runner image (`--target runner-artifacts`).
 #
 # The stages below build the Runner once, from its own inputs only, as a plain
@@ -429,13 +445,26 @@ RUN gosu node gh --version
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
-# Copied from the deps stage as their own linked layer so a commit that leaves
-# the lockfile alone neither re-copies 2.9 GB onto the parent layer nor pushes
-# or pulls them again. The build stage writes nothing under the root
+# Installed runtime dependencies change only with the lockfile. They are
+# copied from the prod-deps stage as their own linked layer so a commit that
+# leaves the lockfile alone neither re-copies them onto the parent layer nor
+# pushes or pulls them again. The build stage writes nothing under the root
 # node_modules, so the rest of /app is copied without it.
-COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+COPY --chown=node:node --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+COPY --chown=node:node --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+# Managed plugin workers start with tsx's loader from server/node_modules
+# (server/src/services/bundled-plugin-runtime.ts). Fail the build if the
+# production-only install no longer provides it.
+RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
+# `pnpm paperclipai ...` (for example `auth bootstrap-ceo` in doc/DOCKER.md)
+# runs the CLI source through that same tsx; run the script once here.
+RUN cd /app && sh -c "$(node -p 'require("/app/package.json").scripts.paperclipai') --version"
+# A link to a package the production install left out breaks module
+# resolution and Cloud package qualification (cloudBundledPackageDigest).
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
 
 # Large provider binaries and their stable transport archives first, linked so
 # neither layer depends on the per-commit /app layer above; then the small
@@ -598,3 +627,5 @@ COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/p
 # both a CommonJS `require.resolve` and an ECMAScript `import` — an entry
 # on `NODE_PATH` would satisfy only the first and silently fail the second.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
