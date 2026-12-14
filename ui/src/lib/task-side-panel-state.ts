@@ -1,4 +1,5 @@
 import type { WorkspaceFileSelector } from "@paperclipai/shared";
+import type { FileViewerFolderState } from "@/context/FileViewerContext";
 import type { SidePanelTabRecord, SidePanelTabsState } from "@/components/side-panel";
 
 const STORAGE_VERSION = 1;
@@ -29,10 +30,17 @@ export function openSkillPanelState(
   };
 }
 
+export interface TaskPanelFileSource {
+  id: string;
+  companyId: string;
+}
+
 export type TaskSidePanelTabPayload =
   | { kind: "browser"; browserId: string }
+  | { kind: "plugin-view"; pluginId: string; slotId: string; viewKey: string }
   | { kind: "plugin-panel"; pluginKey: string; slotId: string; entityId: string }
   | { kind: "properties" }
+  | { kind: "issue-conversation"; issueId: string }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
   | { kind: "agent-tasks" }
@@ -41,6 +49,8 @@ export type TaskSidePanelTabPayload =
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
       kind: "files-browser";
+      source?: TaskPanelFileSource;
+      workspace?: WorkspaceFileSelector;
       query: string | null;
       folderPath: string | null;
       projectId: string | null;
@@ -48,6 +58,7 @@ export type TaskSidePanelTabPayload =
     }
   | {
       kind: "workspace-file";
+      source?: TaskPanelFileSource;
       path: string;
       workspace: WorkspaceFileSelector;
       projectId: string | null;
@@ -226,6 +237,15 @@ export function taskPanelPropertiesTab(): SidePanelTabRecord<TaskSidePanelTabPay
   return { id: "properties", type: "properties", label: "Properties", closable: true, contentMode: "padded", payload: { kind: "properties" } };
 }
 
+export function taskPanelConversationTab(issue: { id: string; identifier: string | null; title: string }): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  return {
+    id: `conversation:${issue.id}`, type: "issue-conversation",
+    label: issue.identifier ?? issue.title, ariaLabel: issue.title,
+    closable: true, contentMode: "full-bleed",
+    payload: { kind: "issue-conversation", issueId: issue.id },
+  };
+}
+
 export function taskPanelSubtasksTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: "subtasks", type: "subtasks", label: "Subtasks", closable: true, contentMode: "padded", payload: { kind: "subtasks" } };
 }
@@ -254,19 +274,28 @@ export function taskPanelDocumentTab(documentKey: string, label: string, revisio
   };
 }
 
-export function taskPanelFilesTab(): SidePanelTabRecord<TaskSidePanelTabPayload> {
+export function taskPanelFilesTab(folder?: FileViewerFolderState, source?: TaskPanelFileSource): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return {
-    id: "files",
+    id: source ? `files:${source.id}` : "files",
     type: "files-browser",
     label: "Files",
     closable: true,
     contentMode: "full-bleed",
-    payload: { kind: "files-browser", query: null, folderPath: null, projectId: null, workspaceId: null },
+    payload: {
+      kind: "files-browser",
+      ...(source ? { source } : {}),
+      ...(folder ? { workspace: folder.workspace } : {}),
+      query: folder?.q ?? null,
+      folderPath: folder?.folderPath ?? null,
+      projectId: folder?.projectId ?? null,
+      workspaceId: folder?.workspaceId ?? null,
+    },
   };
 }
 
 export function taskPanelWorkspaceFileTab(input: {
   path: string;
+  source?: TaskPanelFileSource;
   workspace?: WorkspaceFileSelector;
   projectId?: string | null;
   workspaceId?: string | null;
@@ -277,7 +306,7 @@ export function taskPanelWorkspaceFileTab(input: {
   const workspaceId = input.workspaceId ?? null;
   const scope = projectId && workspaceId ? `${projectId}:${workspaceId}` : input.workspace ?? "auto";
   return {
-    id: `workspace-file:${scope}:${input.path}`,
+    id: `workspace-file:${input.source ? `issue:${input.source.id}:` : ""}${scope}:${input.path}`,
     type: "workspace-file",
     label: input.path.split("/").filter(Boolean).at(-1) ?? input.path,
     ariaLabel: input.path,
@@ -285,6 +314,7 @@ export function taskPanelWorkspaceFileTab(input: {
     contentMode: "full-bleed",
     payload: {
       kind: "workspace-file",
+      ...(input.source ? { source: input.source } : {}),
       path: input.path,
       workspace: input.workspace ?? "auto",
       projectId,
@@ -301,6 +331,16 @@ export function taskPanelAttachmentTab(attachmentId: string, title: string): Sid
 
 export function taskPanelBrowserTab(browserId: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: `browser:${browserId}`, type: "browser", label: "Browser", closable: true, contentMode: "full-bleed", payload: { kind: "browser", browserId } };
+}
+
+export function taskPanelPluginViewTab(
+  slot: { pluginId: string; id: string; displayName: string }, viewKey: string,
+): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  return {
+    id: `plugin-view:${encodeURIComponent(JSON.stringify([slot.pluginId, slot.id, viewKey]))}`,
+    type: "plugin-view", label: slot.displayName, closable: true, contentMode: "full-bleed",
+    payload: { kind: "plugin-view", pluginId: slot.pluginId, slotId: slot.id, viewKey },
+  };
 }
 
 export function taskPanelPluginTab(panel: { entityId: string; slot: { pluginKey: string; id: string; displayName: string } }): SidePanelTabRecord<TaskSidePanelTabPayload> {

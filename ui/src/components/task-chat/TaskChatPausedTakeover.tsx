@@ -4,7 +4,7 @@ import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 
 export interface TaskComposerPause {
-  scope: "leaf" | "subtree";
+  scope?: "leaf" | "subtree";
   onResume?: () => void;
   resumeHref?: string;
   pending?: boolean;
@@ -38,7 +38,7 @@ export function TaskChatPausedTakeover({
             {subtree ? "Subtree is paused." : "Task is paused."}
           </h2>
           <p className="text-sm text-muted-foreground">
-            {subtree
+            {scope === undefined ? "Open the task to review and resume work." : subtree
               ? "Resume this subtree to send a message."
               : "Resume this task to send a message."}
           </p>
@@ -55,7 +55,7 @@ export function TaskChatPausedTakeover({
         ) : null}
         {resumeHref ? (
           <Button asChild size="sm" className="bg-(--status-agent-paused) text-foreground hover:bg-(--status-agent-paused)/80 dark:text-background">
-            <Link to={resumeHref}><Play aria-hidden="true" />Resume subtree</Link>
+            <Link to={resumeHref} data-open-task-page><Play aria-hidden="true" />{subtree ? "Resume subtree" : "Open task to resume"}</Link>
           </Button>
         ) : (
           <Button

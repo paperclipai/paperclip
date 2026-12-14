@@ -44,13 +44,15 @@ export function WorkspaceFileLink({
     ? `Open ${workspaceFileRef.path}${lineSuffix} in the ${isDirectory ? "workspace browser" : "file viewer"}`
     : `Workspace ${isDirectory ? "folder" : "file"} ${workspaceFileRef.path}${lineSuffix}`);
 
+  const taskPath = viewer?.taskPath;
+  const search = taskPath ? "" : location.search;
   const deepLinkSearch = isDirectory
-    ? writeFolderViewerStateToSearch(location.search, {
+    ? writeFolderViewerStateToSearch(search, {
         path: workspaceFileRef.path,
         projectId: workspaceFileRef.projectId ?? null,
         workspaceId: workspaceFileRef.workspaceId ?? null,
       })
-    : writeFileViewerStateToSearch(location.search, {
+    : writeFileViewerStateToSearch(search, {
         path: workspaceFileRef.path,
         line: workspaceFileRef.line ?? null,
         column: workspaceFileRef.column ?? null,
@@ -61,7 +63,7 @@ export function WorkspaceFileLink({
         workspaceId: workspaceFileRef.workspaceId ?? null,
       });
   const href = canOpen
-    ? `${location.pathname}${deepLinkSearch}${location.hash}`
+    ? `${taskPath ?? location.pathname}${deepLinkSearch}${taskPath ? "" : location.hash}`
     : "#";
 
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {

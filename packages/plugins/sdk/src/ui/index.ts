@@ -151,6 +151,8 @@ export type {
   PluginCompanySettingsPageProps,
   PluginWidgetProps,
   PluginDetailTabProps,
+  PluginTaskDetailViewProps,
+  PluginTaskSideViewProps,
   PluginSidebarProps,
   PluginOrganizationSwitcherProps,
   PluginRouteSidebarProps,
