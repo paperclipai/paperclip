@@ -347,5 +347,13 @@ export const heartbeatRuns = pgTable(
       .on(table.id, table.companyId)
       .where(sql`${table.contextSnapshot} -> 'nativeQuestionCancellation' IS NOT NULL AND ${table.status} IN ('queued', 'running', 'scheduled_retry', 'failed')`)
       .concurrently(),
+    nativeWorkspaceSyncPreparedIdx: index("heartbeat_runs_native_workspace_sync_prepared_idx")
+      .on(table.id)
+      .where(sql`${table.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'`)
+      .concurrently(),
+    remoteWorkspacePreparedIdx: index("heartbeat_runs_remote_workspace_prepared_idx")
+      .on(table.id)
+      .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
+      .concurrently(),
   }),
 );
