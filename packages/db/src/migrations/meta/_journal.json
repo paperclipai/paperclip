@@ -3774,6 +3774,13 @@
       "when": 1797278774187,
       "tag": "0540_even_stature",
       "breakpoints": true
+    },
+    {
+      "idx": 541,
+      "version": "7",
+      "when": 1797282660731,
+      "tag": "0541_equal_hitman",
+      "breakpoints": true
     }
   ]
 }

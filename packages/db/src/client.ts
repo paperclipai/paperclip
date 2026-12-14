@@ -1005,6 +1005,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0537_lumpy_warhawk.sql",
   "0538_yielding_havok.sql",
   "0540_even_stature.sql",
+  "0541_equal_hitman.sql",
 ]);
 
 async function applyPendingMigrationsManually(
