@@ -220,7 +220,7 @@ describe.skipIf(!supported)("operator browser sign-in", () => {
     expect(renewed.headers.get("set-cookie")).toMatch(/HttpOnly/i);
   });
 
-  it("accepts the token on a socket upgrade, where a browser cannot set headers, and nowhere else", async () => {
+  it("accepts the token as a subprotocol on a real socket upgrade, and never in the socket's address", async () => {
     const { token, cookie } = await signIn();
     const whoamiOver = (url: string, headers: Record<string, string>) => new Promise<unknown>((resolve, reject) => {
       http.get(url, { headers }, (res) => {
@@ -229,15 +229,18 @@ describe.skipIf(!supported)("operator browser sign-in", () => {
         res.on("end", () => resolve(JSON.parse(body)));
       }).on("error", reject);
     });
-    const socketPath = `${base}/api/plugins/p1/api/socket?operator=${encodeURIComponent(token)}`;
+    const socketPath = `${base}/api/plugins/p1/api/socket`;
     const upgrade = { upgrade: "websocket", connection: "Upgrade" };
-    expect(await whoamiOver(socketPath, upgrade)).toEqual({ type: "board", source: "local_implicit" });
-    expect(await whoamiOver(socketPath, {})).toEqual({ type: "none", source: "none" });
-    // An Upgrade header without a real upgrade handshake is a plain request.
-    expect(await whoamiOver(socketPath, { upgrade: "websocket", connection: "keep-alive" }))
+    const protocols = { "sec-websocket-protocol": `plugin.v1, paperclip.operator, paperclip.operator.${token}` };
+    expect(await whoamiOver(socketPath, { ...upgrade, ...protocols })).toEqual({ type: "board", source: "local_implicit" });
+    // The token in the address no longer authenticates anything.
+    expect(await whoamiOver(`${socketPath}?operator=${encodeURIComponent(token)}`, upgrade))
       .toEqual({ type: "none", source: "none" });
-    expect(await whoamiOver(`${base}/api/plugins/p1/api/socket`, { ...upgrade, cookie }))
+    // A subprotocol without a real upgrade handshake is a plain request.
+    expect(await whoamiOver(socketPath, protocols)).toEqual({ type: "none", source: "none" });
+    expect(await whoamiOver(socketPath, { upgrade: "websocket", connection: "keep-alive", ...protocols }))
       .toEqual({ type: "none", source: "none" });
+    expect(await whoamiOver(socketPath, { ...upgrade, cookie })).toEqual({ type: "none", source: "none" });
   });
 
   it("accepts each sign-in link only once", async () => {

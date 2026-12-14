@@ -16,6 +16,8 @@ export const HTTP_LOG_REDACT_PATHS = [
   'req.headers["x-api-key"]',
   // The local board page's operator token grants board access.
   'req.headers["x-paperclip-local-operator"]',
+  // The board page offers its operator token as a WebSocket subprotocol.
+  'req.headers["sec-websocket-protocol"]',
   // Cloud proxy credentials and signed assertions authorize tenant access.
   'req.headers["x-paperclip-cloud-tenant-token"]',
   'req.headers["x-paperclip-cloud-tenant-stack-token"]',

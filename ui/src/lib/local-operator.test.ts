@@ -4,7 +4,7 @@ import {
   captureLocalOperatorToken,
   installLocalOperatorFetch,
   localOperatorToken,
-  withLocalOperatorSocketToken,
+  localOperatorSocketProtocolsFor,
 } from "./local-operator";
 
 afterEach(() => {
@@ -38,21 +38,21 @@ describe("local operator sign-in in the board page", () => {
     ]);
   });
 
-  it("adds the token to the board's own live-events socket only", () => {
+  it("offers the token only on the board's own live-events socket, never in its address", () => {
     window.localStorage.setItem("paperclip.localOperatorToken", "v1.token");
-    const own = new URL(withLocalOperatorSocketToken(`ws://${window.location.host}/api/companies/c/events/ws`));
-    expect(own.searchParams.get("operator")).toBe("v1.token");
-    expect(withLocalOperatorSocketToken("ws://elsewhere.test/ws")).toBe("ws://elsewhere.test/ws");
+    expect(localOperatorSocketProtocolsFor(`ws://${window.location.host}/api/companies/c/events/ws`))
+      .toEqual(["paperclip.operator", "paperclip.operator.v1.token"]);
+    expect(localOperatorSocketProtocolsFor("ws://elsewhere.test/ws")).toEqual([]);
   });
 });
 
 describe("a board opened on a wildcard address", () => {
-  it("still adds the token to its live-events socket", () => {
+  it("still offers the token on its live-events socket", () => {
     window.localStorage.setItem("paperclip.localOperatorToken", "v1.token");
     vi.stubGlobal("location", { ...window.location, host: "0.0.0.0:3100", hostname: "0.0.0.0", port: "3100", href: "http://0.0.0.0:3100/", protocol: "http:" });
     try {
-      const url = new URL(withLocalOperatorSocketToken("ws://localhost:3100/api/companies/c/events/ws"));
-      expect(url.searchParams.get("operator")).toBe("v1.token");
+      expect(localOperatorSocketProtocolsFor("ws://localhost:3100/api/companies/c/events/ws"))
+        .toEqual(["paperclip.operator", "paperclip.operator.v1.token"]);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -77,20 +77,22 @@ describe("the read cookie refresh", () => {
 });
 
 describe("sockets the board page opens", () => {
-  it("carry the token to the board's own server, including plugin sockets", async () => {
+  it("carry the token as a subprotocol to the board's own live-events and plugin sockets only", async () => {
     window.localStorage.setItem("paperclip.localOperatorToken", "v1.token");
-    const opened: string[] = [];
-    class FakeSocket { constructor(url: string) { opened.push(url); } }
+    const opened: Array<{ url: string; protocols: string | string[] | undefined }> = [];
+    class FakeSocket { constructor(url: string, protocols?: string | string[]) { opened.push({ url: String(url), protocols }); } }
     const target = { WebSocket: FakeSocket } as unknown as typeof globalThis;
     const { installLocalOperatorWebSocket } = await import("./local-operator");
     installLocalOperatorWebSocket(target);
-    new target.WebSocket(`ws://${window.location.host}/api/plugins/p1/api/socket`);
+    const plugin = `ws://${window.location.host}/api/plugins/p1/api/socket`;
+    new target.WebSocket(plugin, "plugin.v1");
     new target.WebSocket("wss://elsewhere.test/socket");
     const terminal = `ws://${window.location.host}/api/environment-custom-image-setup-sessions/s1/terminal/ws`;
     new target.WebSocket(terminal);
-    expect(new URL(opened[0]!).searchParams.get("operator")).toBe("v1.token");
-    expect(opened[1]).toBe("wss://elsewhere.test/socket");
+    // The address never carries the token; the plugin's own protocol stays first.
+    expect(opened[0]).toEqual({ url: plugin, protocols: ["plugin.v1", "paperclip.operator", "paperclip.operator.v1.token"] });
+    expect(opened[1]).toEqual({ url: "wss://elsewhere.test/socket", protocols: undefined });
     // Sockets that authenticate another way never receive the token.
-    expect(opened[2]).toBe(terminal);
+    expect(opened[2]).toEqual({ url: terminal, protocols: undefined });
   });
 });
