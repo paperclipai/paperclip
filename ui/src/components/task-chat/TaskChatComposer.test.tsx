@@ -4404,7 +4404,9 @@ describe("task input history", () => {
 
     move("ArrowUp");
     expect(editable().textContent).toBe(recalled);
-    flushSync(() => (stop() ?? sendButton()).click());
+    expect(stop()?.disabled).toBe(false);
+    expect(sendButton().disabled).toBe(false);
+    flushSync(() => sendButton().click());
     await flushAsync();
     expect(onStop).not.toHaveBeenCalled();
     expect(onAdd).toHaveBeenCalledExactlyOnceWith(recalled, undefined, undefined, undefined, expect.any(String));
