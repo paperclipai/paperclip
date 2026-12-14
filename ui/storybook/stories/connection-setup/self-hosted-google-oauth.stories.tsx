@@ -66,7 +66,25 @@ function SelfHostedGoogleStory({
       enableGoogleWorkspaceSelfManagedConnector: true,
     });
 
-    const progressId = "7d1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+    // Isolate each Storybook story from any handoff cached in sessionStorage or React Query by a previous story.
+    try {
+      for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
+        const key = window.sessionStorage.key(i);
+        if (key?.includes("agent-setup-handoff")) window.sessionStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage access errors in restricted frames.
+    }
+    queryClient.removeQueries({ queryKey: ["agent-setup-progress-handoff"] });
+    queryClient.removeQueries({ queryKey: ["agent-setup-progress"] });
+
+    const progressIdSuffix = {
+      waiting: "0c1d2e3f4a5a",
+      in_progress: "0c1d2e3f4a5b",
+      done: "0c1d2e3f4a5c",
+      failed: "0c1d2e3f4a5d",
+    }[progressStatus];
+    const progressId = `7d1f2a3b-4c5d-4e6f-8a9b-${progressIdSuffix}`;
     const nowIso = new Date().toISOString();
     const progressRecord = {
       id: progressId,
