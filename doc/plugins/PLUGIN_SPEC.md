@@ -543,7 +543,7 @@ apps?: AppDefinition[];
   (`credential: { kind: "oauth", accessToken }`). The method requires the
   string settings `authorizationUrl` and `tokenUrl` (and optionally `scopes`,
   space separated) in `settingsSchema`, so the person who connects enters the
-  endpoints. A manifest cannot declare OAuth endpoints or a metadata URL for
+  endpoints. A manifest cannot declare OAuth endpoints, a metadata URL or a discovery URL for
   such a method, because the host sends the client secret and the refresh
   token to the token endpoint. The gateway keeps every decision
   (grant, policy, approval, rate limit, audit) and calls the worker's
