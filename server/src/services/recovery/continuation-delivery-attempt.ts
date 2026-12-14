@@ -3,6 +3,7 @@ import { agents, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { createHeartbeatTimerPolicy, currentUtcDayWindow, parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 
 export const CONTINUATION_AGENT_WAIT_BASE_MS = 60_000;
 export const CONTINUATION_AGENT_WAIT_MAX_MS = 60 * 60_000;
@@ -46,6 +47,20 @@ export async function deferForUnwakeableAssignee(db: Db,
       .where(pendingDelivery(action));
     return true;
   });
+}
+
+export async function deferForDailyCap(db: Db,
+  action: PendingAction & Pick<typeof issueRecoveryActions.$inferSelect, "returnOwnerAgentId">, now = new Date()) {
+  if (!action.returnOwnerAgentId) return false;
+  const [owner] = await db.select().from(agents).where(and(eq(agents.companyId, action.companyId),
+    eq(agents.id, action.returnOwnerAgentId)));
+  if (!owner || !await createHeartbeatTimerPolicy(db).getHeartbeatDailyCapBlock(owner, parseHeartbeatPolicy(owner), { now }))
+    return false;
+  await db.update(issueRecoveryActions)
+    .set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ continuationDeliveryAttemptedAt: now.toISOString(),
+      continuationDeliveryRetryAt: currentUtcDayWindow(now).end.toISOString() })}::jsonb` })
+    .where(pendingDelivery(action));
+  return true;
 }
 
 export function continuationDeliveryDue(now: Date) {

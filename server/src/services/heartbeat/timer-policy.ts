@@ -92,7 +92,7 @@ function normalizeOptionalNonNegativeInteger(value: unknown) {
   return normalized >= 0 ? normalized : null;
 }
 
-function currentUtcDayWindow(now = new Date()) {
+export function currentUtcDayWindow(now = new Date()) {
   const start = new Date(
     Date.UTC(
       now.getUTCFullYear(),

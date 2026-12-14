@@ -48,6 +48,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { currentUtcDayWindow } from "../services/heartbeat/timer-policy.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -2887,6 +2888,36 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const [settledCoalesced] = await db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.id, coalesced!.id));
     expect(settledCoalesced!.evidence.continuationDelivery).toBe("invalidated");
+  });
+
+  it("invalidates a reconciled continuation once its task is moved to backlog", async () => {
+    const { action, heartbeat, sourceIssueId } = await seedReconciledDelivery();
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, sourceIssueId));
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(await db.select().from(agentWakeupRequests).where(
+      eq(agentWakeupRequests.idempotencyKey, `execution-reconciliation:${action.id}`),
+    )).toEqual([]);
+    const [receipt] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(receipt!.evidence.continuationDelivery).toBe("invalidated");
+  });
+
+  it("holds a reconciled continuation until the owner's daily run cap resets instead of retrying every sweep", async () => {
+    const { action, heartbeat, coderId } = await seedReconciledDelivery();
+    const [coder] = await db.select().from(agents).where(eq(agents.id, coderId));
+    const runtimeConfig = (coder!.runtimeConfig ?? {}) as Record<string, unknown>;
+    await db.update(agents).set({ runtimeConfig: { ...runtimeConfig,
+      heartbeat: { ...((runtimeConfig.heartbeat ?? {}) as Record<string, unknown>), maxDailyRuns: 0 } } })
+      .where(eq(agents.id, coderId));
+    for (let sweep = 0; sweep < 3; sweep += 1)
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(await db.select().from(agentWakeupRequests).where(
+      eq(agentWakeupRequests.idempotencyKey, `execution-reconciliation:${action.id}`),
+    )).toEqual([]);
+    const [receipt] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(receipt!.evidence).toMatchObject({
+      continuationDelivery: "pending",
+      continuationDeliveryRetryAt: currentUtcDayWindow(new Date()).end.toISOString(),
+    });
   });
 
   it("keeps reconciliation pending behind unrelated issue work without creating a second deferred outbox", async () => {
