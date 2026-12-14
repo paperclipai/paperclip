@@ -170,6 +170,18 @@ describe.skipIf(!support.supported)("wake-queue issue lock and blocker stall wai
         ${agentId}::uuid
       from generate_series(1, 20000) as g
     `;
+    await db.$client`
+      insert into agent_wakeup_requests (id, company_id, agent_id, source, status, idempotency_key, payload)
+      select
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'automation',
+        case when g % 3 = 0 then 'completed' when g % 3 = 1 then 'queued' else 'skipped' end,
+        'issue_blocker_stalled:' || gen_random_uuid()::text || ':' || ${stalledIssueId}::text || ':' || gen_random_uuid()::text,
+        jsonb_build_object('issueId', ${stalledIssueId}::text)
+      from generate_series(1, 5000) as g
+    `;
     await db.$client`analyze issues, issue_relations, agent_wakeup_requests, heartbeat_runs`;
 
     const stallWithParent = { companyId, issueId: stalledIssueId, actionId, parentId: parentWaiterId };
@@ -209,8 +221,10 @@ describe.skipIf(!support.supported)("wake-queue issue lock and blocker stall wai
     const blockerNodes = await explainGenericPlan(db, withoutParentCapture.queries[0]!);
 
     expect(parentNodes.some((n) => n.relation === "issues" && n.type === "Seq Scan")).toBe(false);
+    expect(parentNodes.some((n) => n.relation === "agent_wakeup_requests" && n.index === "agent_wakeup_requests_issue_blocker_stalled_uq")).toBe(true);
     expect(totalSharedBuffers(parentTree)).toBeLessThan(100);
     expect(blockerNodes.some((n) => n.relation === "issues" && n.type === "Seq Scan")).toBe(false);
+    expect(blockerNodes.some((n) => n.relation === "agent_wakeup_requests" && n.index === "agent_wakeup_requests_issue_blocker_stalled_uq")).toBe(true);
     expect(totalSharedBuffers(blockerTree)).toBeLessThan(100);
 
     const lockCapture = await captureTransactionQueries(db, async (wrappedDb) => {

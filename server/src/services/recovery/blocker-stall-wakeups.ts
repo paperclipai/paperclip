@@ -46,6 +46,7 @@ const WAKEABLE_WAITER_STATUSES = ["todo", "in_progress", "in_review", "blocked"]
 const MAX_STALLS_PER_PASS = 200;
 /** A wake row with one of these statuses was delivered or is still pending. */
 const DELIVERED_OR_PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed", "coalesced", "completed"];
+const DELIVERED_OR_PENDING_WAKE_STATUSES_SQL = sql.raw(DELIVERED_OR_PENDING_WAKE_STATUSES.map(status => `'${status}'`).join(", "));
 /** Waiters of one stall read per page, and scanned per pass before a cursor resumes the rest. */
 const MAX_WAITERS_PER_STALL = 100;
 const MAX_WAITERS_SCANNED_PER_STALL = 500;
@@ -179,7 +180,7 @@ export function stallWaiterPageQuery(db: Db, bind: StallWaiterPageBinding) {
       sql`not exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${bind.companyId}
             and w.idempotency_key like 'issue_blocker_stalled:%'
             and w.idempotency_key = 'issue_blocker_stalled:' || ${issues.id}::text || ${bind.wakeKeySuffix}
-            and w.status in (${sql.join(DELIVERED_OR_PENDING_WAKE_STATUSES.map(status => sql`${status}`), sql`, `)}))`,
+            and w.status in (${DELIVERED_OR_PENDING_WAKE_STATUSES_SQL}))`,
     )).orderBy(issues.id).limit(MAX_WAITERS_PER_STALL);
 }
 
