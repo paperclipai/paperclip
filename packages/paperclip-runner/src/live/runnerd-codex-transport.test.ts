@@ -1035,6 +1035,36 @@ it("reopens Copilot with the current registered files after collecting the previ
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it("retargets OpenCode command and proxy args to the current controller launch profile on rotation", () => {
+  const identity = {
+    runnerInstanceId: "runner", environmentLeaseId: "lease",
+    runId: "next-run", normalizedSessionId: "session", turnId: "turn", itemId: "item",
+  };
+  const provider = {
+    kind: "opencode", provider: "opencode", driver: "opencode_server",
+    command: "/old-workspace/node", args: ["/old-workspace/opencode-app-server-proxy.cjs"],
+    cwd: "/workspace", model: "openai/gpt-5", instructions: "Complete the task.",
+  };
+  const payload = runnerdRecoveryInternals.rotatedRunAttachPayload(
+    { runAttachTemplate: { provider } },
+    identity,
+    null,
+    undefined,
+    undefined,
+    undefined,
+    { command: "/new-pack/node", args: ["/new-pack/opencode-app-server-proxy.cjs"] },
+  );
+  expect(payload.provider).toMatchObject({
+    kind: "opencode",
+    command: "/new-pack/node",
+    args: ["/new-pack/opencode-app-server-proxy.cjs"],
+  });
+  expect(provider.command).toBe("/old-workspace/node");
+  expect(runnerdRecoveryInternals.rotatedRunAttachPayload(
+    { runAttachTemplate: { provider } }, identity, null, undefined,
+  ).provider).toEqual(provider);
+});
+
 it("refreshes Cloud instructions on cold rotation without replacing the pinned launch profile", () => {
   const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "next-run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
   const provider = { kind: "cursor_cloud", provider: "cursor_cloud", instructions: "Prior instructions.", command: "/pinned/node", args: ["/pinned/proxy.cjs"], model: "pinned-model", conversationMode: "task" };
@@ -1654,6 +1684,139 @@ it("settles a restored turn from the runner's reconciled result terminal", () =>
   expect(recovered([event("session.reconciled", { previousProviderTurnId: "turn-1", activeProviderTurnId: "turn-1" }), runTerminal], "turn-1")).toBeNull();
   expect(recovered([reconciled, event("turn.started", { providerTurnId: "turn-2" }), runTerminal], "turn-1")).toBeNull();
   expect(recovered([runTerminal], "turn-1")).toBeNull();
+});
+
+it("recovers a persisted active turn that turn.stop explicitly ended before suspension", () => {
+  const { runnerdStoppedTurnTerminal: stoppedTerminal } = runnerdRecoveryInternals;
+  const stopCommand = (
+    overrides: Partial<Parameters<typeof stoppedTerminal>[0][number]> = {},
+  ): Parameters<typeof stoppedTerminal>[0][number] => ({
+    type: overrides.type ?? "turn.stop",
+    status: overrides.status ?? "completed",
+    result:
+      overrides.result !== undefined
+        ? overrides.result
+        : {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-1",
+              reason: "turn.stop",
+              providerExitConfirmed: true,
+            },
+          },
+  });
+  const event = (eventType: string, payload: Record<string, unknown>, runId = "run-1") => ({
+    eventType,
+    envelope: { runId, payload: { payload } },
+  });
+
+  expect(stoppedTerminal([stopCommand()], "turn-1")).toEqual({
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  });
+
+  // When a non-fallback run.result.proposed was already committed for that turn
+  // before suspension, recovery settles it as completed rather than restarting.
+  expect(
+    stoppedTerminal(
+      [stopCommand()],
+      "turn-1",
+      [
+        event("turn.started", { providerTurnId: "turn-1" }),
+        event("run.result.proposed", { summary: "Done." }),
+      ],
+      "run-1",
+    ),
+  ).toEqual({ status: "completed", error: null });
+
+  // A runner fallback proposal must not disguise an incomplete stopped turn as completed.
+  expect(
+    stoppedTerminal(
+      [stopCommand()],
+      "turn-1",
+      [
+        event("turn.started", { providerTurnId: "turn-1" }),
+        event("run.result.proposed", { runnerFallback: true, summary: "Fallback." }),
+      ],
+      "run-1",
+    ),
+  ).toEqual({
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  });
+
+  // Fail closed when proof of stopping this exact turn is absent or superseded.
+  expect(stoppedTerminal([stopCommand()], "")).toBeNull();
+  expect(stoppedTerminal([stopCommand({ status: "failed" })], "turn-1")).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "already_settled",
+              providerTurnId: null,
+              providerExitConfirmed: true,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-1",
+              providerExitConfirmed: false,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-other",
+              providerExitConfirmed: true,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand(),
+        stopCommand({
+          type: "turn.start",
+          status: "completed",
+          result: { result: { providerTurnId: "turn-1" } },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
 });
 
 it("carries the provider-turn wait marker on a recovered turn terminal only when the PRP turn.completed has it", () => {

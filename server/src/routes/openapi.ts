@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -1433,6 +1433,7 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
   "PUT /api/agent-setup-progress/{id}/checklist",
   "POST /api/agent-setup-progress/{id}/items/{key}",
   "POST /api/agent-setup-progress/{id}/finish",
+  "POST /api/agent-setup-progress/{id}/oauth-client",
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
@@ -1512,6 +1513,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   // Setup progress checklists are created and read by board members (assertBoard in routes/agent-setup-progress.ts).
   "POST /api/companies/{companyId}/agent-setup-progress",
   "GET /api/agent-setup-progress/{id}",
+  "GET /api/agent-setup-progress/{id}/oauth-client",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -10205,6 +10207,7 @@ const agentSetupItem = z.object({
 const agentSetupProgressDoc = z.object({
   id: z.string().uuid(), companyId: z.string().uuid(), purpose: z.string(), subjectId: z.string().nullable(),
   status: z.enum(["waiting", "in_progress", "done", "failed"]), items: z.array(agentSetupItem), summary: z.string().nullable(),
+  hasOAuthClient: z.boolean().optional(),
   expiresAt: z.string().datetime(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(),
 }).strict();
 const agentSetupProgressId = z.object({ id: z.string().uuid() });
@@ -10220,7 +10223,7 @@ registry.registerPath({
   description: "Users only. For aws_connection, subjectId must be a connection of this company that the caller may configure. Creates an empty checklist and returns it with a bearer token (shown once; only its hash is kept) and the URLs the agent uses to set the checklist, update items and finish. The token works for six hours and can only write to this checklist.",
   request: { params: z.object({ companyId: z.string().uuid() }), body: { content: { "application/json": { schema: createAgentSetupProgressSchema } } } },
   responses: {
-    201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url() }).strict() }).strict()),
+    201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url(), oauthClient: z.string().url().optional() }).strict() }).strict()),
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
   },
 });
@@ -10255,6 +10258,25 @@ registry.registerPath({
   description: "Called by the person's own agent with Authorization: Bearer <token>. done ticks off any open items; failed keeps them. An optional summary is shown on the setup page.",
   request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: finishAgentSetupSchema } } } },
   responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
+  summary: "Submit OAuth client credentials from the setup agent",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
+  request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupOAuthClientSchema } } } },
+  responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
+  summary: "Read submitted OAuth client credentials for a setup checklist",
+  description: "Users only, for the person who started the google_oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
 });
 
 registry.registerPath({

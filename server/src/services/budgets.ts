@@ -81,6 +81,13 @@ export type BudgetServiceHooks = {
   deliverResumeContinuations?: () => Promise<void>;
 };
 
+export type BudgetDashboardCounts = {
+  activeIncidents: number;
+  pendingApprovalCount: number;
+  pausedAgentCount: number;
+  pausedProjectCount: number;
+};
+
 export function classifyRunAttemptTrigger(input: {
   invocationSource?: string | null;
   triggerDetail?: string | null;
@@ -1646,6 +1653,55 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
       tx => budgetServiceInTransaction(tx).listPolicies(companyId)),
     overview: (companyId: string) => withAccountingReadSnapshot(db, companyId,
       tx => budgetServiceInTransaction(tx).overview(companyId)),
+    dashboardCounts: async (companyId: string): Promise<BudgetDashboardCounts> => {
+      const rows = (await db.execute(sql`
+        WITH incident_counts AS (
+          SELECT
+            count(*)::int AS active_incidents,
+            count(*) FILTER (WHERE a.status = 'pending')::int AS pending_approvals
+          FROM ${budgetIncidents} AS bi
+          LEFT JOIN ${approvals} AS a ON a.id = bi.approval_id
+          WHERE bi.company_id = ${companyId}
+            AND bi.status = 'open'
+        )
+        SELECT
+          ic.active_incidents,
+          ic.pending_approvals,
+          (
+            SELECT count(DISTINCT bp.scope_id)::int
+            FROM ${budgetPolicies} AS bp
+            INNER JOIN ${agents} AS ag
+              ON ag.id = bp.scope_id
+              AND ag.company_id = bp.company_id
+            WHERE bp.company_id = ${companyId}
+              AND bp.scope_type = 'agent'
+              AND ag.status = 'paused'
+          ) AS paused_agents,
+          (
+            SELECT count(DISTINCT bp.scope_id)::int
+            FROM ${budgetPolicies} AS bp
+            INNER JOIN ${projects} AS pr
+              ON pr.id = bp.scope_id
+              AND pr.company_id = bp.company_id
+            WHERE bp.company_id = ${companyId}
+              AND bp.scope_type = 'project'
+              AND pr.paused_at IS NOT NULL
+          ) AS paused_projects
+        FROM incident_counts AS ic
+      `)) as unknown as Array<{
+        active_incidents: number | string;
+        pending_approvals: number | string;
+        paused_agents: number | string;
+        paused_projects: number | string;
+      }>;
+      const row = rows[0];
+      return {
+        activeIncidents: Number(row?.active_incidents ?? 0),
+        pendingApprovalCount: Number(row?.pending_approvals ?? 0),
+        pausedAgentCount: Number(row?.paused_agents ?? 0),
+        pausedProjectCount: Number(row?.paused_projects ?? 0),
+      };
+    },
     openIncidents: (companyId: string) => withAccountingReadSnapshot(db, companyId,
       tx => budgetServiceInTransaction(tx).openIncidents(companyId)),
     evaluateAdmission: (companyId: string, agentId: string | null, context?: AdmissionContext) =>

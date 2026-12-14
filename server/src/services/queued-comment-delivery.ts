@@ -1,12 +1,60 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
+
+/** Validate the whole saved queue, preserving order and original authors.
+ * Call again under the task lock before adopting IDs into a new run.
+ */
+export async function undeliveredLegacyUserCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+): Promise<string[]> {
+  if (!commentIds.length) return [];
+  const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
+    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+    sql`nullif(trim(${issueComments.body}), '') is not null`,
+    sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
+  ));
+  const valid = new Set(comments.map(comment => comment.id));
+  const previous = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    // A queued turn cancelled before dispatch has not consumed input, whatever
+    // cancelled it (pause, stale assignment, or rejected admission). Reserved
+    // native identity/process metadata is not proof that its prompt was sent.
+    // Admission separately verifies process termination before a new turn.
+    sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)`,
+    // A claimed turn parked for a busy workspace stopped before provider
+    // dispatch; the host records that it sent no prompt.
+    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
+      and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
+      and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
+    sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
+    or(...commentIds.map(id => or(
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
+      sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
+    ))),
+  ));
+  for (const { context } of previous) {
+    if (typeof context?.wakeCommentId === "string") valid.delete(context.wakeCommentId);
+    if (Array.isArray(context?.wakeCommentIds)) {
+      for (const id of context.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+    }
+  }
+  // An accepted first turn that took a queued message consumed it too.
+  const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
+  const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
+    commentIds: [...valid].filter(id => !firstTurn.has(id)) });
+  return commentIds.filter(id => valid.has(id) && !firstTurn.has(id) && !historyRead.has(id));
+}
 
 /**
  * Per-comment consumption (work-intent outbox, invariant 4). A succeeded run

@@ -184,6 +184,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableGoogleWorkspaceSelfManagedConnector: {
+    title: "Google Workspace Paperclip Closed Beta",
+    description: "Show and allow the self-managed Google Workspace Closed Beta connector using your own Google OAuth client while Paperclip's official Google connector is in review.",
+    tier: "managed",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
   enableAwsConnector: {
     title: "AWS connector (compatibility)",
     description: "Deprecated compatibility key. The AWS connector is always available; stored and managed values are ignored.",

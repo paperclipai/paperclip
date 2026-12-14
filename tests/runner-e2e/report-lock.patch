@@ -1,93 +1,173 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index ba4846c2..989b61a3 100644
+index 989b61a3..834efca1 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -59,6 +59,12 @@ patchedDependencies:
-   '@discordjs/ws@1.2.3':
-     hash: vbylpnnxt5av2zdnuqmf6hjyjy
-     path: patches/@discordjs__ws@1.2.3.patch
-+  '@grpc/grpc-js@1.14.5':
-+    hash: 2gupk5aljoylvwm3bxxadj7gqq
-+    path: patches/@grpc__grpc-js@1.14.5.patch
-+  '@photon-ai/advanced-imessage@2.2.0':
-+    hash: olz4onnbjnmzkp3l73buyb3day
-+    path: patches/@photon-ai__advanced-imessage@2.2.0.patch
-   acpx@0.22.0:
-     hash: 7cirnxnu5r6knlf33oxlyqv52u
-     path: patches/acpx@0.22.0.patch
-@@ -166,6 +172,9 @@ importers:
-       picocolors:
-         specifier: ^1.1.1
-         version: 1.1.1
-+      postgres:
-+        specifier: 3.4.9
-+        version: 3.4.9(patch_hash=hpu2thqu34wkfrc5reetmjvy7y)
-     devDependencies:
-       '@types/node':
-         specifier: ^24.0.0
-@@ -430,13 +439,13 @@ importers:
+@@ -5,7 +5,7 @@ settings:
+   excludeLinksFromLockfile: false
+ 
+ overrides:
+-  '@agentclientprotocol/codex-acp@1.6.2>@openai/codex': 0.170.0
++  '@agentclientprotocol/codex-acp@1.6.2>@openai/codex': 0.177.4
+   '@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk': 0.3.328
+   rollup: '>=4.59.0'
+   react: ^19.2.8
+@@ -39,7 +39,7 @@ patchedDependencies:
+     hash: wnht4big7mwol7j2skbsa5mefq
+     path: patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch
+   '@agentclientprotocol/codex-acp@1.6.2':
+-    hash: ikwowizcryf7a6uamqpmevexvq
++    hash: bvbb42pki4fievxllq5kgmahxa
+     path: patches/@agentclientprotocol__codex-acp@1.6.2.patch
+   '@chat-adapter/discord@4.39.0':
+     hash: nywlhls7dd4npegrgax7jqdbxa
+@@ -240,7 +240,7 @@ importers:
+     dependencies:
+       '@agentclientprotocol/codex-acp':
+         specifier: ^1.6.2
+-        version: 1.6.2(patch_hash=ikwowizcryf7a6uamqpmevexvq)
++        version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+       '@paperclipai/adapter-utils':
          specifier: workspace:*
-         version: link:../shared
-       drizzle-orm:
--        specifier: ^0.45.2
-+        specifier: 0.45.2
-         version: 0.45.2(@opentelemetry/api@1.9.1)(kysely@0.29.5)(pg@8.18.0)(postgres@3.4.9(patch_hash=hpu2thqu34wkfrc5reetmjvy7y))
-       embedded-postgres:
-         specifier: ^18.1.0-beta.16
-         version: 18.1.0-beta.16(patch_hash=55uhvnotpqyiy37rn3pqpukhei)
-       postgres:
--        specifier: ^3.4.9
-+        specifier: 3.4.9
-         version: 3.4.9(patch_hash=hpu2thqu34wkfrc5reetmjvy7y)
-     devDependencies:
-       '@types/node':
-@@ -975,7 +984,7 @@ importers:
-         version: 1.2.3(patch_hash=vbylpnnxt5av2zdnuqmf6hjyjy)
-       '@grpc/grpc-js':
-         specifier: 1.14.5
--        version: 1.14.5
-+        version: 1.14.5(patch_hash=2gupk5aljoylvwm3bxxadj7gqq)
-       '@modelcontextprotocol/sdk':
-         specifier: ^1.32.0
-         version: 1.32.2(zod@4.6.7)
-@@ -1041,7 +1050,7 @@ importers:
-         version: link:../packages/skills-catalog
-       '@photon-ai/advanced-imessage':
-         specifier: 2.2.0
--        version: 2.2.0(@grpc/grpc-js@1.14.5)(nice-grpc-common@2.0.4)(nice-grpc@2.1.17)
-+        version: 2.2.0(patch_hash=olz4onnbjnmzkp3l73buyb3day)(@grpc/grpc-js@1.14.5(patch_hash=2gupk5aljoylvwm3bxxadj7gqq))(nice-grpc-common@2.0.4)(nice-grpc@2.1.17)
-       '@vercel/connect':
-         specifier: 2.3.3
-         version: 2.3.3(@chat-adapter/slack@4.39.0(patch_hash=eskb5kxp7eud5v3ostluhynfoa)(ai@7.0.130(zod@4.6.7))(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(ai@7.0.130(zod@4.6.7))(better-auth@1.7.16(@opentelemetry/api@1.9.1)(drizzle-kit@0.31.11)(drizzle-orm@0.45.2(@opentelemetry/api@1.9.1)(kysely@0.29.5)(pg@8.18.0)(postgres@3.4.9(patch_hash=hpu2thqu34wkfrc5reetmjvy7y)))(pg@8.18.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vitest@5.0.3(@opentelemetry/api@1.9.1)(@types/node@24.13.3)(jsdom@30.0.1(@noble/hashes@2.4.0))(vite@8.4.2(@types/node@24.13.3)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))))
-@@ -11258,7 +11267,7 @@ snapshots:
-   '@github/copilot-linux-x64@1.0.88':
+         version: link:../../adapter-utils
+@@ -543,13 +543,13 @@ importers:
+         version: 0.73.0(patch_hash=wnht4big7mwol7j2skbsa5mefq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+       '@agentclientprotocol/codex-acp':
+         specifier: 1.6.2
+-        version: 1.6.2(patch_hash=ikwowizcryf7a6uamqpmevexvq)
++        version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+       '@agentclientprotocol/sdk':
+         specifier: 1.9.0
+         version: 1.9.0(zod@4.6.7)
+       '@openai/codex':
+-        specifier: 0.170.0
+-        version: 0.170.0
++        specifier: 0.177.4
++        version: 0.177.4
+       acpx:
+         specifier: 0.22.0
+         version: 0.22.0(patch_hash=7cirnxnu5r6knlf33oxlyqv52u)
+@@ -936,7 +936,7 @@ importers:
+         version: 0.73.0(patch_hash=wnht4big7mwol7j2skbsa5mefq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+       '@agentclientprotocol/codex-acp':
+         specifier: 1.6.2
+-        version: 1.6.2(patch_hash=ikwowizcryf7a6uamqpmevexvq)
++        version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+       '@agentclientprotocol/sdk':
+         specifier: 1.9.0
+         version: 1.9.0(zod@4.6.7)
+@@ -3519,43 +3519,43 @@ packages:
+   '@octokit/types@18.0.0':
+     resolution: {integrity: sha512-l6bAF43PNxkJp6g+W4PjoUSSkxHomXw2nOum5CTftJz1NlV3vu93NImgOYtLf6CbBUb5j+fiuzW0PPQ5JTSvZA==}
+ 
+-  '@openai/codex@0.170.0':
+-    resolution: {integrity: sha512-dwoughgqjiik++CFaNkjQ5y6pJO6LUzu5P1z8Hy4LUeJ+aIYcX/QO1P5rOQnHmBG4agOM7Y+hc4LtVo/a4GFiw==}
++  '@openai/codex@0.177.4':
++    resolution: {integrity: sha512-lfogbYX9uDPAxBbIsVx1RbkYqwmi3Ir8EtY5O/yc3C2/lw0wFT91gNxh52Pv3jAymVjG67t5xByWEms3IX7rpw==}
+     engines: {node: '>=16'}
+     hasBin: true
+ 
+-  '@openai/codex@0.170.0-darwin-arm64':
+-    resolution: {integrity: sha512-sQyOGJabAUTEWCKe1O6GNsE7NKnHCHSjzLrazfYUgw8OFsFDeAQGVEwzvpXTK1yW1hJiLLAMRzC/W2Vu7m9DwQ==}
++  '@openai/codex@0.177.4-darwin-arm64':
++    resolution: {integrity: sha512-3oTLmYi96o82dAFaxdxj0k1csY1Jw4if54aIrYUB1rE5UWNPv/mLzCQW9R4HjsVkuAOn4PUltYc41IJMDBh/9Q==}
+     engines: {node: '>=16'}
+     cpu: [arm64]
+     os: [darwin]
+ 
+-  '@openai/codex@0.170.0-darwin-x64':
+-    resolution: {integrity: sha512-lniwntVB9YaCQNNaTgpLxVvABkrnZDCO/UZf3z7POwH71ikkVNi7NxBrfl6aSIS9b3UBJKxjPlAm3qeIxINJVg==}
++  '@openai/codex@0.177.4-darwin-x64':
++    resolution: {integrity: sha512-bOV0V5q7fUYrZngA2WTbhifGigA1OR4ihub5oBkiokG8uBtoeBoZm7cg4icYQPhqpcB/tuR2doKMa9xZKSFpuQ==}
+     engines: {node: '>=16'}
+     cpu: [x64]
+     os: [darwin]
+ 
+-  '@openai/codex@0.170.0-linux-arm64':
+-    resolution: {integrity: sha512-mJLm5eia/GcukCrRfVEnYVD5dOXGE7cmpd9dJ/ixkSiKifzDAPaGq83ZEmwVhk3PxbdTPUSLRpnXZQKbNS5HoA==}
++  '@openai/codex@0.177.4-linux-arm64':
++    resolution: {integrity: sha512-vjnkpPe0ZsQRgJSin3gjQ7pxkwXwjNKl6JCVna1aATurelz76ezktRGvjhkZY+T8GK/bGsjFiBgVAtOXt1nM1Q==}
+     engines: {node: '>=16'}
+     cpu: [arm64]
+     os: [linux]
+ 
+-  '@openai/codex@0.170.0-linux-x64':
+-    resolution: {integrity: sha512-6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg==}
++  '@openai/codex@0.177.4-linux-x64':
++    resolution: {integrity: sha512-DRvCCqRt4krDATyxcEYVHHniCshGkSlDOAyZXp0APe1y9F3ZFlDnNKZSnGVtQVUPhjR/h5t4GeT8jCp/kUnfFw==}
+     engines: {node: '>=16'}
+     cpu: [x64]
+     os: [linux]
+ 
+-  '@openai/codex@0.170.0-win32-arm64':
+-    resolution: {integrity: sha512-VSfDt/Y/RYqeT+9gCwmIO1kEj7bF7RYQdhanhMWQqWpZBdPLrF19z2z8JbL+Gt/amE7A1d/Rt2g/p44DLrDhFg==}
++  '@openai/codex@0.177.4-win32-arm64':
++    resolution: {integrity: sha512-c4edkyME8PO+dq1lz5W9KsEqjcnGG3YpOS/lHKqgw0G9N9YMiRkAxHGlXVcA8xpVyl1rO3hYeLrN4vDWHNdAhg==}
+     engines: {node: '>=16'}
+     cpu: [arm64]
+     os: [win32]
+ 
+-  '@openai/codex@0.170.0-win32-x64':
+-    resolution: {integrity: sha512-eNlCGvSTKMegqo1R0PPfAf0jOQp8OGfWH8WX2UyTtRN6E/YOecJnz4n1X9lIb02O8Zda/Lv6/WST7+8mufTVSw==}
++  '@openai/codex@0.177.4-win32-x64':
++    resolution: {integrity: sha512-DYswDG//5F6E1/a5g16ymZV5lx5/zdhiY0tIMGqj2mYOD2/LO3/ymubqjP/HFdMfYv3Lx30mYrz8Fx/YscL+dg==}
+     engines: {node: '>=16'}
+     cpu: [x64]
+     os: [win32]
+@@ -9686,10 +9686,10 @@ snapshots:
+       - '@anthropic-ai/sdk'
+       - '@modelcontextprotocol/sdk'
+ 
+-  '@agentclientprotocol/codex-acp@1.6.2(patch_hash=ikwowizcryf7a6uamqpmevexvq)':
++  '@agentclientprotocol/codex-acp@1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)':
+     dependencies:
+       '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
+-      '@openai/codex': 0.170.0
++      '@openai/codex': 0.177.4
+       diff: 9.0.0
+       open: 11.0.1
+       vscode-jsonrpc: 9.0.1
+@@ -12062,31 +12062,31 @@ snapshots:
+     dependencies:
+       '@octokit/openapi-types': 29.0.1
+ 
+-  '@openai/codex@0.170.0':
++  '@openai/codex@0.177.4':
+     optionalDependencies:
+-      '@openai/codex-darwin-arm64': '@openai/codex@0.170.0-darwin-arm64'
+-      '@openai/codex-darwin-x64': '@openai/codex@0.170.0-darwin-x64'
+-      '@openai/codex-linux-arm64': '@openai/codex@0.170.0-linux-arm64'
+-      '@openai/codex-linux-x64': '@openai/codex@0.170.0-linux-x64'
+-      '@openai/codex-win32-arm64': '@openai/codex@0.170.0-win32-arm64'
+-      '@openai/codex-win32-x64': '@openai/codex@0.170.0-win32-x64'
++      '@openai/codex-darwin-arm64': '@openai/codex@0.177.4-darwin-arm64'
++      '@openai/codex-darwin-x64': '@openai/codex@0.177.4-darwin-x64'
++      '@openai/codex-linux-arm64': '@openai/codex@0.177.4-linux-arm64'
++      '@openai/codex-linux-x64': '@openai/codex@0.177.4-linux-x64'
++      '@openai/codex-win32-arm64': '@openai/codex@0.177.4-win32-arm64'
++      '@openai/codex-win32-x64': '@openai/codex@0.177.4-win32-x64'
+ 
+-  '@openai/codex@0.170.0-darwin-arm64':
++  '@openai/codex@0.177.4-darwin-arm64':
      optional: true
  
--  '@grpc/grpc-js@1.14.5':
-+  '@grpc/grpc-js@1.14.5(patch_hash=2gupk5aljoylvwm3bxxadj7gqq)':
-     dependencies:
-       '@grpc/proto-loader': 0.8.1
-       '@js-sdsl/ordered-map': 4.4.2
-@@ -12349,11 +12358,11 @@ snapshots:
-     dependencies:
-       '@noble/hashes': 1.8.0
+-  '@openai/codex@0.170.0-darwin-x64':
++  '@openai/codex@0.177.4-darwin-x64':
+     optional: true
  
--  '@photon-ai/advanced-imessage@2.2.0(@grpc/grpc-js@1.14.5)(nice-grpc-common@2.0.4)(nice-grpc@2.1.17)':
-+  '@photon-ai/advanced-imessage@2.2.0(patch_hash=olz4onnbjnmzkp3l73buyb3day)(@grpc/grpc-js@1.14.5(patch_hash=2gupk5aljoylvwm3bxxadj7gqq))(nice-grpc-common@2.0.4)(nice-grpc@2.1.17)':
-     dependencies:
-       '@bufbuild/protobuf': 2.16.0
-     optionalDependencies:
--      '@grpc/grpc-js': 1.14.5
-+      '@grpc/grpc-js': 1.14.5(patch_hash=2gupk5aljoylvwm3bxxadj7gqq)
-       nice-grpc: 2.1.17
-       nice-grpc-common: 2.0.4
+-  '@openai/codex@0.170.0-linux-arm64':
++  '@openai/codex@0.177.4-linux-arm64':
+     optional: true
  
-@@ -16761,7 +16770,7 @@ snapshots:
+-  '@openai/codex@0.170.0-linux-x64':
++  '@openai/codex@0.177.4-linux-x64':
+     optional: true
  
-   nice-grpc@2.1.17:
-     dependencies:
--      '@grpc/grpc-js': 1.14.5
-+      '@grpc/grpc-js': 1.14.5(patch_hash=2gupk5aljoylvwm3bxxadj7gqq)
-       abort-controller-x: 0.5.0
-       nice-grpc-common: 2.0.4
+-  '@openai/codex@0.170.0-win32-arm64':
++  '@openai/codex@0.177.4-win32-arm64':
+     optional: true
  
+-  '@openai/codex@0.170.0-win32-x64':
++  '@openai/codex@0.177.4-win32-x64':
+     optional: true
+ 
+   '@openclaw/fs-safe-darwin-arm64@0.27.2':

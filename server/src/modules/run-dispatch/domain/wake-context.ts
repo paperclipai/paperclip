@@ -5,8 +5,8 @@
 // independently maintained copy in either file could silently drift out of
 // sync with the other and change only one of the two gates that read it.
 
-import { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
-export { WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
+import { readWakeChatConversationId, WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
+export { CHAT_CONVERSATION_ID_KEY, readWakeChatConversationId, WAKE_COMMENT_IDS_KEY } from "../../../lib/queued-comment-context.js";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -149,18 +149,6 @@ export function deriveCommentId(
     readNonEmptyString(payload?.commentId) ??
     null
   );
-}
-
-/**
- * The external chat conversation a wake answers. Several conversations can
- * share one issue (for example GitHub review finding threads), but a reviewed
- * chat run can attest only one, so wakes for different conversations must
- * never share a batch.
- */
-export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
-
-export function readWakeChatConversationId(contextSnapshot: unknown): string | null {
-  return readNonEmptyString(parseObject(contextSnapshot)[CHAT_CONVERSATION_ID_KEY]);
 }
 
 /** True when both wakes answer a chat conversation and they are different ones. */

@@ -83,6 +83,10 @@ import {
   appDefinitionForDeployment,
   isCloudOnlyConnectionMethod,
   GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE,
+  GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  GOOGLE_WORKSPACE_DEFAULT_SELECTION,
+  isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useNavigate, useParams, useSearchParams } from "@/lib/router";
@@ -1644,7 +1648,7 @@ function StandardConnectionSetupFlow({
         });
       }
       return toolsApi.startOAuth(connection.id, {
-      ...(connection.config?.sourceTemplateKey === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
+      ...(isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey) && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
       asCurrentUser: connection.credentialPolicy === "per_user",
       ...(connection.credentialPolicy === "per_agent"
         ? { asAgentId: configuredAgentIdentity(connection) ?? [...installAgentIds][0] }
@@ -1736,7 +1740,7 @@ function StandardConnectionSetupFlow({
   const mutateOAuthStart = oauthStartMutation.mutate;
   const startOAuth = useCallback((connection: ToolConnection) => {
     trackFirstSignInDraft(connection);
-    if (connection.config?.sourceTemplateKey === "google-workspace" && !workspaceSelectionRef.current) {
+    if (isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey) && !workspaceSelectionRef.current) {
       setWorkspaceConnection(connection);
       setWorkspaceConsent(() => () => {
         onPhaseChange?.("authorizing");
@@ -1814,7 +1818,7 @@ function StandardConnectionSetupFlow({
         const awsRole = awsRoleSetup.requestOptions(resumeConnectionId);
         result = await toolsApi.connectApp(selectedCompanyId!, {
           ...(awsRole.saveDraft ? { saveDraft: true } : {}),
-          ...(connectEntry.slug === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
+          ...(isGoogleWorkspaceUnifiedSlug(connectEntry.slug) && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
           galleryKey: connectEntry.slug,
           ...(connectionMethodKey ? { connectionMethodKey } : {}),
           name: connectionName,
@@ -1951,7 +1955,7 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       if (awsRoleSetup.acceptError(error)) return;
-      if (entry?.slug === "google-workspace") workspaceSelectionRef.current = null;
+      if (isGoogleWorkspaceUnifiedSlug(entry?.slug)) workspaceSelectionRef.current = null;
       if (automaticOAuthEntry) {
         setOAuthPhase("error");
         onPhaseChange?.("needs_retry");
@@ -1991,7 +1995,7 @@ function StandardConnectionSetupFlow({
       ? availableToolConnectionMethod(connectEntry, connectionMethodKey || null)
       : null;
     if (awsRoleSetup.openForReconnect()) return;
-    if (connectEntry?.slug === "google-workspace" && !workspaceSelectionRef.current) {
+    if (isGoogleWorkspaceUnifiedSlug(connectEntry?.slug) && !workspaceSelectionRef.current) {
       setWorkspaceConnection(identityConnection ?? undefined);
       setWorkspaceConsent(() => () => {
         reserveOAuthPopup();
@@ -2854,7 +2858,7 @@ function StandardConnectionSetupFlow({
     // Cached empty lists cannot authorize creation. A fresh lookup also
     // recovers an earlier create whose response never reached this tab.
     // Reserve the dialog window while this click still has user activation.
-    if (automaticOAuthEntry?.slug !== "google-workspace" || workspaceSelectionRef.current) reserveOAuthPopup();
+    if (!isGoogleWorkspaceUnifiedSlug(automaticOAuthEntry?.slug) || workspaceSelectionRef.current) reserveOAuthPopup();
     const lookup = { scope: oauthLookupScope, account: bindAccount(queryClient) };
     pendingOAuthLookupRef.current = lookup;
     const isCurrentLookup = () => pendingOAuthLookupRef.current === lookup && oauthLookupScopeRef.current === lookup.scope && lookup.account.isCurrentScope();
@@ -2928,7 +2932,7 @@ function StandardConnectionSetupFlow({
         && oauthPhase === "entry"
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
-        && entry.slug !== "google-workspace"
+        && !isGoogleWorkspaceUnifiedSlug(entry.slug)
         && additionalSettingsValid,
       ),
       begin: () => void beginDirectOAuth(),
@@ -3256,6 +3260,7 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
+          companyId={selectedCompanyId}
           settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
@@ -3290,12 +3295,21 @@ function StandardConnectionSetupFlow({
             setGoogleSheetsLinks(next);
             setGoogleSheetsError(null);
           }}
+          workspaceServices={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION) : undefined}
+          onWorkspaceServicesChange={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (next) => {
+            setWorkspaceDraft(next);
+            workspaceSelectionRef.current = next;
+          } : undefined}
           submitting={connectMutation.isPending}
           renderDefaults={renderConnectionDefaults ?? undefined}
           // Back returns to the connector gallery for new, resumed, and
           // reconnected accounts. Cancel is the separate exit to the app list.
           onBack={backToGallery}
           onConnect={() => {
+            if (isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection && !workspaceSelectionRef.current) {
+              const selected = workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION;
+              workspaceSelectionRef.current = selected;
+            }
             if (isGoogleSheetsRobotMethod(entry, connectionMethodKey)) {
               const parsed = parseGoogleSheetIds(googleSheetsLinks);
               if (parsed.invalidCount > 0) {
@@ -3952,6 +3966,7 @@ function normalizeAppLink(value: string): string | null {
 }
 
 function KeyStep({
+  companyId,
   settingsValid = true,
   entry,
   selfHostedGoogleApp = false,
@@ -3979,11 +3994,14 @@ function KeyStep({
   googleSheetsLinks,
   googleSheetsError,
   onGoogleSheetsLinksChange,
+  workspaceServices,
+  onWorkspaceServicesChange,
   submitting,
   renderDefaults,
   onBack,
   onConnect,
 }: {
+  companyId?: string | null;
   settingsValid?: boolean;
   entry: AppDefinition;
   selfHostedGoogleApp?: boolean;
@@ -4016,6 +4034,8 @@ function KeyStep({
   googleSheetsLinks: string;
   googleSheetsError: string | null;
   onGoogleSheetsLinksChange: (next: string) => void;
+  workspaceServices?: GoogleWorkspaceServiceSelection;
+  onWorkspaceServicesChange?: (next: GoogleWorkspaceServiceSelection) => void;
   submitting: boolean;
   /**
    * Builds the one Advanced disclosure this screen has (PAP-659 C0). The key
@@ -4288,7 +4308,33 @@ function KeyStep({
 
   const managedAsana = method?.connectorProfile === "asana.mcp";
   const requirementsUrl = managedAsana ? null : method?.consoleLinks?.docs ?? entry.docsUrl;
+  const [oauthClientEditedByUser, setOauthClientEditedByUser] = useState(false);
+  const [oauthClientFromAgent, setOauthClientFromAgent] = useState(false);
+  useEffect(() => {
+    setOauthClientEditedByUser(false);
+    setOauthClientFromAgent(false);
+  }, [entry.slug]);
+
+  const handleAgentOAuthClientReceived = useCallback(
+    (client: { clientId: string; clientSecret: string | null }) => {
+      if (oauthClientEditedByUser) return;
+      setOauthClientFromAgent(true);
+      onOAuthClientIdChange(client.clientId);
+      if (client.clientSecret !== null) {
+        onOAuthClientSecretChange(client.clientSecret);
+      }
+    },
+    [oauthClientEditedByUser, onOAuthClientIdChange, onOAuthClientSecretChange],
+  );
+
+  const closedBetaGoogleWorkspace = entry.slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
   const selfHostedGoogleClient = selfHostedGoogleApp && connectionMethodAcceptsCustomerOAuthClient(method);
+  const googleAgentSetupClient = (selfHostedGoogleClient || closedBetaGoogleWorkspace)
+    && connectionMethodAcceptsCustomerOAuthClient(method);
+  const inlineWorkspaceServices = googleAgentSetupClient && isGoogleWorkspaceUnifiedSlug(entry.slug)
+    ? workspaceServices
+    : undefined;
+  const workspaceServicesReady = !inlineWorkspaceServices || Object.keys(inlineWorkspaceServices).length > 0;
   const selfHostedGoogleClientGuide = method?.consoleLinks?.docs ?? entry.docsUrl ?? null;
 
   return (
@@ -4311,7 +4357,7 @@ function KeyStep({
         {managedAsana ? (
           <p className="text-sm text-muted-foreground">Sign in with Asana to choose your workspace and connect it to Paperclip.</p>
         ) : null}
-        {selfHostedGoogleClient ? (
+        {selfHostedGoogleClient && !closedBetaGoogleWorkspace ? (
           <InlineBanner tone="info">
             {GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}
             {selfHostedGoogleClientGuide ? (
@@ -4408,14 +4454,19 @@ function KeyStep({
 
         {!usingVercel && method?.auth === "oauth" && customerOAuthClientRequired ? (
           <div id={customOAuthFieldsId} role="region" aria-label="Your OAuth app">
-            {selfHostedGoogleClient ? (
+            {googleAgentSetupClient ? (
               <GoogleOAuthAgentSetup
                 entry={entry}
                 method={method}
                 callbackUrl={oauthCallbackUrl}
+                companyId={companyId}
+                onAgentOAuthClientReceived={handleAgentOAuthClientReceived}
+                alphaNotice={closedBetaGoogleWorkspace ? GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE : null}
+                workspaceServices={inlineWorkspaceServices}
+                onWorkspaceServicesChange={inlineWorkspaceServices ? onWorkspaceServicesChange : undefined}
                 hasCredentials={
-                  oauthClientId.trim().length > 0
-                  || oauthClientSecret.trim().length > 0
+                  !oauthClientFromAgent
+                  && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0)
                 }
                 error={error}
                 manualFields={
@@ -4424,9 +4475,17 @@ function KeyStep({
                     method={method}
                     callbackUrl={oauthCallbackUrl}
                     clientId={oauthClientId}
-                    onClientIdChange={onOAuthClientIdChange}
+                    onClientIdChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientIdChange(next);
+                    }}
                     clientSecret={oauthClientSecret}
-                    onClientSecretChange={onOAuthClientSecretChange}
+                    onClientSecretChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientSecretChange(next);
+                    }}
                     required
                   />
                 }
@@ -4487,7 +4546,7 @@ function KeyStep({
         <Button variant="ghost" onClick={onBack} disabled={submitting}>
           Back
         </Button>
-        <Button onClick={onConnect} disabled={submitting || !settingsValid || !hasMethodSelection || !allFilled || !oauthClientFilled || !vercelConnectorFilled || !configFilled || !configRequirementMet}>
+        <Button onClick={onConnect} disabled={submitting || !settingsValid || !hasMethodSelection || !allFilled || !oauthClientFilled || !vercelConnectorFilled || !configFilled || !configRequirementMet || !workspaceServicesReady}>
           {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
           {submitting
             ? "Checking…"

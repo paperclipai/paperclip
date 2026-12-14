@@ -348,6 +348,12 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
   if (failureCode === "native_workspace_sync_out_unrecoverable") {
     return "The sandbox holding unexported workspace changes is unavailable, so its files could not be saved.";
   }
+  if (failureCode === "native_plugin_workspace_branch_mismatch") {
+    return "Verifying the plugin workspace branch failed after 3 attempts. The agent's result is kept; follow the run's recovery action to repair the workspace branch and resume finalization.";
+  }
+  if (failureCode === "native_plugin_workspace_owner_mismatch") {
+    return "Verifying the plugin workspace owner failed after 3 attempts. The agent's result is kept; follow the run's recovery action to repair workspace ownership and resume finalization.";
+  }
   if (failureCode === "native_finalization_retry_exhausted") {
     return "Native run finalization failed after 3 attempts.";
   }
@@ -361,6 +367,20 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
 
 export const NATIVE_FINALIZATION_SUPERSEDED = "native_finalization_superseded";
 
+const PLUGIN_WORKSPACE_REPAIR_FAILURE_CODES = new Set([
+  "native_plugin_workspace_branch_mismatch",
+  "native_plugin_workspace_owner_mismatch",
+]);
+
+function priorRunErrorResultJsonPatch(failureCode: string) {
+  return sql`case when ${heartbeatRuns.status} <> 'cancelled'
+    and nullif(btrim(${heartbeatRuns.error}), '') is null
+    and nullif(btrim(${heartbeatRuns.errorCode}), '') is not null
+    and btrim(${heartbeatRuns.errorCode}) <> ${failureCode}
+    then jsonb_build_object('priorRunErrorCode', btrim(${heartbeatRuns.errorCode}))
+    else '{}'::jsonb end`;
+}
+
 /** The run columns that end a run whose finalization reached a terminal verdict. */
 function terminalFinalizationRunPatch(input: {
   status: "succeeded" | "failed" | "cancelled"; failureCode: string; error: string; now: Date;
@@ -372,9 +392,16 @@ function terminalFinalizationRunPatch(input: {
       else ${input.status} end`,
     finishedAt: sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.finishedAt}
       else coalesce(${heartbeatRuns.finishedAt}, ${input.now.toISOString()}::timestamptz) end`,
-    // A failed run names its cause. Keep an earlier root cause, and
+    // A failed run names its cause. Keep an earlier root cause when an error
+    // message was already recorded, replace a bare mid-run errorCode (such as a
+    // non-fatal authorization denial) with the finalization failure pair, and
     // leave a run that Stop already cancelled without a failure.
-    ...(input.status === "failed" ? explainFailedRun({ errorCode: input.failureCode, error: input.error }) : {}),
+    ...(input.status === "failed"
+      ? explainFailedRun(
+          { errorCode: input.failureCode, error: input.error },
+          { requireExistingError: true },
+        )
+      : {}),
   };
 }
 
@@ -431,6 +458,9 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
         executionStatusDeliveryId: randomUUID(),
         ...terminalFinalizationRunPatch({ status, failureCode: NATIVE_FINALIZATION_SUPERSEDED, now,
           error: terminalFinalizationFailureMessage(NATIVE_FINALIZATION_SUPERSEDED, workspace ? "workspace" : "provider") }),
+        ...(status === "failed"
+          ? { resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${priorRunErrorResultJsonPatch(NATIVE_FINALIZATION_SUPERSEDED)}` }
+          : {}),
         updatedAt: now,
       }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"))).returning();
       if (updated) await settleNativeTerminalWake(tx as unknown as Db, updated);
@@ -624,9 +654,12 @@ async function recordRetryableFailure(input: {
       supersededByNewerRun || exhausted
         ? ("terminal_failure" as const)
         : ("retryable_failure" as const);
+    const pluginWorkspaceRepairFailure =
+      input.failureScope === "workspace"
+      && PLUGIN_WORKSPACE_REPAIR_FAILURE_CODES.has(input.failureCode);
     const failureCode = supersededByNewerRun
       ? NATIVE_FINALIZATION_SUPERSEDED
-      : input.permanent
+      : input.permanent || pluginWorkspaceRepairFailure
         ? input.failureCode
         : exhausted
           ? input.failureScope === "workspace"
@@ -678,13 +711,16 @@ async function recordRetryableFailure(input: {
     // keeps the newer run's decision; this result is never applied.
     const projectsTerminalStatus =
       (exhausted || supersededByNewerRun) && input.projectRunStatus;
-    if (projectsTerminalStatus && !supersededByNewerRun && input.failureScope === "workspace") {
+    if (projectsTerminalStatus && !supersededByNewerRun && input.failureScope === "workspace" && !pluginWorkspaceRepairFailure) {
       await preserveNativeWorkspaceExportLease(tx as unknown as Db, input.run, input.coordinator.resultId);
     }
     if (projectsTerminalStatus) await notifyInstructionCollection(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyCancelledWorkspacePreservation(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
     const terminalRunStatus = input.failureScope === "workspace" ? "failed" : exhaustedRunStatus;
+    const priorRunErrorPatch = projectsTerminalStatus && terminalRunStatus === "failed"
+      ? priorRunErrorResultJsonPatch(failureCode)
+      : sql`'{}'::jsonb`;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
       .set({
@@ -705,7 +741,7 @@ async function recordRetryableFailure(input: {
           failureCause,
           ...(finalizationFailureCount === null ? {} : { finalizationFailureCount }),
           nextAttemptAt: supersededByNewerRun || exhausted ? null : nextAttemptAt.toISOString(),
-        })}::jsonb`,
+        })}::jsonb || ${priorRunErrorPatch}`,
         updatedAt: now,
       })
       .where(eq(heartbeatRuns.id, input.run.id))

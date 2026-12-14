@@ -67,6 +67,7 @@ import type {
   DurableRecoveryCommittedEvent,
   DurableRecoveryIdentity,
 } from "../contracts/durable-recovery.js";
+import type { DurableRecoveryCoreCommand } from "../control-plane/prp-transport-types.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -597,6 +598,7 @@ function rotatedRunAttachPayload(
     { revision: string; criterionIds: readonly string[] } | undefined,
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
+  opencodeLaunch?: { command: string; args: readonly string[] },
 ): Record<string, unknown> {
   const commands = Array.isArray(state.commands)
     ? state.commands.map(record)
@@ -624,6 +626,7 @@ function rotatedRunAttachPayload(
     completionContract,
     runtimeContext,
     currentInstructions,
+    opencodeLaunch,
   );
 }
 
@@ -635,6 +638,7 @@ function retargetRunAttachPayload(
     { revision: string; criterionIds: readonly string[] } | undefined,
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
+  opencodeLaunch?: { command: string; args: readonly string[] },
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
   const provider = record(payload.provider);
@@ -663,6 +667,10 @@ function retargetRunAttachPayload(
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
+    payload.provider = provider;
+  } else if (provider.kind === "opencode" && opencodeLaunch !== undefined) {
+    provider.command = opencodeLaunch.command;
+    provider.args = [...opencodeLaunch.args];
     payload.provider = provider;
   }
   if (authorizedTools !== null) payload.authorizedTools = authorizedTools;
@@ -1031,6 +1039,86 @@ function runnerdRecoveredTurnTerminal(
     }
   }
   return terminal;
+}
+
+type RunnerdStoppedTurnCommand = Pick<DurableRecoveryCoreCommand, "type" | "status" | "result"> & {
+  controllerSeq?: number;
+};
+
+function runnerdTurnHasProposedResult(
+  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
+  turnId: string,
+  runId?: string,
+): boolean {
+  let observedTurn = "";
+  let hasProposedResult = false;
+  for (const event of events) {
+    if (runId !== undefined && event.envelope.runId !== runId) continue;
+    const payload = record(record(event.envelope.payload).payload);
+    if (event.eventType === "turn.started") {
+      observedTurn = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+      continue;
+    }
+    if (event.eventType !== "run.result.proposed") continue;
+    const eventTurnId =
+      typeof payload.providerTurnId === "string" && payload.providerTurnId.length > 0
+        ? payload.providerTurnId
+        : observedTurn;
+    if (eventTurnId !== turnId) continue;
+    if (!stripRunnerFallbackMarker(payload).isRunnerFallback) {
+      hasProposedResult = true;
+    }
+  }
+  return hasProposedResult;
+}
+
+/**
+ * Settles a persisted active turn that the runner explicitly stopped via
+ * `turn.stop` before suspension (`status: "stopped"`, `providerExitConfirmed: true`).
+ * Unlike provider process crashes, `turn.stop` clears `activeProviderTurnId`
+ * and moves `lifecycle` to `prepared` without emitting a `turn.*` terminal event.
+ */
+function runnerdStoppedTurnTerminal(
+  commands: readonly RunnerdStoppedTurnCommand[],
+  turnId: string,
+  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[] = [],
+  runId?: string,
+): RunnerdRecoveredTurnTerminal | null {
+  if (!turnId) return null;
+  let stopped = false;
+  for (const command of commands) {
+    if (command.type === "turn.stop" && command.status === "completed") {
+      const result = record(record(command.result).result);
+      if (
+        result.status === "stopped" &&
+        result.providerTurnId === turnId &&
+        result.providerExitConfirmed === true
+      ) {
+        stopped = true;
+      }
+      continue;
+    }
+    if (
+      stopped &&
+      command.type === "turn.start" &&
+      command.status === "completed" &&
+      record(record(command.result).result).providerTurnId === turnId
+    ) {
+      stopped = false;
+    }
+  }
+  if (!stopped) return null;
+  if (runnerdTurnHasProposedResult(events, turnId, runId)) {
+    return { status: "completed", error: null };
+  }
+  return {
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  };
 }
 
 /** The provider turn a durable terminal names, when it names one explicitly. */
@@ -4795,7 +4883,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // and proves any identity restored after PRP event compaction before the
       // checkpoint-backed thread is exposed to the driver.
       const restoreRuntimeRequests = this.#recoveryTurnBindingPending
-        && this.options.adoptExistingRunner !== undefined && this.options.provider === "acpx";
+        && this.options.adoptExistingRunner !== undefined && this.options.provider === "acpx"
+        && this.#releaseEpisode === null;
       const snapshot = await this.#commandResult("session.snapshot", restoreRuntimeRequests
         ? { includePendingRuntimeRequests: true } : {});
       this.#confirmCheckpointProviderIdentity(
@@ -4819,10 +4908,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         while (Date.now() < recoveryDeadline) {
           this.#throwIfFailed();
           this.#pumpEvents();
-          terminal = runnerdRecoveredTurnTerminal(
-            this.#core?.store.state.committedEvents ?? [],
-            this.#turnId,
-          );
+          const committedEvents = this.#core?.store.state.committedEvents ?? [];
+          terminal =
+            runnerdRecoveredTurnTerminal(committedEvents, this.#turnId) ??
+            runnerdStoppedTurnTerminal(
+              this.#core?.store.state.commands ?? [],
+              this.#turnId,
+              committedEvents,
+              this.#core?.store.state.identity.runId,
+            );
           if (terminal !== null) break;
           await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
@@ -7462,6 +7556,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.options.baseInstructions === undefined
           ? undefined
           : { text: this.options.baseInstructions, context: sourceRuntimeContext },
+        preparesProviderLaunch && provider === "opencode"
+          ? { command: providerNodeCommand, args: [opencodeProxyPath] }
+          : undefined,
       );
       if (!this.options.prepareLaunch && provider === "codex") {
         // These controller-owned, token-free paths belong to the new run.
@@ -10156,6 +10253,7 @@ export const runnerdRecoveryInternals = Object.freeze({
   rotateAuthorityEpoch,
   runnerdPriorTurnTerminals,
   runnerdRecoveredTurnTerminal,
+  runnerdStoppedTurnTerminal,
   runnerdTerminalProviderTurnId,
   terminalMayBelongToPendingTurnStart,
   turnStartCommandResultValid,

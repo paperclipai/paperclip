@@ -34,6 +34,10 @@ import {
   type PhotonAttachmentLocator,
 } from "./attachments.js";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import {
+  extractPhotonLinkPreviewUrls,
+  isStandalonePhotonRichLinkText,
+} from "./rich-links.js";
 
 export interface PhotonThread {
   lineId: string;
@@ -681,6 +685,10 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     const parts = splitPhotonText(text);
     if (options.replaceMessageId && (parts.length !== 1 || files.length))
       throw new Error("Photon cannot edit a multipart publication");
+    const singleStandaloneLink =
+      !options.replaceMessageId &&
+      parts.length === 1 &&
+      isStandalonePhotonRichLinkText(parts[0]!);
     let lastId: string | undefined;
     const messageIds: string[] = [];
     for (let index = 0; index < parts.length; index++) {
@@ -694,7 +702,26 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
           replaceMessageId: options.replaceMessageId,
         },
         undefined,
-        options,
+        singleStandaloneLink
+          ? { ...options, enableLinkPreview: true }
+          : options,
+      );
+      messageIds.push(lastId);
+    }
+    const previewUrls = options.replaceMessageId
+      ? []
+      : extractPhotonLinkPreviewUrls(text);
+    for (let index = 0; index < previewUrls.length; index++) {
+      lastId = await this.sendPart(
+        publicationId,
+        `link-${index}`,
+        {
+          chatGuid: chat.guid,
+          text: previewUrls[index],
+          replyTo: options.replyTo,
+        },
+        undefined,
+        { ...options, enableLinkPreview: true },
       );
       messageIds.push(lastId);
     }
@@ -736,7 +763,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       replaceMessageId?: string;
     },
     file: FileUpload | undefined,
-    options: { retryUnknown?: boolean; assertCurrent(): Promise<void> },
+    options: {
+      retryUnknown?: boolean;
+      enableLinkPreview?: boolean;
+      assertCurrent(): Promise<void>;
+    },
   ): Promise<string> {
     const key = `send:${publicationId}:${part}`;
     const digest = createHash("sha256")
@@ -824,7 +855,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
           : await this.withClient(client => client.messages.sendText(
               payload.chatGuid,
               payload.text!,
-              { clientMessageId, replyTo: payload.replyTo },
+              {
+                clientMessageId,
+                replyTo: payload.replyTo,
+                ...(options.enableLinkPreview ? { enableLinkPreview: true } : {}),
+              },
             ));
       if (!result.guid || !result.chatGuids.includes(payload.chatGuid))
         throw new Error("Photon returned an invalid send receipt");

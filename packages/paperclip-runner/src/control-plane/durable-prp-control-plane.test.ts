@@ -52,7 +52,13 @@ import {
   waitForProcess,
   type RunnerProcessLaunchSpec,
 } from "./durable-prp-control-plane.js";
-import { dispatchToolCallback, recoverToolCallback, TOOL_CALLBACK_INTERRUPTED_CODE } from "./orphaned-tool-callback.js";
+import {
+  dispatchToolCallback,
+  recoverToolCallback,
+  TOOL_CALLBACK_INTERRUPTED_CODE,
+  toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
+} from "./orphaned-tool-callback.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 type WritableCoreStore = DurablePrpControlPlaneStore & {
@@ -6876,8 +6882,10 @@ describe("host-tool callback orphaned by a server restart", () => {
       expect(replacement.semanticToolResultsSettled()).toBe(false);
       // Once that owner finishes, its retired journal cannot record the
       // result, so the next recovery pass settles the callback.
+      expect(toolCallbackRunningInThisProcess(identity.runId, callId)).toBe(true);
       finish({ result: "late" });
       await running;
+      expect(toolCallbackRunningInThisProcess(identity.runId, callId)).toBe(false);
       await replacement.recoverPendingSemanticInputs();
       expect(await settle(replacement, runner)).toMatchObject({ callId,
         result: { error: { code: TOOL_CALLBACK_INTERRUPTED_CODE } } });
@@ -6902,6 +6910,8 @@ describe("host-tool callback orphaned by a server restart", () => {
       sendSecure(client, semanticInputEvent());
       expect((await receiveSecure(client))!.kind).toBe("ack");
       await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ failures: [expect.anything()] }));
+      expect(toolCallbackRunningInThisProcess(identity.runId, "call-1")).toBe(false);
+      expect(toolCallbackOwnedByThisProcess(identity.runId, "call-1")).toBe(true);
       await core.recoverPendingSemanticInputs();
       expect(recover).toHaveBeenCalledWith(expect.objectContaining({ callId: "call-1", admission: "this_controller" }));
       expect(core.store.state.commands).toEqual([]);

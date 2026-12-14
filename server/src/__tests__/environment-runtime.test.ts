@@ -1472,6 +1472,47 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     }[mode]);
   });
 
+  it("strips stale portable task metadata when replacing a reusable lease", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-reusable-strips-portable";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), nextRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Portable then reusable", status: "in_progress" });
+    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
+    const call = vi.fn(async (_plugin: string, method: string) => {
+      if (method === "environmentAcquireLease") return { providerLeaseId: "sandbox-1", metadata: { ownershipGeneration: "generation-1" } };
+      if (method === "environmentResumeLease") return { providerLeaseId: "sandbox-1", metadata: {} };
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: {
+      ...first.lease.metadata,
+      runnerTaskIdentity: { sessionId },
+      portableTaskPreviousLeaseId: randomUUID(),
+      portableTaskPredecessor: { schema: "paperclip.portable-task-ownership.v1", targetLeaseId: first.lease.id },
+      portableTaskOwnershipReady: true,
+      portableTaskCheckpointUnavailable: true,
+    } }).where(eq(environmentLeases.id, first.lease.id));
+    const next = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: nextRunId, runnerTaskResumeSessionId: sessionId });
+    expect(next.lease.providerLeaseId).toBe("sandbox-1");
+    expect(next.lease.metadata?.runnerTaskReused).toBe(true);
+    expect(next.lease.metadata?.runnerTaskPreviousLeaseId).toBe(first.lease.id);
+    expect(next.lease.metadata?.portableTaskPreviousLeaseId).toBeUndefined();
+    expect(next.lease.metadata?.portableTaskPredecessor).toBeUndefined();
+    expect(next.lease.metadata?.portableTaskOwnershipReady).toBeUndefined();
+    expect(next.lease.metadata?.portableTaskCheckpointUnavailable).toBeUndefined();
+  });
+
   it.each(["same task", "different task", "different agent", "no task"])(
     "scopes projectless reusable leases to their task and agent: %s", async (scenario) => {
     const seeded = await seedReusablePluginSandboxLease();
