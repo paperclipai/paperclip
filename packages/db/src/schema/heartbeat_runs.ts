@@ -355,5 +355,9 @@ export const heartbeatRuns = pgTable(
       .on(table.id)
       .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
       .concurrently(),
+    wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
+      .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
+      .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
+      .concurrently(),
   }),
 );
