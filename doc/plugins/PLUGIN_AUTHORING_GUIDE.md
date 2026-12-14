@@ -261,6 +261,25 @@ advertise interactive login, template capture or native file sync. Install the
 built package by local path; its optional managed-image catalog key is `boxd`.
 The package README describes configuration and the opt-in live smoke.
 
+### Upstash Box sandbox provider
+
+The in-repo [`@paperclipai/plugin-upstash-box`](../../packages/plugins/sandbox-providers/upstash-box/README.md)
+package implements the environment lifecycle hooks on Upstash Box through the
+`@upstash/box` package. It supports reusable leases: a released box is paused
+and the next run on the same issue resumes it with its files; running processes
+are not kept. A stopped lease takes no work until Paperclip resumes it. A short
+command (deadline up to 60 s) or a file-sync script runs as one plain exec
+request; any other command runs in its own `exec.session`. A command that
+exits normally may leave background processes running (such as Paperclip's
+callback bridge); one that hits its deadline or is cancelled has its whole
+process tree ended before Execute resolves. It implements the stop and inspect hooks, the login terminal
+(subscription sign-in), interactive setup with template capture and delete,
+native file sync in both directions, incremental output, a duplex command
+stream and runner WebSocket ingress. A deadline-bound allocation gets an
+ephemeral box that expires before the deadline. Install the built package by
+local path; its optional managed-image catalog key is `upstash-box`. The package
+README describes configuration and the opt-in live smoke.
+
 ### Worker APIs
 
 Worker:
