@@ -362,6 +362,48 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
     expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalledOnce();
   });
 
+  it("uses the provider-realized cwd when resolving a copy-mode sandbox target", async () => {
+    const lease = makeLease({
+      provider: "kubernetes",
+      providerLeaseId: "pc-abc",
+      metadata: { sandboxProviderPlugin: true },
+    });
+    const runtime = makeMockRuntime({
+      realizeWorkspace: vi.fn().mockResolvedValue({
+        cwd: "/workspace",
+        metadata: {
+          workspaceRealization: {
+            version: 1,
+            mode: "copy",
+            authoritativeRoot: "/workspace",
+            pathAliases: [],
+            outboundRestorePaths: [],
+          },
+        },
+      }),
+    });
+    mockUpdateLeaseMetadata.mockImplementation(async (_leaseId, metadata) => ({
+      ...lease,
+      metadata,
+    }));
+    mockResolveEnvironmentExecutionTarget.mockImplementation(async ({ leaseMetadata }) => ({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: typeof leaseMetadata?.remoteCwd === "string" ? leaseMetadata.remoteCwd : "/tmp",
+    }));
+
+    const result = await environmentRunOrchestrator(mockDb, { environmentRuntime: runtime }).realizeForRun(
+      makeRealizeInput({ environment: makeEnvironment("sandbox"), lease }),
+    );
+
+    expect(mockUpdateLeaseMetadata).toHaveBeenCalledWith(
+      lease.id,
+      expect.objectContaining({ remoteCwd: "/workspace" }),
+    );
+    expect(result.lease.metadata?.remoteCwd).toBe("/workspace");
+    expect(result.executionTarget).toMatchObject({ remoteCwd: "/workspace" });
+  });
+
   it("uses an in-place authoritative root on the adapter execution target", async () => {
     mockResolveEnvironmentExecutionTarget.mockResolvedValue({
       kind: "remote",

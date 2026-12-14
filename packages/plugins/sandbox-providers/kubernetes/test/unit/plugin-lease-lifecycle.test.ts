@@ -161,6 +161,42 @@ describe("onEnvironmentResumeLease", () => {
   });
 });
 
+describe("onEnvironmentReleaseLease", () => {
+  it("returns an exact destroyed receipt after release", async () => {
+    h.clients = {
+      custom: { deleteNamespacedCustomObject: vi.fn().mockResolvedValue({}) },
+    };
+
+    const receipt = await plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    });
+
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+  });
+
+  it("returns an exact destroyed receipt when the resource is already absent", async () => {
+    h.clients = {
+      custom: { deleteNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()) },
+    };
+
+    const receipt = await plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    });
+
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+  });
+});
+
 describe("onEnvironmentDestroyLease", () => {
   it("deletes the Sandbox CR, pod, and per-run Secret", async () => {
     const deleteCr = vi.fn().mockResolvedValue({});
@@ -172,7 +208,7 @@ describe("onEnvironmentDestroyLease", () => {
       batch: { deleteNamespacedJob: vi.fn() },
     };
 
-    await plugin.definition.onEnvironmentDestroyLease!({
+    const receipt = await plugin.definition.onEnvironmentDestroyLease!({
       driverKey: "kubernetes",
       companyId: "acme",
       environmentId: "env-1",
@@ -181,6 +217,7 @@ describe("onEnvironmentDestroyLease", () => {
       leaseMetadata: leaseMetadata(),
     });
 
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
     expect(deleteCr).toHaveBeenCalledWith(
       expect.objectContaining({ namespace: "paperclip-acme", name: "pc-abc" }),
     );
@@ -204,16 +241,16 @@ describe("onEnvironmentDestroyLease", () => {
       batch: { deleteNamespacedJob: vi.fn() },
     };
 
-    await expect(
-      plugin.definition.onEnvironmentDestroyLease!({
-        driverKey: "kubernetes",
-        companyId: "acme",
-        environmentId: "env-1",
-        config: CONFIG,
-        providerLeaseId: "pc-abc",
-        leaseMetadata: leaseMetadata(),
-      }),
-    ).resolves.toBeUndefined();
+    const receipt = await plugin.definition.onEnvironmentDestroyLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    });
+
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
   });
 
   it("is a no-op when providerLeaseId is null", async () => {

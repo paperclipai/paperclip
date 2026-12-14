@@ -758,6 +758,7 @@ export function environmentRunOrchestrator(
     if (Object.keys(workspaceRealization).length > 0) {
       const nextLeaseMetadata = {
         ...(lease.metadata ?? {}),
+        ...(realizedWorkspaceCwd ? { remoteCwd: realizedWorkspaceCwd } : {}),
         workspaceRealization,
       };
       const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata);
