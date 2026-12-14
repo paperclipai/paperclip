@@ -46,7 +46,7 @@ This plan introduces a thin **Coordination Layer**: **let agents discover the gr
    - Human sign-offs (via Paperclip's `approvals` inbox) and LLM reviews (`reviewer != author`) are `quality` requirements declaring `invalidate_on_change: { body?: boolean, columns?: string[] }`.
    - Editing the approved Markdown brief, uploading a new `v4.mp4` into `file`, or pushing a new commit into `head_sha` deterministically invalidates the approval back to `stale` (`unmet`), whereas editing unwatched fields like `target_date` keeps the approval intact.
 5. **Horizon-aware Task Resolution prevents both LLM Planner Latency and Overplanning:**
-   - `inspect_work_frontier({ scope, depth })` computes each unmet requirement's `horizonDepth` (`0` = actionable now, `1` = 1 gate away, `2+` = deeper plan) and `isConverged`.
+   - `inspect_work_frontier({ scope, depth })` computes each unmet requirement's 1-indexed `horizonDepth` (`1` = actionable now, `2` = 1 gate away, `3+` = deeper plan) and terminal `isConverged`.
    - `create_task(s)` supports atomic `records` links, `fulfills` (deduplicating against open tasks while allowing post-rejection rework), `blockedBy`, and optional batch `key` + `blockedByKeys` so agents can pre-wire **bounded `1–3` hop fixed pipelines** (0ms / 0-token Postgres handoffs) while stopping at **branching or unbounded** boundaries.
 
 ```mermaid
@@ -493,12 +493,12 @@ export interface InspectWorkFrontierInput {
 ```
 
 **What `inspect_work_frontier` computes:**
-- **`horizonDepth` calculation:** In the induced requirement + task dependency subgraph, an unmet `record_requirement` has `horizonDepth = 0` if all its upstream requirement/task dependencies are already `met`/`done`; otherwise `1 + max(upstream unmet horizonDepth)`.
+- **`horizonDepth` calculation (1-indexed):** In the induced requirement + task dependency subgraph, an unmet `record_requirement` has `horizonDepth = 1` if all its upstream requirement/task dependencies are already `met`/`done`; otherwise `1 + max(upstream unmet horizonDepth)`.
 - **`unaddressedFrontier` (`horizonDepth <= depth`):** Unmet requirements that currently have **no open `fulfills` task** (`backlog | todo | in_progress | in_review`) and **are not already `pending_review`** — prioritizing `changes_requested` (with reviewer feedback attached) and `stale` reviews first.
 - **`pendingReviews`:** Items currently waiting in `pending_review` + downstream blocked task/requirement counts.
 - **`activeWork` & `blockedWork`:** Currently open tasks in scope, with exact deterministic blocker explanations.
 - **`planChecklistSummary` & `deeperHorizons`:** Total resolved vs. total requirements (`e.g. 2 / 7`), plus count and titles of items at `horizonDepth > depth` so the agent always sees the overall arc without over-creating distant tasks.
-- **`isConverged: boolean`:** `true` when `horizonDepth === 0` has zero unaddressed items (everything actionable is either actively running or awaiting a pending review/future timer) — giving the agent a deterministic signal to exit cleanly without inventing busywork.
+- **`isConverged: boolean`:** Terminal workflow completion signal — `true` when all scoped requirements are resolved (`unmetRequirements === 0`) and no pending reviews or open/blocked tasks remain in scope (`unaddressedFrontier.length === 0` indicates nothing new needs planning while in-flight tasks/reviews complete).
 
 ### 6.3 `create_task` / Batch `create_tasks` (Lifecycle-Aware Dedupe + Bounded Chains)
 
