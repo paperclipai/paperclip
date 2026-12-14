@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, asc, eq, gte, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, createDb, issues, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
 import { dueChatAction, nextChatActionAt } from "../services/chat-action-work.js";
 import { githubResponseCommentService } from "../services/chat-github-response-comments.js";
 import { githubChatReviewService } from "../services/chat-github-reviews.js";
+import { newerAdmittedInboundWakeupQuery } from "../services/chat-channels/failed-run-retry.js";
 import { registerGitHubAcknowledgementWork } from "../services/chat-channels/github/acknowledgement-work.js";
 import { registerGitHubReviewCheckWork } from "../services/chat-channels/github/review-check-work.js";
 import { registerGitHubTerminalResponseWork } from "../services/chat-channels/github/terminal-response-work.js";
@@ -578,22 +579,13 @@ describe("unadmitted chat wakeup condition", () => {
       expect(reviewCheckScans).toContain("Index Scan:chat_actions_github_check_work_idx");
       expect(reviewCheckScans.some((scan) => scan.startsWith("Seq Scan"))).toBe(false);
 
-      const newerQuery = db
-        .select({ id: chatActions.id })
-        .from(chatActions)
-        .where(
-          and(
-            eq(chatActions.companyId, s.companyId),
-            sql`${chatActions.payload}->>'issueId' = ${s.issueId}`,
-            sql`${chatActions.kind} = 'inbound_wakeup'`,
-            eq(chatActions.conversationId, s.conversationId),
-            notInArray(chatActions.id, [sourceWakeId]),
-            gte(chatActions.createdAt, earlier),
-            sql`exists (select 1 from agent_wakeup_requests newer_admission where newer_admission.id = ${chatActions.id}
-              and newer_admission.company_id = ${s.companyId}::uuid and newer_admission.status <> 'skipped')`,
-          ),
-        )
-        .limit(1);
+      const newerQuery = newerAdmittedInboundWakeupQuery(db, {
+        companyId: s.companyId,
+        issueId: s.issueId,
+        conversationId: s.conversationId,
+        sourceActionIds: [sourceWakeId],
+        newestSource: earlier,
+      });
       const newerRows = await newerQuery;
       expect(newerRows.map((row) => row.id)).toEqual([newerWakeId]);
       const newerSql = newerQuery.toSQL();
