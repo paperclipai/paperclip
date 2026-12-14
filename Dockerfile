@@ -36,10 +36,10 @@ FROM base AS gh-client
 ARG TARGETARCH
 WORKDIR /out
 RUN set -eu; \
-    version=2.106.1; \
+    version=2.107.0; \
     case "$TARGETARCH" in \
-      amd64) digest=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d ;; \
-      arm64) digest=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024 ;; \
+      amd64) digest=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270 ;; \
+      arm64) digest=2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f ;; \
       *) echo "Unsupported GitHub CLI architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
