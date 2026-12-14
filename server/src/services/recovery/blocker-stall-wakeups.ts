@@ -153,7 +153,9 @@ export type StallWaiterPageBinding = {
 export function stallWaiterPageQuery(db: Db, bind: StallWaiterPageBinding) {
   return db.select({ id: issues.id, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,
     status: issues.status, responsibleUserId: issues.responsibleUserId, executionWorkspaceId: issues.executionWorkspaceId,
-    relation: sql<"child" | "blocker">`case when ${issues.id} = ${bind.parentId} then 'child' else 'blocker' end` })
+    relation: bind.hasParent
+      ? sql<"child" | "blocker">`case when ${issues.id} = ${bind.parentId} then 'child' else 'blocker' end`
+      : sql<"child" | "blocker">`'blocker'` })
     .from(issues)
     .where(and(
       eq(issues.companyId, bind.companyId),
@@ -163,14 +165,21 @@ export function stallWaiterPageQuery(db: Db, bind: StallWaiterPageBinding) {
       sql`${issues.assigneeAgentId} is not null`,
       bind.onlyIssueId !== undefined ? eq(issues.id, bind.onlyIssueId) : undefined,
       bind.after !== undefined ? gt(issues.id, bind.after) : undefined,
+      bind.hasParent
+        ? sql`${issues.id} in (
+            select ${bind.parentId}::uuid
+            union
+            select r.related_issue_id from ${issueRelations} r
+            where r.company_id = ${bind.companyId} and r.type = 'blocks' and r.issue_id = ${bind.stalledIssueId}
+          )`
+        : sql`${issues.id} in (
+            select r.related_issue_id from ${issueRelations} r
+            where r.company_id = ${bind.companyId} and r.type = 'blocks' and r.issue_id = ${bind.stalledIssueId}
+          )`,
       sql`not exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${bind.companyId}
+            and w.idempotency_key like 'issue_blocker_stalled:%'
             and w.idempotency_key = 'issue_blocker_stalled:' || ${issues.id}::text || ${bind.wakeKeySuffix}
             and w.status in (${sql.join(DELIVERED_OR_PENDING_WAKE_STATUSES.map(status => sql`${status}`), sql`, `)}))`,
-      or(
-        bind.hasParent ? eq(issues.id, bind.parentId as Bound<string>) : sql`false`,
-        sql`exists (select 1 from ${issueRelations} r where r.company_id = ${bind.companyId}
-              and r.type = 'blocks' and r.issue_id = ${bind.stalledIssueId} and r.related_issue_id = ${issues.id})`,
-      ),
     )).orderBy(issues.id).limit(MAX_WAITERS_PER_STALL);
 }
 
