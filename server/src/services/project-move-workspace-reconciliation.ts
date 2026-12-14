@@ -14,6 +14,7 @@ import {
   parseProjectExecutionWorkspacePolicy,
 } from "./execution-workspace-policy.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { hasRunningHeartbeatRunForIssue } from "./heartbeat-run-issue-lookup.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbReader = Db | DbTransaction;
@@ -185,22 +186,11 @@ export async function hasActiveTaskWorkspaceRunHolder(
     excludeRunId?: string;
   },
 ): Promise<boolean> {
-  const [holder] = await tx
-    .select({ id: heartbeatRuns.id })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.status, "running"),
-        input.excludeRunId ? ne(heartbeatRuns.id, input.excludeRunId) : undefined,
-        or(
-          eq(heartbeatRuns.issueId, input.issueId),
-          eq(heartbeatRuns.nativeIssueId, input.issueId),
-          sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`,
-          input.executionRunId ? eq(heartbeatRuns.id, input.executionRunId) : undefined,
-        ),
-      ),
-    )
-    .limit(1);
-  return Boolean(holder);
+  return hasRunningHeartbeatRunForIssue(tx, {
+    companyId: input.companyId,
+    issueId: input.issueId,
+    excludeRunId: input.excludeRunId,
+    executionRunId: input.executionRunId,
+    includeIssueIdColumn: true,
+  });
 }

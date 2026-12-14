@@ -325,6 +325,14 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, sql`(coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId'))`)
       .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
       .concurrently(),
+    companyContextIssueCreatedIdx: index("heartbeat_runs_company_context_issue_created_idx")
+      .on(
+        table.companyId,
+        sql`(coalesce(${table.contextSnapshot}->>'issueId', ${table.contextSnapshot}->>'taskId'))`,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
     legacyInterruptQueueIdx: index("heartbeat_runs_legacy_interrupt_queue_idx")
       .on(
         table.companyId,
