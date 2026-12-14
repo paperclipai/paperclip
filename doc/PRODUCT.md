@@ -538,9 +538,12 @@ and unfinished onboarding remain excluded.
 
 With Agent Chat enabled, Chat is the first row of the Work section and opens a
 secondary sidebar beside the primary nav. It lists every agent you can chat
-with: pinned agents first in their saved order, then your conversations by recent
-activity, then the rest of the roster alphabetically. Pin controls appear on hover
-or keyboard focus. Drag a pinned agent's handle to change the order, or use Space,
+with: pinned agents first in their saved order, then your conversations by their
+latest message from you or the agent, then the rest of the roster alphabetically.
+Opening a chat does not move it. **Create a new agent** is the first row. Pin
+controls appear on hover or keyboard focus, before each row's menu. The row menu
+configures the agent or deletes it after a confirmation: a live agent is
+terminated, and an agent that is already terminated is deleted permanently. Drag a pinned agent's handle to change the order, or use Space,
 the arrow keys, and Space again. Pin order stays personal to the signed-in user
 in the current browser. Search filters the list without changing hidden pins.
 Terminated agents and agents you have left are omitted unless you have history with them. Search
