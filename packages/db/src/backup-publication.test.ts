@@ -6,9 +6,27 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
-import { createBufferedTextFileWriter, runDatabaseBackup } from "./backup-lib.js";
+import { createBackupConnection, createBufferedTextFileWriter, runDatabaseBackup } from "./backup-lib.js";
 
 const require = createRequire(import.meta.url);
+
+it("keeps backup identity and cleanup limits authoritative over URL parameters", async () => {
+  const url = "postgres://fixture:encoded%40password@localhost:55432/fixture"
+    + "?application_name=configured&application_name=duplicate&statement_timeout=0"
+    + "&statement_timeout=60000&connect_timeout=60&max=10&host=/fixture/socket&search_path=public";
+  const source = createBackupConnection(url, "owned-source", 5);
+  const cleanup = createBackupConnection(url, "paperclip-backup-cleanup", 2, 3000);
+  try {
+    // Read the real driver's parsed options without opening a network connection.
+    expect(source.options.connection).toMatchObject({ application_name: "owned-source", statement_timeout: "60000", search_path: "public" });
+    expect(cleanup.options.connection).toMatchObject({ application_name: "paperclip-backup-cleanup", statement_timeout: "3000", search_path: "public" });
+    expect(source.options).toMatchObject({ max: 1, connect_timeout: 5, host: ["/fixture/socket"], port: [55432], database: "fixture", user: "fixture" });
+    expect(cleanup.options).toMatchObject({ max: 1, connect_timeout: 2, host: ["/fixture/socket"], port: [55432], database: "fixture", user: "fixture" });
+  } finally {
+    await source.end({ timeout: 0 });
+    await cleanup.end({ timeout: 0 });
+  }
+});
 
 it("never truncates or removes a file it failed to create exclusively", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "backup-exclusive-"));
@@ -44,6 +62,7 @@ it("qualifies publication and bounded cleanup against disposable PostgreSQL", as
     expect(result).toMatchObject({ fixtureOnly: true,
       verificationFailureAtomicity: "PASS", javascriptSnapshotAndRestore: "PASS",
       autoSnapshotAndRestore: "PASS", databaseTimeoutThenSuccess: "PASS",
+      configuredApplicationNameJavascriptAndFallback: "PASS", unrelatedSessionSurvivesCancellation: "PASS",
       childTimeoutFailureThenSuccess: "PASS", uniquePublicationAndNoPruning: "PASS",
       pgDumpProtocolSuccess: "PASS", verifierTimeoutThenSuccess: "PASS" });
     expect(result.concurrentCommits).toBeGreaterThan(0);

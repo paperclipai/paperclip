@@ -112,22 +112,46 @@ try {
   changing = false;
   await mutation;
   results.concurrentCommits = commits;
-  // Hold a table lock. The deadline must close its blocked source connection.
+  // URL startup parameters must not replace the invocation's owned identity.
+  // Keep an unrelated session with exactly that configured name alive throughout.
+  const configuredUrl = new URL(sourceUrl);
+  configuredUrl.searchParams.set("application_name", "fixture-configured-name");
+  configuredUrl.searchParams.append("application_name", "fixture-configured-name");
+  configuredUrl.searchParams.set("statement_timeout", "0");
+  configuredUrl.searchParams.set("connect_timeout", "60");
+  const unrelated = connect(configuredUrl.toString());
+  const [{ pid: unrelatedPid }] = await unrelated.unsafe("SELECT pg_backend_pid() AS pid");
   const locker = connect();
-  await locker.unsafe("BEGIN");
-  await locker.unsafe("LOCK TABLE m_filler IN ACCESS EXCLUSIVE MODE");
-  const beforeTimeout = visible();
-  const timeoutStarted = Date.now();
-  await assert.rejects(runDatabaseBackup({ ...options, backupEngine: "javascript", timeoutMs: 300 }), /deadline/);
-  assert(Date.now() - timeoutStarted < 3000);
-  // A server may take a scheduling turn to notice the disconnected socket.
-  await sql.unsafe("SELECT pg_stat_clear_snapshot()");
-  const waiting = await sql.unsafe("SELECT count(*)::int n FROM pg_stat_activity WHERE datname='postgres' AND wait_event_type='Lock'");
-  assert.equal(waiting[0].n, 0, "Timed-out source must stop before the lock is released");
-  await locker.unsafe("ROLLBACK");
-  assert.deepEqual(visible(), beforeTimeout);
-  assert(!fs.readdirSync(backups).some(name => name.includes("-partial-") && name !== path.basename(oldPartial)));
-  await runDatabaseBackup({ ...options, backupEngine: "javascript" });
+  const cancellationFailures: unknown[] = [];
+  for (const engine of ["javascript", "auto"] as const) {
+    await locker.unsafe("BEGIN");
+    await locker.unsafe("LOCK TABLE m_filler IN ACCESS EXCLUSIVE MODE");
+    const beforeTimeout = visible();
+    const timeoutStarted = Date.now();
+    try {
+      await assert.rejects(runDatabaseBackup({ ...options, connectionString: configuredUrl.toString(),
+        backupEngine: engine, timeoutMs: 300 }), /deadline/);
+      assert(Date.now() - timeoutStarted < 3000);
+      // Inspect immediately after rejection, before releasing the blocking lock.
+      await sql.unsafe("SELECT pg_stat_clear_snapshot()");
+      const waiting = await sql.unsafe("SELECT count(*)::int n FROM pg_stat_activity WHERE datname='postgres' AND wait_event_type='Lock'");
+      assert.equal(waiting[0].n, 0, `${engine}: timed-out source must stop before the lock is released`);
+      const owned = await sql.unsafe("SELECT count(*)::int n FROM pg_stat_activity WHERE application_name LIKE 'paperclip-backup-%'");
+      assert.equal(owned[0].n, 0, `${engine}: no owned backend may outlive the backup promise`);
+      assert.equal((await unrelated.unsafe("SELECT pg_backend_pid() AS pid"))[0].pid, unrelatedPid,
+        "Cancellation must not terminate an unrelated session with the configured application name");
+    } catch (error) {
+      cancellationFailures.push(error);
+    } finally {
+      await locker.unsafe("ROLLBACK");
+    }
+    assert.deepEqual(visible(), beforeTimeout);
+    assert(!fs.readdirSync(backups).some(name => name.includes("-partial-") && name !== path.basename(oldPartial)));
+    await runDatabaseBackup({ ...options, connectionString: configuredUrl.toString(), backupEngine: engine });
+  }
+  if (cancellationFailures.length) throw new AggregateError(cancellationFailures, "Configured application name cancellation failed");
+  results.configuredApplicationNameJavascriptAndFallback = "PASS";
+  results.unrelatedSessionSurvivesCancellation = "PASS";
   results.databaseTimeoutThenSuccess = "PASS";
   // Use a real child that ignores TERM. The writer must reap it on deadline.
   const pidFile = path.join(work, "dump.pid");

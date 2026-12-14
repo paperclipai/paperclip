@@ -331,14 +331,27 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   }
 }
 
+/** Backup ownership and cleanup limits must win over URL startup parameters.
+ * postgres.js merges those parameters after its connection options. Setting them
+ * on the URL also replaces duplicate keys, while preserving routing/auth options. */
+export function createBackupConnection(
+  connectionString: string,
+  applicationName: string,
+  connectTimeoutSeconds: number,
+  statementTimeoutMs?: number,
+) {
+  const url = new URL(connectionString);
+  url.searchParams.set("application_name", applicationName);
+  if (statementTimeoutMs !== undefined) url.searchParams.set("statement_timeout", String(statementTimeoutMs));
+  // Driver-level options take precedence over URL parameters (unlike startup GUCs).
+  return connectPostgres(url.toString(), { max: 1, connect_timeout: connectTimeoutSeconds });
+}
+
 /** A separate control connection is used only after cancellation or engine failure. The random
  * application name restricts termination to sessions created by this invocation,
  * including pg_dump; no other application session is eligible. */
 async function terminateBackupSessions(connectionString: string, applicationName: string): Promise<void> {
-  const control = connectPostgres(connectionString, {
-    max: 1, connect_timeout: 2,
-    connection: { application_name: "paperclip-backup-cleanup", statement_timeout: 3000 },
-  });
+  const control = createBackupConnection(connectionString, "paperclip-backup-cleanup", 2, 3000);
   const timer = setTimeout(() => { void control.end({ timeout: 0 }).catch(() => {}); }, 5000);
   try {
     const rows = await control<{ stopped: boolean }[]>`
@@ -634,9 +647,7 @@ async function writeDatabaseBackup(opts: RunDatabaseBackupOptions, backupFile: s
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
   const applicationName = `paperclip-backup-${randomUUID()}`;
-  const createSource = () => connectPostgres(opts.connectionString, {
-    max: 1, connect_timeout: connectTimeout, connection: { application_name: applicationName },
-  });
+  const createSource = () => createBackupConnection(opts.connectionString, applicationName, connectTimeout);
   let sql: ReturnType<typeof postgres> = createSource();
   let closing: Promise<void> | undefined;
   const closeSql = () => closing ??= sql.end({ timeout: 0 });
