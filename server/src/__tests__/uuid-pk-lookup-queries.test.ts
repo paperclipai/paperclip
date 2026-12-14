@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests,
@@ -327,6 +327,43 @@ describeEmbedded("UUID primary-key lookup queries without ::text casts", () => {
         contextSnapshot: {},
       },
     ]);
+
+    const fallbackRunIds = [
+      runByNativeIssueCol,
+      runBySnapshotIssueId,
+      runBySnapshotTaskId,
+    ];
+    await db
+      .update(heartbeatRuns)
+      .set({ issueId: null })
+      .where(inArray(heartbeatRuns.id, fallbackRunIds));
+
+    const storedRows = await db
+      .select({
+        id: heartbeatRuns.id,
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+      })
+      .from(heartbeatRuns)
+      .where(
+        inArray(heartbeatRuns.id, [
+          runByIssueCol,
+          runByNativeIssueCol,
+          runBySnapshotIssueId,
+          runBySnapshotTaskId,
+          runByUppercaseUnlinked,
+          runByMalformedWithValidTask,
+          runByNull,
+        ]),
+      );
+    const byId = new Map(storedRows.map((row) => [row.id, row]));
+    expect(byId.get(runByIssueCol)).toEqual({ id: runByIssueCol, issueId: doneIssueId, nativeIssueId: null });
+    expect(byId.get(runByNativeIssueCol)).toEqual({ id: runByNativeIssueCol, issueId: null, nativeIssueId: doneIssueId });
+    expect(byId.get(runBySnapshotIssueId)).toEqual({ id: runBySnapshotIssueId, issueId: null, nativeIssueId: null });
+    expect(byId.get(runBySnapshotTaskId)).toEqual({ id: runBySnapshotTaskId, issueId: null, nativeIssueId: null });
+    expect(byId.get(runByUppercaseUnlinked)).toEqual({ id: runByUppercaseUnlinked, issueId: null, nativeIssueId: null });
+    expect(byId.get(runByMalformedWithValidTask)).toEqual({ id: runByMalformedWithValidTask, issueId: null, nativeIssueId: null });
+    expect(byId.get(runByNull)).toEqual({ id: runByNull, issueId: null, nativeIssueId: null });
 
     const allRunIds: string[] = [
       runByIssueCol,
