@@ -74,8 +74,3 @@ overrides:
   "ws@>=8.0.0 <9.0.0": "8.23.1"
   "@azure/msal-node@<7.1.0": "^7.1.0"
   "form-data@>=4.0.0 <4.0.6": "^4.0.6"
-  "brace-expansion@>=5.0.0 <5.0.11": "^5.0.11"
-  # drizzle-kit (an optional peer of better-auth, so it lands in the runtime
-  # install) bundles esbuild binaries built with an outdated Go toolchain.
-  "drizzle-kit>esbuild": "^0.28.2"
-  "@esbuild-kit/core-utils>esbuild": "^0.28.2"
