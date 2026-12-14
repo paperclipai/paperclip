@@ -3787,6 +3787,8 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
   it.each([
     { label: "restarts a settled continued-session follow-up claimed at attempt 0", mode: "settled", expectedKind: "bootstrap_incomplete" },
     { label: "keeps a continued-session follow-up without a settled predecessor in reattach", mode: "no_predecessor", expectedKind: "reattach_remote_runner" },
+    { label: "restarts a continued-session follow-up claimed at attempt 0 after its provider replaced the session", mode: "replaced_session", expectedKind: "bootstrap_incomplete" },
+    { label: "keeps an attempt-0 follow-up whose sessionIdBefore only an unrelated earlier run started from in reattach", mode: "unrelated_before", expectedKind: "reattach_remote_runner" },
     { label: "keeps an attempt-0 run held when process_start_requested was recorded", mode: "process_start_requested", expectedKind: "blocked" },
     { label: "keeps an attempt-0 run held when process_identity_recorded was recorded", mode: "process_identity_recorded", expectedKind: "blocked" },
     { label: "keeps an attempt-0 run held when turn.started was recorded", mode: "turn_started", expectedKind: "blocked" },
@@ -3794,6 +3796,19 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     const fixture = await seedUnlaunchedRemoteClaim(`ATTEMPT0-GUARD-${mode}`, { attempt: 0 });
     if (mode === "settled" || mode === "no_predecessor") {
       await reboundFollowUpCheckpoint(fixture, {}, mode === "settled");
+    } else if (mode === "replaced_session" || mode === "unrelated_before") {
+      await reboundFollowUpCheckpoint(fixture, {}, mode === "replaced_session"
+        ? { sessionIdBefore: "earlier-thread", sessionIdAfter: "inherited-thread" } : true);
+      await fixture.db.update(heartbeatRuns).set({ sessionIdBefore: "earlier-thread" })
+        .where(eq(heartbeatRuns.id, fixture.runId));
+      if (mode === "unrelated_before") {
+        const [current] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+        await fixture.db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
+          nativeIssueId: fixture.issueId, nativeSessionId: current.nativeSessionId, runnerInstanceId: current.runnerInstanceId,
+          createdAt: new Date(current.createdAt.getTime() - 300_000), finishedAt: new Date(current.createdAt.getTime() - 200_000),
+          sessionIdBefore: "earlier-thread", sessionIdAfter: "earlier-thread", contextSnapshot: { issueId: fixture.issueId },
+          runnerProfileJson: { sessionCheckpoint: { providerSessionId: "earlier-thread" } } });
+      }
     } else {
       await fixture.db.insert(heartbeatRunEvents).values({
         companyId,

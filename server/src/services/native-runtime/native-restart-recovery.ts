@@ -916,6 +916,16 @@ export async function carriesSettledPredecessorSessionLineage(
   return predecessor !== undefined;
 }
 
+async function carriesInheritedContinuedSession(
+  tx: Pick<Db, "select">,
+  run: { companyId: string; id: string; nativeSessionId: string | null; createdAt: Date; sessionIdBefore: string | null },
+  providerSessionId: unknown,
+): Promise<boolean> {
+  return providerSessionId === run.sessionIdBefore
+    ? carriesSettledPredecessorSession(tx, run, providerSessionId)
+    : carriesSettledPredecessorSessionLineage(tx, run, providerSessionId, run.sessionIdBefore);
+}
+
 async function hasNativeRunEvent(
   tx: Pick<Db, "select">, run: { companyId: string; id: string }, eventType: string,
 ): Promise<boolean> {
@@ -1874,10 +1884,7 @@ export async function claimNativeRestartRecoveries(input: {
       // Only a session that a settled earlier run of this session saved is
       // inherited; any other carried session keeps its existing recovery decision.
       if (unclaimedBootstrap && row.run.sessionIdBefore) {
-        unclaimedBootstrap = checkpointRecord.providerSessionId === row.run.sessionIdBefore
-          ? await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId)
-          : await carriesSettledPredecessorSessionLineage(tx, row.run, checkpointRecord.providerSessionId,
-            row.run.sessionIdBefore);
+        unclaimedBootstrap = await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       }
       if (unclaimedBootstrap) {
         if (activeNativeExecutionRunIds.has(row.run.id) &&
@@ -1900,7 +1907,7 @@ export async function claimNativeRestartRecoveries(input: {
         !(await hasNativeExecutionStartEvidence(tx, row.run));
       const unlaunchedContinuedSession = row.coordinator.attempt === 0
         && unclaimedContinuedSessionCandidate
-        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+        && await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId);
       const remoteRunnerNeverLaunched = !unclaimedBootstrap && remoteWorkspace?.state === "prepared" && !pluginTask
         && !durableAuthority && stagedAttachment === null
         && row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION
