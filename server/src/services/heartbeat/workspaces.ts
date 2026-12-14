@@ -3752,6 +3752,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       executionEnvironmentDriver?: string | null;
       storageProviderPluginId?: string | null;
       anchorWorkspace?: ResolvedAnchorWorkspaceForRun;
+      skipAdditionalWorkspaces?: boolean;
     },
   ): Promise<ResolvedWorkspaceForRun> {
     const anchor = opts?.anchorWorkspace ?? await resolveAnchorWorkspaceForRun(
@@ -3761,7 +3762,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       opts,
     );
     await retainCurrentWorkspaceSource(anchor.cwd);
-    if (!isMultiProjectWorkspaceSyncEnabled()) {
+    if (opts?.skipAdditionalWorkspaces || !isMultiProjectWorkspaceSyncEnabled()) {
       return {
         ...anchor,
         additionalWorkspaces: [],
