@@ -374,13 +374,15 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     const method = connectionMethodFor(app, methodKey);
     if (method.auth !== "oauth")
       throw unprocessable("This app does not support sign in");
-    // A plugin method without fixed endpoints takes them, and its scopes, from
-    // what the person entered for this connection. They pass the same gate below.
-    const entered = method.transport === "plugin" ? connectionSettings ?? {} : {};
+    // A plugin method takes its endpoints only from what the person entered for
+    // this connection, never from the plugin's manifest: the client secret and
+    // the refresh token go to the token endpoint. They pass the same gate below.
+    const plugin = method.transport === "plugin";
+    const entered = plugin ? connectionSettings ?? {} : {};
     const enteredText = (key: string) => typeof entered[key] === "string" && entered[key].trim() ? entered[key].trim() : null;
-    let authorizationUrl = method.defaults?.authorizationEndpoint ?? enteredText("authorizationUrl");
-    let tokenUrl = method.defaults?.tokenEndpoint ?? enteredText("tokenUrl");
-    const metadataUrl = method.defaults?.metadataUrl ?? null;
+    let authorizationUrl = plugin ? enteredText("authorizationUrl") : method.defaults?.authorizationEndpoint ?? null;
+    let tokenUrl = plugin ? enteredText("tokenUrl") : method.defaults?.tokenEndpoint ?? null;
+    const metadataUrl = plugin ? null : method.defaults?.metadataUrl ?? null;
     if ((!authorizationUrl || !tokenUrl) && metadataUrl) {
       const response = await fetchRemoteHttpUrl(metadataUrl);
       if (!response.ok)
