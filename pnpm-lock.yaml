@@ -1153,6 +1153,9 @@ importers:
       tldts:
         specifier: 7.4.10
         version: 7.4.10
+      tsx:
+        specifier: ^4.23.15
+        version: 4.23.15
       ws:
         specifier: 8.23.1
         version: 8.23.1
@@ -1218,9 +1221,6 @@ importers:
       supertest:
         specifier: ^7.0.0
         version: 7.2.2
-      tsx:
-        specifier: ^4.23.15
-        version: 4.23.15
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
