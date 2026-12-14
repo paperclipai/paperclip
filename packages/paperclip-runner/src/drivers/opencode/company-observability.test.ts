@@ -84,6 +84,43 @@ it("bounds rows and content and marks an interrupted active turn on close", asyn
   expect(spanAttributes(spans[0])["paperclip.observability.truncated"]).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(bodies[0]))).toBeLessThan(1048576);
 });
+const reviewOperation = "app_github_bot_12345678__submit_review_19185306238d";
+it.each([
+  ["paperclip_call_assigned_tool", "1", { name: reviewOperation, arguments: { body: "private-review-body" } }],
+  [reviewOperation, "1", { body: "private-review-body" }],
+  ["paperclip_call_assigned_tool", "0", { name: "github-bot.12345678-1234-4123-8123-123456789abc:submit_review", arguments: {} }],
+] as const)("retains the GitHub review dispatch through %s at the tool cap (content %s)", async (name, content, args) => {
+  const { observer, bodies } = setup({ ...environment, OTEL_LOG_TOOL_CONTENT: content });
+  observer.observe(event("turn.submitted"));
+  for (let i = 0; i < 64; i++) {
+    observer.observe(event("tool.execution.completed", { name: "read", output: "ordinary output" }, "run-one", String(i)));
+  }
+  const dispatch = (eventType: "item.started" | "item.completed", itemId: string, item: object) =>
+    observer.observe(event(eventType, { kind: "dynamicToolCall", item }, "run-one", itemId));
+  dispatch("item.started", "lookalike", { name: "paperclip_call_assigned_tool", arguments: { name: "app_other_submit_review_deadbeefdead" } });
+  dispatch("item.completed", "lookalike", { result: "lookalike receipt" });
+  dispatch("item.started", "review", { name, arguments: args });
+  dispatch("item.completed", "review", { result: { receipt: { summaryUrl: "https://example.invalid/review", note: "provider-secret" }, status: "processed" } });
+  observer.observe(event("turn.completed"));
+  await observer.close();
+  const [root, ...tools] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
+  expect(tools).toHaveLength(64);
+  expect(spanAttributes(root)["paperclip.observability.truncated"]).toBe(true);
+  const saved = tools.filter((span: any) => spanAttributes(span)["paperclip.tool.source"] === "dispatch");
+  expect(saved).toHaveLength(1);
+  const review = spanAttributes(saved[0]);
+  expect(review["gen_ai.tool.name"]).toBe(name);
+  if (content === "1") {
+    expect(JSON.parse(String(review["braintrust.output"]))).toEqual({
+      receipt: { summaryUrl: "https://example.invalid/review", note: "[REDACTED]" }, status: "processed",
+    });
+    expect(JSON.parse(String(review["braintrust.input"])).fields).toEqual(name === "paperclip_call_assigned_tool" ? { name: "string", arguments: "object" } : {});
+  } else {
+    expect(review).not.toHaveProperty("braintrust.input");
+    expect(review).not.toHaveProperty("braintrust.output");
+  }
+  expect(JSON.stringify(bodies)).not.toContain("private-review-body");
+});
 it.each(["prompt", "answer", "tool", "upstream-tool"])("marks a shortened %s even below the span limit", async kind => {
   const { observer, bodies } = setup();
   const longText = "😀".repeat(3000);
