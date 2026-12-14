@@ -787,21 +787,51 @@ describeEmbeddedPostgres("tool policy index decisions", () => {
   }, 30_000);
 
   it("invalidates MRU and effective-profile cache entries when the caller clears the cache", async () => {
-    const fixture = await createListingFixture(db, 6);
-    const target = fixture.entries.find((entry, index) => entry.riskLevel === "read" && index !== 1 && index !== 2)!;
+    const fixture = await createListingFixture(db, 8);
+    const readTargets = fixture.entries.filter((entry, index) => entry.riskLevel === "read" && index !== 1 && index !== 2);
+    const [profileTarget, policyTarget] = [readTargets[0]!, readTargets[1]!];
     const policy = toolAccessPolicyService(db);
     const cache = createToolAccessDecisionCache();
-    const input = {
-      ...decisionInput(fixture, target),
+    const profileInput = {
+      ...decisionInput(fixture, profileTarget),
       request: {
-        ...decisionInput(fixture, target).request,
+        ...decisionInput(fixture, profileTarget).request,
+        arguments: {},
+      },
+    };
+    const policyInput = {
+      ...decisionInput(fixture, policyTarget),
+      request: {
+        ...decisionInput(fixture, policyTarget).request,
         arguments: {},
       },
     };
 
-    const before = await policy.decide(input, { cache });
-    expect(before.decision).toBe("allow");
-    expect(before.reasonCode).toBe("allow_profile");
+    const beforeProfile = await policy.decide(profileInput, { cache });
+    expect(beforeProfile.decision).toBe("allow");
+    expect(beforeProfile.reasonCode).toBe("allow_profile");
+    expect(beforeProfile.effectiveProfileIds.length).toBeGreaterThan(0);
+
+    await db.insert(toolProfileEntries).values({
+      companyId: fixture.company.id,
+      profileId: beforeProfile.effectiveProfileIds[0]!,
+      selectorType: "catalog_entry",
+      catalogEntryId: profileTarget.id,
+      effect: "exclude",
+    });
+
+    const staleProfileHit = await policy.decide(profileInput, { cache });
+    expect(staleProfileHit.decision).toBe("allow");
+    expect(staleProfileHit.reasonCode).toBe("allow_profile");
+
+    cache.clear();
+    const afterProfileClear = await policy.decide(profileInput, { cache });
+    expect(afterProfileClear.decision).toBe("deny");
+    expect(afterProfileClear.reasonCode).toBe("deny_default");
+
+    const beforePolicy = await policy.decide(policyInput, { cache });
+    expect(beforePolicy.decision).toBe("allow");
+    expect(beforePolicy.reasonCode).toBe("allow_profile");
 
     await db.insert(toolPolicies).values({
       companyId: fixture.company.id,
@@ -809,15 +839,15 @@ describeEmbeddedPostgres("tool policy index decisions", () => {
       description: "Blocked after initial batch",
       policyType: "block",
       priority: 1,
-      selectors: { catalogEntryId: target.id },
+      selectors: { catalogEntryId: policyTarget.id },
     });
 
-    const staleHit = await policy.decide(input, { cache });
-    expect(staleHit.decision).toBe("allow");
+    const stalePolicyHit = await policy.decide(policyInput, { cache });
+    expect(stalePolicyHit.decision).toBe("allow");
 
     cache.clear();
-    const afterClear = await policy.decide(input, { cache });
-    expect(afterClear.decision).toBe("deny");
-    expect(afterClear.reasonCode).toBe("deny_policy_block");
+    const afterPolicyClear = await policy.decide(policyInput, { cache });
+    expect(afterPolicyClear.decision).toBe("deny");
+    expect(afterPolicyClear.reasonCode).toBe("deny_policy_block");
   }, 30_000);
 });
