@@ -298,8 +298,11 @@ keep this action before and after loading their data preview.
 Markdown attachments offer **Rendered** and **Raw** views. Other supported text
 files display literal text. Image references and diagram source remain inert;
 opening a preview does not load attachment-selected media URLs. The viewer
-provides a download action. Preview reads
-are limited to 512 KiB; oversized, unsupported, or unavailable files show an
+provides a download action. HTML attachment previews in task tabs and the artifact
+gallery allow up to 25 MiB, including embedded images and styles. Other text
+previews stay limited to 512 KiB. Both limits apply to the actual response bytes,
+not only the attachment metadata. HTML keeps its sandboxed iframe and restrictive
+content security policy. Oversized, unsupported, or unavailable files show an
 explicit fallback instead of attempting an unbounded render. A failed read can
 be retried. Workspace files continue to use the existing workspace file viewer.
 
