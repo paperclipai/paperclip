@@ -1,0 +1,61 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import plugin from "./plugin.js";
+
+// Live: against api.pc.place with an existing PC (PCPLACE_LIVE_PC) and its key (PCPLACE_LIVE_KEY).
+const pcName = process.env.PCPLACE_LIVE_PC ?? "";
+const config = {
+  apiKey: process.env.PCPLACE_API_TOKEN,
+  sshIdentityFile: process.env.PCPLACE_LIVE_KEY,
+  reuseLease: true,
+};
+
+describe.skipIf(!pcName)("PC Place live", () => {
+  it("resume, setup, execute, pause, resume again", async () => {
+    const d = plugin.definition;
+    const t0 = Date.now();
+    const lease = await d.onEnvironmentResumeLease!({ driverKey: "pcplace", providerLeaseId: pcName, config } as never);
+    expect(lease.providerLeaseId).toBe(pcName);
+    console.log("resumed in", Date.now() - t0, "ms", JSON.stringify(lease.metadata));
+    const setup = await d.onEnvironmentExecute!({ driverKey: "pcplace", config, lease, command: "bash",
+      args: ["-lc", (await import("./plugin.js")).DEFAULT_SETUP_SCRIPT + " && node -v"], timeoutMs: 300000 } as never);
+    console.log("setup:", setup.exitCode, setup.stdout.trim(), setup.stderr.trim().slice(-300));
+    expect(setup.exitCode).toBe(0);
+    const run = await d.onEnvironmentExecute!({ driverKey: "pcplace", config, lease, command: "sh",
+      args: ["-c", "echo cwd=$(pwd); node -v; claude --version; echo FOO=$FOO; cat"], env: { FOO: "it's a b" }, stdin: "from stdin\n" } as never);
+    console.log("run:", run.exitCode, JSON.stringify(run.stdout));
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout).toContain("FOO=it's a b");
+    expect(run.stdout).toContain("from stdin");
+    const t1 = Date.now();
+    await d.onEnvironmentReleaseLease!({ driverKey: "pcplace", providerLeaseId: pcName, config } as never);
+    console.log("paused in", Date.now() - t1, "ms");
+    const t2 = Date.now();
+    const again = await d.onEnvironmentResumeLease!({ driverKey: "pcplace", providerLeaseId: pcName,
+      leaseMetadata: lease.metadata, config } as never);
+    console.log("resumed again in", Date.now() - t2, "ms");
+    const up = await d.onEnvironmentExecute!({ driverKey: "pcplace", config, lease: again, command: "sh", args: ["-c", "uptime -p; node -v"] } as never);
+    console.log("after resume:", JSON.stringify(up.stdout));
+    expect(up.exitCode).toBe(0);
+  }, 600000);
+});
+
+describe.skipIf(!process.env.PCPLACE_LIVE_CREATE)("PC Place live create", () => {
+  it("acquire a new PC, execute, destroy", async () => {
+    const d = plugin.definition;
+    const cfg = { apiKey: process.env.PCPLACE_API_TOKEN, sshIdentityFile: process.env.PCPLACE_LIVE_KEY, size: "2gb", namePrefix: "paperclip-test" };
+    const t0 = Date.now();
+    const lease = await d.onEnvironmentAcquireLease!({ driverKey: "pcplace", config: cfg } as never);
+    console.log("acquired", lease.providerLeaseId, "in", Date.now() - t0, "ms");
+    try {
+      const run = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "pwd; node -v; claude --version; nproc; free -m | head -2"] } as never);
+      console.log("run:", run.exitCode, JSON.stringify(run.stdout));
+      expect(run.exitCode).toBe(0);
+    } finally {
+      const t1 = Date.now();
+      await d.onEnvironmentDestroyLease!({ driverKey: "pcplace", providerLeaseId: lease.providerLeaseId, config: cfg } as never);
+      console.log("destroyed in", Date.now() - t1, "ms");
+    }
+  }, 900000);
+});

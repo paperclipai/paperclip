@@ -1,0 +1,63 @@
+# `@paperclipai/plugin-pcplace`
+
+PC Place sandbox provider plugin for Paperclip.
+
+[PC Place](https://pc.place) PCs are Linux VMs (Ubuntu 24.04, root through `sudo`, Docker, Chrome on a desktop you can
+watch in the browser, Claude Code preinstalled) billed by the minute. Paused, a PC keeps its memory and disk and pays
+for storage only; it resumes in seconds where it was. This plugin makes one PC per lease through the PC Place API and
+runs commands on it over SSH.
+
+Like the other sandbox providers, this package lives in the Paperclip monorepo but is excluded from the root `pnpm`
+workspace and installs like a standalone npm package.
+
+## Install
+
+From a Paperclip instance, install:
+
+```text
+@paperclipai/plugin-pcplace
+```
+
+## Configuration
+
+Configure it from `Instance Settings -> Environments`.
+
+- **API token**: the `pcp_...` token from your first PC's welcome email (PC Place makes your first PC through its
+  checkout, which saves your card; the API makes the rest). `PCPLACE_API_TOKEN` is the host-level fallback.
+- **SSH private key**: any OpenSSH private key. The plugin puts its public half on each PC it makes, so nothing has
+  to be registered ahead. Or leave it blank and set `sshIdentityFile` to a key on the host (with its `.pub` beside it).
+- **Size**: `1gb` to `32gb` of memory (default `4gb`; `8gb` is 2 vCPU and 50 GB disk).
+- **Reuse lease**: on release, pause the PC instead of deleting it, and resume it for the next run. Memory, disk and
+  running processes are kept.
+
+What the plugin does:
+
+- Acquire: `POST /v1/pcs` (size, a generated name like `paperclip-3f9a1c`, the SSH public key), polls
+  `GET /v1/pcs/{name}` until it is `running`, waits for SSH, runs the setup script, and creates the workspace
+  (default `/home/pc/paperclip-workspace`).
+- Setup: PC Place PCs have git, tar and Claude Code but not Node, so by default the plugin installs Node 24 from
+  nodesource when it is missing. User `pc` has passwordless `sudo`. Set `setupScript` to replace it.
+- Execute: `ssh -p <ssh_port> pc@<name>.on.pc.place`, with `/etc/profile` and `~/.profile` sourced, so
+  `~/.local/bin` (Claude Code) is on `PATH`.
+- Release: pause (`reuseLease: true`) or delete. Resume: `POST /v1/pcs/{name}/start`; a PC that no longer exists
+  is reported as an expired lease.
+- Probe: makes a real PC and deletes it, which is billed for the minutes it runs.
+
+Each PC runs on your PC Place account and is billed by the minute while it runs; pausing stops the compute charge.
+
+## Local development
+
+```bash
+cd packages/plugins/sandbox-providers/pcplace
+pnpm install --ignore-workspace --no-lockfile
+pnpm build
+pnpm test
+pnpm typecheck
+```
+
+Live test against a PC you already have (resume, setup, execute, pause, resume):
+
+```bash
+PCPLACE_API_TOKEN=pcp_... PCPLACE_LIVE_PC=my-pc PCPLACE_LIVE_KEY=$HOME/.ssh/id_ed25519 \
+  npx vitest run src/plugin.live.test.ts
+```
