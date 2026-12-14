@@ -546,6 +546,8 @@ export {
   issueDocumentKeySchema,
   issueDocumentBatchQuerySchema,
   upsertIssueDocumentSchema,
+  issueDocumentAttachmentCreationSchema,
+  putIssueDocumentSchema,
   restoreIssueDocumentRevisionSchema,
   upsertIssueWatchdogSchema,
   type CreateIssue,
@@ -572,6 +574,8 @@ export {
   type CreateIssueAttachmentMetadata,
   type IssueDocumentFormat,
   type UpsertIssueDocument,
+  type IssueDocumentAttachmentCreation,
+  type PutIssueDocument,
   type RestoreIssueDocumentRevision,
   type UpsertIssueWatchdog,
 } from "./issue.js";

@@ -55,12 +55,17 @@ export type TaskDocumentEditorOptions = Pick<ComponentProps<typeof IssueDocument
   | "feedbackTermsUrl" | "onVote" | "agentMap" | "userProfileMap">;
 
 /** Shared authoring and signed-in permissions for task and conversation hosts. */
-export function TaskGeneralDocuments({ issue, documentEditor }: { issue: Issue; documentEditor: TaskDocumentEditorOptions }) {
+export function TaskGeneralDocuments({ issue, documentEditor, renderSurfaces }: {
+  issue: Issue;
+  documentEditor: TaskDocumentEditorOptions;
+  renderSurfaces?: ComponentProps<typeof IssueDocumentsSection>["renderSurfaces"];
+}) {
   const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   return (
     <IssueDocumentsSection
       issue={issue}
       generalDocumentsOnly
+      renderSurfaces={renderSurfaces}
       canDeleteDocuments={Boolean(session?.user?.id)}
       canManageDocumentLocks={Boolean(session?.user?.id)}
       {...documentEditor}
@@ -74,6 +79,7 @@ interface IssuePropertiesArtifactsTabProps {
   documentEditor?: TaskDocumentEditorOptions;
   uploadState?: { entries: ArtifactUploadEntry[]; retry: (id: string) => void; dismiss: (id: string) => void };
   onOpenDocument?: (document: IssueDocument) => void;
+  documentList?: ReactNode;
   documentDeepLink?: {
     requestId: number;
     documentKey: string;
@@ -431,6 +437,7 @@ function DocumentRow({
 export function IssuePropertiesArtifactsTab({
   issue,
   documentEditor,
+  documentList,
   documentDeepLink,
   onOpenDocument,
   uploadState,
@@ -589,10 +596,10 @@ export function IssuePropertiesArtifactsTab({
     ) : content;
     return documentAuthoring ? (
       <div className="space-y-4">
-        <TaskGeneralDocuments
+        {documentList ?? <TaskGeneralDocuments
           issue={issue}
           documentEditor={{ agentMap: agentsById, ...documentEditor }}
-        />
+        />}
         {artifacts}
       </div>
     ) : artifacts;

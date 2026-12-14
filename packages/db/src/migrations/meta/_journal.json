@@ -3788,6 +3788,13 @@
       "when": 1797290794913,
       "tag": "0542_lovely_omega_flight",
       "breakpoints": true
+    },
+    {
+      "idx": 543,
+      "version": "7",
+      "when": 1797316267536,
+      "tag": "0543_pink_thunderbolt",
+      "breakpoints": true
     }
   ]
 }
