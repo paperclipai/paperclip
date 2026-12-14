@@ -86,7 +86,10 @@ function makeApplication() {
   };
 }
 
-function makeFakeDb(onToolConnectionsUpdate: (attempt: number) => Promise<unknown>) {
+function makeFakeDb(
+  onToolConnectionsUpdate: (attempt: number) => Promise<unknown>,
+  onCommit?: (attempt: number) => Promise<void>,
+) {
   let attempt = 0;
   let txSelectIndex = 0;
 
@@ -136,7 +139,9 @@ function makeFakeDb(onToolConnectionsUpdate: (attempt: number) => Promise<unknow
   return {
     transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => {
       attempt += 1;
-      return callback(makeTx(attempt));
+      const result = await callback(makeTx(attempt));
+      await onCommit?.(attempt);
+      return result;
     }),
     select: () => makeSelectChain([makeApplication()]),
   } as unknown as Db;
@@ -264,6 +269,64 @@ describe("createDirectOAuthCallback", () => {
     expect(db.transaction as ReturnType<typeof vi.fn>).toHaveBeenCalledTimes(2);
     expect(deps.exchangeOAuthToken).toHaveBeenCalledTimes(1);
     expect(telemetryMocks.emitConnectionUpdated).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves original connection secret refs when a late commit failure triggers a retry", async () => {
+    vi.clearAllMocks();
+    const connection = makeConnection();
+    const seenSecretRefIds: string[][] = [];
+    const db = makeFakeDb(
+      async (attempt) => [
+        {
+          ...connection,
+          status: "active",
+          enabled: true,
+          credentialSecretRefs: [
+            ...connection.credentialSecretRefs,
+            {
+              secretId: `sec-aborted-attempt-${attempt}`,
+              versionSelector: "latest",
+              configPath: "oauth.access_token",
+              required: true,
+              label: "OAuth access token",
+            },
+          ],
+        },
+      ],
+      async (attempt) => {
+        if (attempt === 1) {
+          throw Object.assign(new Error("could not serialize access"), {
+            cause: Object.assign(new Error("serialization failure"), { code: "40001" }),
+          });
+        }
+      },
+    );
+    const deps = makeDeps(connection, null);
+    deps.store.createOrRotateOAuthSecret = vi.fn(async ({ connection: conn, configPath }: { connection: { credentialSecretRefs: Array<{ secretId: string }> }; configPath: "oauth.access_token" | "oauth.refresh_token" | "oauth.client_secret" | "railway.ssh_private_key" }) => {
+      if (configPath === "oauth.access_token") {
+        seenSecretRefIds.push(conn.credentialSecretRefs.map((ref) => ref.secretId));
+      }
+      return {
+        secretId: `sec-${configPath}`,
+        versionSelector: "latest" as const,
+        configPath,
+        required: configPath === "oauth.access_token",
+        label: configPath,
+      };
+    }) as never;
+    const completeOAuthCallback = createDirectOAuthCallback(db, deps);
+
+    const result = await completeOAuthCallback({
+      state: "state-1",
+      code: "code-1",
+      redirectUri: "https://paperclip.staging.paperclip.app/api/tools/oauth/callback",
+      actor: { actorType: "user", actorId: "user-1" },
+    });
+
+    expect(result.connectionId).toBe("conn-1");
+    expect(db.transaction as ReturnType<typeof vi.fn>).toHaveBeenCalledTimes(2);
+    // Attempt 2 must see only the original pre-transaction secret refs, never the aborted attempt 1 refs.
+    expect(seenSecretRefIds).toEqual([["sec-client"], ["sec-client"]]);
   });
 
   it("does not retry non-transient SQL errors during OAuth callback persistence", async () => {
