@@ -110,7 +110,7 @@
           "prompt": "consent"
         }
       },
-      "guidanceMd": "Enable the Gmail, Drive, Docs, Sheets, Slides, and Calendar APIs in your Google Cloud project and register Paperclip's callback URI. Choose which permissions to grant on Google's consent screen; declined permissions disable only the corresponding actions.",
+      "guidanceMd": "Enable billing on the Google Cloud project that owns this OAuth client. Without billing, Paperclip reports every Google service as unavailable. In the same project, enable the Gmail, Drive, Docs, Sheets, Slides, and Calendar APIs, then register Paperclip's callback URI. Choose which permissions to grant on Google's consent screen; declined permissions disable only the corresponding actions. Refresh the connection's actions after you change the Google Cloud project.",
       "consoleLinks": {
         "register": "https://console.cloud.google.com/auth/clients",
         "docs": "https://developers.google.com/workspace/guides/create-credentials#oauth-client-id"
