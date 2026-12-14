@@ -107,6 +107,8 @@ export type ToolGalleryResponse = {
   pluginApps?: AppDefinition[];
   /** Server-authoritative OAuth callback URI, omitted when this deployment has no supported browser origin. */
   oauthCallbackUrl?: string;
+  /** Fixed Cloud OAuth callback relay URI for custom/BYO MCP servers when active on this instance. */
+  mcpOAuthCallbackUrl?: string;
   capabilities: ToolConnectionCreateCapabilities;
   credentialSources: {
     vercelConnect: {
@@ -356,6 +358,11 @@ export const toolsApi = {
     } = {},
   ) =>
     api.post<ToolOAuthStartResult>(`/tools/oauth/${connectionId}/start`, input),
+  completeOAuthCode: (
+    connectionId: string,
+    input: { input: string; state?: string },
+  ) =>
+    api.post<ConnectToolAppResult>(`/tools/oauth/${connectionId}/complete-code`, input),
   finalizeOAuthAccess: (
     companyId: string,
     connectionId: string,

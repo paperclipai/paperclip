@@ -244,6 +244,36 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "POST", path: /^\/api\/routines\/[^/]+\/triggers$/ },
   { method: "PATCH", path: /^\/api\/routine-triggers\/[^/]+$/ },
   { method: "DELETE", path: /^\/api\/routine-triggers\/[^/]+$/ },
+
+  // Record Databases & Company Records (company access and per-database permissions enforced by controller)
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/record-databases$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases\/folders\/rename$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+$/ },
+  { method: "PATCH", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/columns$/ },
+  { method: "PATCH", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/columns\/[^/]+$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/views$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/views$/ },
+  { method: "PATCH", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/views\/[^/]+$/ },
+  { method: "DELETE", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/views\/[^/]+$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/permissions$/ },
+  { method: "PUT", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/permissions$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/records$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/records\/query$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/records$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/records\/upsert$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/record-databases\/[^/]+\/records\/[^/]+$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/records\/[^/]+$/ },
+  { method: "PATCH", path: /^\/api\/companies\/[^/]+\/records\/[^/]+$/ },
+  { method: "PUT", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/document$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/relations$/ },
+  { method: "DELETE", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/relations$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/issues$/ },
+  { method: "DELETE", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/issues\/[^/]+$/ },
+  { method: "POST", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/attachments$/ },
+  { method: "DELETE", path: /^\/api\/companies\/[^/]+\/records\/[^/]+\/attachments\/[^/]+$/ },
+  { method: "GET", path: /^\/api\/issues\/[^/]+\/records$/ },
 ] as const;
 
 // Keep the public alias for callers selecting the HTTP/2 transport.
@@ -2407,7 +2437,7 @@ async function runFileGateway() {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const contentType = typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "";
       const multipartAttachment = req.method === "POST"
-        && /^\\/api\\/companies\\/[^/]+\\/issues\\/[^/]+\\/attachments$/.test(url.pathname)
+        && /^\\/api\\/companies\\/[^/]+\\/(?:issues|records)\\/[^/]+\\/attachments$/.test(url.pathname)
         && /^multipart\\/form-data(?:;|$)/i.test(contentType);
       if (req.method && req.method !== "GET" && req.method !== "HEAD" && !/json/i.test(contentType) && !multipartAttachment) {
         writeJsonResponse(res, 415, { error: "Bridge only accepts JSON request bodies." });

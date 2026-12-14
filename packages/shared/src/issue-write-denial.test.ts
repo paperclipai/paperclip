@@ -56,7 +56,7 @@ describe("describeIssueWriteDenial", () => {
 
   it("points a visibility denial at the missing permission", () => {
     const copy = describeIssueWriteDenial("issue_write_not_visible");
-    expect(copy.sanctionedPath).toContain("Ask the board to widen visibility");
+    expect(copy.sanctionedPath).toContain("Ask a user to widen visibility");
   });
 
   it("frames the per-run cap as a rate backstop, not a permission decision", () => {

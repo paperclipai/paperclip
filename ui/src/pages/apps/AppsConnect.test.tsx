@@ -84,7 +84,10 @@ vi.mock("@/api/health", () => ({
 vi.mock("@/api/tools", () => ({
   toolsApi: {
     listGallery: vi.fn().mockResolvedValue({ apps: [] }),
+    listApplications: vi.fn().mockResolvedValue({ applications: [] }),
     listConnections: vi.fn().mockResolvedValue({ connections: [] }),
+    connectApp: vi.fn(),
+    startOAuth: vi.fn(),
     getCloudConnectorEnrollment: vi.fn().mockResolvedValue({
       configured: true,
       status: "active",
@@ -164,14 +167,8 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Connect Google");
   });
 
-  it("defaults Buffer setup to managed Cloud OAuth when buffer.mcp is advertised and omits the agent instructions editor", async () => {
-    const buffer = {
-      ...getConnectableAppDefinition("buffer")!,
-      ownershipAvailability: {
-        ...DEFAULT_OWNERSHIP_AVAILABILITY,
-        platform_shared: true,
-      },
-    };
+  it("shows only Use a Buffer API key on Buffer setup with no sign-in unavailable message or OAuth option", async () => {
+    const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
       apps: [buffer],
       capabilities: {
@@ -184,56 +181,16 @@ describe("AppsConnect Antigravity routing and branding", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
-      expect(host.textContent).toContain("Continue to sign in");
-    });
-    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
-    expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
-    expect(host.textContent).not.toContain("Tell agents to use Buffer");
-  });
-
-  it("offers Use a Buffer API key when managed buffer.mcp is unavailable and omits the agent instructions editor", async () => {
-    const baseBuffer = getConnectableAppDefinition("buffer")!;
-    const bufferWithoutManaged = {
-      ...baseBuffer,
-      methods: baseBuffer.methods.filter((method) => method.key !== "managed"),
-      ownershipAvailability: {
-        ...DEFAULT_OWNERSHIP_AVAILABILITY,
-        platform_shared: false,
-      },
-    };
-    vi.mocked(toolsApi.listGallery).mockResolvedValue({
-      apps: [bufferWithoutManaged],
-      capabilities: {
-        canCreateOrganizationGrant: true,
-        canSetCompanyInstall: true,
-      },
-    } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer" });
-    renderAppsConnect();
-
-    let apiKeyButton: HTMLButtonElement | undefined;
-    await vi.waitFor(() => {
-      expect(host.textContent).toContain("Buffer sign-in is unavailable");
-      apiKeyButton = Array.from(host.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Use a Buffer API key",
-      );
-      expect(apiKeyButton).toBeDefined();
-    });
-
-    flushSync(() => {
-      apiKeyButton!.click();
-    });
-
-    await vi.waitFor(() => {
       expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
+    expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
+    expect(host.textContent).not.toContain("Connect with Paperclip");
     expect(host.querySelector('a[href="https://publish.buffer.com/settings/api"]')).not.toBeNull();
     expect(host.textContent).not.toContain("Continue to sign in");
+    expect(host.textContent).not.toContain("Sign in with Buffer");
     expect(host.querySelector('section[aria-label="Agent instructions"]')).toBeNull();
     expect(host.textContent).not.toContain("Tell agents to use Buffer");
 
-    // Switching from the API-key fallback to local DCR OAuth must not bounce
-    // back to the Paperclip Cloud unavailable screen.
     const changeButton = Array.from(host.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Change",
     );
@@ -241,47 +198,29 @@ describe("AppsConnect Antigravity routing and branding", () => {
     flushSync(() => {
       changeButton!.click();
     });
-    const localOAuthOption = Array.from(host.querySelectorAll("button, label, [role='radio']")).find(
-      (el) => el.textContent?.includes("Sign in with Buffer (local OAuth)"),
-    ) as HTMLElement | undefined;
-    expect(localOAuthOption).toBeDefined();
-    flushSync(() => {
-      localOAuthOption!.click();
-    });
-
-    await vi.waitFor(() => {
-      expect(host.textContent).toContain("Continue to sign in");
-    });
+    expect(host.textContent).not.toContain("Sign in with Buffer");
     expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
-    expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).toBeNull();
   });
 
-  it("reaches Buffer local DCR OAuth directly via ?method=mcp-oauth when managed buffer.mcp is withheld", async () => {
-    const baseBuffer = getConnectableAppDefinition("buffer")!;
-    const bufferWithoutManaged = {
-      ...baseBuffer,
-      methods: baseBuffer.methods.filter((method) => method.key !== "managed"),
-      ownershipAvailability: {
-        ...DEFAULT_OWNERSHIP_AVAILABILITY,
-        platform_shared: false,
-      },
-    };
+  it.each(["managed", "mcp-oauth"])("falls back directly to Buffer API key when a legacy ?method=%s param is requested", async (legacyMethod) => {
+    const buffer = getConnectableAppDefinition("buffer")!;
     vi.mocked(toolsApi.listGallery).mockResolvedValue({
-      apps: [bufferWithoutManaged],
+      apps: [buffer],
       capabilities: {
         canCreateOrganizationGrant: true,
         canSetCompanyInstall: true,
       },
     } as never);
-    mocks.searchParams = new URLSearchParams({ source: "buffer", method: "mcp-oauth" });
+    mocks.searchParams = new URLSearchParams({ source: "buffer", method: legacyMethod });
     renderAppsConnect();
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Connect Buffer");
-      expect(host.textContent).toContain("Continue to sign in");
+      expect(host.querySelector('input[type="password"][aria-label="Your Buffer key"]')).not.toBeNull();
     });
     expect(host.textContent).not.toContain("Buffer sign-in is unavailable");
     expect(host.textContent).not.toContain("Connect with Paperclip");
+    expect(host.textContent).not.toContain("Continue to sign in");
   });
 
   it("offers GitHub personal access token fallback when managed GitHub is withheld", async () => {

@@ -457,6 +457,20 @@ describePostgres("heartbeat run state database wiring", () => {
     }
   });
 
+  it("projects routine dispatch provenance without returning other context sources", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [routine, assignment] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId: agent.id, issueId: issue.id, invocationSource: "assignment", contextSnapshot: { source: "routine.dispatch" } },
+      { companyId, agentId: agent.id, issueId: issue.id, invocationSource: "assignment", contextSnapshot: { source: "issue.update" } },
+    ]).returning();
+
+    const rows = await state.listRuns(companyId, agent.id, 100, { summary: true });
+    expect(rows.find(row => row.id === routine.id)).toHaveProperty("triggeredByRoutine", true);
+    const assignmentRow = rows.find(row => row.id === assignment.id);
+    expect(assignmentRow).not.toHaveProperty("triggeredByRoutine");
+    expect(assignmentRow?.contextSnapshot).not.toHaveProperty("source");
+  });
+
   it("preserves controller lease cancellation when a large result is bounded", async () => {
     const { companyId, agent, state } = await fixture();
     const cancellation = {

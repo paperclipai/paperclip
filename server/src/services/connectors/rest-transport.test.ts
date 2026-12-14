@@ -64,6 +64,21 @@ describe("governed REST transport", () => {
     });
   });
 
+  it("preserves strictly validated signed transfer URLs while redacting connector tokens and unrelated secrets", () => {
+    const token = "tok-canary-9876";
+    const sanitize = redactorFor(token);
+    const gcsSignedUrl =
+      "https://storage.googleapis.com/bucket/upload.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261205%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261205T140000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const result = sanitize({
+      uploadUrl: gcsSignedUrl,
+      leakedConnector: `Bearer ${token}`,
+      leakedApiKey: "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
+    }) as Record<string, unknown>;
+    expect(result.uploadUrl).toBe(gcsSignedUrl);
+    expect(result.leakedConnector).not.toContain(token);
+    expect(result.leakedApiKey).not.toContain("sk-proj-");
+  });
+
   it("pins requests to the configured origin and base path prefix", async () => {
     const request = vi.fn<GovernedRestRequest>(async () => Response.json({ ok: true }));
     const transport = makeTransport(request, { baseUrl: "https://api.example.test/v1/projects/abc" });

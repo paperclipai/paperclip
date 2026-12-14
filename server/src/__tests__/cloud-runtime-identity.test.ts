@@ -177,10 +177,12 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
   });
 
   it("re-identifies the PostHog workspace group with the claimed slug and host", async () => {
+    const captured: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
     const groupIdentifies: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
     const flush = vi.fn(async () => {});
     const fakeClient: PostHogNodeClient = {
       capture: (message) => {
+        captured.push(message);
         if (message.event === "$groupidentify") groupIdentifies.push(message);
       },
       groupIdentify: () => {},
@@ -217,6 +219,7 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       expect(groupIdentifies[0]?.properties?.$group_set).toMatchObject({
         stack_slug: "pool-123",
         primary_host: "pool-123.staging.paperclip.app",
+        stack_url: "https://pool-123.staging.paperclip.app",
       });
 
       await applyCloudRuntimeIdentityAssertion({
@@ -234,10 +237,36 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
         $group_set: {
           stack_slug: "gonzo",
           primary_host: "gonzo.staging.paperclip.app",
+          stack_url: CANONICAL_ORIGIN,
           environment: "staging",
         },
       });
       expect(flush).toHaveBeenCalledTimes(2);
+
+      // Events sent after a warm-pool claim carry the claimed stack_url.
+      await transport.send({
+        app: "paperclip",
+        schemaVersion: "1",
+        installId: "install-1",
+        version: "1.0.0",
+        batchId: "batch-claimed",
+        events: [
+          {
+            event: {
+              name: "agent.task_run",
+              occurredAt: NOW.toISOString(),
+              dimensions: { agent_id: "agent-1", state: "failed" },
+            },
+            context: { companyId: "co-1", runId: "run-claimed-1" },
+          },
+        ],
+      });
+      const claimedRun = captured.find((message) => message.event === "agent.task_run");
+      expect(claimedRun?.properties).toMatchObject({
+        stack_id: STACK_ID,
+        stack_url: CANONICAL_ORIGIN,
+        run_id: "run-claimed-1",
+      });
 
       // Idempotent retry of the same claim does not spam duplicate groupIdentify calls.
       await applyCloudRuntimeIdentityAssertion({

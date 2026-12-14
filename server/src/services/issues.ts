@@ -31,10 +31,10 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
-import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -47,6 +47,11 @@ import {
 } from "./issue-comment-stats.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
+import {
+  assertTaskReassignmentStorageCompatible,
+  evaluateAssigneeProjectStorageCompatibility,
+  resolveEffectiveStorageProjectId,
+} from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
@@ -117,6 +122,7 @@ import {
   chatEndpoints,
   chatMessageLinks,
   chatPublications,
+  chatVoiceSessions,
   agentWakeupRequests,
   agents,
   authUsers,
@@ -177,18 +183,24 @@ import type {
   LowTrustBoundary,
   SchemaBlock,
   SuccessfulRunHandoffState,
+  CreateIssueLabel,
+  UpdateIssueLabel,
 } from "@paperclipai/shared";
 import {
   clampIssueRequestDepth,
   deriveDefaultIssueScope,
+  effectiveLabelCatalogKey,
   extractAgentMentionIds,
   extractProjectMentionIds,
+  isReservedKvLabelKey,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   isAgentCreatedIssue,
   isUuidLike,
+  mergeLegacyLabelsIntoKvLabels,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
+  normalizeLabelNameToKvKey,
 } from "@paperclipai/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
@@ -1926,7 +1938,7 @@ export interface IssueListOptions {
    * independent downstream reads (e.g. interruptions/handoff/recovery) with
    * list enrichment.
    */
-  onPageRows?: (rows: IssueRow[]) => void;
+  onPageRows?: (rows: IssueListInputRow[]) => void;
   /**
    * Invoked as soon as the ordered page `{ id, parentId }` references are
    * known (either immediately after Phase 1 candidate selection or once base
@@ -2127,8 +2139,12 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
    */
   expectedParentId?: string | null;
   workspaceSelection?: TaskWorkspaceSelection;
-  workspaceSelectionSource?: "explicit" | "channel";
+  workspaceSelectionSource?: "explicit" | "channel" | "task_default";
   workspaceSelectionActor?: AuthorizationActor;
+  /** True when the caller explicitly requested `projectId` rather than inheriting it. */
+  projectIdExplicit?: boolean;
+  /** True when `createChild` already evaluated assignee storage compatibility. */
+  storageCompatibilityChecked?: boolean;
   title?: string;
   generateConversationTitle?: boolean;
   initialPlan?: string | null;
@@ -3008,27 +3024,27 @@ async function getWorkspaceInheritanceIssue(
 }
 
 function participatedByAgentCondition(companyId: string, agentId: string) {
-  return sql<boolean>`
-    (
-      ${issues.createdByAgentId} = ${agentId}
-      OR ${issues.assigneeAgentId} = ${agentId}
-      OR EXISTS (
-        SELECT 1
-        FROM ${issueComments}
-        WHERE ${issueComments.issueId} = ${issues.id}
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.authorAgentId} = ${agentId}
-      )
-      OR EXISTS (
-        SELECT 1
-        FROM ${activityLog}
-        WHERE ${activityLog.companyId} = ${companyId}
-          AND ${activityLog.entityType} = 'issue'
-          AND ${activityLog.entityId} = ${issues.id}::text
-          AND ${activityLog.agentId} = ${agentId}
-      )
+  return sql<boolean>`(
+    ${issues.assigneeAgentId} = ${agentId}
+    OR (${issues.createdByAgentId} = ${agentId} AND ${issues.createdByAgentId} IS NOT NULL)
+    OR EXISTS (
+      SELECT 1
+      FROM ${issueComments}
+      WHERE ${issueComments.companyId} = ${companyId}
+        AND ${issueComments.authorAgentId} = ${agentId}
+        AND ${issueComments.authorAgentId} IS NOT NULL
+        AND ${issueComments.issueId} = ${issues.id}
     )
-  `;
+    OR EXISTS (
+      SELECT 1
+      FROM ${activityLog}
+      WHERE ${activityLog.companyId} = ${companyId}
+        AND ${activityLog.entityType} = 'issue'
+        AND ${activityLog.agentId} = ${agentId}
+        AND ${activityLog.agentId} IS NOT NULL
+        AND ${activityLog.entityId} = ${issues.id}::text
+    )
+  )`;
 }
 
 function myLastCommentAtExpr(companyId: string, userId: string) {
@@ -3080,14 +3096,14 @@ function issueLatestCommentAtExpr(companyId: string) {
   `;
 }
 
-function issueLatestLogAtExpr(companyId: string) {
+function issueLatestLogAtExpr(companyId: string, issueIdExpr: SQL = sql`${issues.id}`) {
   return sql<Date | null>`
     (
       SELECT MAX(${activityLog.createdAt})
       FROM ${activityLog}
       WHERE ${activityLog.companyId} = ${companyId}
         AND ${activityLog.entityType} = 'issue'
-        AND ${activityLog.entityId} = ${issues.id}::text
+        AND ${activityLog.entityId} = ${issueIdExpr}::text
         AND NOT ${automaticReadRecoveryCleanupCondition()}
         AND ${activityLog.action} NOT IN (${sql.join(
           ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
@@ -3097,12 +3113,17 @@ function issueLatestLogAtExpr(companyId: string) {
   `;
 }
 
-function issueCanonicalLastActivityAtExpr(companyId: string) {
-  const latestCommentAt = issueLatestCommentAtExpr(companyId);
-  const latestLogAt = issueLatestLogAtExpr(companyId);
+function issueCanonicalLastActivityAtExpr(
+  companyId: string,
+  options?: { issueId?: SQL; updatedAt?: SQL; latestCommentAt?: SQL },
+) {
+  const issueIdExpr = options?.issueId ?? sql`${issues.id}`;
+  const updatedAtExpr = options?.updatedAt ?? sql`${issues.updatedAt}`;
+  const latestCommentAt = options?.latestCommentAt ?? issueLatestCommentAtExpr(companyId);
+  const latestLogAt = issueLatestLogAtExpr(companyId, issueIdExpr);
   return sql<Date>`
     GREATEST(
-      ${issues.updatedAt},
+      ${updatedAtExpr},
       COALESCE(${latestCommentAt}, to_timestamp(0)),
       COALESCE(${latestLogAt}, to_timestamp(0))
     )
@@ -3238,6 +3259,48 @@ function shouldIncludePluginOperationIssues(filters: IssueFilters | undefined) {
   );
 }
 
+function normalizeOptionalDate(value: Date | string | null | undefined): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function maxValidDate(
+  a: Date | null,
+  b: Date | null,
+  c: Date | null,
+  d: Date | null,
+): Date | null {
+  let latest: Date | null = null;
+  let latestTime = -Infinity;
+  if (a !== null) {
+    latest = a;
+    latestTime = a.getTime();
+  }
+  if (b !== null) {
+    const t = b.getTime();
+    if (t > latestTime) {
+      latest = b;
+      latestTime = t;
+    }
+  }
+  if (c !== null) {
+    const t = c.getTime();
+    if (t > latestTime) {
+      latest = c;
+      latestTime = t;
+    }
+  }
+  if (d !== null) {
+    const t = d.getTime();
+    if (t > latestTime) {
+      latest = d;
+    }
+  }
+  return latest;
+}
+
 export function deriveIssueUserContext(
   issue: IssueUserContextInput,
   userId: string,
@@ -3251,29 +3314,21 @@ export function deriveIssueUserContext(
     | null
     | undefined,
 ) {
-  const normalizeDate = (value: Date | string | null | undefined) => {
-    if (!value) return null;
-    if (value instanceof Date)
-      return Number.isNaN(value.getTime()) ? null : value;
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
-  };
-
-  const myLastCommentAt = normalizeDate(stats?.myLastCommentAt);
-  const myLastReadAt = normalizeDate(stats?.myLastReadAt);
+  const myLastCommentAt = normalizeOptionalDate(stats?.myLastCommentAt);
+  const myLastReadAt = normalizeOptionalDate(stats?.myLastReadAt);
   const createdTouchAt =
     issue.createdByUserId === userId && !isAgentCreatedIssue(issue)
-      ? normalizeDate(issue.createdAt)
+      ? normalizeOptionalDate(issue.createdAt)
       : null;
-  // Assignment establishes inbox participation, not a read. Other people's
-  // comments also advance updatedAt, so only creation is a stable fallback.
   const assignedTouchAt =
-    issue.assigneeUserId === userId ? normalizeDate(issue.createdAt) : null;
-  const myLastTouchAt =
-    [myLastCommentAt, myLastReadAt, createdTouchAt, assignedTouchAt]
-      .filter((value): value is Date => value instanceof Date)
-      .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
-  const lastExternalCommentAt = normalizeDate(stats?.lastExternalCommentAt);
+    issue.assigneeUserId === userId ? normalizeOptionalDate(issue.createdAt) : null;
+  const myLastTouchAt = maxValidDate(
+    myLastCommentAt,
+    myLastReadAt,
+    createdTouchAt,
+    assignedTouchAt,
+  );
+  const lastExternalCommentAt = normalizeOptionalDate(stats?.lastExternalCommentAt);
   const isUnreadForMe = stats?.isUnreadForMe ?? Boolean(
     myLastTouchAt &&
     lastExternalCommentAt &&
@@ -3290,17 +3345,18 @@ export function deriveIssueUserContext(
 function latestIssueActivityAt(
   ...values: Array<Date | string | null | undefined>
 ): Date | null {
-  const normalized = values
-    .map((value) => {
-      if (!value) return null;
-      if (value instanceof Date)
-        return Number.isNaN(value.getTime()) ? null : value;
-      const parsed = new Date(value);
-      return Number.isNaN(parsed.getTime()) ? null : parsed;
-    })
-    .filter((value): value is Date => value instanceof Date)
-    .sort((a, b) => b.getTime() - a.getTime());
-  return normalized[0] ?? null;
+  let latest: Date | null = null;
+  let latestTime = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    const normalized = normalizeOptionalDate(values[i]);
+    if (normalized === null) continue;
+    const t = normalized.getTime();
+    if (t > latestTime) {
+      latest = normalized;
+      latestTime = t;
+    }
+  }
+  return latest;
 }
 
 type InboxArchiveAttributionRow = {
@@ -3425,44 +3481,397 @@ async function labelMapForIssues(
   return map;
 }
 
-function attachIssueLabels(
-  rows: IssueRow[],
+async function companyLabelCatalogMap(
+  dbOrTx: any,
+  companyIds: string[],
+): Promise<Map<string, IssueLabelRow[]>> {
+  const uniqueCompanyIds = [...new Set(companyIds.filter(Boolean))];
+  const map = new Map<string, IssueLabelRow[]>();
+  if (uniqueCompanyIds.length === 0) return map;
+  const rows: IssueLabelRow[] = await dbOrTx
+    .select()
+    .from(labels)
+    .where(inArray(labels.companyId, uniqueCompanyIds))
+    .orderBy(asc(labels.name), asc(labels.id));
+  for (const row of rows) {
+    const existing = map.get(row.companyId);
+    if (existing) existing.push(row);
+    else map.set(row.companyId, [row]);
+  }
+  return map;
+}
+
+function hasEmptyKvLabelValue(
+  kvLabels: Record<string, string> | null | undefined,
+): boolean {
+  if (!kvLabels) return false;
+  for (const key in kvLabels) {
+    if (Object.prototype.hasOwnProperty.call(kvLabels, key) && kvLabels[key] === "") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildCatalogTagIndexByCompany(
+  catalogByCompanyId?: Map<string, IssueLabelRow[]>,
+): Map<string, Map<string, IssueLabelRow>> | undefined {
+  if (!catalogByCompanyId || catalogByCompanyId.size === 0) return undefined;
+  const indexByCompany = new Map<string, Map<string, IssueLabelRow>>();
+  for (const [companyId, entries] of catalogByCompanyId) {
+    const tagByKey = new Map<string, IssueLabelRow>();
+    for (const entry of entries) {
+      if (entry.labelValue != null && entry.labelValue !== "") continue;
+      const key = effectiveLabelCatalogKey(entry);
+      if (!tagByKey.has(key)) {
+        tagByKey.set(key, entry);
+      }
+    }
+    indexByCompany.set(companyId, tagByKey);
+  }
+  return indexByCompany;
+}
+
+function resolveIssueLabelsForRow(
+  row: Pick<IssueRow, "id" | "companyId" | "kvLabels">,
+  labelsByIssueId: Map<string, IssueLabelRow[]>,
+  catalogTagIndexByCompany?: Map<string, Map<string, IssueLabelRow>>,
+): {
+  kvLabels: Record<string, string>;
+  labels: IssueLabelRow[];
+  labelIds: string[];
+} {
+  const legacyIssueLabels = labelsByIssueId.get(row.id);
+  const rawKvLabels = row.kvLabels;
+  if (!legacyIssueLabels || legacyIssueLabels.length === 0) {
+    const unifiedKvLabels = rawKvLabels ? { ...rawKvLabels } : {};
+    const companyCatalogTags = catalogTagIndexByCompany?.get(row.companyId);
+    if (!companyCatalogTags || companyCatalogTags.size === 0 || !rawKvLabels) {
+      return { kvLabels: unifiedKvLabels, labels: [], labelIds: [] };
+    }
+    let projectedLabels: IssueLabelRow[] | null = null;
+    let labelIds: string[] | null = null;
+    let seenIds: Set<string> | null = null;
+    for (const key in unifiedKvLabels) {
+      if (!Object.prototype.hasOwnProperty.call(unifiedKvLabels, key)) continue;
+      if (unifiedKvLabels[key] !== "" || isReservedKvLabelKey(key)) continue;
+      const match = companyCatalogTags.get(key);
+      if (!match) continue;
+      if (!projectedLabels) {
+        projectedLabels = [match];
+        labelIds = [match.id];
+      } else {
+        if (!seenIds) {
+          seenIds = new Set(labelIds!);
+        }
+        if (!seenIds.has(match.id)) {
+          seenIds.add(match.id);
+          projectedLabels.push(match);
+          labelIds!.push(match.id);
+        }
+      }
+    }
+    return {
+      kvLabels: unifiedKvLabels,
+      labels: projectedLabels ?? [],
+      labelIds: labelIds ?? [],
+    };
+  }
+
+  const unifiedKvLabels = mergeLegacyLabelsIntoKvLabels(
+    rawKvLabels ?? {},
+    legacyIssueLabels,
+  );
+  const companyCatalogTags = catalogTagIndexByCompany?.get(row.companyId);
+  const byId = new Map<string, IssueLabelRow>();
+  for (const legacy of legacyIssueLabels) {
+    if (legacy.labelValue != null && legacy.labelValue !== "") continue;
+    const key = effectiveLabelCatalogKey(legacy);
+    if (unifiedKvLabels[key] === "") {
+      byId.set(legacy.id, legacy);
+    }
+  }
+  if (companyCatalogTags) {
+    for (const key in unifiedKvLabels) {
+      if (!Object.prototype.hasOwnProperty.call(unifiedKvLabels, key)) continue;
+      if (unifiedKvLabels[key] !== "" || isReservedKvLabelKey(key)) continue;
+      const match = companyCatalogTags.get(key);
+      if (match && !byId.has(match.id)) {
+        byId.set(match.id, match);
+      }
+    }
+  }
+  const projectedLabels: IssueLabelRow[] = [];
+  const labelIds: string[] = [];
+  for (const label of byId.values()) {
+    projectedLabels.push(label);
+    labelIds.push(label.id);
+  }
+  return { kvLabels: unifiedKvLabels, labels: projectedLabels, labelIds };
+}
+
+type IssueListInputRow = Omit<IssueRow, "claimTokenHash"> & {
+  claimTokenHash?: unknown;
+};
+
+function cloneRowWithoutClaimTokenHash<T extends Record<string, unknown>>(
+  row: T,
+): Omit<T, "claimTokenHash"> {
+  const { claimTokenHash: _claimTokenHash, ...safeRow } = row as T & {
+    claimTokenHash?: unknown;
+  };
+  return safeRow;
+}
+
+export function attachIssueLabels(
+  rows: IssueListInputRow[],
   labelsByIssueId: Map<string, IssueLabelRow[]>,
   watchdogByIssueId?: Map<string, IssueWatchdogSummary>,
+  catalogByCompanyId?: Map<string, IssueLabelRow[]>,
 ): IssueWithLabels[] {
+  const catalogTagIndexByCompany = buildCatalogTagIndexByCompany(catalogByCompanyId);
   return rows.map((row) => {
-    const issueLabels = labelsByIssueId.get(row.id) ?? [];
-    const { claimTokenHash: _claimTokenHash, ...safeRow } = row as IssueRow & {
-      claimTokenHash?: unknown;
-    };
+    const { kvLabels, labels, labelIds } = resolveIssueLabelsForRow(
+      row,
+      labelsByIssueId,
+      catalogTagIndexByCompany,
+    );
+    const safeRow = "claimTokenHash" in row
+      ? cloneRowWithoutClaimTokenHash(row)
+      : row;
     return {
       ...safeRow,
-      labels: issueLabels,
-      labelIds: issueLabels.map((label) => label.id),
+      kvLabels,
+      labels,
+      labelIds,
       watchdog: watchdogByIssueId?.get(row.id) ?? null,
     } as unknown as IssueWithLabels;
   });
 }
 
-async function withIssueLabels(
+type LoadedIssueLabelData = {
+  labelsByIssueId: Map<string, IssueLabelRow[]>;
+  catalogByCompanyId: Map<string, IssueLabelRow[]>;
+  watchdogByIssueId?: Map<string, IssueWatchdogSummary>;
+};
+
+async function loadIssueLabelData(
   dbOrTx: any,
-  rows: IssueRow[],
+  rows: IssueListInputRow[],
   options?: { omitWatchdog?: boolean },
-): Promise<IssueWithLabels[]> {
-  if (rows.length === 0) return [];
+): Promise<LoadedIssueLabelData> {
+  if (rows.length === 0) {
+    return {
+      labelsByIssueId: new Map(),
+      catalogByCompanyId: new Map(),
+      watchdogByIssueId: new Map(),
+    };
+  }
   const issueIds = rows.map((row) => row.id);
-  const [labelsByIssueId, watchdogByIssueId] = await Promise.all([
+  const companyIdsNeedingCatalog: string[] = [];
+  for (const row of rows) {
+    if (hasEmptyKvLabelValue(row.kvLabels)) {
+      companyIdsNeedingCatalog.push(row.companyId);
+    }
+  }
+  const [labelsByIssueId, catalogByCompanyId, watchdogByIssueId] = await Promise.all([
     labelMapForIssues(dbOrTx, issueIds),
+    companyIdsNeedingCatalog.length > 0
+      ? companyLabelCatalogMap(dbOrTx, companyIdsNeedingCatalog)
+      : Promise.resolve(new Map<string, IssueLabelRow[]>()),
     options?.omitWatchdog
       ? Promise.resolve(new Map<string, IssueWatchdogSummary>())
       : watchdogMapForIssues(dbOrTx, rows),
   ]);
-  return attachIssueLabels(rows, labelsByIssueId, watchdogByIssueId);
+  return { labelsByIssueId, catalogByCompanyId, watchdogByIssueId };
+}
+
+async function withIssueLabels(
+  dbOrTx: any,
+  rows: IssueListInputRow[],
+  options?: { omitWatchdog?: boolean },
+): Promise<IssueWithLabels[]> {
+  if (rows.length === 0) return [];
+  const { labelsByIssueId, catalogByCompanyId, watchdogByIssueId } =
+    await loadIssueLabelData(dbOrTx, rows, options);
+  return attachIssueLabels(rows, labelsByIssueId, watchdogByIssueId, catalogByCompanyId);
+}
+
+export type AssembleIssueListRowsInput = {
+  pageRows: IssueListInputRow[];
+  labelsByIssueId: Map<string, IssueLabelRow[]>;
+  catalogByCompanyId?: Map<string, IssueLabelRow[]>;
+  watchdogByIssueId?: Map<string, IssueWatchdogSummary>;
+  runMap: Map<string, IssueActiveRunRow>;
+  statsByIssueId: Map<
+    string,
+    {
+      issueId: string;
+      isUnreadForMe?: boolean;
+      myLastCommentAt: Date | string | null;
+      myLastReadAt: Date | string | null;
+      lastExternalCommentAt: Date | string | null;
+    }
+  >;
+  lastActivityByIssueId: Map<
+    string,
+    {
+      issueId: string;
+      latestCommentAt: Date | string | null;
+      latestLogAt: Date | string | null;
+    }
+  >;
+  archiveByIssueId: Map<string, InboxArchiveAttributionRow>;
+  activeArchiveIds: Set<string> | null;
+  inboxArchive?: { userId: string; mode: "exclude" | "include" | "archived" };
+  includeBlockedBy: boolean;
+  blockedByMap: Map<string, IssueRelationIssueSummary[]>;
+  blockerAttentionByIssueId: Map<string, IssueBlockerAttention>;
+  reviewAttentionByIssueId: Map<string, IssueReviewAttention>;
+  includeBlockedInboxAttention: boolean;
+  blockedInboxAttentionByIssueId: Map<string, IssueBlockedInboxAttention>;
+  includeLiveDescendantSummary: boolean;
+  liveDescendantCountByIssueId: Map<string, LiveDescendantCounts>;
+  contextUserId?: string;
+  descriptionsDecoded?: boolean;
+};
+
+export function assembleIssueListRows(
+  input: AssembleIssueListRowsInput,
+): IssueWithLabelsAndRun[] {
+  const {
+    pageRows,
+    labelsByIssueId,
+    catalogByCompanyId,
+    watchdogByIssueId,
+    runMap,
+    statsByIssueId,
+    lastActivityByIssueId,
+    archiveByIssueId,
+    activeArchiveIds,
+    inboxArchive,
+    includeBlockedBy,
+    blockedByMap,
+    blockerAttentionByIssueId,
+    reviewAttentionByIssueId,
+    includeBlockedInboxAttention,
+    blockedInboxAttentionByIssueId,
+    includeLiveDescendantSummary,
+    liveDescendantCountByIssueId,
+    contextUserId,
+    descriptionsDecoded = false,
+  } = input;
+  const catalogTagIndexByCompany = buildCatalogTagIndexByCompany(catalogByCompanyId);
+  const result = new Array<IssueWithLabelsAndRun>(pageRows.length);
+
+  for (let i = 0; i < pageRows.length; i++) {
+    const row = pageRows[i]!;
+    const safeRow = "claimTokenHash" in row
+      ? cloneRowWithoutClaimTokenHash(row)
+      : row;
+    const description = descriptionsDecoded
+      ? (row.description ?? null)
+      : decodeDatabaseTextPreview(
+          row.description,
+          ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+        );
+    const { kvLabels, labels, labelIds } = resolveIssueLabelsForRow(
+      row,
+      labelsByIssueId,
+      catalogTagIndexByCompany,
+    );
+    const watchdog = watchdogByIssueId?.get(row.id) ?? null;
+    const activeRun = row.executionRunId
+      ? (runMap.get(row.executionRunId) ?? null)
+      : null;
+
+    const activity = lastActivityByIssueId.get(row.id);
+    const lastActivityAt =
+      latestIssueActivityAt(
+        row.updatedAt,
+        activity?.latestCommentAt ?? null,
+        activity?.latestLogAt ?? null,
+      ) ?? row.updatedAt;
+    const reviewAttention =
+      reviewAttentionByIssueId.get(row.id) ?? reviewAttentionNone();
+
+    let out: Record<string, unknown>;
+    if (contextUserId) {
+      const userStats = statsByIssueId.get(row.id);
+      const userContext = deriveIssueUserContext(row, contextUserId, {
+        isUnreadForMe: userStats?.isUnreadForMe ?? false,
+        myLastCommentAt: userStats?.myLastCommentAt ?? null,
+        myLastReadAt: userStats?.myLastReadAt ?? null,
+        lastExternalCommentAt: userStats?.lastExternalCommentAt ?? null,
+      });
+      out = {
+        ...safeRow,
+        description,
+        kvLabels,
+        labels,
+        labelIds,
+        watchdog,
+        activeRun,
+        lastActivityAt,
+        reviewAttention,
+        myLastTouchAt: userContext.myLastTouchAt,
+        lastExternalCommentAt: userContext.lastExternalCommentAt,
+        isUnreadForMe: userContext.isUnreadForMe,
+      };
+      const archive = archiveByIssueId.get(row.id);
+      if (archive && archive.archivedAt.getTime() >= lastActivityAt.getTime()) {
+        out.archivedAt = archive.archivedAt;
+        out.archivedByActorType = archive.archivedByActorType;
+        out.archivedByAgentId = archive.archivedByAgentId;
+        out.archivedByRunId = archive.archivedByRunId;
+      }
+    } else {
+      out = {
+        ...safeRow,
+        description,
+        kvLabels,
+        labels,
+        labelIds,
+        watchdog,
+        activeRun,
+        lastActivityAt,
+        reviewAttention,
+      };
+    }
+
+    if (inboxArchive) {
+      out.isArchivedForMe =
+        inboxArchive.mode === "archived" || activeArchiveIds?.has(row.id) === true;
+    }
+
+    if (includeBlockedBy) {
+      out.blockedBy = blockedByMap.get(row.id) ?? [];
+    }
+
+    if (blockerAttentionByIssueId.has(row.id)) {
+      out.blockerAttention = blockerAttentionByIssueId.get(row.id);
+    }
+
+    if (includeBlockedInboxAttention) {
+      out.blockedInboxAttention =
+        blockedInboxAttentionByIssueId.get(row.id) ?? null;
+    }
+
+    if (includeLiveDescendantSummary) {
+      const counts = liveDescendantCountByIssueId.get(row.id);
+      out.liveDescendantCount = counts?.live ?? 0;
+      out.runningDescendantCount = counts?.running ?? 0;
+    }
+
+    result[i] = out as unknown as IssueWithLabelsAndRun;
+  }
+
+  return result;
 }
 
 async function watchdogMapForIssues(
   dbOrTx: any,
-  rows: IssueRow[],
+  rows: Pick<IssueRow, "id" | "companyId">[],
 ): Promise<Map<string, IssueWatchdogSummary>> {
   const map = new Map<string, IssueWatchdogSummary>();
   if (rows.length === 0) return map;
@@ -4949,7 +5358,6 @@ const issueListSelect = {
   schemaBlocks: issues.schemaBlocks,
   resultSchemaRef: issues.resultSchemaRef,
   claimEpoch: issues.claimEpoch,
-  claimTokenHash: sql<null>`null`,
   claimHolderAgentId: issues.claimHolderAgentId,
   claimHolderUserId: issues.claimHolderUserId,
   claimHolderProfile: issues.claimHolderProfile,
@@ -5250,7 +5658,7 @@ const BLOCKED_INBOX_SUCCESSFUL_RUN_HANDOFF_ACTIONS = [
   "issue.successful_run_handoff_escalated",
 ] as const;
 
-type BlockedInboxIssueRow = IssueRow & {
+type BlockedInboxIssueRow = IssueListInputRow & {
   labels?: IssueLabelRow[];
   labelIds?: string[];
 };
@@ -6133,7 +6541,7 @@ async function listIssueBlockedInboxAttentionMap(
                 userId: row.assigneeUserId,
                 label: null,
               }
-            : { type: "board", agentId: null, userId: null, label: "Board" },
+            : { type: "board", agentId: null, userId: null, label: "User input" },
           action: {
             label: isUserQuestion ? "Answer question" : "Answer confirmation",
             detail:
@@ -6155,7 +6563,7 @@ async function listIssueBlockedInboxAttentionMap(
           reason: "pending_board_decision",
           severity: "medium",
           stoppedSinceAt: approval.createdAt,
-          owner: { type: "board", agentId: null, userId: null, label: "Board" },
+          owner: { type: "board", agentId: null, userId: null, label: "User input" },
           action: {
             label: "Decide approval",
             detail:
@@ -6461,23 +6869,31 @@ async function blockedInboxIssueConditions(
   if (!shouldIncludePluginOperationIssues(filters))
     conditions.push(nonPluginOperationIssueCondition());
   if (filters?.labelId) {
-    const labeledIssueIds = await dbOrTx
-      .select({ issueId: issueLabels.issueId })
-      .from(issueLabels)
+    const [targetLabel] = await dbOrTx
+      .select()
+      .from(labels)
       .where(
-        and(
-          eq(issueLabels.companyId, companyId),
-          eq(issueLabels.labelId, filters.labelId),
-        ),
+        and(eq(labels.companyId, companyId), eq(labels.id, filters.labelId)),
       );
-    if (labeledIssueIds.length === 0)
+    if (!targetLabel) {
       return { conditions: [sql<boolean>`false`], contextUserId };
-    conditions.push(
-      inArray(
-        issues.id,
-        labeledIssueIds.map((row: { issueId: string }) => row.issueId),
-      ),
-    );
+    }
+    const key = effectiveLabelCatalogKey(targetLabel);
+    if (targetLabel.labelValue != null && targetLabel.labelValue !== "") {
+      conditions.push(
+        sql<boolean>`${issues.kvLabels}->>${key} = ${targetLabel.labelValue}`,
+      );
+    } else {
+      conditions.push(
+        sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${key}) OR EXISTS (
+          SELECT 1
+          FROM ${issueLabels} il
+          WHERE il.issue_id = ${issues.id}
+            AND il.company_id = ${companyId}
+            AND il.label_id = ${filters.labelId}
+        ))`,
+      );
+    }
   }
   if (filters?.updatedSince) {
     const since = new Date(filters.updatedSince);
@@ -6872,7 +7288,12 @@ export function issueService(db: Db) {
 
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<null>`null`,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
+      })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -6883,13 +7304,33 @@ export function issueService(db: Db) {
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<null>`null`,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
+      })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
     const [enriched] = await withIssueLabels(db, [row]);
     return enriched;
+  }
+
+  async function enrichIssueComments(rows: Array<typeof issueComments.$inferSelect>) {
+    if (rows.length === 0) return [];
+    const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
+      instanceSettings.getGeneral(),
+      projectHistoricalRunComments(rows),
+    ]);
+    const attributedComments =
+      await enrichCommentsWithDerivedAgentAttribution(projectedComments);
+    const enrichedComments =
+      await enrichCommentsWithFastResponseSource(attributedComments);
+    return enrichedComments.map((comment) =>
+      redactIssueComment(comment, censorUsernameInLogs),
+    );
   }
 
   async function projectHistoricalRunComments<
@@ -6942,6 +7383,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
       })
@@ -6980,7 +7422,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      currentByIssueId.set(row.issueId, { ...row, status });
+      const { wakeReason, ...rest } = row;
+      const scheduledRetryReason =
+        row.scheduledRetryReason === "ai_connection_pool_wait" &&
+        wakeReason === "provider_limit_retry"
+          ? "provider_limit_wait"
+          : row.scheduledRetryReason;
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
     }
     return currentByIssueId;
   }
@@ -7482,10 +7930,10 @@ export function issueService(db: Db) {
     companyId: string,
     labelIds: string[],
     dbOrTx: any = db,
-  ) {
-    if (labelIds.length === 0) return;
-    const existing = await dbOrTx
-      .select({ id: labels.id })
+  ): Promise<IssueLabelRow[]> {
+    if (labelIds.length === 0) return [];
+    const existing: IssueLabelRow[] = await dbOrTx
+      .select()
       .from(labels)
       .where(
         and(eq(labels.companyId, companyId), inArray(labels.id, labelIds)),
@@ -7493,6 +7941,7 @@ export function issueService(db: Db) {
     if (existing.length !== new Set(labelIds).size) {
       throw unprocessable("One or more labels are invalid for this company");
     }
+    return existing;
   }
 
   async function syncIssueLabels(
@@ -7500,18 +7949,99 @@ export function issueService(db: Db) {
     companyId: string,
     labelIds: string[],
     dbOrTx: any = db,
-  ) {
+    options?: {
+      currentKvLabels?: Record<string, string> | null;
+      preserveExistingEmptyTags?: boolean;
+      preserveTagKeys?: ReadonlySet<string>;
+    },
+  ): Promise<Record<string, string>> {
     const deduped = [...new Set(labelIds)];
-    await assertValidLabelIds(companyId, deduped, dbOrTx);
+    const selectedLabels = await assertValidLabelIds(companyId, deduped, dbOrTx);
+
+    let baseKv = options?.currentKvLabels;
+    if (!baseKv) {
+      const [row] = await dbOrTx
+        .select({ kvLabels: issues.kvLabels })
+        .from(issues)
+        .where(eq(issues.id, issueId));
+      baseKv = (row?.kvLabels ?? {}) as Record<string, string>;
+    }
+
+    const nextKv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(baseKv)) {
+      if (
+        isReservedKvLabelKey(k) ||
+        v !== "" ||
+        options?.preserveExistingEmptyTags ||
+        options?.preserveTagKeys?.has(k)
+      ) {
+        nextKv[k] = v;
+      }
+    }
+    for (const label of selectedLabels) {
+      if (label.labelValue != null && label.labelValue !== "") {
+        nextKv[effectiveLabelCatalogKey(label)] = label.labelValue;
+      } else {
+        const key = effectiveLabelCatalogKey(label);
+        if (!Object.prototype.hasOwnProperty.call(nextKv, key)) {
+          nextKv[key] = "";
+        }
+      }
+    }
+
+    await dbOrTx
+      .update(issues)
+      .set({ kvLabels: nextKv })
+      .where(eq(issues.id, issueId));
+
     await dbOrTx.delete(issueLabels).where(eq(issueLabels.issueId, issueId));
-    if (deduped.length === 0) return;
-    await dbOrTx.insert(issueLabels).values(
-      deduped.map((labelId) => ({
-        issueId,
-        labelId,
-        companyId,
-      })),
+    const tagOnlyIds = selectedLabels
+      .filter((l) => l.labelValue == null || l.labelValue === "")
+      .map((l) => l.id);
+    if (tagOnlyIds.length > 0) {
+      await dbOrTx.insert(issueLabels).values(
+        tagOnlyIds.map((labelId) => ({
+          issueId,
+          labelId,
+          companyId,
+        })),
+      );
+    }
+    return nextKv;
+  }
+
+  async function syncLegacyIssueLabelsFromKv(
+    issueId: string,
+    companyId: string,
+    kvLabels: Record<string, string>,
+    dbOrTx: any = db,
+  ) {
+    const companyCatalog: IssueLabelRow[] = await dbOrTx
+      .select()
+      .from(labels)
+      .where(eq(labels.companyId, companyId));
+    const tagKeys = new Set(
+      Object.entries(kvLabels)
+        .filter(([k, v]) => !isReservedKvLabelKey(k) && v === "")
+        .map(([k]) => k),
     );
+    const matchedTagLabelIds: string[] = [];
+    for (const row of companyCatalog) {
+      if (row.labelValue != null && row.labelValue !== "") continue;
+      if (tagKeys.has(effectiveLabelCatalogKey(row))) {
+        matchedTagLabelIds.push(row.id);
+      }
+    }
+    await dbOrTx.delete(issueLabels).where(eq(issueLabels.issueId, issueId));
+    if (matchedTagLabelIds.length > 0) {
+      await dbOrTx.insert(issueLabels).values(
+        matchedTagLabelIds.map((labelId) => ({
+          issueId,
+          labelId,
+          companyId,
+        })),
+      );
+    }
   }
 
   async function getIssueRelationSummaryMap(
@@ -8288,30 +8818,54 @@ export function issueService(db: Db) {
     },
 
     unreadInboxIssueIds: async (companyId: string, userId: string, readCondition: SQL<boolean>) => {
-      // Rank the visible Mine set before counting unread, just like the inbox.
-      // This projection never reads descriptions, run payloads, or recovery details.
       const participated = mineParticipationIssueIds(db, companyId, userId);
-      const eligible = db.select({ id: issues.id, updatedAt: issues.updatedAt })
-        .from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
-        eq(issues.companyId, companyId),
-        visibleIssueCondition(),
-        nonChatAndPassiveChannelCondition(companyId, userId),
-        nonPluginOperationIssueCondition(),
-        ne(issues.status, "cancelled"),
-        inboxVisibleForUserCondition(companyId, userId),
-        readCondition,
-      )).orderBy(asc(issues.id)).as("issues");
-      const rows = await db.select({ id: eligible.id }).from(eligible)
-        .orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(eligible.updatedAt), desc(eligible.id)).limit(100);
-      if (rows.length === 0) return [];
-      // Keep correlated predicates in WHERE (as in the list's user stats).
-      // A single-table Drizzle SELECT projection unqualifies nested columns.
-      return db.select({ id: issues.id }).from(issues).where(and(
-        eq(issues.companyId, companyId),
-        inArray(issues.id, rows.map((row) => row.id)),
-        unreadForUserCondition(companyId, userId),
-        readCondition,
-      )).then((unread) => unread.map((row) => row.id));
+      const eligible = db.$with("eligible").as(
+        db.select({ id: issues.id, updatedAt: issues.updatedAt })
+          .from(participated)
+          .innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`))
+          .where(and(
+            eq(issues.companyId, companyId),
+            visibleIssueCondition(),
+            nonChatAndPassiveChannelCondition(companyId, userId),
+            nonPluginOperationIssueCondition(),
+            ne(issues.status, "cancelled"),
+            inboxVisibleForUserCondition(companyId, userId),
+            readCondition,
+          )),
+      );
+      const latestComments = db.$with("latest_comments").as(
+        db.select({
+          issueId: issueComments.issueId,
+          latestCommentAt: sql<Date | null>`max(${issueComments.createdAt})`.as("latest_comment_at"),
+        })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, companyId),
+            sql`${issueComments.issueId} in (select id from "eligible")`,
+          ))
+          .groupBy(issueComments.issueId),
+      );
+      const topMine = db.$with("top_mine").as(
+        db.select({ id: eligible.id })
+          .from(eligible)
+          .leftJoin(latestComments, eq(latestComments.issueId, eligible.id))
+          .orderBy(
+            desc(issueCanonicalLastActivityAtExpr(companyId, {
+              issueId: sql`${eligible.id}`,
+              updatedAt: sql`${eligible.updatedAt}`,
+              latestCommentAt: sql`${latestComments.latestCommentAt}`,
+            })),
+            desc(eligible.updatedAt),
+            desc(eligible.id),
+          )
+          .limit(100),
+      );
+      return db.with(eligible, latestComments, topMine)
+        .select({ id: issues.id })
+        .from(topMine)
+        .innerJoin(issues, and(eq(issues.id, topMine.id), eq(issues.companyId, companyId)))
+        .where(unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true }))
+        .then((unread) => unread.map((row) => row.id));
     },
 
     list: async (companyId: string, filters?: IssueFilters, options?: IssueListOptions) => {
@@ -8394,6 +8948,9 @@ export function issueService(db: Db) {
       const participationCandidates = filters?.touchedCandidates === "participation"
         && touchedByUserId !== undefined && !hasSearch && !filters?.oneChildPerParent
         && options?.rows !== "blocker_attention_roots";
+      const agentParticipationCandidates = Boolean(filters?.participantAgentId)
+        && !participationCandidates && !hasSearch && !filters?.oneChildPerParent
+        && !filters?.issueIds && options?.rows !== "blocker_attention_roots";
       if (filters?.createdFromIssueId) {
         conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
       }
@@ -8428,7 +8985,7 @@ export function issueService(db: Db) {
       } else if (assigneeAgentFilter) {
         conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
       }
-      if (filters?.participantAgentId) {
+      if (filters?.participantAgentId && !agentParticipationCandidates) {
         conditions.push(
           participatedByAgentCondition(companyId, filters.participantAgentId),
         );
@@ -8476,22 +9033,32 @@ export function issueService(db: Db) {
         );
       }
       if (filters?.labelId) {
-        const labeledIssueIds = await db
-          .select({ issueId: issueLabels.issueId })
-          .from(issueLabels)
+        const [targetLabel] = await db
+          .select()
+          .from(labels)
           .where(
             and(
-              eq(issueLabels.companyId, companyId),
-              eq(issueLabels.labelId, filters.labelId),
+              eq(labels.companyId, companyId),
+              eq(labels.id, filters.labelId),
             ),
           );
-        if (labeledIssueIds.length === 0) return [];
-        conditions.push(
-          inArray(
-            issues.id,
-            labeledIssueIds.map((row) => row.issueId),
-          ),
-        );
+        if (!targetLabel) return [];
+        const key = effectiveLabelCatalogKey(targetLabel);
+        if (targetLabel.labelValue != null && targetLabel.labelValue !== "") {
+          conditions.push(
+            sql<boolean>`${issues.kvLabels}->>${key} = ${targetLabel.labelValue}`,
+          );
+        } else {
+          conditions.push(
+            sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${key}) OR EXISTS (
+              SELECT 1
+              FROM ${issueLabels} il
+              WHERE il.issue_id = ${issues.id}
+                AND il.company_id = ${companyId}
+                AND il.label_id = ${filters.labelId}
+            ))`,
+          );
+        }
       }
       if (filters?.updatedSince) {
         const since = new Date(filters.updatedSince);
@@ -8519,7 +9086,7 @@ export function issueService(db: Db) {
         ...issueListSelect,
         description: isCompactProjection ? sql<string | null>`NULL` : issueListSelect.description,
         descriptionTruncated: isCompactProjection ? sql<boolean>`false` : issueListSelect.descriptionTruncated,
-        kvLabels: isCompactProjection ? sql<IssueRow["kvLabels"]>`'{}'::jsonb` : issueListSelect.kvLabels,
+        kvLabels: issueListSelect.kvLabels,
         schemaBlocks: isCompactProjection ? sql<IssueRow["schemaBlocks"]>`'[]'::jsonb` : issueListSelect.schemaBlocks,
         resultSchemaRef: isCompactProjection ? sql<IssueRow["resultSchemaRef"]>`null` : issueListSelect.resultSchemaRef,
         assigneeAdapterOverrides: isCompactProjection ? sql<IssueRow["assigneeAdapterOverrides"]>`null` : issueListSelect.assigneeAdapterOverrides,
@@ -8558,6 +9125,8 @@ export function issueService(db: Db) {
         companyId,
         filters,
         participationCandidates,
+        agentParticipationCandidates,
+        participantAgentId: filters?.participantAgentId,
         touchedByUserId,
         inboxArchivedByUserId,
         hasSearch,
@@ -8639,10 +9208,33 @@ export function issueService(db: Db) {
                 return inboxArchiveRowsForIssues(db, companyId, contextUserId, archiveTargetIds);
               })
             : Promise.resolve([]),
-          inboxArchive?.mode === "include" && archivedCondition
+          inboxArchive?.mode === "include"
             ? timePhase("active_archives", async () => {
-              const archived = await db.select({ id: issues.id }).from(issues)
-                .where(and(eq(issues.companyId, companyId), inArray(issues.id, targetIds), archivedCondition));
+              const archived = await db
+                .select({ id: issues.id })
+                .from(issueInboxArchives)
+                .innerJoin(
+                  issues,
+                  and(
+                    eq(issues.companyId, issueInboxArchives.companyId),
+                    eq(issues.id, issueInboxArchives.issueId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(issueInboxArchives.companyId, companyId),
+                    eq(issueInboxArchives.userId, inboxArchive.userId),
+                    sql`${issueInboxArchives.issueId} = ANY(${sql.param(targetIds)}::uuid[])`,
+                    eq(issues.companyId, companyId),
+                    sql`${issues.id} = ANY(${sql.param(targetIds)}::uuid[])`,
+                    sql<boolean>`NOT ${inboxArchiveReactivatedCondition(companyId, inboxArchive.userId, {
+                      issueId: sql`${issues.id}`,
+                      status: sql`${issues.status}`,
+                      completedAt: sql`${issues.completedAt}`,
+                      archivedAt: sql`${issueInboxArchives.archivedAt}`,
+                    })}`,
+                  ),
+                );
               return new Set(archived.map(row => row.id));
             })
             : Promise.resolve(null),
@@ -8661,8 +9253,7 @@ export function issueService(db: Db) {
       const overlapPageQueryWithWave3 =
         pageIds !== null &&
         filters?.listProjection === "index" &&
-        !includeBlockedInboxAttention &&
-        inboxArchive?.mode !== "include";
+        !includeBlockedInboxAttention;
 
       if (overlapPageQueryWithWave3 && candidateSelection?.parentIdByIssueId) {
         options?.onPageRowRefs?.(
@@ -8674,7 +9265,12 @@ export function issueService(db: Db) {
       }
 
       const overlappedLabelsPromise = overlapPageQueryWithWave3
-        ? timePhase("labels", () => labelMapForIssues(db, pageIds))
+        ? timePhase("labels", () =>
+            Promise.all([
+              labelMapForIssues(db, pageIds),
+              companyLabelCatalogMap(db, [companyId]),
+            ]),
+          )
         : null;
       const overlappedWave3Promise = overlapPageQueryWithWave3
         ? startIdOnlyWave3(pageIds)
@@ -8689,30 +9285,28 @@ export function issueService(db: Db) {
         const position = new Map(pageIds.map((id, index) => [id, index]));
         pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
       }
-      const rows = pageRows.map((row) => ({
-        ...row,
-        description: decodeDatabaseTextPreview(
-          row.description,
-          ISSUE_LIST_DESCRIPTION_MAX_CHARS,
-        ),
-      }));
-      if (rows.length === 0) {
+      if (pageRows.length === 0) {
         await Promise.allSettled([
           overlappedLabelsPromise ?? Promise.resolve(),
           overlappedWave3Promise ?? Promise.resolve(),
         ]);
         return [] as IssueWithLabelsAndRun[];
       }
-      options?.onPageRows?.(rows);
+      for (let i = 0; i < pageRows.length; i++) {
+        pageRows[i]!.description = decodeDatabaseTextPreview(
+          pageRows[i]!.description,
+          ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+        );
+      }
+      options?.onPageRows?.(pageRows);
       if (!(overlapPageQueryWithWave3 && candidateSelection?.parentIdByIssueId)) {
-        options?.onPageRowRefs?.(rows);
+        options?.onPageRowRefs?.(pageRows);
       }
 
-      const issueIds = rows.map((row) => row.id);
-      // Both attention maps read external review waits for overlapping issues.
+      const issueIds = pageRows.map((row) => row.id);
       const readExternalReviewWaits = createExternalReviewWaitReader(db, companyId);
       const [
-        withLabels,
+        labelData,
         runMap,
         [
           statsRows,
@@ -8730,11 +9324,15 @@ export function issueService(db: Db) {
         ],
       ] = await Promise.all([
         overlappedLabelsPromise
-          ? overlappedLabelsPromise.then((labelsByIssueId) => attachIssueLabels(rows, labelsByIssueId))
-          : timePhase("labels", () => withIssueLabels(db, rows, { omitWatchdog: isCompactProjection })),
+          ? overlappedLabelsPromise.then(([labelsByIssueId, catalogByCompanyId]): LoadedIssueLabelData => ({
+              labelsByIssueId,
+              catalogByCompanyId,
+              watchdogByIssueId: undefined,
+            }))
+          : timePhase("labels", () => loadIssueLabelData(db, pageRows, { omitWatchdog: isCompactProjection })),
         filters?.listProjection === "index"
           ? Promise.resolve(new Map<string, IssueActiveRunRow>())
-          : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
+          : timePhase("active_runs", () => activeRunMapForIssues(db, pageRows)),
         overlappedWave3Promise ?? startIdOnlyWave3(issueIds),
         filters?.listProjection === "index" && !includeBlockedInboxAttention
           ? Promise.resolve([
@@ -8745,16 +9343,15 @@ export function issueService(db: Db) {
           : timePhase("attention", () => Promise.all([
               filters?.listProjection === "index"
                 ? Promise.resolve(new Map<string, IssueBlockerAttention>())
-                : timePhase("blocker_attention", () => listIssueBlockerAttentionMap(db, companyId, rows)),
+                : timePhase("blocker_attention", () => listIssueBlockerAttentionMap(db, companyId, pageRows)),
               filters?.listProjection === "index"
                 ? Promise.resolve(new Map<string, IssueReviewAttention>())
-                : timePhase("review_attention", () => listIssueReviewAttentionMap(db, companyId, rows, readExternalReviewWaits)),
+                : timePhase("review_attention", () => listIssueReviewAttentionMap(db, companyId, pageRows, readExternalReviewWaits)),
               includeBlockedInboxAttention
-                ? timePhase("blocked_inbox_attention", () => listIssueBlockedInboxAttentionMap(db, companyId, rows, readExternalReviewWaits))
+                ? timePhase("blocked_inbox_attention", () => listIssueBlockedInboxAttentionMap(db, companyId, pageRows, readExternalReviewWaits))
                 : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
             ] as const)),
       ]);
-      const withRuns = withActiveRuns(withLabels, runMap);
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
       );
@@ -8765,95 +9362,27 @@ export function issueService(db: Db) {
         archiveRows.map((row) => [row.issueId, row]),
       );
 
-      const archiveFields = (id: string) => inboxArchive
-        ? { isArchivedForMe: inboxArchive.mode === "archived" || activeArchiveIds?.has(id) === true }
-        : {};
-
-      if (!contextUserId) {
-        return withRuns.map((row) => {
-          const activity = lastActivityByIssueId.get(row.id);
-          const lastActivityAt =
-            latestIssueActivityAt(
-              row.updatedAt,
-              activity?.latestCommentAt ?? null,
-              activity?.latestLogAt ?? null,
-            ) ?? row.updatedAt;
-          return {
-            ...row,
-            ...archiveFields(row.id),
-            ...(includeBlockedBy
-              ? { blockedBy: blockedByMap.get(row.id) ?? [] }
-              : {}),
-            lastActivityAt,
-            ...(blockerAttentionByIssueId.has(row.id)
-              ? { blockerAttention: blockerAttentionByIssueId.get(row.id) }
-              : {}),
-            reviewAttention:
-              reviewAttentionByIssueId.get(row.id) ?? reviewAttentionNone(),
-            ...(includeBlockedInboxAttention
-              ? {
-                  blockedInboxAttention:
-                    blockedInboxAttentionByIssueId.get(row.id) ?? null,
-                }
-              : {}),
-            ...(includeLiveDescendantSummary
-              ? {
-                  liveDescendantCount:
-                    liveDescendantCountByIssueId.get(row.id)?.live ?? 0,
-                  runningDescendantCount:
-                    liveDescendantCountByIssueId.get(row.id)?.running ?? 0,
-                }
-              : {}),
-          };
-        });
-      }
-
-      return withRuns.map((row) => {
-        const activity = lastActivityByIssueId.get(row.id);
-        const lastActivityAt =
-          latestIssueActivityAt(
-            row.updatedAt,
-            activity?.latestCommentAt ?? null,
-            activity?.latestLogAt ?? null,
-          ) ?? row.updatedAt;
-        const userStats = statsByIssueId.get(row.id);
-        return {
-          ...row,
-          ...archiveFields(row.id),
-          ...activeInboxArchiveFields(
-            archiveByIssueId.get(row.id),
-            lastActivityAt,
-          ),
-          ...(includeBlockedBy
-            ? { blockedBy: blockedByMap.get(row.id) ?? [] }
-            : {}),
-          lastActivityAt,
-          ...(blockerAttentionByIssueId.has(row.id)
-            ? { blockerAttention: blockerAttentionByIssueId.get(row.id) }
-            : {}),
-          reviewAttention:
-            reviewAttentionByIssueId.get(row.id) ?? reviewAttentionNone(),
-          ...(includeBlockedInboxAttention
-            ? {
-                blockedInboxAttention:
-                  blockedInboxAttentionByIssueId.get(row.id) ?? null,
-              }
-            : {}),
-          ...(includeLiveDescendantSummary
-            ? {
-                liveDescendantCount:
-                  liveDescendantCountByIssueId.get(row.id)?.live ?? 0,
-                runningDescendantCount:
-                  liveDescendantCountByIssueId.get(row.id)?.running ?? 0,
-              }
-            : {}),
-          ...deriveIssueUserContext(row, contextUserId, {
-            isUnreadForMe: userStats?.isUnreadForMe ?? false,
-            myLastCommentAt: userStats?.myLastCommentAt ?? null,
-            myLastReadAt: userStats?.myLastReadAt ?? null,
-            lastExternalCommentAt: userStats?.lastExternalCommentAt ?? null,
-          }),
-        };
+      return assembleIssueListRows({
+        pageRows,
+        labelsByIssueId: labelData.labelsByIssueId,
+        catalogByCompanyId: labelData.catalogByCompanyId,
+        watchdogByIssueId: labelData.watchdogByIssueId,
+        runMap,
+        statsByIssueId,
+        lastActivityByIssueId,
+        archiveByIssueId,
+        activeArchiveIds,
+        inboxArchive,
+        includeBlockedBy,
+        blockedByMap,
+        blockerAttentionByIssueId,
+        reviewAttentionByIssueId,
+        includeBlockedInboxAttention,
+        blockedInboxAttentionByIssueId,
+        includeLiveDescendantSummary,
+        liveDescendantCountByIssueId,
+        contextUserId,
+        descriptionsDecoded: true,
       });
     },
 
@@ -10011,39 +10540,97 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
+      const isolatedWorkspacesEnabled = (
+        await instanceSettings.getExperimental()
+      ).enableIsolatedWorkspaces;
+      const inheritedProjectWorkspaceId =
+        issueData.projectWorkspaceId === undefined && childInheritsParentProject
+          ? (parent.projectWorkspaceId ?? null)
+          : null;
+      const hasExplicitStorageWorkspaceOverride =
+        issueData.workspaceSelection !== undefined ||
+        issueData.projectWorkspaceId != null ||
+        (isolatedWorkspacesEnabled && issueData.executionWorkspaceId != null);
       const hasExplicitExecutionWorkspaceOverride =
+        issueData.workspaceSelection !== undefined ||
         issueData.projectWorkspaceId !== undefined ||
-        issueData.executionWorkspaceId !== undefined ||
-        issueData.executionWorkspacePreference !== undefined ||
-        issueData.executionWorkspaceSettings !== undefined;
+        (isolatedWorkspacesEnabled &&
+          (issueData.executionWorkspaceId !== undefined ||
+            issueData.executionWorkspacePreference !== undefined ||
+            issueData.executionWorkspaceSettings !== undefined));
+      let detachIncompatibleInheritedProjectWorkspace = false;
+      let storageCompatibilityChecked = false;
+      if (
+        issueData.workspaceSelectionActor?.type === "agent" &&
+        !hasExplicitStorageWorkspaceOverride &&
+        (childProjectId || inheritedProjectWorkspaceId) &&
+        issueData.assigneeAgentId
+      ) {
+        storageCompatibilityChecked = true;
+        const storageProjectId = await resolveEffectiveStorageProjectId(childDb, {
+          companyId: parent.companyId,
+          projectId: childProjectId,
+          inheritedProjectWorkspaceId,
+        });
+        const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(childDb, {
+          companyId: parent.companyId,
+          projectId: storageProjectId,
+          assigneeAgentId: issueData.assigneeAgentId,
+          executionPolicy: issueData.executionPolicy,
+          executionWorkspaceSettings: isolatedWorkspacesEnabled
+            ? issueData.executionWorkspaceSettings
+            : null,
+        });
+        if (!storageCompatibility.compatible) {
+          if (issueData.projectIdExplicit) {
+            throw storageCompatibility.error;
+          }
+          detachIncompatibleInheritedProjectWorkspace = true;
+        }
+      }
       // The child keeps the parent's workspace strategy, never its files. The
       // strategy belongs to the parent's project, so it stays behind when the
       // child targets another project.
       // Only a parent realized from a project workspace has a strategy that
       // applies to the project base; a parent in its own task files does not.
-      const parentStrategy = childInheritsParentProject && parent.projectWorkspaceId
-        ? buildIndependentTaskWorkspaceSettings(parent.executionWorkspaceSettings)
-        : null;
+      const parentStrategy =
+        !detachIncompatibleInheritedProjectWorkspace &&
+        childInheritsParentProject &&
+        parent.projectWorkspaceId
+          ? buildIndependentTaskWorkspaceSettings(parent.executionWorkspaceSettings)
+          : null;
       const inheritedPreRealizationWorkspaceSettings =
-        !hasExplicitExecutionWorkspaceOverride
-          ? parentStrategy
-          : issueData.executionWorkspaceId === undefined && issueData.executionWorkspaceSettings
-            ? mergeExplicitWorkspaceSettings(
-                parentStrategy,
-                issueData.executionWorkspaceSettings as Record<string, unknown>,
-              )
-            : null;
+        detachIncompatibleInheritedProjectWorkspace
+          ? null
+          : !hasExplicitExecutionWorkspaceOverride
+            ? parentStrategy
+            : issueData.executionWorkspaceId === undefined && issueData.executionWorkspaceSettings
+              ? mergeExplicitWorkspaceSettings(
+                  parentStrategy,
+                  issueData.executionWorkspaceSettings as Record<string, unknown>,
+                )
+              : null;
       let child = await issueService(childDb).create(parent.companyId, {
         ...issueData,
+        ...(storageCompatibilityChecked ? { storageCompatibilityChecked: true } : {}),
+        ...(detachIncompatibleInheritedProjectWorkspace
+          ? {
+              workspaceSelection: { kind: "task_directory" as const },
+              workspaceSelectionSource: "task_default" as const,
+              executionWorkspaceSettings: undefined,
+            }
+          : {}),
         createdByAgentId: issueData.createdByAgentId ?? actorAgentId,
         parentId: parent.id,
         projectId: childProjectId,
         projectWorkspaceId:
-          issueData.projectWorkspaceId !== undefined
-            ? issueData.projectWorkspaceId
-            : (childInheritsParentProject
-                ? parent.projectWorkspaceId
-                : undefined),
+          detachIncompatibleInheritedProjectWorkspace
+            ? null
+            : issueData.projectWorkspaceId !== undefined
+              ? issueData.projectWorkspaceId
+              : (childInheritsParentProject
+                  ? parent.projectWorkspaceId
+                  : undefined),
         goalId: issueData.goalId ?? parent.goalId,
         actorResponsibleUserId: issueData.actorResponsibleUserId ?? null,
         trustExplicitResponsibleUserId:
@@ -10485,7 +11072,11 @@ export function issueService(db: Db) {
       if (pluginOrigin) data = { ...data, createdByAgentId: pluginOrigin.agentId,
         createdByUserId: null, actorRunId: pluginOrigin.runId ?? data.actorRunId };
       const {
-        workspaceSelection, workspaceSelectionSource = "explicit", workspaceSelectionActor,
+        workspaceSelection: rawWorkspaceSelection,
+        workspaceSelectionSource: rawWorkspaceSelectionSource = "explicit",
+        workspaceSelectionActor,
+        projectIdExplicit,
+        storageCompatibilityChecked,
         initialPlan,
         conversationHandoff,
         isExplicitBoardHandoff,
@@ -10713,6 +11304,8 @@ export function issueService(db: Db) {
           blockedByIssueIds,
         });
 
+        let workspaceSelection = rawWorkspaceSelection;
+        let workspaceSelectionSource = rawWorkspaceSelectionSource;
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, companyId);
         let projectWorkspaceId = issueData.projectWorkspaceId ?? null;
         let executionWorkspaceId = issueData.executionWorkspaceId ?? null;
@@ -10727,6 +11320,10 @@ export function issueService(db: Db) {
           : (inheritExecutionWorkspaceFromIssueId ??
             requestedParentId ??
             null);
+        const hasExplicitStorageWorkspaceOverride =
+          (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
+          issueData.projectWorkspaceId != null ||
+          issueData.executionWorkspaceId != null;
         const hasExplicitExecutionWorkspaceOverride =
           (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
           issueData.projectWorkspaceId !== undefined ||
@@ -10789,6 +11386,38 @@ export function issueService(db: Db) {
               inheritedIndependentSettings,
               executionWorkspaceSettings,
             );
+          }
+        }
+        if (
+          !storageCompatibilityChecked &&
+          workspaceSelectionActor?.type === "agent" &&
+          !hasExplicitStorageWorkspaceOverride &&
+          workspaceSelection === undefined &&
+          (issueData.projectId || projectWorkspaceId) &&
+          issueData.assigneeAgentId
+        ) {
+          const storageProjectId = await resolveEffectiveStorageProjectId(tx, {
+            companyId,
+            projectId: issueData.projectId,
+            inheritedProjectWorkspaceId: inheritedWorkspaceSelection ? projectWorkspaceId : null,
+          });
+          const storageCompatibility = await evaluateAssigneeProjectStorageCompatibility(tx, {
+            companyId,
+            projectId: storageProjectId,
+            assigneeAgentId: issueData.assigneeAgentId,
+            executionPolicy: issueData.executionPolicy,
+            executionWorkspaceSettings,
+          });
+          if (!storageCompatibility.compatible) {
+            if (projectIdExplicit) {
+              throw storageCompatibility.error;
+            }
+            workspaceSelection = { kind: "task_directory" };
+            workspaceSelectionSource = "task_default";
+            inheritedWorkspaceSelection = false;
+            projectWorkspaceId = null;
+            inheritedIndependentSettings = null;
+            executionWorkspaceSettings = null;
           }
         }
         const workspaceActor: AuthorizationActor = workspaceSelectionActor ?? (issueData.createdByUserId
@@ -10919,7 +11548,8 @@ export function issueService(db: Db) {
         }
         if (
           isolatedWorkspacesEnabled &&
-          issueData.executionWorkspaceSettings !== undefined
+          issueData.executionWorkspaceSettings !== undefined &&
+          workspaceIntent?.selection.kind !== "task_directory"
         ) {
           assertExplicitPinnedWorktreeIssueRunnable({
             projectId: issueData.projectId ?? null,
@@ -11203,7 +11833,16 @@ export function issueService(db: Db) {
           });
         }
         if (inputLabelIds) {
-          await syncIssueLabels(issue.id, companyId, inputLabelIds, tx);
+          issue.kvLabels = await syncIssueLabels(
+            issue.id,
+            companyId,
+            inputLabelIds,
+            tx,
+            {
+              currentKvLabels: issue.kvLabels ?? {},
+              preserveExistingEmptyTags: true,
+            },
+          );
         }
         if (blockedByIssueIds !== undefined) {
           await syncBlockedByIssueIds(
@@ -11602,8 +12241,6 @@ export function issueService(db: Db) {
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorRunId?: string | null;
-        /** Server-owned transfer being applied; never accepted from HTTP input. */
-        caseHandoffId?: string;
         actorRunStopId?: string | null;
         actorUserId?: string | null;
         companyGuard?: string;
@@ -11711,7 +12348,6 @@ export function issueService(db: Db) {
         blockedByIssueIds,
         actorAgentId,
         actorRunId,
-        caseHandoffId,
         actorRunStopId,
         actorUserId,
         companyGuard,
@@ -12048,8 +12684,13 @@ export function issueService(db: Db) {
           });
         }
         if (kvLabelsPatch !== undefined) {
-          patch.kvLabels = mergeIssueKvLabelsOrThrow(
+          const existingLegacyMap = await labelMapForIssues(tx, [id]);
+          const mergedBase = mergeLegacyLabelsIntoKvLabels(
             receiptExisting.kvLabels ?? {},
+            existingLegacyMap.get(id) ?? [],
+          );
+          patch.kvLabels = mergeIssueKvLabelsOrThrow(
+            mergedBase,
             kvLabelsPatch,
           );
         }
@@ -12061,7 +12702,6 @@ export function issueService(db: Db) {
             (receiptExisting.status !== "done" || issueData.executionPolicy !== undefined)) {
           await assertRequiredQualityReviewComplete(tx as Db, { ...receiptExisting, executionPolicy: issueData.executionPolicy === undefined ? receiptExisting.executionPolicy : issueData.executionPolicy }, true);
         }
-        if (actorRunId) await assertNoCaseHandoffMutation(tx, actorRunId, id);
         if (expectedStatusVersion !== undefined && (
           receiptExisting.statusVersion !== expectedStatusVersion || receiptExisting.status !== "backlog"
         )) {
@@ -12223,10 +12863,10 @@ export function issueService(db: Db) {
           if (review) throw conflict("This task is waiting for a connection review. Finish unrelated work, then yield in_review without retrying the governed call.", { code: "tool_review_pending", actionRequestId: review.id });
         }
 
-        const [previousLabelsByIssueId, previousRelationSummaries] = await Promise.all([
+        const [previousEnrichedForLabels, previousRelationSummaries] = await Promise.all([
           nextLabelIds !== undefined
-            ? labelMapForIssues(tx, [id])
-            : Promise.resolve(new Map<string, IssueLabelRow[]>()),
+            ? withIssueLabels(tx, [receiptExisting], { omitWatchdog: true })
+            : Promise.resolve([] as IssueWithLabels[]),
           blockedByIssueIds !== undefined
             ? getIssueRelationSummaryMap(existing.companyId, [id], tx)
             : Promise.resolve(new Map<string, IssueRelationSummaryMap>()),
@@ -12252,16 +12892,8 @@ export function issueService(db: Db) {
           projectGoalId: nextProjectGoalId,
           defaultGoalId: defaultCompanyGoal?.id ?? null,
         });
-        // Ownership changes invalidate observed handoff versions even if status
-        // stays the same, including an A -> B -> A assignment race.
-        if (issueData.status === "done" || issueData.status === "cancelled") {
-          await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
-            reason: `Task was marked ${issueData.status}`, agentTransfersOnly: issueData.status === "done", publications: activityPublications });
-        }
         if ((issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId)) {
-          await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
-            reason: "Task assignment changed", exceptId: caseHandoffId, publications: activityPublications });
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
@@ -12377,10 +13009,6 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
-        if (updated.status === "done") {
-          await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
-            publications: activityPublications });
-        }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
             task: updated, actor: workspaceSelectionActor,
@@ -12557,10 +13185,36 @@ export function issueService(db: Db) {
           }
         }
         if (nextLabelIds !== undefined) {
-          await syncIssueLabels(
+          const explicitTagKeys = kvLabelsPatch
+            ? new Set(
+                Object.entries(kvLabelsPatch)
+                  .filter(([, value]) => value === "")
+                  .map(([key]) => key),
+              )
+            : undefined;
+          updated.kvLabels = await syncIssueLabels(
             updated.id,
             existing.companyId,
             nextLabelIds,
+            tx,
+            {
+              currentKvLabels: updated.kvLabels ?? {},
+              preserveTagKeys: explicitTagKeys,
+            },
+          );
+          if (explicitTagKeys && explicitTagKeys.size > 0) {
+            await syncLegacyIssueLabelsFromKv(
+              updated.id,
+              existing.companyId,
+              updated.kvLabels ?? {},
+              tx,
+            );
+          }
+        } else if (kvLabelsPatch !== undefined) {
+          await syncLegacyIssueLabelsFromKv(
+            updated.id,
+            existing.companyId,
+            updated.kvLabels ?? {},
             tx,
           );
         }
@@ -12641,9 +13295,7 @@ export function issueService(db: Db) {
             ...(nextLabelIds !== undefined
               ? {
                   labelIds: {
-                    from: (previousLabelsByIssueId.get(id) ?? []).map(
-                      (label) => label.id,
-                    ),
+                    from: previousEnrichedForLabels[0]?.labelIds ?? [],
                     to: enriched.labelIds,
                   },
                 }
@@ -13482,22 +14134,110 @@ export function issueService(db: Db) {
 
     createLabel: async (
       companyId: string,
-      data: Pick<typeof labels.$inferInsert, "name" | "color">,
-    ) => {
-      const [created] = await db
-        .insert(labels)
-        .values({
-          companyId,
-          name: data.name.trim(),
-          color: data.color,
-        })
-        .returning();
-      return created;
-    },
+      data: CreateIssueLabel,
+    ) =>
+      db.transaction(async (tx) => {
+        const labelValue =
+          data.labelValue !== undefined &&
+          data.labelValue !== null &&
+          data.labelValue.length > 0
+            ? data.labelValue
+            : null;
+        const labelKey =
+          data.labelKey ?? normalizeLabelNameToKvKey(data.name ?? "label");
+        const name =
+          data.name?.trim() ||
+          (labelValue ? `${labelKey}=${labelValue}` : labelKey);
+
+        const existingRows = await tx
+          .select()
+          .from(labels)
+          .where(eq(labels.companyId, companyId));
+
+        const matchingKeyVal = existingRows.find((row) => {
+          const rowVal =
+            row.labelValue && row.labelValue.length > 0 ? row.labelValue : null;
+          return (
+            effectiveLabelCatalogKey(row) === labelKey && rowVal === labelValue
+          );
+        });
+
+        const conflictingByName = existingRows.find(
+          (row) => row.name === name && row.id !== matchingKeyVal?.id,
+        );
+        if (conflictingByName) {
+          throw conflict(
+            `A label named "${name}" already exists for a different key or value`,
+          );
+        }
+
+        if (matchingKeyVal) {
+          const [updated] = await tx
+            .update(labels)
+            .set({
+              name,
+              labelKey,
+              labelValue,
+              color: data.color,
+              updatedAt: new Date(),
+            })
+            .where(eq(labels.id, matchingKeyVal.id))
+            .returning();
+          return updated;
+        }
+
+        const [created] = await tx
+          .insert(labels)
+          .values({
+            companyId,
+            name,
+            labelKey,
+            labelValue,
+            color: data.color,
+          })
+          .returning();
+        return created;
+      }),
+
+    updateLabel: async (id: string, data: UpdateIssueLabel) =>
+      db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(labels)
+          .where(eq(labels.id, id));
+        if (!existing) return null;
+        const patch: Partial<typeof labels.$inferInsert> = {
+          updatedAt: new Date(),
+        };
+        if (data.name !== undefined) patch.name = data.name.trim();
+        if (data.color !== undefined) patch.color = data.color;
+        if (!existing.labelKey) {
+          patch.labelKey = effectiveLabelCatalogKey(existing);
+        }
+        const [updated] = await tx
+          .update(labels)
+          .set(patch)
+          .where(eq(labels.id, id))
+          .returning();
+        return updated ?? null;
+      }),
 
     deleteLabel: async (id: string) => db.transaction(async tx => {
-      const [label] = await tx.select({ companyId: labels.companyId }).from(labels).where(eq(labels.id, id));
+      const [label] = await tx.select().from(labels).where(eq(labels.id, id));
       if (!label) return null;
+      if (!label.labelValue || label.labelValue === "") {
+        const tagKey = effectiveLabelCatalogKey(label);
+        await tx
+          .update(issues)
+          .set({ kvLabels: sql`${issues.kvLabels} - ${tagKey}` })
+          .where(
+            and(
+              eq(issues.companyId, label.companyId),
+              sql`jsonb_exists(${issues.kvLabels}, ${tagKey})`,
+              sql`${issues.kvLabels}->>${tagKey} = ''`,
+            ),
+          );
+      }
       await notifyStatusCardIssueChange(tx, label.companyId);
       return tx.delete(labels).where(eq(labels.id, id)).returning().then(rows => rows[0] ?? null);
     }),
@@ -13578,15 +14318,83 @@ export function issueService(db: Db) {
         );
 
       const comments = limit ? await query.limit(limit) : await query;
-      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      const projectedComments = await projectHistoricalRunComments(comments);
-      const attributedComments =
-        await enrichCommentsWithDerivedAgentAttribution(projectedComments);
-      const enrichedComments =
-        await enrichCommentsWithFastResponseSource(attributedComments);
-      return enrichedComments.map((comment) =>
-        redactIssueComment(comment, censorUsernameInLogs),
+      return enrichIssueComments(comments);
+    },
+
+    /**
+     * Fetch the bounded recent-comment window for `/recent-comments` and
+     * `/chat-bootstrap`, running comment enrichment and redaction once on the
+     * deduplicated set instead of repeating them for each slice.
+     */
+    listRecentCommentWindow: async (issue: {
+      id: string;
+      companyId: string;
+      description?: string | null;
+      conversationAgentId?: string | null;
+    }) => {
+      const baseCondition = and(
+        eq(issueComments.issueId, issue.id),
+        eq(issueComments.companyId, issue.companyId),
       );
+      if (issue.conversationAgentId) {
+        const recent = await db
+          .select()
+          .from(issueComments)
+          .where(baseCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(21);
+        const comments = await enrichIssueComments(recent.slice(0, 20));
+        return {
+          conversation: true as const,
+          comments,
+          latestCommentId: comments[0]?.id ?? null,
+          oldestCommentId: comments.at(-1)?.id ?? null,
+          hasMore: recent.length > 20,
+        };
+      }
+
+      const humanCondition = and(
+        baseCondition,
+        or(
+          eq(issueComments.authorType, "user"),
+          and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
+        )!,
+      );
+      const [recent, human, firstInstruction] = await Promise.all([
+        db
+          .select()
+          .from(issueComments)
+          .where(baseCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(7),
+        db
+          .select()
+          .from(issueComments)
+          .where(humanCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(1),
+        issue.description?.trim()
+          ? Promise.resolve([] as Array<typeof issueComments.$inferSelect>)
+          : db
+              .select()
+              .from(issueComments)
+              .where(humanCondition)
+              .orderBy(asc(issueComments.createdAt), asc(issueComments.id))
+              .limit(1),
+      ]);
+      const dedupedRaw = [
+        ...new Map(
+          [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
+        ).values(),
+      ];
+      const comments = await enrichIssueComments(dedupedRaw);
+      const included = new Set(comments.map((comment) => comment.id));
+      return {
+        conversation: false as const,
+        comments,
+        latestCommentId: recent[0]?.id ?? null,
+        hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+      };
     },
 
     getCommentCursor: async (issueId: string) => {
@@ -13802,7 +14610,9 @@ export function issueService(db: Db) {
         return options?.authorizationReason ===
           CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
           ? retryNativeChatReviewPresentation(append)
-          : append();
+          : actor.agentId && actor.runId && !actor.userId
+            ? retryTransientLockContention(append)
+            : append();
       }
       // For caller-owned transactions that have not locked the issue row yet,
       // acquire the privacy-tree lock before issueQuery.for("update") so all
@@ -14405,15 +15215,76 @@ export function issueService(db: Db) {
               runId: createdByRunId,
             })
           : false;
-        const bindings =
-          interactionOwnsProviderReply || chatFinalOwnsProviderReply
-            ? []
-            : await resolveChatOriginPublicationBindings(
-                dbOrTx,
-                issue.companyId,
-                issueId,
-                createdByRunId,
+        let bindings: ChatPublicationBinding[] = [];
+        if (!interactionOwnsProviderReply) {
+          if (!chatFinalOwnsProviderReply) {
+            bindings = await resolveChatOriginPublicationBindings(
+              dbOrTx,
+              issue.companyId,
+              issueId,
+              createdByRunId,
+            );
+          } else if (
+            metadata?.authorizationReason === "paperclip_runner_protocol" &&
+            !metadata.attachmentPreparation
+          ) {
+            // During an active live Speko voice call, agents are instructed to
+            // call report_progress every 10-20 seconds so the caller hears
+            // spoken progress instead of dead air. Allow those mid-run updates
+            // to publish ONLY to bindings backed by an active live Speko voice
+            // session; file-preparation comments (metadata.attachmentPreparation),
+            // non-Speko chat bindings, and ended calls keep
+            // chatFinalOwnsProviderReply enforced.
+            const candidateBindings = await resolveChatOriginPublicationBindings(
+              dbOrTx,
+              issue.companyId,
+              issueId,
+              createdByRunId,
+            );
+            if (candidateBindings.length > 0) {
+              const activeVoiceSessions: Array<{
+                endpointId: string;
+                conversationId: string;
+              }> = await dbOrTx
+                .select({
+                  endpointId: chatVoiceSessions.endpointId,
+                  conversationId: chatVoiceSessions.conversationId,
+                })
+                .from(chatVoiceSessions)
+                .innerJoin(
+                  chatEndpoints,
+                  and(
+                    eq(chatEndpoints.id, chatVoiceSessions.endpointId),
+                    eq(chatEndpoints.companyId, chatVoiceSessions.companyId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(chatVoiceSessions.companyId, issue.companyId),
+                    eq(chatVoiceSessions.issueId, issueId),
+                    eq(chatEndpoints.provider, "speko"),
+                    inArray(
+                      chatVoiceSessions.endpointId,
+                      candidateBindings.map((b) => b.endpointId),
+                    ),
+                    inArray(
+                      chatVoiceSessions.conversationId,
+                      candidateBindings.map((b) => b.conversationId),
+                    ),
+                    inArray(chatVoiceSessions.state, ["connecting", "active"]),
+                    isNull(chatVoiceSessions.endedAt),
+                    gt(chatVoiceSessions.expiresAt, new Date()),
+                  ),
+                );
+              const liveVoiceKeys = new Set(
+                activeVoiceSessions.map((s) => `${s.endpointId}:${s.conversationId}`),
               );
+              bindings = candidateBindings.filter((b) =>
+                liveVoiceKeys.has(`${b.endpointId}:${b.conversationId}`),
+              );
+            }
+          }
+        }
         const publicationCreatedAt = new Date();
         for (const binding of bindings) {
           await measureRunPhase("response.publish", () => dbOrTx.transaction(async (tx: DbTransaction) => {
@@ -15128,6 +15999,9 @@ export function issueService(db: Db) {
         goal: a.goalId ? (goalMap.get(a.goalId) ?? null) : null,
       }));
     },
+    assertReassignmentStorageCompatible: (
+      input: Parameters<typeof assertTaskReassignmentStorageCompatible>[1],
+    ) => assertTaskReassignmentStorageCompatible(db, input),
   };
 
   type IssueServiceApi = typeof service & {

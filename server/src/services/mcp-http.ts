@@ -263,6 +263,51 @@ export function mcpModernErrorOf(payload: unknown): McpModernError | null {
   };
 }
 
+/**
+ * The modern protocol error in a failed MCP response, read from a bounded
+ * prefix of its body within a hard deadline. The transport's response timeout
+ * only fires when the server goes silent, so a body that trickles in small
+ * chunks would otherwise hold the caller open. Null when the body is absent,
+ * unreadable, too slow, or carries any other error. Always cancels the body.
+ */
+export async function readMcpModernErrorResponse(
+  response: Response,
+  options: { timeoutMs?: number; maxBytes?: number } = {},
+): Promise<McpModernError | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const maxBytes = options.maxBytes ?? 64 * 1024;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), options.timeoutMs ?? 2_000);
+    timer.unref?.();
+  });
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    while (bytes < maxBytes) {
+      const next = await Promise.race([reader.read(), deadline]);
+      if (next === "timeout") return null;
+      if (next.done) break;
+      bytes += next.value.byteLength;
+      text += decoder.decode(next.value, { stream: true });
+    }
+    return mcpModernErrorOf(parseMcpHttpResponseBody(text, response.headers.get("content-type")));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    // Cancelling the reader stops the remote read; a pending read settles as done.
+    void reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // A still-pending read may keep the lock in older stream implementations.
+    }
+  }
+}
+
 async function readSmallBody(response: Response, maxBytes = 64 * 1024): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return (await response.text()).slice(0, maxBytes);

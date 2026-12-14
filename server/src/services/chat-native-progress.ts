@@ -12,7 +12,7 @@ import { SAFE_NATIVE_CHAT_PROGRESS_EVENT_TYPES, safeNativeChatProgressForEvent }
 import { columnPlaceholder, preparedStatements } from "./prepared-statements.js";
 
 import { runSecretRedactionVersionSql } from "./run-secret-redaction.js";
-import { nativeChatProgressPolicy, nativeProgressBaseEligible, nativeProgressEventEligible } from "./chat-native-progress-policy.js";
+import { NATIVE_PUBLIC_PROGRESS_PHASE, nativeChatProgressPolicy, nativeProgressBaseEligible, nativeProgressEventEligible } from "./chat-native-progress-policy.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 
 type SafeNativeChatProgressCandidate = {
@@ -300,6 +300,7 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
             id: heartbeatRunEvents.id,
             seq: heartbeatRunEvents.seq,
             eventType: heartbeatRunEvents.eventType,
+            payload: heartbeatRunEvents.payload,
             createdAt: heartbeatRunEvents.createdAt,
           })
           .from(heartbeatRunEvents)
@@ -329,9 +330,11 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
         }
         const publicNote = policy.latestPublicNote ? publicNotes.get(noteKey) ?? null : null;
         const publicText = publicNote?.text ?? null;
-        const progress = publicText ? { phase: "public", text: publicText } : safeNativeChatProgressForEvent(
+        const progress = publicText ? { phase: NATIVE_PUBLIC_PROGRESS_PHASE, text: publicText } : safeNativeChatProgressForEvent(
           currentEvent.eventType,
           row.agentName,
+          currentEvent.payload,
+          row.runId,
         );
         if (!progress) return 0;
 
@@ -354,6 +357,7 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
         const progressKeyPrefix = `${baseKey}:native:`;
         const previousProgress = await tx
           .select({
+            id: chatPublications.id,
             createdAt: chatPublications.createdAt,
             idempotencyKey: chatPublications.idempotencyKey,
             payload: chatPublications.payload,
@@ -369,10 +373,11 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
               eq(chatPublications.issueId, row.issueId),
               like(chatPublications.idempotencyKey, `${progressKeyPrefix}%`),
             ),
-          );
+          )
+          .orderBy(desc(chatPublications.createdAt), desc(chatPublications.id));
         if (publicText) {
           if (previousProgress.some(publication => publication.payload.text.split("\n\n")[0] === publicText)) return 0;
-        } else if (previousProgress.some(publication => publication.idempotencyKey.startsWith(`${progressKeyPrefix}${progress.phase}:`))) return 0;
+        } else if (previousProgress[0]?.idempotencyKey.startsWith(`${progressKeyPrefix}${progress.phase}:`)) return 0;
         const bindings = await resolveChatOriginPublicationBindings(
           tx,
           row.companyId,
@@ -425,7 +430,7 @@ export async function reconcileNativeChatProgress(db: Db, options: NativeProgres
         if (explicitlyAuthoredFinal.length > 0) return 0;
 
         const delivery = policy.nextDelivery({ base: currentBase, previous: previousProgress,
-          eventCreatedAt: currentEvent.createdAt, now: Date.now() });
+          eventCreatedAt: currentEvent.createdAt, now: Date.now(), hasPublicNote: publicText !== null });
         if (delivery.dueAt !== undefined) defer(delivery.dueAt);
         if (!delivery.ready) return 0;
 

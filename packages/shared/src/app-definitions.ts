@@ -44,6 +44,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "google-people",
   "google-workspace-search",
   "google-workspace",
+  "google-workspace-closed-beta",
   "github",
   "github-code-review-bot",
   "github-copilot",
@@ -52,6 +53,15 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "microsoft-teams",
   "telegram",
   "imessage-photon",
+  "trello",
+  "customer-io",
+  "figma",
+  "hubspot",
+  "dropbox",
+  "attio",
+  "canva",
+  "otter-ai",
+  "apollo",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -222,6 +232,25 @@ export function getAvailableConnectionMethod(
   return methodKey
     ? methods.find((method) => method.key === methodKey) ?? null
     : getRecommendedConnectionMethod(methods);
+}
+
+/**
+ * Methods removed from new connection setup that remain reconnectable on the
+ * server for previously persisted connections.
+ */
+const RETIRED_RECONNECTABLE_CONNECTION_METHODS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  buffer: new Set(["mcp-oauth"]),
+};
+
+export function isRetiredReconnectableConnectionMethod(
+  slug: string | null | undefined,
+  methodKey: string | null | undefined,
+): boolean {
+  return Boolean(
+    slug && methodKey && RETIRED_RECONNECTABLE_CONNECTION_METHODS[slug]?.has(methodKey),
+  );
 }
 
 export function connectionMethodSupportsAutomaticOAuth(method: ConnectionMethodDef | null | undefined): boolean {

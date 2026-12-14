@@ -1,5 +1,6 @@
 import { connectionAgentInstructionsSchema } from "../connection-instructions.js";
 import { isRemoteMcpConnectorMethod } from "../remote-mcp-connectors.js";
+import { isGoogleWorkspaceUnifiedSlug } from "../google-workspace-connectors.js";
 import { APP_DEFINITIONS } from "../app-definitions.generated.js";
 import { z } from "zod";
 import {
@@ -506,7 +507,7 @@ export const connectToolAppSchema = z.object({
   /** Same-company agent that owns a dedicated provider identity. */
   subjectAgentId: z.string().guid().optional(),
 }).superRefine((value, ctx) => {
-  if (value.workspaceServices && value.galleryKey !== "google-workspace") {
+  if (value.workspaceServices && !isGoogleWorkspaceUnifiedSlug(value.galleryKey)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workspaceServices"], message: "Service selection requires Google Workspace" });
   }
   if (value.configValues) rejectSensitiveConfigKeys(value.configValues, ctx, ["configValues"]);
@@ -599,6 +600,13 @@ export const startToolOAuthSchema = z.object({
 }).default({});
 
 export type StartToolOAuth = z.infer<typeof startToolOAuthSchema>;
+
+export const completeToolOAuthCodeSchema = z.object({
+  input: z.string().trim().min(1, "Paste an authorization code or callback URL").max(8192),
+  state: z.string().trim().min(1).max(512).optional(),
+}).strict();
+
+export type CompleteToolOAuthCode = z.infer<typeof completeToolOAuthCodeSchema>;
 
 export const upsertToolCatalogEntrySchema = z.object({
   applicationId: z.string().guid(),

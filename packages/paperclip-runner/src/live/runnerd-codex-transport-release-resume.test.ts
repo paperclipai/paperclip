@@ -79,10 +79,10 @@ async function nativeWire(port: number, path: string, closeGate?: Promise<void>)
   });
 }
 
-it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cache adoption", "acpx cache adoption", "acpx slow restart", "unavailable", "claim cancellation", "expired ticket", "late claim reply", "held past deadline", "release admission", "no cleanup callback", "adoption no cleanup callback", "resume no cleanup callback", "deferred turn after close", "late wire close", "empty goal snapshot", "early claim", "early claim abandoned", "early claim cancellation", "early claim expired", "early claim stale ticket", "relaunched same build", "relaunched incompatible build", "relaunched flush retry"] as const)(
+it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cache adoption", "acpx cache adoption", "acpx relaunched adoption", "acpx slow restart", "unavailable", "claim cancellation", "expired ticket", "late claim reply", "held past deadline", "release admission", "no cleanup callback", "adoption no cleanup callback", "resume no cleanup callback", "deferred turn after close", "late wire close", "empty goal snapshot", "early claim", "early claim abandoned", "early claim cancellation", "early claim expired", "early claim stale ticket", "relaunched same build", "relaunched incompatible build", "relaunched flush retry"] as const)(
   "releases and resumes the native Codex source before attachment (%s)", async mode => {
     const root = await mkdtemp(join(tmpdir(), "runner-release-resume-"));
-    const acpx = mode === "acpx cache adoption" || mode === "acpx slow restart";
+    const acpx = mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "acpx slow restart";
     const sidecar = join(root, "sidecar"), sidecarScript = join(root, "sidecar-entry");
     const restartStarted = join(root, "restart-started");
     if (acpx) {
@@ -100,6 +100,8 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
     const port = address.port;
     await new Promise<void>(resolve => listener.close(() => resolve()));
     const fixture = createPrivateHostControlFixture();
+    let relaunchFixture: ReturnType<typeof createPrivateHostControlFixture> | undefined;
+    let launchSpec: Parameters<typeof fixture.launch>[0] | undefined;
     const identity = { runnerInstanceId: "retained-runner", environmentLeaseId: "retained-lease", runId: "source-run",
       normalizedSessionId: "retained-session", turnId: "source-turn", itemId: "source-item" };
     const binary = defaultCapabilityRunnerdBinary();
@@ -146,7 +148,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
         checkpoint: mode === "no cleanup callback" || mode === "deferred turn after close" || (mode === "adoption no cleanup callback" && adopting) || (mode === "resume no cleanup callback" && claimAccepted) ? undefined : async (settlement: "settled" | "unsettled") => {
           expect(settlement).toBe("unsettled");
           closeCheckpoint += 1;
-          await fixture.close();
+          await (relaunchFixture ?? fixture).close();
         },
         release: async () => { socket?.close(); },
       };
@@ -154,7 +156,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
     const pair = {
       release: vi.fn(async (source: typeof identity) => {
         const state = await read(runnerFile);
-        const result = await fixture.request({ op: "park", id: parkId(source), identity: source,
+        const result = await (relaunchFixture ?? fixture).request({ op: "park", id: parkId(source), identity: source,
           lastControllerCommandSeq: state.lastControllerCommandSeq, ackedSourceSeq: state.ackedSourceSeq });
         if (result.status !== "parked") throw new Error("Fixture park receipt unavailable");
         if (mode === "late wire close" && source.runId === identity.runId) expect(authority!.activeRunnerConnectionCount()).toBe(1);
@@ -167,6 +169,17 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
         if (mode === "unavailable") {
           expect(handle?.isExitConfirmed?.()).toBe(true);
           return "unavailable";
+        }
+        if (mode === "acpx relaunched adoption") {
+          await fixture.close();
+          relaunchFixture = createPrivateHostControlFixture();
+          handle = relaunchFixture.launch({
+            ...launchSpec!,
+            args: [...launchSpec!.args, "--acpx-park-relaunch"],
+            environment: { ...launchSpec!.environment, PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: ticket },
+          });
+          const { version, digest: runnerDigest } = readRunnerdArtifactBinding(binary);
+          return { outcome: "resumed", runner: { version, digest: runnerDigest } };
         }
         const result = await fixture.request({ op: "claim", id: `claim_${claimantRunId}`,
           parkId: parkId(source), bootstrapTicket: ticket });
@@ -191,7 +204,11 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
     const acpxArguments = acpx ? ["--acpx-launch-authority-digest", `sha256:${digest("fixture authority")}`,
       "--acpx-sidecar-command", sidecar, "--acpx-sidecar-command-sha256", `sha256:${digest(await readFile(sidecar, "utf8"))}`,
       "--acpx-sidecar-script", sidecarScript, "--acpx-sidecar-script-sha256", `sha256:${digest("qualified fixture entry")}`] : [];
-    const launch = vi.fn((spec: Parameters<typeof fixture.launch>[0]) => { handle = fixture.launch({ ...spec, args: [...spec.args, ...acpxArguments] }); return handle; });
+    const launch = vi.fn((spec: Parameters<typeof fixture.launch>[0]) => {
+      launchSpec = { ...spec, args: [...spec.args, ...acpxArguments] };
+      handle = fixture.launch(launchSpec);
+      return handle;
+    });
     const options = { runnerBinary: binary, runnerArtifact: readRunnerdArtifactBinding(binary), stateDirectory: root,
       codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root, ...(mode === "empty goal snapshot" ? ["--durable-turn-ids", "--late-accounting-tail-gate", goalGate, "--late-active-goal"] : [])), prpIdentity: identity,
       get authorityRunId() { return claimantRunId; }, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
@@ -330,11 +347,11 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
       await expect(bundle.transport.request("turn/start", { input: [] })).rejects.toThrow("release_resume_pending");
       await expect(bundle.transport.request("thread/resume", { threadId })).rejects.toThrow("release_resume_pending");
       claimantRunId = "claimant-run";
-      if (mode === "cache adoption" || mode === "acpx cache adoption" || mode === "adoption no cleanup callback") {
+      if (mode === "cache adoption" || mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "adoption no cleanup callback") {
         await bundle.transport.detachControllerForRestart!();
         adopting = true;
         bundle = createCapabilityRunnerdCodexTransport({ ...options, get authorityRunId() { return claimantRunId; },
-          releaseResume: { ...pair, releasedSource: identity },
+          releaseResume: { ...pair, releasedSource: identity, ...(mode === "acpx relaunched adoption" ? { releasedSourceRunner: readRunnerdArtifactBinding(binary) } : {}) },
           adoptExistingRunner: { pid: handle!.child.pid ?? null, processGroupId: handle!.processGroupId ?? null,
             startedAt: handle!.startedAt ?? null, isAlive: () => handle!.isExitConfirmed?.() === false,
             signal: () => { handle!.child.kill("SIGKILL"); return true; } },
@@ -453,7 +470,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
         return;
       }
       expect(pair.resume).toHaveBeenCalledTimes(mode === "lost claim reply" || mode === "relaunched flush retry" ? 2 : 1);
-      if (mode === "cache adoption" || mode === "acpx cache adoption" || mode === "late wire close") {
+      if (mode === "cache adoption" || mode === "acpx cache adoption" || mode === "acpx relaunched adoption" || mode === "late wire close") {
         expect(routeRuns.filter(runId => runId === identity.runId)).toHaveLength(2);
       }
       if (mode === "late wire close") {
@@ -476,6 +493,7 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
       expireClock?.mockRestore(); releaseClaim(); finishMeasuredTurn(); deliverOldClose();
       try {
         for (const socket of sockets) socket.close();
+        await relaunchFixture?.close();
         await fixture.close();
         await bundle.transport.close().catch(() => undefined);
         await rm(root, { recursive: true, force: true });

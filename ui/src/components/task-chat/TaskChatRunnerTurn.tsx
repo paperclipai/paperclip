@@ -384,7 +384,7 @@ export function TaskChatRunnerTurn({
           streaming={!terminal && final.streaming && remainingItems.length === timelineItems.length}
           showIdentity={continuedAfterSteering} />
       ) : null}
-      {!final && currentActivityItems.length === 0 && !(status === "queued" && runId && (waitingLabel || agentQueueWaitFor({ status, execution })))
+      {!final && currentActivityItems.length === 0 && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
           startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>

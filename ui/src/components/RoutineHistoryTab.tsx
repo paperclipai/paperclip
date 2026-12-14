@@ -984,7 +984,7 @@ function DiffTable({ rows }: { rows: DiffRow[] }) {
 }
 
 function getActorLabel(revision: RoutineRevision): string {
-  if (revision.createdByUserId) return "board";
+  if (revision.createdByUserId) return "user";
   if (revision.createdByAgentId) return "agent";
   return "system";
 }

@@ -1,4 +1,4 @@
-import { ArrowUpRight, Check, Hand, UserRound } from "lucide-react";
+import { ArrowUpRight, Check, Hand } from "lucide-react";
 import { type Agent, type AttentionItem, type AttentionReceipt, type AttentionSubject } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
@@ -30,7 +30,7 @@ export function NeedsYouRequester({ item, agentMap, userLabelMap, currentUserId 
   currentUserId?: string | null;
 }) {
   const requester = item.requester;
-  const base = "inline-flex min-w-0 items-center gap-2 text-xs leading-4.5 text-muted-foreground";
+  const base = "inline-flex min-w-0 items-center gap-2 border-s border-border ps-2 text-xs leading-4.5 text-muted-foreground";
   if (requester?.kind === "user") {
     if (requester.id === currentUserId) return null;
     const name = userLabelMap?.get(requester.id) ?? requester.name ?? "A teammate";
@@ -47,50 +47,46 @@ export function NeedsYouRequester({ item, agentMap, userLabelMap, currentUserId 
   </span>;
 }
 
-/**
- * The card's type, said as what to do (PAP-775, Paper "A · Compact cards").
- * A card for someone else puts their name first ("@Dotta Confirm or decline");
- * your own card doesn't name you. Why the card is yours stays in the tooltip.
- */
-export function NeedsYouTypeLabel({ item, currentUserId, userLabelMap }: {
-  item: AttentionItem;
-  currentUserId: string | null | undefined;
-  userLabelMap?: ReadonlyMap<string, string> | null;
-}) {
-  const description = currentUserId ? describeAttentionAudience(item, currentUserId) : null;
-  const forUserId = description?.kind === "other" ? description.userId : null;
-  const why = description?.kind === "mine" ? `Why me? ${description.text}${description.transferredByUserId ? ` @${userLabelMap?.get(description.transferredByUserId) ?? "someone"}` : ""}` : undefined;
-  return <span data-attention-type-label className="min-w-0 truncate text-xs leading-4.5 text-muted-foreground" title={why}>
-    {forUserId ? <span data-attention-for-user={forUserId} className="text-foreground">@{userLabelMap?.get(forUserId) ?? "someone"} </span> : null}
+export function NeedsYouTypeLabel({ item }: { item: AttentionItem }) {
+  return <span data-attention-type-label className="shrink-0 text-xs leading-4.5 text-muted-foreground">
     {needsYouCardLabel(item)}
   </span>;
 }
 
-/**
- * An ownerless card's corner (PAP-775, A2): "No owner yet" with Claim, or a
- * link to assign it on its task. Your own and other people's cards say whose
- * they are in the type label instead. The server re-checks every action.
- */
-export function NeedsYouAudience({ item, currentUserId, userLabelMap, onClaim, claiming = false }: {
+export function NeedsYouAudience({ item, currentUserId, userLabelMap, onClaim, claiming = false, compact = false }: {
   item: AttentionItem;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string> | null;
   onClaim?: (item: AttentionItem) => void;
   claiming?: boolean;
+  compact?: boolean;
 }) {
-  const description = currentUserId ? describeAttentionAudience(item, currentUserId) : null;
+  if (!currentUserId) return null;
+  const description = describeAttentionAudience(item, currentUserId);
+  const audience = item.audience;
+  if (audience?.kind === "user" && audience.userId) {
+    const mine = audience.userId === currentUserId;
+    const name = userLabelMap?.get(audience.userId) ?? "a teammate";
+    const why = description?.kind === "mine"
+      ? `Why me? ${description.text}${description.transferredByUserId ? ` @${userLabelMap?.get(description.transferredByUserId) ?? "someone"}` : ""}`
+      : undefined;
+    return <span data-attention-audience={mine ? "mine" : "other"} data-attention-for-user={mine ? undefined : audience.userId}
+      className="min-w-0 truncate text-xs leading-4.5 text-muted-foreground" title={mine ? why : `For ${name}`}>
+      {mine ? "For you" : `For ${name}`}
+    </span>;
+  }
   if (!description || description.kind === "mine" || description.kind === "other") return null;
   if (description.kind === "company" && !description.claimable) return null;
   const responders = attentionResponderText(item, description, userLabelMap);
   const alternative = onClaim ? attentionClaimAlternative(item) : null;
-  return <div className="flex shrink-0 items-center gap-2 text-xs leading-4.5 text-muted-foreground" data-attention-audience={description.kind} title={responders ?? undefined}>
-    {description.kind === "pool" ? <span className="inline-flex items-center gap-1"><UserRound className="size-3.5" aria-hidden="true" />No owner yet</span> : null}
+  return <div className={cn("flex items-center gap-x-2 text-xs leading-4.5 text-muted-foreground", compact ? "min-w-0 flex-wrap gap-y-1" : "shrink-0")} data-attention-audience={description.kind} title={responders ?? undefined}>
     {description.claimable && onClaim ? <Button type="button" variant="outline" size="xs" disabled={claiming} onClick={(event) => { event.stopPropagation(); onClaim(item); }}>
       <Hand className="h-3 w-3" />{claiming ? "Claiming…" : "Claim"}
     </Button> : null}
     {alternative?.kind === "assign" ? <Button asChild variant="outline" size="xs">
       <Link to={alternative.href} disableIssueQuicklook data-attention-open-to-assign onClick={(event) => event.stopPropagation()}>Open to assign</Link>
     </Button> : null}
+    {description.kind === "pool" ? <span className={cn("whitespace-nowrap", compact && "order-first")}>No owner yet</span> : null}
     {alternative?.kind === "none" ? <span data-attention-no-claim className="sr-only">{ATTENTION_NO_CLAIM_TEXT}</span> : null}
   </div>;
 }
