@@ -14,6 +14,7 @@ import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { isProvenTurnSettlement, TURN_SETTLED_EVENTS, TURN_STARTED_EVENTS } from "../heartbeat/restart-interrupted-turn.js";
+import { readPersistedNativeRateLimitReset } from "./native-provider-failure-evidence.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -82,7 +83,8 @@ function holdStartupLimit(evidence: Record<string, unknown> | null | undefined):
  */
 export async function readNativeUsageLimitReset(
   db: Pick<Db, "select">,
-  run: { id: string; companyId: string; resultJson?: unknown; finishedAt?: Date | null; updatedAt?: Date },
+  run: { id: string; companyId: string; resultJson?: unknown; finishedAt?: Date | null; updatedAt?: Date;
+    nativeSessionId?: string | null; runnerInstanceId?: string | null },
   /** The current failure, before the run's own result records it. */
   startup?: StartupProviderLimit,
 ): Promise<ProviderLimitReset | null> {
@@ -108,7 +110,14 @@ export async function readNativeUsageLimitReset(
   }
   if (!failure || !LIMIT_CATEGORIES.includes(failure.category)) return null;
   const typed = failure.retryAt ? new Date(failure.retryAt) : null;
-  const reported = typed && Number.isFinite(typed.getTime()) ? typed : parseProviderQuotaClockReset(failure.message, observedAt);
+  let reported = typed && Number.isFinite(typed.getTime()) ? typed : null;
+  if (!reported && lastTurn) {
+    const prpEvent = asRecord(asRecord(lastTurn.payload).prpEvent);
+    const rawTurnId = typeof prpEvent.turnId === "string" ? prpEvent.turnId : asRecord(lastTurn.payload).turnId;
+    const structured = await readPersistedNativeRateLimitReset(db, run, typeof rawTurnId === "string" ? rawTurnId : null);
+    reported = structured?.resetAt ?? null;
+  }
+  if (!reported) reported = parseProviderQuotaClockReset(failure.message, observedAt);
   // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
   const estimated = !reported && failure.category === "rate_limit";
   const resetAt = estimated ? new Date(observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) : reported;
