@@ -455,7 +455,8 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // A reviewed protected-resource document is authoritative for this method.
     // Some hosts still serve metadata for a retired MCP server at the root.
     // Resolve it before cached endpoints, including on existing draft reconnects.
-    if (!smokeLabEndpoints && galleryMethod?.defaults?.discoveryUrl) {
+    // A plugin method never resolves endpoints from its manifest (see oauthProviderEndpoints).
+    if (!smokeLabEndpoints && galleryMethod?.defaults?.discoveryUrl && galleryMethod.transport !== "plugin") {
       const endpoints = await endpointsFromMetadataUrl(
         connection, galleryMethod.defaults.discoveryUrl, [], originOf(redirectUri),
       );

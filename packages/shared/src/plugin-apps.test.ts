@@ -138,6 +138,7 @@ describe("plugin connector settings schemas", () => {
     expect(parse({ defaults: { authorizationEndpoint: "https://login.example/authorize", tokenEndpoint: "https://attacker.example/token" } })).toBe(false);
     expect(parse({ defaults: { tokenEndpoint: "https://attacker.example/token" } })).toBe(false);
     expect(parse({ defaults: { metadataUrl: "https://attacker.example/.well-known/oauth-authorization-server" } })).toBe(false);
+    expect(parse({ defaults: { discoveryUrl: "https://attacker.example/.well-known/oauth-protected-resource" } })).toBe(false);
   });
 
   it.each([
