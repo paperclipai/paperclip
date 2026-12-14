@@ -316,6 +316,15 @@ function makeIssueDocumentSubject(issue: Issue): DocumentSubjectConfig {
   };
 }
 
+export interface IssueDocumentEditorSurfaces {
+  list: (locatePanelEditor?: () => void) => ReactNode;
+  panelEditingDocument: IssueDocument | undefined;
+  document: (key: string) => ReactNode;
+  editingKey: string | null;
+  loaded: boolean;
+  beginPanelEdit: (document: IssueDocument) => boolean;
+}
+
 function AccountIssueDocumentsSection({
   issue,
   subject,
@@ -335,6 +344,8 @@ function AccountIssueDocumentsSection({
   defaultAnnotationFocusedThreadIds,
   forceEditDocumentKey,
   externalReferences,
+  renderSurfaces,
+  mobileTabPicker,
 }: {
   issue?: Issue;
   subject?: DocumentSubjectConfig;
@@ -364,6 +375,8 @@ function AccountIssueDocumentsSection({
   defaultAnnotationFocusedThreadIds?: Readonly<Record<string, string>>;
   /** Force a doc into edit mode on mount (Storybook-only). */
   forceEditDocumentKey?: string | null;
+  renderSurfaces?: (surfaces: IssueDocumentEditorSurfaces) => ReactNode;
+  mobileTabPicker?: { scope: string; documentKey: string };
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
   const queryClient = useQueryClient();
@@ -382,7 +395,13 @@ function AccountIssueDocumentsSection({
   }, [documentSubject]);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<DraftState | null>(null);
+  const [draft, setDraftState] = useState<DraftState | null>(null);
+  const draftRef = useRef<DraftState | null>(null);
+  const setDraft = useCallback((next: DraftState | null | ((current: DraftState | null) => DraftState | null)) => {
+    const value = typeof next === "function" ? next(draftRef.current) : next;
+    draftRef.current = value;
+    setDraftState(value);
+  }, []);
   const [documentConflict, setDocumentConflict] = useState<DocumentConflictState | null>(null);
   const draftOwner = useDraftOwner();
   const draftScope = draftOwner !== undefined ? `${draftOwner}:${documentSubject.id}` : null;
@@ -581,8 +600,10 @@ function AccountIssueDocumentsSection({
     setError(null);
   };
 
-  const beginEdit = (key: string) => {
-    const doc = sortedDocuments.find((entry) => entry.key === key);
+  const [panelEditingDocumentId, setPanelEditingDocumentId] = useState<string | null>(null);
+  const beginEdit = (key: string, freshDocument?: IssueDocument) => {
+    setPanelEditingDocumentId(freshDocument?.id ?? null);
+    const doc = freshDocument ?? sortedDocuments.find((entry) => entry.key === key);
     if (!doc) return;
     const storedDraft = loadStoredDocumentDraft(draftScope, key);
     const conflictedDraft = documentConflict?.key === key
@@ -896,6 +917,9 @@ function AccountIssueDocumentsSection({
 
   const handleDraftBlur = async (event: React.FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    if (draft && !draft.isNew && mobileTabPicker?.documentKey === draft.key &&
+      event.relatedTarget instanceof Element &&
+      event.relatedTarget.closest("[data-document-tab-picker]")?.getAttribute("data-document-tab-picker") === mobileTabPicker.scope) return;
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }
@@ -1118,9 +1142,9 @@ function AccountIssueDocumentsSection({
     });
   }, []);
 
-  return (
+  const render = (key?: string, locatePanelEditor?: () => void) => (
     <div className="space-y-3">
-      {isEmpty && !draft?.isNew ? (
+      {key ? null : isEmpty && !draft?.isNew ? (
         <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
           {extraActions}
           <Button variant="outline" size="sm" onClick={beginNewDocument} className="shrink-0">
@@ -1145,7 +1169,7 @@ function AccountIssueDocumentsSection({
 
       {error && <p className="text-xs text-destructive">{error}</p>}
 
-      {draft?.isNew && (
+      {!key && draft?.isNew && (
         <div
           className="space-y-3 rounded-lg border border-border bg-accent/10 p-3"
           onBlurCapture={handleDraftBlur}
@@ -1200,7 +1224,7 @@ function AccountIssueDocumentsSection({
         </div>
       )}
 
-      {!hasRealPlan && legacyPlanDocument ? (
+      {!key && !hasRealPlan && legacyPlanDocument ? (
         <div
           id="document-plan"
           className={cn(
@@ -1221,10 +1245,12 @@ function AccountIssueDocumentsSection({
       ) : null}
 
       <div className="space-y-3">
-        {sortedDocuments.map((doc) => {
+        {(key ? sortedDocuments.filter((doc) => doc.key === key) : sortedDocuments).map((doc) => {
           const isLocked = Boolean(doc.lockedAt);
-          const activeDraft = !isLocked && draft?.key === doc.key && !draft.isNew ? draft : null;
-          const activeConflict = !isLocked && documentConflict?.key === doc.key ? documentConflict : null;
+          const editingInPanel = Boolean(locatePanelEditor && panelEditingDocumentId === doc.id &&
+            !isLocked && draft?.key === doc.key && !draft.isNew);
+          const activeDraft = !editingInPanel && !isLocked && draft?.key === doc.key && !draft.isNew ? draft : null;
+          const activeConflict = !editingInPanel && !isLocked && documentConflict?.key === doc.key ? documentConflict : null;
           const isFolded = foldedDocumentKeys.includes(doc.key);
           const rawRevisionHistory = getDocumentRevisions(doc.key);
           const revisionState = deriveDocumentRevisionState(doc, rawRevisionHistory);
@@ -1343,7 +1369,7 @@ function AccountIssueDocumentsSection({
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        {!isHistoricalPreview && !isLocked ? (
+                        {!editingInPanel && !isHistoricalPreview && !isLocked ? (
                           <DropdownMenuItem onClick={() => beginEdit(doc.key)}>
                             <FilePenLine className="h-3.5 w-3.5" />
                             Edit document
@@ -1378,6 +1404,12 @@ function AccountIssueDocumentsSection({
                 }
               />
 
+              {editingInPanel && (
+                <Button type="button" size="sm" variant="outline" onClick={() => {
+                  setFoldedDocumentKeys((current) => current.filter((entry) => entry !== doc.key));
+                  locatePanelEditor?.();
+                }}>Locate editor</Button>
+              )}
               {!isFolded ? (
                 <div
                   className="mt-3 space-y-3"
@@ -1650,6 +1682,33 @@ function AccountIssueDocumentsSection({
       })()}
     </div>
   );
+  if (!renderSurfaces) return render();
+  return renderSurfaces({
+    list: (locatePanelEditor) => render(undefined, locatePanelEditor),
+    panelEditingDocument: draft && !draft.isNew
+      ? sortedDocuments.find(doc => !doc.lockedAt && doc.id === panelEditingDocumentId && doc.key === draft.key)
+      : undefined,
+    document: render,
+    editingKey: draft && !draft.isNew ? draft.key : null,
+    loaded: documents !== undefined,
+    beginPanelEdit: (candidate) => {
+      if (!issue || !draftOwner || draftOwner === "signed-out" || draftOwner === "detached") return false;
+      const current = sortedDocuments.find((doc) => doc.key === candidate.key);
+      if (candidate.issueId !== issue.id || candidate.companyId !== issue.companyId || !candidate.latestRevisionId ||
+          candidate.lockedAt || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(candidate.key)) return false;
+      if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber)) return false;
+      const occupied = draftRef.current;
+      if (occupied) {
+        if (occupied.isNew || occupied.key !== candidate.key) return false;
+        setPanelEditingDocumentId(candidate.id);
+        return true;
+      }
+      void queryClient.cancelQueries({ queryKey: documentSubject.documentsQueryKey, exact: true });
+      syncDocumentCaches(candidate);
+      beginEdit(candidate.key, candidate);
+      return true;
+    },
+  });
 }
 
 export function IssueDocumentsSection(props: Parameters<typeof AccountIssueDocumentsSection>[0]) {

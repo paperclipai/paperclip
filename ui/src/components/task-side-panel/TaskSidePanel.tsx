@@ -12,6 +12,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -97,7 +98,7 @@ import {
   type TaskSidePanelTabPayload,
 } from "@/lib/task-side-panel-state";
 import { cn } from "@/lib/utils";
-import { TaskDocumentPanel, TaskDocumentSourceLink } from "./TaskDocumentPanel";
+import { TaskDocumentEditorEntry, TaskDocumentPanel, TaskDocumentSourceLink, type TaskDocumentEditIntent } from "./TaskDocumentPanel";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
 import { TaskSkillPanel } from "./TaskSkillPanel";
@@ -127,7 +128,7 @@ export interface TaskSidePanelProps {
   onCheckMonitorNow?: () => void;
   checkingMonitorNow?: boolean;
   fileTabsEnabled: boolean;
-  documentDeepLink?: { requestId: number; documentKey: string; focusActivePlan?: boolean } | null;
+  documentDeepLink?: { requestId: number; documentKey: string; focusActivePlan?: boolean; editIntent?: TaskDocumentEditIntent } | null;
   showDocumentSourceTask?: boolean;
   onArtifactVisibilityChange?: (showsArtifact: boolean) => void;
   /** A new durable output asks the host to reveal this tab once. */
@@ -336,6 +337,7 @@ function TaskSidePanelForScope({
   const autoPlanHandledRef = useRef(restoredRef.current?.autoPlanHandled ?? false);
   const handledArtifactsRequestRef = useRef<number | undefined>(undefined);
   const handledDocumentRequestRef = useRef<number | undefined>(undefined);
+  const [activeDocumentRequest, setActiveDocumentRequest] = useState<number>();
   const initialState = useMemo(() => {
     const restored = restoredRef.current?.state;
     // The coordinator panel opens empty on demand, except a chat opens on
@@ -421,6 +423,27 @@ function TaskSidePanelForScope({
   }, [openBrowserId, controller.activeTabId, onBrowserOpened, accountScope, issue.companyId, issue.id, fileTabsEnabled]);
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
+  const documentTab = activeTab?.payload.kind === "issue-document" && !activeTab.payload.revisionId &&
+    !activeTab.payload.documentIssueId && !parseDocumentAnnotationHash(location.hash)?.threadId &&
+    !parseDocumentAnnotationHash(location.hash)?.commentId ? activeTab.payload : null;
+  const pickerScope = useId();
+  const mobileTabPicker = mobile && documentTab ? { scope: pickerScope, documentKey: documentTab.documentKey } : undefined;
+  const editIntent = documentTab && documentDeepLink?.documentKey === documentTab.documentKey &&
+    activeDocumentRequest === documentDeepLink.requestId ? documentDeepLink.editIntent : undefined;
+  const intentTab = useRef<{ tabId: string; intent: TaskDocumentEditIntent } | null>(null);
+  useLayoutEffect(() => {
+    if (intentTab.current && intentTab.current.tabId !== controller.activeTabId) intentTab.current.intent.dismiss();
+    intentTab.current = controller.activeTabId && editIntent ? { tabId: controller.activeTabId, intent: editIntent } : null;
+  }, [controller.activeTabId, editIntent]);
+  const [locateRequest, setLocateRequest] = useState<{ tabId: string; documentId: string } | null>(null);
+  useLayoutEffect(() => {
+    if (locateRequest && controller.activeTabId !== locateRequest.tabId) setLocateRequest(null);
+  }, [controller.activeTabId, locateRequest]);
+  const clearLocateRequest = useCallback(() => setLocateRequest(null), []);
+  const [authoringMounted, setAuthoringMounted] = useState(false);
+  if (!authoringMounted && documentEditor && (activeKind === "artifacts" || editIntent)) setAuthoringMounted(true);
+  const [authoringSlot, setAuthoringSlot] = useState<HTMLDivElement | null>(null);
+  const hasSharedEditor = Boolean(documentEditor && authoringMounted);
   const showsArtifact = activeKind === "artifacts" || activeKind === "issue-document"
     || activeKind === "attachment" || activeKind === "workspace-file" || activeKind === "skill";
   useLayoutEffect(() => {
@@ -493,6 +516,7 @@ function TaskSidePanelForScope({
   useEffect(() => {
     if (!documentDeepLink) {
       handledDocumentRequestRef.current = undefined;
+      setActiveDocumentRequest(undefined);
       return;
     }
     if (handledDocumentRequestRef.current === documentDeepLink.requestId) return;
@@ -507,6 +531,7 @@ function TaskSidePanelForScope({
     const label = document ? documentDisplayTitle(document) : documentDeepLink.documentKey === "plan" ? "Plan" : documentDeepLink.documentKey;
     // A refresh must not replay a link after the user selects another tab.
     handledDocumentRequestRef.current = documentDeepLink.requestId;
+    setActiveDocumentRequest(documentDeepLink.requestId);
     if (coordinatorWorkspaceEnabled) userInteractedRef.current = true;
     const tab = taskPanelDocumentTab(documentDeepLink.documentKey, label, target?.revisionId, documentIssueId);
     if (documentDeepLink.focusActivePlan && documentDeepLink.documentKey === "plan" && tab.id === controller.activeTabId) focusPlanPane(bodyRef.current);
@@ -577,6 +602,7 @@ function TaskSidePanelForScope({
   const recentFilesView = useQueryView(recentFilesQuery);
 
   function markInteracted() {
+    documentDeepLink?.editIntent?.dismiss();
     userInteractedRef.current = true;
   }
 
@@ -800,6 +826,7 @@ function TaskSidePanelForScope({
   );
   const tabStrip = mobile ? (
     <SidePanelMobileTabs
+      documentPickerScope={mobileTabPicker?.scope}
       tabs={visualTabs}
       activeTabId={controller.activeTabId}
       onActiveTabChange={selectTab}
@@ -869,7 +896,7 @@ function TaskSidePanelForScope({
     content = (
       <div className="space-y-4">
         <section aria-label="Conversation documents">
-          <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />
+          {hasSharedEditor ? <div ref={setAuthoringSlot} /> : <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />}
         </section>
         <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} />
       </div>
@@ -879,22 +906,16 @@ function TaskSidePanelForScope({
       markInteracted();
       controller.openTab(taskPanelAttachmentTab(id, title));
       if (viewer.state || viewer.browse) viewer.close();
-    }}><IssuePropertiesArtifactsTab issue={issue} documentEditor={documentEditor ?? {}} onOpenDocument={openDocument} uploadState={artifactUploads} /></TextAttachmentContext.Provider>;
+    }}><IssuePropertiesArtifactsTab issue={issue} documentEditor={documentEditor ?? {}} documentList={hasSharedEditor ? <div ref={setAuthoringSlot} /> : undefined} onOpenDocument={openDocument} uploadState={artifactUploads} /></TextAttachmentContext.Provider>;
   } else if (activeTab.payload.kind === "issue-document") {
     const { documentKey, revisionId, documentIssueId } = activeTab.payload;
     const sourceTask = documentIssueId ?? issue.identifier ?? issue.id;
     const documentBody = documentKey === "plan" && !revisionId && !documentIssueId ? (
       <IssuePropertiesPlansTab issue={issue} inline={inline} />
-    ) : (
-      <TaskDocumentPanel
-        companyId={issue.companyId}
-        issueId={documentIssueId ?? issue.id}
-        documentKey={documentKey}
-        revisionId={revisionId}
-        documentIssueId={documentIssueId}
-        currentIssueId={issue.id}
-        initialDocument={!documentIssueId || documentIssueId === issue.id ? documentByKey.get(documentKey) : undefined}
-      />
+    ) : hasSharedEditor && documentTab ? <div ref={setAuthoringSlot} /> : (
+      <TaskDocumentPanel companyId={issue.companyId} issueId={documentIssueId ?? issue.id}
+        documentKey={documentKey} revisionId={revisionId} documentIssueId={documentIssueId} currentIssueId={issue.id}
+        initialDocument={!documentIssueId || documentIssueId === issue.id ? documentByKey.get(documentKey) : undefined} />
     );
     content = showDocumentSourceTask ? (
       <div className="flex flex-col gap-4">
@@ -961,6 +982,28 @@ function TaskSidePanelForScope({
   return (
     <ArtifactDropzone enabled={canUploadArtifacts} target={paneHeaderSlot?.closest<HTMLElement>("[data-presentation]")} onUpload={artifactUploads.upload}>
     <div className="flex h-full min-h-0 flex-col">
+      {hasSharedEditor && documentEditor ? (
+        <TaskGeneralDocuments issue={issue} documentEditor={{ ...documentEditor, mobileTabPicker }} renderSurfaces={(surfaces) => {
+          if (!authoringSlot) return null;
+          const editingDocument = surfaces.panelEditingDocument;
+          const editingTab = editingDocument && controller.tabs.find(tab =>
+            tab.payload.kind === "issue-document" && !tab.payload.revisionId && !tab.payload.documentIssueId &&
+            tab.payload.documentKey === editingDocument.key);
+          const locateEditor = editingTab && editingDocument ? () => {
+            setLocateRequest({ tabId: editingTab.id, documentId: editingDocument.id });
+            selectTab(editingTab.id);
+          } : undefined;
+          const shouldLocate = locateRequest && locateRequest.tabId === controller.activeTabId &&
+            locateRequest.documentId === editingDocument?.id;
+          return createPortal(activeKind === "artifacts" ? surfaces.list(locateEditor) : documentTab ? (
+            <TaskDocumentEditorEntry intent={editIntent} companyId={issue.companyId} issueId={issue.id}
+              documentKey={documentTab.documentKey} surfaces={surfaces}
+              onLocated={shouldLocate ? clearLocateRequest : undefined}
+              reader={<TaskDocumentPanel companyId={issue.companyId} issueId={issue.id} documentKey={documentTab.documentKey}
+                initialDocument={documentByKey.get(documentTab.documentKey)} />} />
+          ) : null, authoringSlot);
+        }} />
+      ) : null}
       <span className="sr-only" role="status" aria-live="polite">{artifactUploads.announcement}</span>
       {paneHeaderSlot ? createPortal(header, paneHeaderSlot) : (
         <div className="flex h-(--side-panel-header-height) shrink-0 items-center gap-1 px-2">

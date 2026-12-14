@@ -11,10 +11,11 @@ interface SidePanelMobileTabsProps {
   onActiveTabChange: (id: string) => void;
   onCloseTab: (id: string) => void;
   addControl?: ReactNode;
+  documentPickerScope?: string;
 }
 
 /** A readable title and a vertical overview replace crowded desktop tabs. */
-export function SidePanelMobileTabs({ tabs, activeTabId, onActiveTabChange, onCloseTab, addControl }: SidePanelMobileTabsProps) {
+export function SidePanelMobileTabs({ tabs, activeTabId, onActiveTabChange, onCloseTab, addControl, documentPickerScope }: SidePanelMobileTabsProps) {
   const [open, setOpen] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
@@ -42,6 +43,7 @@ export function SidePanelMobileTabs({ tabs, activeTabId, onActiveTabChange, onCl
           <Button
             variant="ghost"
             className="h-(--sz-44px) min-w-0 flex-1 justify-start gap-2 px-2"
+            data-document-tab-picker={documentPickerScope}
             aria-label={`Switch tabs, ${tabs.length} open`}
             disabled={tabs.length === 0}
           >
@@ -51,6 +53,7 @@ export function SidePanelMobileTabs({ tabs, activeTabId, onActiveTabChange, onCl
           </Button>
         </PopoverTrigger>
         <PopoverContent
+          data-document-tab-picker={documentPickerScope}
           aria-label="Open tabs"
           align="start"
           className="w-(--side-panel-mobile-tabs-width) max-w-(--radix-popover-content-available-width) p-2"
