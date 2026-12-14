@@ -1,3 +1,9 @@
+import {
+  hasPluginAvailabilitySubscription,
+  lockSubscription,
+  resolvePluginAvailabilityRecipient,
+  savePluginAvailabilityNotification,
+} from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -91,7 +97,7 @@ import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
-import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
+import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
 import {
   activityLog,
   agentWakeupRequests,
@@ -4064,6 +4070,12 @@ export function issueRoutes(
   >({
     shouldCache: (issue) => issue !== null,
   });
+  const memoizeIssueReadAccessContext = createRequestPromiseMemo<
+    Request,
+    Awaited<ReturnType<typeof svc.getReadAccessContextById>>
+  >({
+    shouldCache: (issue) => issue !== null,
+  });
   const memoizeIssueReadDecision = createRequestPromiseMemo<
     Request,
     Awaited<ReturnType<typeof decideIssueAccess>>
@@ -4072,6 +4084,14 @@ export function issueRoutes(
   function getIssueById(req: Request, id: string) {
     if (req.method !== "GET") return svc.getById(id);
     return memoizeIssueRead(req, id, () => svc.getById(id));
+  }
+
+  function getIssueReadAccessContext(req: Request, id: string) {
+    if (typeof svc.getReadAccessContextById !== "function") {
+      return getIssueById(req, id);
+    }
+    if (req.method !== "GET") return svc.getReadAccessContextById(id);
+    return memoizeIssueReadAccessContext(req, id, () => svc.getReadAccessContextById(id));
   }
 
   const issueDetailEtag = privateJsonEtag();
@@ -8318,6 +8338,22 @@ export function issueRoutes(
   async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
+      if (
+        req.method === "GET"
+        && /^\/issues\/[^/]+\/comments\/?$/.test(req.path)
+        && typeof svc.getReadAccessContextById === "function"
+      ) {
+        const context = await memoizeIssueReadAccessContext(
+          req,
+          identifier,
+          () => svc.getReadAccessContextById(identifier),
+        );
+        if (context) {
+          void memoizeIssueReadAccessContext(req, context.id, () => Promise.resolve(context));
+          return context.id;
+        }
+        return rawId;
+      }
       const issue = req.method === "GET"
         ? await memoizeIssueRead(req, identifier, () => svc.getByIdentifier(identifier))
         : await svc.getByIdentifier(identifier);
@@ -13821,8 +13857,17 @@ export function issueRoutes(
         watchdogDiscovery: rawWatchdogDiscovery,
         onboardingFirstTask: rawOnboardingFirstTask,
         channel: rawChannel,
+        pluginAvailabilityNotification,
         ...rawCreateBody
       } = sanitizedBody;
+      if (pluginAvailabilityNotification && req.actor.type !== "board") {
+        res.status(403).json({ error: "Only a board user can request a plugin availability email" });
+        return;
+      }
+      const notificationRecipient = pluginAvailabilityNotification
+        ? await resolvePluginAvailabilityRecipient(db, req.actor.userId) : null;
+      const subscription = pluginAvailabilityNotification && notificationRecipient
+        ? { pluginName: pluginAvailabilityNotification.pluginName, email: notificationRecipient } : null;
       if (rawChannel != null && rawCreateBody.scope === "chat") {
         throw unprocessable("Conversation issues cannot belong to a channel");
       }
@@ -14137,16 +14182,23 @@ export function issueRoutes(
         },
       };
       const createAcceptedIssue = (data: typeof createInput) => {
-        if (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? "")) {
+        if (!subscription && (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? ""))) {
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
-        const created = await svc.create(companyId, data, tx);
-        if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
-          await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
-            responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
-        }
-        return created;
+          // Wait for any in-flight delivery before taking the company issue counter lock.
+          const group = subscription
+            ? await lockSubscription(tx, companyId, subscription.email, subscription.pluginName)
+            : undefined;
+          const created = await svc.create(companyId, data, tx);
+          if (!deduplicationReason && subscription && group) {
+            await savePluginAvailabilityNotification(tx, group, companyId, created.id, subscription.email, subscription.pluginName);
+          }
+          if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
+            await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
+              responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
+          }
+          return created;
         });
       };
       let issue: Awaited<ReturnType<typeof svc.create>>;
@@ -14167,6 +14219,14 @@ export function issueRoutes(
       for (const pub of createChannelPublications) {
         publishActivity(pub);
       }
+      let pluginAvailabilitySubscription: "subscribed" | "unavailable" | undefined;
+      if (pluginAvailabilityNotification) {
+        // A replay reports the original outcome without adding or changing consent.
+        const subscribed = deduplicationReason
+          ? issue.createdByUserId === actor.actorId && await hasPluginAvailabilitySubscription(db, companyId, issue.id)
+          : Boolean(subscription);
+        pluginAvailabilitySubscription = subscribed ? "subscribed" : "unavailable";
+      }
       if (deduplicationReason) {
       const referenceSummary = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
@@ -14175,6 +14235,7 @@ export function issueRoutes(
           channelPath: await resolveVisibleChannelPathForIssue(req, issue),
           deduplicated: true,
           deduplicationReason,
+          pluginAvailabilitySubscription,
         relatedWork: visibleReferenceSummary,
         referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
         });
@@ -14388,6 +14449,7 @@ export function issueRoutes(
     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
       res.status(201).json({
         ...stripIssueClaimTokenHash(issue),
+        pluginAvailabilitySubscription,
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       relatedWork: visibleReferenceSummary,
       referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
@@ -18668,7 +18730,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
@@ -18693,15 +18755,21 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
-    const comments = await svc.listComments(issue.id, {
-      companyId: issue.companyId,
-      afterCommentId,
-      order,
-      limit,
-    });
+    const [comments, swarmMarkers] = await Promise.all([
+      svc.listComments(issue.id, {
+        companyId: issue.companyId,
+        afterCommentId,
+        order,
+        limit,
+      }),
+      loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
+    ]);
     res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id,
-        await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, comments)),
+      await runRedactions.redactForIssue(
+        issue.companyId,
+        issue.id,
+        applyAntigravitySwarmMarkers(comments, swarmMarkers),
+      ),
     );
   });
 
