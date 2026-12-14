@@ -124,7 +124,7 @@ async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: Inhe
   if (!commentIds.length) return byKey;
 
   const companyIdParam = sql`${sql.param(companyId)}::uuid`;
-  const rows = await db.execute(sql`
+  const rows = await db.execute<RawBatchedInheritedReviewRow>(sql`
     with "inherited_github_endpoints" as materialized (
       select
         "chat_endpoints"."id",
@@ -156,10 +156,6 @@ async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: Inhe
           and "inherited_github_endpoints"."assigned_agent_id" = "inherited_review_key"."agent_id")
       where "chat_message_links"."company_id" = ${companyIdParam}
         and "chat_message_links"."direction" = 'inbound'
-        and exists (
-          select 1 from "inherited_github_endpoints" "ep_guard"
-          where "ep_guard"."assigned_agent_id" = "inherited_review_key"."agent_id"
-        )
     ),
     "matched_conversations" as materialized (
       select
@@ -223,8 +219,10 @@ async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: Inhe
             and "chat_actions"."endpoint_id" = "latest_github_review"."endpoint_id"
             and "chat_actions"."kind" = 'github_review_publication'
             and "chat_actions"."status" = 'processed'
-            and "chat_actions"."provider_action_id" = 'github_publication:' || "matched_conversations"."issue_id"::text || ':assessment:' ||
-              encode(sha256(('"' || "latest_github_review"."id"::text || '"')::bytea), 'hex')
+            and "chat_actions"."provider_action_id" = ${publicationActionIdSql(
+              sql`"matched_conversations"."issue_id"`,
+              sql`"latest_github_review"."id"`,
+            )}
         )
         else false
       end as "hasPublication",
@@ -279,7 +277,7 @@ async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: Inhe
       "matched_conversations"."assigned_agent_id",
       "latest_github_review"."created_at" desc,
       "latest_github_review"."id" desc
-  `) as unknown as RawBatchedInheritedReviewRow[];
+  `);
 
   for (const { keyCommentId, keyIssueId, keyAgentId, ...review } of rows) {
     if (keyCommentId && keyIssueId && keyAgentId) {
