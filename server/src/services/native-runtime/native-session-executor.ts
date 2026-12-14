@@ -281,6 +281,7 @@ import type { NativeRunnerAttachmentDownload, NativeRunnerAttachmentStage } from
 import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOptions } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
@@ -15649,6 +15650,74 @@ async function removeRemoteCheckpointSnapshot(
     .catch(() => undefined);
 }
 
+const CHECKPOINT_SYNC_DEFAULT_TIMEOUT_MS = 300_000;
+
+function checkpointSyncOptionsForBytes(byteSize: number | null): SandboxSyncOptions | undefined {
+  if (byteSize === null || !Number.isSafeInteger(byteSize) || byteSize <= 0) return undefined;
+  const timeoutMs = Math.min(
+    MAX_SANDBOX_SYNC_TIMEOUT_MS,
+    60_000 + Math.ceil(byteSize / 1024 ** 2) * 2_000,
+  );
+  return timeoutMs > CHECKPOINT_SYNC_DEFAULT_TIMEOUT_MS
+    ? { minimumTimeoutMs: timeoutMs }
+    : undefined;
+}
+
+function parsePositiveByteCount(stdout: string): number | null {
+  const trimmed = stdout.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const bytes = Number(trimmed);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+
+function localDirectoryByteSize(root: string): number | null {
+  try {
+    let totalBytes = 0;
+    const pending = [root];
+    while (pending.length > 0) {
+      const directory = pending.pop()!;
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        const metadata = lstatSync(path);
+        if (metadata.isDirectory()) {
+          pending.push(path);
+        } else if (metadata.isFile()) {
+          totalBytes += metadata.size;
+          if (
+            60_000 + Math.ceil(totalBytes / 1024 ** 2) * 2_000 >=
+            MAX_SANDBOX_SYNC_TIMEOUT_MS
+          ) {
+            return totalBytes;
+          }
+        }
+      }
+    }
+    return totalBytes > 0 ? totalBytes : null;
+  } catch {
+    return null;
+  }
+}
+
+async function remoteRunnerDirectoryByteSize(
+  runner: CommandManagedRuntimeRunner,
+  sourcePath: string,
+): Promise<number | null> {
+  const escapedSource = sourcePath.replaceAll("'", "'\\''");
+  const result = await runner
+    .execute({
+      command: "sh",
+      args: ["-c", `du -sk -- '${escapedSource}'`],
+      bypassSession: true,
+      timeoutMs: 10_000,
+    })
+    .catch(() => null);
+  if (!result || result.exitCode !== 0 || result.timedOut) return null;
+  const match = /^(\d+)\s/.exec(result.stdout.trim());
+  if (!match) return null;
+  const bytes = Number(match[1]) * 1024;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+
 export async function stageRemoteRunnerDirectory(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -15679,19 +15748,25 @@ export async function stageRemoteRunnerDirectory(input: {
         });
         sourcePath = stagingRoot;
       }
-      await input.runner.syncIn([
+      const syncOptions = checkpointSyncOptionsForBytes(
+        localDirectoryByteSize(sourcePath),
+      );
+      const syncOperations = [
         {
           operationId: `runner-stage-dir-${randomUUID()}`,
           files: [
             {
               sourcePath,
               targetPath: input.targetPath,
-              kind: "directory",
+              kind: "directory" as const,
               mode: input.mode,
             },
           ],
         },
-      ]);
+      ];
+      await (syncOptions
+        ? input.runner.syncIn(syncOperations, syncOptions)
+        : input.runner.syncIn(syncOperations));
     } finally {
       if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
     }
@@ -16174,6 +16249,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     let syncSourcePath = input.sourcePath;
     let snapshotPath: string | null = null;
     let providerExclude: string[] | null = null;
+    let syncBytes: number | null = null;
     if (excluded.length > 0) {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
@@ -16191,10 +16267,11 @@ export async function syncRemoteRunnerDirectoryOut(input: {
           `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
+            `wc -c < '${escapedArchive}'; ` +
             `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
-        timeoutMs: 120_000,
+        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
       });
       if (snapshotResult.exitCode !== 0 || snapshotResult.timedOut) {
         // A partial copy would hold sandbox disk that the next save needs.
@@ -16211,23 +16288,31 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         providerExclude = [...excluded];
       } else {
         syncSourcePath = snapshotPath;
+        syncBytes = parsePositiveByteCount(snapshotResult.stdout);
       }
     }
     try {
-      await input.runner.syncOut([
+      if (syncBytes === null && (excluded.length === 0 || providerExclude !== null)) {
+        syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
+      }
+      const syncOptions = checkpointSyncOptionsForBytes(syncBytes);
+      const syncOperations = [
         {
           operationId: `runner-checkpoint-dir-${randomUUID()}`,
           files: [
             {
               sourcePath: syncSourcePath,
               targetPath: input.targetPath,
-              kind: "directory",
+              kind: "directory" as const,
               mode: input.mode,
               ...(providerExclude ? { exclude: providerExclude } : {}),
             },
           ],
         },
-      ]);
+      ];
+      await (syncOptions
+        ? input.runner.syncOut(syncOperations, syncOptions)
+        : input.runner.syncOut(syncOperations));
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);

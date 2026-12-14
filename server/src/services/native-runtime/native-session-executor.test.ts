@@ -6209,6 +6209,56 @@ describe("remote provider checkpoint snapshots", () => {
     );
   });
 
+  it("scales syncOut minimumTimeoutMs beyond 300s for large checkpoint directories", async () => {
+    {
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          timedOut: false,
+          stdout: `${150 * 1024 * 1024}\n`,
+          stderr: "",
+        })
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" });
+      const syncOut = vi.fn(async () => ({ operations: [] }));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute, syncOut } as never,
+        sourcePath: "/remote/session/filesystem/opencode",
+        targetPath: "/tmp/paperclip-checkpoint-large-opencode",
+        mode: 0o700,
+        excludeEntries: ["tmp"],
+      });
+      expect(syncOut).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 150 * 2_000 },
+      );
+    }
+
+    {
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          timedOut: false,
+          stdout: `${200 * 1024}\t/remote/session/filesystem/runner\n`,
+          stderr: "",
+        });
+      const syncOut = vi.fn(async () => ({ operations: [] }));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute, syncOut } as never,
+        sourcePath: "/remote/session/filesystem/runner",
+        targetPath: "/tmp/paperclip-checkpoint-large-runner",
+        mode: 0o700,
+      });
+      expect(syncOut).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 200 * 2_000 },
+      );
+    }
+  });
+
   it("rejects unsafe relative checkpoint exclusions", async () => {
     const execute = vi.fn().mockResolvedValue({
       exitCode: 0,
@@ -6543,6 +6593,36 @@ describe("remote provider checkpoint restores", () => {
       });
 
       expect(syncIn).toHaveBeenCalledOnce();
+    } finally {
+      await rm(sourcePath, { recursive: true, force: true });
+    }
+  });
+
+  it("scales syncIn minimumTimeoutMs beyond 300s when staging a large directory", async () => {
+    const sourcePath = await mkdtemp(join(tmpdir(), "paperclip-large-restore-source-"));
+    try {
+      const largeFile = join(sourcePath, "session.db");
+      await writeFile(largeFile, "");
+      await truncate(largeFile, 150 * 1024 * 1024);
+      const syncIn = vi.fn(async () => ({ operations: [] }));
+
+      await stageRemoteRunnerDirectory({
+        target: {
+          kind: "remote",
+          transport: "provider",
+          remoteCwd: "/remote",
+          runner: { syncIn } as never,
+        } as never,
+        runner: { syncIn } as never,
+        sourcePath,
+        targetPath: "/remote/opencode",
+        mode: 0o700,
+      });
+
+      expect(syncIn).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 150 * 2_000 },
+      );
     } finally {
       await rm(sourcePath, { recursive: true, force: true });
     }

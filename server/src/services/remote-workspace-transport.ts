@@ -614,6 +614,23 @@ export function isReadOnlyCaptureTimeout(error: unknown) {
   return error instanceof Error && READONLY_CAPTURE_TIMEOUT_FAILURE.test(error.message);
 }
 
+function readonlyCaptureStageTimeoutMs(inventory: { byteSize: number; entries: number }) {
+  const bySize = 60_000 + Math.ceil(Math.max(0, inventory.byteSize) / 1024 ** 2) * 1_000;
+  const byEntries = 60_000 + Math.ceil(Math.max(0, inventory.entries) / 250) * 1_000;
+  return Math.min(
+    MAX_SANDBOX_SYNC_TIMEOUT_MS,
+    Math.max(WORKSPACE_COMMAND_TIMEOUT_MS, bySize, byEntries),
+  );
+}
+
+function isReadOnlyCaptureStageTimeoutError(error: unknown): boolean {
+  if (error instanceof RemoteWorkspaceOperationTimeoutError) return true;
+  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
+    if (cause instanceof Error && cause.name === "TimeoutError") return true;
+  }
+  return false;
+}
+
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
@@ -634,6 +651,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   let stage: "inspect" | "transfer" | "verify" | "archive" = "inspect";
   try {
     const before = await inspect();
+    const stageTimeoutMs = readonlyCaptureStageTimeoutMs(before);
     root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-readonly-"));
     root = await realpath(root);
     const copy = path.join(root, "source"), archivePath = path.join(root, "workspace.pcws");
@@ -642,17 +660,17 @@ export async function captureReadOnlyWorkspaceArchive(input: {
       files: [{ kind: "directory", sourcePath: input.remoteCwd, targetPath: copy,
         followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize));
     stage = "verify";
-    const copyVerificationSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
+    const copyVerificationSignal = AbortSignal.timeout(stageTimeoutMs);
     const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
     const same = (observed: typeof before) => observed.sha256 === before.sha256
       && observed.byteSize === before.byteSize && observed.entries === before.entries;
-    if (!same(received) || !same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
+    if (!same(received) || !same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
-    const captureSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
+    const captureSignal = AbortSignal.timeout(stageTimeoutMs);
     const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
     captureSignal.throwIfAborted();
     stage = "verify";
-    if (!same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
+    if (!same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
     // Only the sealed portable archive remains a candidate for durable upload.
     await removeTaskDirectoryTree(copy);
     const savedRoot = root;
@@ -660,14 +678,16 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   } catch (error) {
     if (root) await removeTaskDirectoryTree(root);
     const message = error instanceof Error ? error.message : "";
+    const { label, code } = sandboxProviderFailureLabel(error);
+    const timedOut = isReadOnlyCaptureStageTimeoutError(error)
+      || (stage !== "transfer" && label === "transport_timeout");
     const reason = message === "remote_workspace_readonly_capture_unsafe" ? "unsafe_source"
       : message === "remote_workspace_readonly_capture_changed" ? "source_changed"
         : message === "remote_workspace_readonly_capture_budget" ? "budget_exceeded"
           : message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? "disk_full"
             : /^remote_workspace_readonly_capture_(git_storage_limit|git_storage_guard_unavailable)$/.exec(message)?.[1]
               ?? /^remote_workspace_(?:readonly_capture|archive)_(fs_e[a-z0-9]{2,15})$/.exec(message)?.[1]
-              ?? (error instanceof RemoteWorkspaceOperationTimeoutError ? "timed_out" : "operation_failed");
-    const { label, code } = sandboxProviderFailureLabel(error);
+              ?? (timedOut ? "timed_out" : "operation_failed");
     throw new Error(`remote_workspace_readonly_capture_failed: stage=${stage} reason=${reason} transport=${label}${code ? ` code=${code}` : ""}`);
   }
 }
