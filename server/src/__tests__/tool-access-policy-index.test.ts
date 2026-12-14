@@ -452,6 +452,96 @@ describe("tool profile entry index", () => {
     expect(totalPermitted).toBeGreaterThan(100);
     expect(totalDenied).toBeGreaterThan(20);
   });
+
+  it("preserves exact parity for null selectors, empty conditions, unknown selector types, mixed conditional rules, and plain Map fallback", () => {
+    const nullCtx: ToolAccessContext = {
+      ...randomContext(seeded(91)),
+      applicationId: null,
+      connectionId: null,
+      catalogEntryId: null,
+      riskLevel: null,
+      toolName: "null_selector_tool",
+      arguments: { mode: "dry_run" },
+    };
+    const matchCtx: ToolAccessContext = {
+      ...nullCtx,
+      applicationId: applicationIds[0]!,
+      connectionId: connectionIds[0]!,
+      catalogEntryId: catalogIds[0]!,
+      riskLevel: "write",
+      toolName: "exact_tool",
+      arguments: { mode: "dry_run" },
+    };
+    const nonDryCtx: ToolAccessContext = {
+      ...matchCtx,
+      arguments: { mode: "live" },
+    };
+
+    const pNullApp = profileRow(10, { defaultAction: "deny" });
+    const pMixedCond = profileRow(11, { defaultAction: "deny" });
+    const pSmall = profileRow(12, { defaultAction: "deny" });
+    const pUnknown = profileRow(13, { defaultAction: "deny" });
+    const pAllowCondExclude = profileRow(14, { defaultAction: "allow" });
+    const profiles = [pNullApp, pMixedCond, pSmall, pUnknown, pAllowCondExclude];
+
+    const entries: ProfileEntryRow[] = [
+      profileEntryRow(0, pNullApp.id, { selectorType: "application", applicationId: null, effect: "include", conditions: {} }),
+      profileEntryRow(1, pNullApp.id, { selectorType: "connection", connectionId: connectionIds[1]!, effect: "include" }),
+      profileEntryRow(2, pNullApp.id, { selectorType: "tool_name", toolName: "other_a", effect: "exclude" }),
+      profileEntryRow(3, pNullApp.id, { selectorType: "tool_name", toolName: "other_b", effect: "exclude" }),
+
+      profileEntryRow(4, pMixedCond.id, { selectorType: "catalog_entry", catalogEntryId: catalogIds[0]!, effect: "include" }),
+      profileEntryRow(5, pMixedCond.id, {
+        selectorType: "catalog_entry",
+        catalogEntryId: catalogIds[0]!,
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "live" } } },
+      }),
+      profileEntryRow(6, pMixedCond.id, { selectorType: "tool_name", toolName: "other_c", effect: "include" }),
+      profileEntryRow(7, pMixedCond.id, { selectorType: "risk_level", riskLevel: "read", effect: "include" }),
+
+      profileEntryRow(8, pSmall.id, { selectorType: "tool_name", toolName: "exact_tool", effect: "include" }),
+      profileEntryRow(9, pSmall.id, {
+        selectorType: "tool_name",
+        toolName: "exact_tool",
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "live" } } },
+      }),
+
+      profileEntryRow(10, pUnknown.id, { selectorType: "unknown_kind" as ProfileEntryRow["selectorType"], toolName: "exact_tool", effect: "include" }),
+      profileEntryRow(11, pUnknown.id, { selectorType: "unknown_kind" as ProfileEntryRow["selectorType"], catalogEntryId: catalogIds[0]!, effect: "include" }),
+      profileEntryRow(12, pUnknown.id, { selectorType: "unknown_kind" as ProfileEntryRow["selectorType"], connectionId: connectionIds[0]!, effect: "include" }),
+
+      profileEntryRow(13, pAllowCondExclude.id, {
+        selectorType: "risk_level",
+        riskLevel: "write",
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "never" } } },
+      }),
+      profileEntryRow(14, pAllowCondExclude.id, {
+        selectorType: "risk_level",
+        riskLevel: "write",
+        effect: "exclude",
+        conditions: { arguments: { fieldEquals: { mode: "dry_run" } } },
+      }),
+      profileEntryRow(15, pAllowCondExclude.id, { selectorType: "tool_name", toolName: "other_d", effect: "exclude" }),
+    ];
+
+    const indexed = indexProfileEntriesByProfile(entries);
+    const plainMap = new Map<string, ProfileEntryRow[]>();
+    for (const entry of entries) {
+      const list = plainMap.get(entry.profileId);
+      if (list) list.push(entry);
+      else plainMap.set(entry.profileId, [entry]);
+    }
+
+    for (const ctx of [nullCtx, matchCtx, nonDryCtx]) {
+      const expected = unindexedPermittingProfiles(profiles, entries, ctx).map((p) => p.id);
+      expect(selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id)).toEqual(expected);
+      expect(selectPermittingProfiles(profiles, indexed, ctx).map((p) => p.id)).toEqual(expected);
+      expect(selectPermittingProfiles(profiles, plainMap, ctx).map((p) => p.id)).toEqual(expected);
+    }
+  });
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -694,5 +784,40 @@ describeEmbeddedPostgres("tool policy index decisions", () => {
     } finally {
       vi.useRealTimers();
     }
+  }, 30_000);
+
+  it("invalidates MRU and effective-profile cache entries when the caller clears the cache", async () => {
+    const fixture = await createListingFixture(db, 6);
+    const target = fixture.entries.find((entry, index) => entry.riskLevel === "read" && index !== 1 && index !== 2)!;
+    const policy = toolAccessPolicyService(db);
+    const cache = createToolAccessDecisionCache();
+    const input = {
+      ...decisionInput(fixture, target),
+      request: {
+        ...decisionInput(fixture, target).request,
+        arguments: {},
+      },
+    };
+
+    const before = await policy.decide(input, { cache });
+    expect(before.decision).toBe("allow");
+    expect(before.reasonCode).toBe("allow_profile");
+
+    await db.insert(toolPolicies).values({
+      companyId: fixture.company.id,
+      name: `Late block ${randomUUID()}`,
+      description: "Blocked after initial batch",
+      policyType: "block",
+      priority: 1,
+      selectors: { catalogEntryId: target.id },
+    });
+
+    const staleHit = await policy.decide(input, { cache });
+    expect(staleHit.decision).toBe("allow");
+
+    cache.clear();
+    const afterClear = await policy.decide(input, { cache });
+    expect(afterClear.decision).toBe("deny");
+    expect(afterClear.reasonCode).toBe("deny_policy_block");
   }, 30_000);
 });
