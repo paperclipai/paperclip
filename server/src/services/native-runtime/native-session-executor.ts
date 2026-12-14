@@ -15670,15 +15670,23 @@ function parsePositiveByteCount(stdout: string): number | null {
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
 }
 
-function localDirectoryByteSize(root: string): number | null {
+export async function localDirectoryByteSize(
+  root: string,
+  fsOps: { readdir: typeof readdir; lstat: typeof lstat } = { readdir, lstat },
+): Promise<number | null> {
   try {
     let totalBytes = 0;
     const pending = [root];
     while (pending.length > 0) {
       const directory = pending.pop()!;
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      for (const entry of await fsOps.readdir(directory, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
         const path = join(directory, entry.name);
-        const metadata = lstatSync(path);
+        if (entry.isDirectory()) {
+          pending.push(path);
+          continue;
+        }
+        const metadata = await fsOps.lstat(path);
         if (metadata.isDirectory()) {
           pending.push(path);
         } else if (metadata.isFile()) {
@@ -15749,7 +15757,7 @@ export async function stageRemoteRunnerDirectory(input: {
         sourcePath = stagingRoot;
       }
       const syncOptions = checkpointSyncOptionsForBytes(
-        localDirectoryByteSize(sourcePath),
+        await localDirectoryByteSize(sourcePath),
       );
       const syncOperations = [
         {
