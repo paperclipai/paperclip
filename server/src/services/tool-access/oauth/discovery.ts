@@ -369,12 +369,17 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
   async function oauthProviderEndpoints(
     app: AppDefinition,
     methodKey?: string | null,
+    connectionSettings?: Record<string, unknown>,
   ): Promise<OAuthProviderEndpoints> {
     const method = connectionMethodFor(app, methodKey);
     if (method.auth !== "oauth")
       throw unprocessable("This app does not support sign in");
-    let authorizationUrl = method.defaults?.authorizationEndpoint ?? null;
-    let tokenUrl = method.defaults?.tokenEndpoint ?? null;
+    // A plugin method without fixed endpoints takes them, and its scopes, from
+    // what the person entered for this connection. They pass the same gate below.
+    const entered = method.transport === "plugin" ? connectionSettings ?? {} : {};
+    const enteredText = (key: string) => typeof entered[key] === "string" && entered[key].trim() ? entered[key].trim() : null;
+    let authorizationUrl = method.defaults?.authorizationEndpoint ?? enteredText("authorizationUrl");
+    let tokenUrl = method.defaults?.tokenEndpoint ?? enteredText("tokenUrl");
     const metadataUrl = method.defaults?.metadataUrl ?? null;
     if ((!authorizationUrl || !tokenUrl) && metadataUrl) {
       const response = await fetchRemoteHttpUrl(metadataUrl);
@@ -406,7 +411,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // untrusted document a generic connection does. Both go through the gate.
     return {
       provider: app.slug,
-      scopes: method.defaults?.scopesHint ?? [],
+      scopes: method.defaults?.scopesHint ?? enteredText("scopes")?.split(/\s+/) ?? [],
       authorizationUrl: assertOAuthEndpointUrl(
         "authorization",
         authorizationUrl,
@@ -475,7 +480,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       smokeLabEndpoints ??
       discovered ??
       (galleryEntry && galleryMethod?.auth === "oauth"
-        ? await oauthProviderEndpoints(galleryEntry, galleryMethod.key)
+        ? await oauthProviderEndpoints(galleryEntry, galleryMethod.key, asRecord(connection.config.settings))
         : await discoverOAuthEndpoints(
             connection,
             challenge,

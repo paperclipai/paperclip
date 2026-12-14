@@ -174,7 +174,9 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         return scopes;
       }
       if (!galleryMethod) return input.scopes ?? null;
-      const allowed = normalizeOauthScopes(galleryMethod.defaults?.scopesHint);
+      const enteredScopes = asRecord(connection.config.settings).scopes;
+      const allowed = normalizeOauthScopes(galleryMethod.defaults?.scopesHint
+        ?? (galleryMethod.transport === "plugin" && typeof enteredScopes === "string" ? enteredScopes.split(/\s+/) : undefined));
       if (!input.scopes) return allowed;
       const requested = normalizeOauthScopes(input.scopes);
       const widened = requested.filter((scope) => !allowed.includes(scope));
