@@ -121,9 +121,10 @@ export async function readNativeUsageLimitReset(
   // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
   const estimated = !reported && failure.category === "rate_limit";
   const resetAt = estimated ? new Date(observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) : reported;
-  if (!resetAt || resetAt.getTime() <= observedAt.getTime()) return null;
-  return { resetAt, observedAt,
-    withinAutomaticWait: resetAt.getTime() - observedAt.getTime() <= PROVIDER_LIMIT_RESUME_MAX_WAIT_MS,
+  if (!resetAt) return null;
+  const effectiveResetAt = resetAt.getTime() <= observedAt.getTime() ? observedAt : resetAt;
+  return { resetAt: effectiveResetAt, observedAt,
+    withinAutomaticWait: effectiveResetAt.getTime() - observedAt.getTime() <= PROVIDER_LIMIT_RESUME_MAX_WAIT_MS,
     ...(estimated ? { estimated: true as const } : {}) };
 }
 
