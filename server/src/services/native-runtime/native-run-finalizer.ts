@@ -372,6 +372,15 @@ const PLUGIN_WORKSPACE_REPAIR_FAILURE_CODES = new Set([
   "native_plugin_workspace_owner_mismatch",
 ]);
 
+function priorRunErrorResultJsonPatch(failureCode: string) {
+  return sql`case when ${heartbeatRuns.status} <> 'cancelled'
+    and nullif(btrim(${heartbeatRuns.error}), '') is null
+    and nullif(btrim(${heartbeatRuns.errorCode}), '') is not null
+    and btrim(${heartbeatRuns.errorCode}) <> ${failureCode}
+    then jsonb_build_object('priorRunErrorCode', btrim(${heartbeatRuns.errorCode}))
+    else '{}'::jsonb end`;
+}
+
 /** The run columns that end a run whose finalization reached a terminal verdict. */
 function terminalFinalizationRunPatch(input: {
   status: "succeeded" | "failed" | "cancelled"; failureCode: string; error: string; now: Date;
@@ -449,6 +458,9 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
         executionStatusDeliveryId: randomUUID(),
         ...terminalFinalizationRunPatch({ status, failureCode: NATIVE_FINALIZATION_SUPERSEDED, now,
           error: terminalFinalizationFailureMessage(NATIVE_FINALIZATION_SUPERSEDED, workspace ? "workspace" : "provider") }),
+        ...(status === "failed"
+          ? { resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${priorRunErrorResultJsonPatch(NATIVE_FINALIZATION_SUPERSEDED)}` }
+          : {}),
         updatedAt: now,
       }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"))).returning();
       if (updated) await settleNativeTerminalWake(tx as unknown as Db, updated);
@@ -707,12 +719,7 @@ async function recordRetryableFailure(input: {
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
     const terminalRunStatus = input.failureScope === "workspace" ? "failed" : exhaustedRunStatus;
     const priorRunErrorPatch = projectsTerminalStatus && terminalRunStatus === "failed"
-      ? sql`case when ${heartbeatRuns.status} <> 'cancelled'
-          and nullif(btrim(${heartbeatRuns.error}), '') is null
-          and nullif(btrim(${heartbeatRuns.errorCode}), '') is not null
-          and btrim(${heartbeatRuns.errorCode}) <> ${failureCode}
-          then jsonb_build_object('priorRunErrorCode', btrim(${heartbeatRuns.errorCode}))
-          else '{}'::jsonb end`
+      ? priorRunErrorResultJsonPatch(failureCode)
       : sql`'{}'::jsonb`;
     const [updatedRun] = await tx
       .update(heartbeatRuns)

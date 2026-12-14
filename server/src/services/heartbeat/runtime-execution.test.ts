@@ -640,7 +640,18 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         expect(await finalizations()).toMatchObject([{ status: "succeeded" }]);
       } else {
         await expect(result).rejects.toThrow("plugin_workspace_branch_mismatch");
-        expect((await finalizations()).some(row => row.status === "succeeded")).toBe(false);
+        expect(await finalizations()).toMatchObject([{
+          status: "failed",
+          stderrExcerpt: "plugin_workspace_branch_mismatch\n",
+          metadata: {
+            pluginWorkspaceFailure: {
+              code: "plugin_workspace_branch_mismatch",
+              expectedBranchName: "task-branch",
+              actualBranchName: inspectedBranchName,
+              pinnedBranch: branch === "pinned-mismatch",
+            },
+          },
+        }]);
       }
       expect(inspect).toHaveBeenCalledWith(db, undefined, expect.objectContaining({ id: workspace.id, providerRef: workspace.providerRef }),
         expect.objectContaining({ agentId: input.agent.id, runId: input.run.id }));
