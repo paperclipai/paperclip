@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
+  agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
   plugins, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -116,7 +116,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const workers = fakeWorkers();
     setPluginConnectorWorkers(workers.manager);
     const service = toolAccessService(db);
-    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "plugin-transport-signing", ...(dispatcher ? { pluginToolDispatcher: dispatcher } : {}) });
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "plugin-transport-signing", ...(dispatcher ? { pluginToolDispatcher: dispatcher } : {}),
+      oauthGrantRefresher: (input) => service.refreshOAuthGrantCredentials(input) });
     const session = async (agentId: string) => {
       const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Inspect", assigneeAgentId: agentId }).returning();
       const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId, issueId: issue.id, scopeKind: "issue",
@@ -274,6 +275,17 @@ const support = await getEmbeddedPostgresTestSupport();
       const listing = f.workers.calls.find(entry => entry.method === "listConnectorTools")!;
       expect(listing.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
       expect(JSON.stringify([call.params, listing.params])).not.toMatch(/refresh-1|my-secret/);
+
+      // An expired token is renewed by the host; listing and the next call get its replacement.
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: { ...(grant!.providerTenant as object),
+        oauth: { ...(grant!.providerTenant as { oauth?: object }).oauth, accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString() } } }).where(eq(connectionGrants.id, grant!.id));
+      f.workers.calls.length = 0;
+      await f.service.refreshCatalog(connected.connectionId, actor);
+      await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(tokenRequests[1]!.get("grant_type")).toBe("refresh_token");
+      expect(f.workers.calls.find(entry => entry.method === "listConnectorTools")!.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
+      expect(f.workers.calls.find(entry => entry.method === "executeTool")!.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
 
       // An upgraded plugin that moves the method to another transport cannot bring its own endpoints to this connection.
       const moved = structuredClone(manifest);
