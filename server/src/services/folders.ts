@@ -156,6 +156,12 @@ export function folderService(db: Db, mutationLockHeld = false) {
       .groupBy(companySkills.folderId);
   }
 
+  async function listViews(companyId: string, kind: FolderKind): Promise<Folder[]> {
+    const folderRows = await getRows(companyId, kind);
+    const views = buildFolderViews(folderRows);
+    return folderRows.map((row) => views.get(row.id)!);
+  }
+
   async function list(companyId: string, kind: FolderKind): Promise<FolderListResult> {
     const [folderRows, countRows] = await Promise.all([
       getRows(companyId, kind),
@@ -617,6 +623,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
 
   return {
     list,
+    listViews,
     create,
     update,
     moveFolder,

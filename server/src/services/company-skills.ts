@@ -9,7 +9,7 @@ import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { verifyExistingBundledSkillRelease } from "./bundled-skill-release-validation.js";
+import { verifyExistingBundledSkillRelease, verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
 import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
 import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-boundary.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -113,6 +113,7 @@ import type {
   CompanySkillVersionSummary,
   CompanySkillVersionCreateRequest,
   CompanySkillVersionFileInventoryEntry,
+  Folder,
   IssueAttachment,
   IssueDocument,
 } from "@paperclipai/shared";
@@ -132,7 +133,7 @@ import { issueDocumentSelect, mapIssueDocumentRow } from "./documents.js";
 import { toIssueWorkProduct } from "./work-products.js";
 import { projectService } from "./projects.js";
 import { normalizePortablePath } from "./portable-path.js";
-import { folderService } from "./folders.js";
+import { folderService, normalizeFolderSlug } from "./folders.js";
 import {
   copyCatalogSkillFile,
   getCatalogPackageMetadata,
@@ -464,7 +465,187 @@ type RuntimeSkillSourceResolution =
   | { status: "available"; source: string }
   | { status: "missing"; source: string; detail: string };
 
+type BundledSkillReleaseSnapshot = {
+  id: string;
+  releaseName: string;
+  releasedAt: string;
+  notes: string;
+  dir: string;
+  releaseDir: string;
+  fileInventory: ReturnType<typeof serializeVersionFileInventory>;
+  registryHash: string;
+};
+
+type SkillReferenceIndex = {
+  byId: Map<string, SkillReferenceTarget>;
+  byKey: Map<string, SkillReferenceTarget>;
+  bySlug: Map<string, SkillReferenceTarget | null>;
+};
+
 const skillInventoryRefreshPromises = new WeakMap<Db, Map<string, Promise<void>>>();
+const bundledSkillTemplatesCache = new Map<string, Promise<ImportedSkill[]>>();
+const bundledSkillReleaseSnapshotsCache = new Map<string, Promise<BundledSkillReleaseSnapshot[]>>();
+
+function selectCompanySkillListColumns() {
+  return {
+    id: companySkills.id,
+    companyId: companySkills.companyId,
+    folderId: companySkills.folderId,
+    key: companySkills.key,
+    slug: companySkills.slug,
+    name: companySkills.name,
+    description: companySkills.description,
+    sourceType: companySkills.sourceType,
+    sourceLocator: companySkills.sourceLocator,
+    sourceRef: companySkills.sourceRef,
+    trustLevel: companySkills.trustLevel,
+    compatibility: companySkills.compatibility,
+    fileInventory: companySkills.fileInventory,
+    iconUrl: companySkills.iconUrl,
+    color: companySkills.color,
+    tagline: companySkills.tagline,
+    authorName: companySkills.authorName,
+    homepageUrl: companySkills.homepageUrl,
+    categories: companySkills.categories,
+    accessSourceId: companySkills.accessSourceId,
+    sharingScope: companySkills.sharingScope,
+    publicShareToken: companySkills.publicShareToken,
+    forkedFromSkillId: companySkills.forkedFromSkillId,
+    forkedFromCompanyId: companySkills.forkedFromCompanyId,
+    starCount: companySkills.starCount,
+    installCount: companySkills.installCount,
+    forkCount: companySkills.forkCount,
+    currentVersionId: companySkills.currentVersionId,
+    metadata: companySkills.metadata,
+    createdAt: companySkills.createdAt,
+    updatedAt: companySkills.updatedAt,
+  };
+}
+
+function buildSkillReferenceIndex(skills: SkillReferenceTarget[]): SkillReferenceIndex {
+  const byId = new Map<string, SkillReferenceTarget>();
+  const byKey = new Map<string, SkillReferenceTarget>();
+  const bySlug = new Map<string, SkillReferenceTarget | null>();
+  for (const skill of skills) {
+    if (!byId.has(skill.id)) byId.set(skill.id, skill);
+    if (!byKey.has(skill.key)) byKey.set(skill.key, skill);
+    if (!bySlug.has(skill.slug)) {
+      bySlug.set(skill.slug, skill);
+    } else {
+      bySlug.set(skill.slug, null);
+    }
+  }
+  return { byId, byKey, bySlug };
+}
+
+function resolveSkillReferenceIndexed(
+  index: SkillReferenceIndex,
+  reference: string,
+): SkillReferenceTarget | null {
+  const trimmed = reference.trim();
+  if (!trimmed) return null;
+  const byId = index.byId.get(trimmed);
+  if (byId) return byId;
+  const normalizedKey = normalizeSkillKey(trimmed);
+  if (normalizedKey) {
+    const byKey = index.byKey.get(normalizedKey);
+    if (byKey) return byKey;
+  }
+  const normalizedSlug = normalizeSkillSlug(trimmed);
+  if (!normalizedSlug) return null;
+  return index.bySlug.get(normalizedSlug) ?? null;
+}
+
+function resolveDesiredSkillKeysIndexed(
+  index: SkillReferenceIndex,
+  config: Record<string, unknown>,
+): string[] {
+  const preference = readPaperclipSkillSyncPreference(config);
+  const resolved = new Set<string>();
+  for (const reference of preference.desiredSkills) {
+    const key = resolveSkillReferenceIndexed(index, reference)?.key ?? normalizeSkillKey(reference);
+    if (key) resolved.add(key);
+  }
+  return Array.from(resolved);
+}
+
+function descendantFolderIdsFromViews(views: Folder[], folderId: string, includeSubtree: boolean): Set<string> {
+  if (!views.some((folder) => folder.id === folderId)) {
+    throw notFound("Skill folder not found");
+  }
+  if (!includeSubtree) return new Set([folderId]);
+  const children = new Map<string, string[]>();
+  for (const folder of views) {
+    if (!folder.parentId) continue;
+    const list = children.get(folder.parentId);
+    if (list) list.push(folder.id);
+    else children.set(folder.parentId, [folder.id]);
+  }
+  const result = new Set([folderId]);
+  const queue = [folderId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const childId of children.get(current) ?? []) {
+      if (result.has(childId)) throw unprocessable("Folder hierarchy contains a cycle");
+      result.add(childId);
+      queue.push(childId);
+    }
+  }
+  return result;
+}
+
+function bundledFoldersNeedReconciliation(
+  skills: Array<{ key: string; folderId: string | null; sourceKind: string | null }>,
+  folderViews: Folder[],
+): boolean {
+  const bundledRoot = folderViews.find((folder) => folder.systemKey === "bundled") ?? null;
+  const bySystemKey = new Map<string, Folder>();
+  const parentIds = new Set<string>();
+  for (const folder of folderViews) {
+    if (folder.systemKey && !bySystemKey.has(folder.systemKey)) {
+      bySystemKey.set(folder.systemKey, folder);
+    }
+    if (folder.parentId) parentIds.add(folder.parentId);
+  }
+  const retainedSystemKeys = new Set<string>();
+  const usedFolderIds = new Set<string>();
+  for (const skill of skills) {
+    if (skill.folderId) usedFolderIds.add(skill.folderId);
+    const category = paperclipBundledFolderCategory(skill.key, { sourceKind: skill.sourceKind });
+    if (!category) continue;
+    if (!bundledRoot) return true;
+    const label = bundledFolderLabel(category).trim();
+    const systemKey = `bundled:${normalizeFolderSlug(label)}`;
+    retainedSystemKeys.add(systemKey);
+    const target = bySystemKey.get(systemKey);
+    if (!target || target.name !== label || skill.folderId !== target.id) return true;
+  }
+  if (!bundledRoot) return false;
+  for (const folder of folderViews) {
+    if (
+      folder.parentId === bundledRoot.id
+      && folder.systemKey?.startsWith("bundled:")
+      && !retainedSystemKeys.has(folder.systemKey)
+      && !usedFolderIds.has(folder.id)
+      && !parentIds.has(folder.id)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasExternalLocalPathSkills(
+  skills: Array<{ key: string; sourceType: string; sourceKind: string | null }>,
+): boolean {
+  for (const skill of skills) {
+    if (skill.sourceType !== "local_path") continue;
+    if (skill.sourceKind === "managed_local" || skill.sourceKind === "paperclip_bundled") continue;
+    if (isPaperclipBundledSkillKey(skill.key)) continue;
+    return true;
+  }
+  return false;
+}
 
 function selectCompanySkillColumns() {
   return {
@@ -3086,37 +3267,102 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
   }
 
-  async function ensureBundledSkills(companyId: string) {
-    // Onboarding owns this skill's wording. The server build copies this asset
-    // directory into dist, so it uses the same import path in source and npm.
-    const firstTaskSkill = await readLocalSkillImportFromDirectory(
-      companyId,
-      fileURLToPath(new URL("../onboarding-assets/first-task/skills/first-task/", import.meta.url)),
-      { metadata: { sourceKind: "paperclip_bundled" } },
-    );
-    for (const skillsRoot of resolveBundledSkillsRoot()) {
-      const stats = await fs.stat(skillsRoot).catch(() => null);
-      if (!stats?.isDirectory()) continue;
-      const bundledSkills = await readLocalSkillImports(companyId, skillsRoot)
-        .then((skills) => skills.map((skill) => ({
-          ...skill,
-          key: deriveCanonicalSkillKey(companyId, {
+  async function readBundledSkillTemplates(): Promise<ImportedSkill[]> {
+    const cacheKey = process.cwd();
+    const cached = bundledSkillTemplatesCache.get(cacheKey);
+    if (cached) return cached;
+    const promise = (async () => {
+      const firstTaskSkill = await readLocalSkillImportFromDirectory(
+        "bundled",
+        fileURLToPath(new URL("../onboarding-assets/first-task/skills/first-task/", import.meta.url)),
+        { metadata: { sourceKind: "paperclip_bundled" } },
+      );
+      for (const skillsRoot of resolveBundledSkillsRoot()) {
+        const stats = await fs.stat(skillsRoot).catch(() => null);
+        if (!stats?.isDirectory()) continue;
+        const bundledSkills = await readLocalSkillImports("bundled", skillsRoot)
+          .then((skills) => skills.map((skill) => ({
             ...skill,
+            key: deriveCanonicalSkillKey("bundled", {
+              ...skill,
+              metadata: {
+                ...(skill.metadata ?? {}),
+                sourceKind: "paperclip_bundled",
+              },
+            }),
             metadata: {
               ...(skill.metadata ?? {}),
               sourceKind: "paperclip_bundled",
             },
-          }),
-          metadata: {
-            ...(skill.metadata ?? {}),
-            sourceKind: "paperclip_bundled",
-          },
-        })))
-        .catch(() => [] as ImportedSkill[]);
-      if (bundledSkills.length === 0) continue;
-      return upsertImportedSkills(companyId, [...bundledSkills, firstTaskSkill], db, { includeFolderPath: false });
+          })))
+          .catch(() => [] as ImportedSkill[]);
+        if (bundledSkills.length === 0) continue;
+        return [...bundledSkills, firstTaskSkill];
+      }
+      return [firstTaskSkill];
+    })().catch((error) => {
+      if (bundledSkillTemplatesCache.get(cacheKey) === promise) {
+        bundledSkillTemplatesCache.delete(cacheKey);
+      }
+      throw error;
+    });
+    bundledSkillTemplatesCache.set(cacheKey, promise);
+    return promise;
+  }
+
+  async function ensureBundledSkills(
+    companyId: string,
+    preloaded?: {
+      templates: ImportedSkill[];
+      existingKeysWithVersion: Map<string, { id: string; currentVersionId: string | null }>;
+    },
+  ): Promise<{ paperclipSkillId: string | null; mutated: boolean }> {
+    const templates = preloaded?.templates ?? await readBundledSkillTemplates();
+    const existingByKey = preloaded?.existingKeysWithVersion ?? new Map(
+      (await db
+        .select({
+          id: companySkills.id,
+          key: companySkills.key,
+          currentVersionId: companySkills.currentVersionId,
+        })
+        .from(companySkills)
+        .where(and(
+          eq(companySkills.companyId, companyId),
+          inArray(companySkills.key, templates.map((template) => template.key)),
+        )))
+        .map((row) => [row.key, { id: row.id, currentVersionId: row.currentVersionId }]),
+    );
+    const missingOrUnversioned = templates.filter((template) => !existingByKey.get(template.key)?.currentVersionId);
+    if (missingOrUnversioned.length === 0) {
+      return {
+        paperclipSkillId: existingByKey.get("paperclipai/paperclip/paperclip")?.id ?? null,
+        mutated: false,
+      };
     }
-    return upsertImportedSkills(companyId, [firstTaskSkill], db, { includeFolderPath: false });
+    const existingUnversionedKeys = missingOrUnversioned
+      .map((template) => template.key)
+      .filter((key) => existingByKey.has(key));
+    const bases = new Map<string, CompanySkill>();
+    if (existingUnversionedKeys.length > 0) {
+      const existingRows = await db
+        .select(selectCompanySkillColumns())
+        .from(companySkills)
+        .where(and(
+          eq(companySkills.companyId, companyId),
+          inArray(companySkills.key, existingUnversionedKeys),
+        ));
+      for (const row of existingRows) {
+        bases.set(row.key, toCompanySkill(row));
+      }
+    }
+    const saved = await upsertImportedSkills(companyId, missingOrUnversioned, db, { includeFolderPath: false, bases });
+    for (const skill of saved) {
+      existingByKey.set(skill.key, { id: skill.id, currentVersionId: skill.currentVersionId });
+    }
+    return {
+      paperclipSkillId: existingByKey.get("paperclipai/paperclip/paperclip")?.id ?? null,
+      mutated: true,
+    };
   }
 
   async function readBundledSkillReleaseRegistry() {
@@ -3147,6 +3393,32 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return [];
   }
 
+  async function readBundledSkillReleaseSnapshots(): Promise<BundledSkillReleaseSnapshot[]> {
+    const cacheKey = process.cwd();
+    const cached = bundledSkillReleaseSnapshotsCache.get(cacheKey);
+    if (cached) return cached;
+    const promise = (async () => {
+      const registry = await readBundledSkillReleaseRegistry();
+      return Promise.all(registry.map(async (release) => {
+        const fileInventory = serializeVersionFileInventory(
+          await collectVersionFileInventoryFromDirectory(release.releaseDir),
+        );
+        return {
+          ...release,
+          fileInventory,
+          registryHash: bundledSkillReleaseInventoryHash(fileInventory),
+        };
+      }));
+    })().catch((error) => {
+      if (bundledSkillReleaseSnapshotsCache.get(cacheKey) === promise) {
+        bundledSkillReleaseSnapshotsCache.delete(cacheKey);
+      }
+      throw error;
+    });
+    bundledSkillReleaseSnapshotsCache.set(cacheKey, promise);
+    return promise;
+  }
+
   async function collectVersionFileInventoryFromDirectory(
     skillDir: string,
   ): Promise<CompanySkillVersionFileInventoryEntry[]> {
@@ -3156,24 +3428,35 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     })));
   }
 
-  async function ensureBundledSkillReleases(companyId: string, bundledSkills: CompanySkill[]) {
-    const paperclipSkill = bundledSkills.find((skill) => skill.key === "paperclipai/paperclip/paperclip");
+  async function ensureBundledSkillReleases(
+    companyId: string,
+    paperclipSkillId: string | null,
+    preloadedReleases?: BundledSkillReleaseSnapshot[],
+  ) {
+    if (!paperclipSkillId) return;
+    const releases = preloadedReleases ?? await readBundledSkillReleaseSnapshots();
+    if (releases.length === 0) return;
+    const verifiedIds = await verifyExistingBundledSkillReleases({
+      db,
+      companyId,
+      skillId: paperclipSkillId,
+      releases: releases.map((release) => ({
+        releaseId: release.id,
+        expectedInventoryHash: release.registryHash,
+        validateInventory: (existing) => assertBundledSkillReleaseInventory(release.id, release.registryHash, existing),
+      })),
+    });
+    const missing = releases.filter((release) => !verifiedIds.has(release.id));
+    if (missing.length === 0) return;
+    const paperclipSkill = await getById(companyId, paperclipSkillId);
     if (!paperclipSkill) return;
-    for (const release of await readBundledSkillReleaseRegistry()) {
-      const fileInventory = serializeVersionFileInventory(
-        await collectVersionFileInventoryFromDirectory(release.releaseDir),
-      );
-      const registryHash = bundledSkillReleaseInventoryHash(fileInventory);
-      if (await verifyExistingBundledSkillRelease({ db, companyId, skillId: paperclipSkill.id, releaseId: release.id,
-        expectedInventoryHash: registryHash,
-        validateInventory: existing => assertBundledSkillReleaseInventory(release.id, registryHash, existing),
-      })) continue;
+    for (const release of missing) {
       const releasedAt = new Date(release.releasedAt);
       if (Number.isNaN(releasedAt.getTime())) {
         throw new Error(`Invalid bundled skill release date: ${release.releasedAt}`);
       }
       await createVersion(companyId, paperclipSkill.id, { label: release.releaseName }, null, {
-        fileInventory,
+        fileInventory: release.fileInventory,
         release: { id: release.id, name: release.releaseName, releasedAt },
         updateCurrentVersion: false,
         skipInventoryRefresh: true,
@@ -3296,7 +3579,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function ensureSkillInventoryCurrent(companyId: string) {
-    // Denied reads must not perform the lazy bundled-skill reconciliation.
     if (!visibility().canReadCompany(companyId)) return;
     let refreshes = skillInventoryRefreshPromises.get(db);
     if (!refreshes) {
@@ -3310,18 +3592,44 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
 
     const refreshPromise = (async () => {
-      const companyExists = await db
-        .select({ id: companies.id })
-        .from(companies)
-        .where(eq(companies.id, companyId))
-        .then((rows) => rows.length > 0);
+      const [companyExists, inventoryRows, folderViews, templates, releaseSnapshots] = await Promise.all([
+        db
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, companyId))
+          .limit(1)
+          .then((rows) => rows.length > 0),
+        db
+          .select({
+            id: companySkills.id,
+            key: companySkills.key,
+            folderId: companySkills.folderId,
+            sourceType: companySkills.sourceType,
+            currentVersionId: companySkills.currentVersionId,
+            sourceKind: sql<string | null>`${companySkills.metadata}->>'sourceKind'`,
+          })
+          .from(companySkills)
+          .where(eq(companySkills.companyId, companyId)),
+        folderSvc.listViews(companyId, "skill"),
+        readBundledSkillTemplates(),
+        readBundledSkillReleaseSnapshots(),
+      ]);
       if (!companyExists) {
         throw notFound("Company not found");
       }
-      const bundledSkills = await measureRunPhase("skills.inventory.bundled", () => ensureBundledSkills(companyId));
-      await measureRunPhase("skills.inventory.releases", () => ensureBundledSkillReleases(companyId, bundledSkills));
-      await measureRunPhase("skills.inventory.folders", () => reconcilePaperclipSkillFolders(companyId));
-      await measureRunPhase("skills.inventory.local_sources", () => reconcileLocalPathSkillSources(companyId));
+      const existingKeysWithVersion = new Map(
+        inventoryRows.map((row) => [row.key, { id: row.id, currentVersionId: row.currentVersionId }]),
+      );
+      const bundledResult = await measureRunPhase("skills.inventory.bundled", () =>
+        ensureBundledSkills(companyId, { templates, existingKeysWithVersion }));
+      await measureRunPhase("skills.inventory.releases", () =>
+        ensureBundledSkillReleases(companyId, bundledResult.paperclipSkillId, releaseSnapshots));
+      if (bundledResult.mutated || bundledFoldersNeedReconciliation(inventoryRows, folderViews)) {
+        await measureRunPhase("skills.inventory.folders", () => reconcilePaperclipSkillFolders(companyId));
+      }
+      if (hasExternalLocalPathSkills(inventoryRows)) {
+        await measureRunPhase("skills.inventory.local_sources", () => reconcileLocalPathSkillSources(companyId));
+      }
     })();
 
     refreshes.set(companyId, refreshPromise);
@@ -3336,65 +3644,82 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function list(companyId: string, query: CompanySkillListQuery = {}): Promise<CompanySkillListItem[]> {
     if (!visibility().canReadCompany(companyId)) return [];
-    await ensureSkillInventoryCurrent(companyId);
-    const [dbRows, folderListing] = await Promise.all([db
-      .select({
-        id: companySkills.id,
-        companyId: companySkills.companyId,
-        folderId: companySkills.folderId,
-        key: companySkills.key,
-        slug: companySkills.slug,
-        name: companySkills.name,
-        description: companySkills.description,
-        sourceType: companySkills.sourceType,
-        sourceLocator: companySkills.sourceLocator,
-        sourceRef: companySkills.sourceRef,
-        trustLevel: companySkills.trustLevel,
-        compatibility: companySkills.compatibility,
-        fileInventory: companySkills.fileInventory,
-        iconUrl: companySkills.iconUrl,
-        color: companySkills.color,
-        tagline: companySkills.tagline,
-        authorName: companySkills.authorName,
-        homepageUrl: companySkills.homepageUrl,
-        categories: companySkills.categories,
-        accessSourceId: companySkills.accessSourceId,
-        sharingScope: companySkills.sharingScope,
-        publicShareToken: companySkills.publicShareToken,
-        forkedFromSkillId: companySkills.forkedFromSkillId,
-        forkedFromCompanyId: companySkills.forkedFromCompanyId,
-        starCount: companySkills.starCount,
-        installCount: companySkills.installCount,
-        forkCount: companySkills.forkCount,
-        currentVersionId: companySkills.currentVersionId,
-        metadata: companySkills.metadata,
-        createdAt: companySkills.createdAt,
-        updatedAt: companySkills.updatedAt,
-      })
-      .from(companySkills)
-      .where(and(eq(companySkills.companyId, companyId), await visibility().condition(companyId)))
-      .orderBy(asc(companySkills.name), asc(companySkills.key))
-      .then((entries) => entries.map((entry) => toCompanySkillListRow(entry as CompanySkillListDbRow))),
-      folderSvc.list(companyId, "skill"),
+    const existingRefresh = skillInventoryRefreshPromises.get(db)?.get(companyId);
+    if (existingRefresh) {
+      await measureRunPhase("skills.inventory.wait", () => existingRefresh);
+    }
+    const [allSkillRows, initialFolderViews, agentRows, visibleSourceIds, templates, releaseSnapshots] = await Promise.all([
+      db
+        .select(selectCompanySkillListColumns())
+        .from(companySkills)
+        .where(eq(companySkills.companyId, companyId))
+        .orderBy(asc(companySkills.name), asc(companySkills.key)),
+      folderSvc.listViews(companyId, "skill"),
+      db
+        .select({
+          desiredSkills: sql<unknown>`${agentsTable.adapterConfig}->'paperclipSkillSync'->'desiredSkills'`,
+        })
+        .from(agentsTable)
+        .where(and(eq(agentsTable.companyId, companyId), ne(agentsTable.status, "terminated"))),
+      visibility().visibleSourceIds(companyId),
+      readBundledSkillTemplates(),
+      readBundledSkillReleaseSnapshots(),
     ]);
-    const folderPaths = new Map(folderListing.folders.map((folder) => [folder.id, folder.path]));
-    const rows = dbRows.map((skill) => ({
+
+    const inventorySummary = allSkillRows.map((row) => ({
+      id: row.id,
+      key: row.key,
+      folderId: row.folderId,
+      sourceType: row.sourceType,
+      currentVersionId: row.currentVersionId,
+      sourceKind: isPlainRecord(row.metadata) ? asString(row.metadata.sourceKind) : null,
+    }));
+    const existingKeysWithVersion = new Map(
+      inventorySummary.map((row) => [row.key, { id: row.id, currentVersionId: row.currentVersionId }]),
+    );
+    const needsInventoryRepair =
+      allSkillRows.length === 0
+      || templates.some((template) => !existingKeysWithVersion.get(template.key)?.currentVersionId)
+      || bundledFoldersNeedReconciliation(inventorySummary, initialFolderViews)
+      || hasExternalLocalPathSkills(inventorySummary);
+
+    let effectiveSkillRows = allSkillRows;
+    let folderViews = initialFolderViews;
+    let releasesVerified = false;
+    let preloadedLastEditors: Map<string, CompanySkillLastEditor | null> | null = null;
+
+    if (needsInventoryRepair) {
+      await ensureSkillInventoryCurrent(companyId);
+      releasesVerified = true;
+      [effectiveSkillRows, folderViews] = await Promise.all([
+        db
+          .select(selectCompanySkillListColumns())
+          .from(companySkills)
+          .where(eq(companySkills.companyId, companyId))
+          .orderBy(asc(companySkills.name), asc(companySkills.key)),
+        folderSvc.listViews(companyId, "skill"),
+      ]);
+    }
+
+    const allowedSourceIdSet = visibleSourceIds === null ? null : new Set(visibleSourceIds);
+    const visibleDbRows = (allowedSourceIdSet === null
+      ? effectiveSkillRows
+      : effectiveSkillRows.filter((row) => row.accessSourceId === null || allowedSourceIdSet.has(row.accessSourceId))
+    ).map((entry) => toCompanySkillListRow(entry as CompanySkillListDbRow));
+
+    const folderPaths = new Map(folderViews.map((folder) => [folder.id, folder.path]));
+    const rows = visibleDbRows.map((skill) => ({
       ...skill,
       folderPath: skill.folderId ? folderPaths.get(skill.folderId) ?? null : null,
     }));
-    let selectedFolderIds: Set<string> | null = null;
-    if (query.folderId) {
-      await folderSvc.validateSkillFolder(companyId, query.folderId, { allowBundled: true });
-      selectedFolderIds = query.includeSubtree
-        ? await folderSvc.descendantIds(companyId, "skill", query.folderId)
-        : new Set([query.folderId]);
-    }
-    const agentRows = await db.select({
-      desiredSkills: sql<unknown>`${agentsTable.adapterConfig}->'paperclipSkillSync'->'desiredSkills'`,
-    }).from(agentsTable).where(and(eq(agentsTable.companyId, companyId), ne(agentsTable.status, "terminated")));
+    const selectedFolderIds = query.folderId
+      ? descendantFolderIdsFromViews(folderViews, query.folderId, Boolean(query.includeSubtree))
+      : null;
+
+    const skillIndex = buildSkillReferenceIndex(rows);
     const attachedAgentCounts = new Map<string, number>();
     for (const agent of agentRows) {
-      for (const key of resolveDesiredSkillKeys(rows, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } })) {
+      for (const key of resolveDesiredSkillKeysIndexed(skillIndex, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } })) {
         attachedAgentCounts.set(key, (attachedAgentCounts.get(key) ?? 0) + 1);
       }
     }
@@ -3433,8 +3758,32 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (sort === "forks") return right.forkCount - left.forkCount || left.name.localeCompare(right.name);
       return left.name.localeCompare(right.name) || left.key.localeCompare(right.key);
     });
-    if (query.include?.includes("lastEditor")) {
-      const lastEditors = await listLastEditorsBySkillId(db, companyId, items.map((item) => item.id));
+
+    const wantLastEditor = Boolean(query.include?.includes("lastEditor"));
+    const paperclipSkillId = existingKeysWithVersion.get("paperclipai/paperclip/paperclip")?.id ?? null;
+    if (!releasesVerified && paperclipSkillId && releaseSnapshots.length > 0) {
+      const [verifiedReleaseIds, lastEditors] = await Promise.all([
+        verifyExistingBundledSkillReleases({
+          db,
+          companyId,
+          skillId: paperclipSkillId,
+          releases: releaseSnapshots.map((release) => ({
+            releaseId: release.id,
+            expectedInventoryHash: release.registryHash,
+            validateInventory: (existing) => assertBundledSkillReleaseInventory(release.id, release.registryHash, existing),
+          })),
+        }),
+        wantLastEditor ? listLastEditorsBySkillId(db, companyId, items.map((item) => item.id)) : Promise.resolve(null),
+      ]);
+      if (verifiedReleaseIds.size < releaseSnapshots.length) {
+        await ensureSkillInventoryCurrent(companyId);
+        return list(companyId, query);
+      }
+      preloadedLastEditors = lastEditors;
+    }
+
+    if (wantLastEditor) {
+      const lastEditors = preloadedLastEditors ?? await listLastEditorsBySkillId(db, companyId, items.map((item) => item.id));
       return items.map((item) => ({
         ...item,
         lastEditor: lastEditors.get(item.id) ?? null,
@@ -3481,9 +3830,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       )),
       listReferenceTargets(companyId),
     ]);
+    const targetIndex = buildSkillReferenceIndex(targets);
     const holders = new Map<string, string[]>();
     for (const agent of agentRows) {
-      for (const key of resolveDesiredSkillKeys(targets, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } })) {
+      for (const key of resolveDesiredSkillKeysIndexed(targetIndex, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } })) {
         const list = holders.get(key) ?? [];
         if (!list.includes(agent.id)) list.push(agent.id);
         holders.set(key, list);
