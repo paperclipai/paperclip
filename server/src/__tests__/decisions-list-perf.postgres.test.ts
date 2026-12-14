@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -105,16 +106,34 @@ async function legacyListDecisions(
   });
 }
 
-async function explainGeneric(
+const pgDialect = new PgDialect();
+
+async function explainServiceList(
   db: ReturnType<typeof createDb>,
   stmtName: string,
-  prepSql: string,
-  execSql: string,
+  run: () => Promise<unknown>,
 ) {
+  let captured: SQL | null = null;
+  const spy = vi.spyOn(db, "execute").mockImplementation((async (query: unknown) => {
+    captured = query as SQL;
+    return [] as never;
+  }) as unknown as typeof db.execute);
+  try {
+    await run();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(captured).not.toBeNull();
+  const { sql: queryText, params } = pgDialect.sqlToQuery(captured!);
+  const formattedParams = params.map((param) => {
+    if (typeof param === "number") return String(param);
+    if (typeof param === "string") return `'${param.replaceAll("'", "''")}'`;
+    throw new Error(`Unsupported param type: ${typeof param}`);
+  }).join(", ");
   return db.transaction(async (tx) => {
     await tx.execute(sql.raw("SET LOCAL plan_cache_mode = force_generic_plan"));
-    await tx.execute(sql.raw(`PREPARE ${stmtName} AS ${prepSql}`));
-    const res = await tx.execute(sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmtName}${execSql}`));
+    await tx.execute(sql.raw(`PREPARE ${stmtName} AS ${queryText}`));
+    const res = await tx.execute(sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmtName}(${formattedParams})`));
     await tx.execute(sql.raw(`DEALLOCATE ${stmtName}`));
     return res.map((row) => String(Object.values(row)[0])).join("\n");
   });
@@ -297,6 +316,25 @@ describePg("decisionService.list fast path", () => {
   }, 60_000);
 
   afterAll(async () => {
+    if (db && companyId && emptyCompanyId) {
+      const scopedCompanyIds = [companyId, emptyCompanyId];
+      const scopedDecisions = await db
+        .select({ id: decisions.id })
+        .from(decisions)
+        .where(inArray(decisions.companyId, scopedCompanyIds));
+      const scopedDecisionIds = scopedDecisions.map((row) => row.id);
+      if (scopedDecisionIds.length > 0) {
+        await db.delete(decisionEffectExecutions).where(inArray(decisionEffectExecutions.decisionId, scopedDecisionIds));
+      }
+      await db.delete(decisionTargetIssues).where(inArray(decisionTargetIssues.companyId, scopedCompanyIds));
+      await db.delete(decisions).where(inArray(decisions.companyId, scopedCompanyIds));
+      await db.delete(decisionBundles).where(inArray(decisionBundles.companyId, scopedCompanyIds));
+      await db.delete(decisionRetention).where(inArray(decisionRetention.companyId, scopedCompanyIds));
+      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, scopedCompanyIds));
+      await db.delete(issues).where(inArray(issues.companyId, scopedCompanyIds));
+      await db.delete(agents).where(inArray(agents.companyId, scopedCompanyIds));
+      await db.delete(companies).where(inArray(companies.id, scopedCompanyIds));
+    }
     await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
@@ -337,46 +375,11 @@ describePg("decisionService.list fast path", () => {
   });
 
   it("uses indexed lookups under force_generic_plan for open decisions and retention", async () => {
-    const planOpen = await explainGeneric(
+    const svc = decisionService(db, { wakeOriginAgent: async () => {} });
+    const planOpen = await explainServiceList(
       db,
       "q_decisions_fast_open",
-      `WITH matched_decisions AS (
-        SELECT d.*
-        FROM decisions d
-        WHERE d.company_id = $1 AND d.status = 'open'
-        ORDER BY d.created_at DESC
-        LIMIT $2
-      )
-      SELECT
-        d.id,
-        issue_targets.rows AS "currentIssueTargets",
-        attention_targets.rows AS "currentAttentionStates",
-        exec_rows.rows AS "terminalExecutions"
-      FROM matched_decisions d
-      LEFT JOIN LATERAL (
-        SELECT COALESCE(jsonb_agg(jsonb_build_object('id', i.id, 'updatedAt', i.updated_at)), '[]'::jsonb) AS rows
-        FROM decision_target_issues dti
-        INNER JOIN issues i ON i.company_id = $1 AND i.id = dti.issue_id
-        WHERE d.status = 'open' AND dti.company_id = $1 AND dti.decision_id = d.id
-      ) issue_targets ON true
-      LEFT JOIN LATERAL (
-        SELECT COALESCE(jsonb_agg(jsonb_build_object('sourceKind', dr.source_kind, 'sourceId', dr.source_id, 'version', dr.version, 'sourceActivityAt', dr.source_activity_at, 'archivedAt', dr.archived_at)), '[]'::jsonb) AS rows
-        FROM jsonb_each(d.target_snapshots) AS snap(key, val)
-        INNER JOIN decision_retention dr
-          ON dr.company_id = $1
-         AND dr.source_kind = snap.val -> 'attentionArchive' ->> 'sourceKind'
-         AND dr.source_id = snap.val -> 'attentionArchive' ->> 'sourceId'
-        WHERE d.status = 'open'
-          AND snap.key LIKE 'attention:%'
-          AND jsonb_typeof(snap.val -> 'attentionArchive') = 'object'
-      ) attention_targets ON true
-      LEFT JOIN LATERAL (
-        SELECT COALESCE(jsonb_agg(jsonb_build_object('id', e.id) ORDER BY e.effect_index ASC), '[]'::jsonb) AS rows
-        FROM decision_effect_executions e
-        WHERE d.status <> 'open' AND e.decision_id = d.id
-      ) exec_rows ON true
-      ORDER BY d.created_at DESC`,
-      `('${companyId}', 50)`,
+      () => svc.list(companyId, { status: "open" }),
     );
 
     expect(planOpen).toContain("decisions_company_status_expires_at_idx");
@@ -386,27 +389,10 @@ describePg("decisionService.list fast path", () => {
     expect(planOpen).not.toContain("Seq Scan on issues");
     expect(planOpen).not.toContain("Seq Scan on decision_effect_executions");
 
-    const planTarget = await explainGeneric(
+    const planTarget = await explainServiceList(
       db,
       "q_decisions_fast_target",
-      `WITH matched_decisions AS (
-        SELECT d.*
-        FROM decisions d
-        WHERE d.company_id = $1
-          AND EXISTS (
-            SELECT 1
-            FROM decision_target_issues dti
-            WHERE dti.company_id = $1
-              AND dti.issue_id = $2
-              AND dti.decision_id = d.id
-          )
-        ORDER BY d.created_at DESC
-        LIMIT $3
-      )
-      SELECT d.id
-      FROM matched_decisions d
-      ORDER BY d.created_at DESC`,
-      `('${companyId}', '${staleTargetIssueId}', 50)`,
+      () => svc.list(companyId, { targetIssueId: staleTargetIssueId }),
     );
 
     expect(planTarget).toContain("decision_target_issues_issue_idx");
