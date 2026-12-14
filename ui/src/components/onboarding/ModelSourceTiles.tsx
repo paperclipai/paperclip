@@ -156,14 +156,14 @@ function ModelSourceTile({
       >
         {source.label}
       </motion.span>
-      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : <span aria-hidden className="h-4" />}
+      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : null}
     </button>
   );
 }
 
 export function ModelSourceTiles({
   sources,
-  mode,
+  mode = null,
   selectedId,
   onSelect,
   label,
@@ -172,7 +172,8 @@ export function ModelSourceTiles({
   animateLayout = true,
 }: {
   sources: ModelSource[];
-  mode: ModelConnectionMode;
+  /** Optional credential tag shown below each tile. Omit on provider-picker steps. */
+  mode?: ModelConnectionMode | null;
   /** `null` before anything has been picked — the step opens this way. */
   selectedId: string | null;
   onSelect: (id: string) => void;

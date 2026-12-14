@@ -16,6 +16,7 @@ export const HTTP_LOG_REDACT_PATHS = [
   'req.headers["x-api-key"]',
   // Cloud proxy credentials and signed assertions authorize tenant access.
   'req.headers["x-paperclip-cloud-tenant-token"]',
+  'req.headers["x-paperclip-cloud-tenant-stack-token"]',
   'req.headers["x-paperclip-cloud-session-id"]',
   'req.headers["x-paperclip-cloud-runtime-identity"]',
   'req.headers["x-paperclip-cloud-control"]',

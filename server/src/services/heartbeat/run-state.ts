@@ -2194,7 +2194,7 @@ export function createHeartbeatRunState(db: Db) {
 
     getActiveRunIssueControlForAgent: async (agentId: string) => {
       const [run] = await db.select(heartbeatRunIssueControlColumns).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")))
+        .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.status} = 'running'`))
         .orderBy(desc(heartbeatRuns.startedAt)).limit(1);
       return run ?? null;
     },
@@ -2206,7 +2206,7 @@ export function createHeartbeatRunState(db: Db) {
         .where(
           and(
             eq(heartbeatRuns.agentId, agentId),
-            eq(heartbeatRuns.status, "running"),
+            sql`${heartbeatRuns.status} = 'running'`,
           ),
         )
         .orderBy(desc(heartbeatRuns.startedAt))
@@ -2218,7 +2218,7 @@ export function createHeartbeatRunState(db: Db) {
       const [run] = await db.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, input.agentId),
-        eq(heartbeatRuns.status, "queued"),
+        sql`${heartbeatRuns.status} = 'queued'`,
         isNull(heartbeatRuns.startedAt),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
         sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'issue_assigned'`,
@@ -2233,7 +2233,7 @@ export function createHeartbeatRunState(db: Db) {
         .where(
           and(
             eq(heartbeatRuns.agentId, agentId),
-            eq(heartbeatRuns.status, "running"),
+            sql`${heartbeatRuns.status} = 'running'`,
           ),
         )
         .orderBy(desc(heartbeatRuns.startedAt))

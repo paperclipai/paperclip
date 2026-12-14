@@ -336,7 +336,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       db
         .select()
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, ["queued", "running"]))),
+        .where(and(eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.status} IN ('queued', 'running')`)),
 
     resolveByReference: async (companyId: string, reference: string) => {
       const raw = reference.trim();
