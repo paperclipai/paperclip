@@ -31,6 +31,8 @@ describe("provider routing", () => {
       expect(projected.config.model).toBe(`paperclip/${model}`);
     }
     const hermes = managedProviderRouting(route, "hermes_local", "test-credential", model);
+    expect(managedProviderRouting({ ...route, baseUrl: `${route.baseUrl}/` }, "hermes_local", "test-credential", `paperclip/${model}`)).toEqual(hermes);
+    expect(managedProviderRouting({ ...route, protocol: "responses" }, "hermes_local", "test-credential", model).extraFiles).toEqual([]);
     expect(hermes.env.CUSTOM_BASE_URL).toBe(route.baseUrl);
     expect(Object.entries(hermes.env).filter(([, value]) => value === "test-credential").map(([name]) => name)).toEqual(["OPENAI_API_KEY"]);
     expect(hermes.hermesConfig).toContain('provider: "paperclip-sparkmaas"');
@@ -42,9 +44,10 @@ describe("provider routing", () => {
       expect(await readFile(path.join(home, "config.yaml"), "utf8")).toBe(hermes.hermesConfig);
       const pluginHome = path.join(home, "plugins", "model-providers", "paperclip-sparkmaas");
       expect((await readdir(pluginHome)).sort()).toEqual(["__init__.py", "plugin.yaml"]);
-      expect(await readFile(path.join(pluginHome, "__init__.py"), "utf8")).toBe(hermes.hermesProviderPlugin);
-      expect(hermes.hermesProviderPlugin).not.toContain("test-credential");
-      expect(await readFile(path.join(pluginHome, "plugin.yaml"), "utf8")).toContain("kind: model-provider");
+      expect(await readFile(path.join(pluginHome, "__init__.py"), "utf8")).not.toContain("test-credential");
+      expect(await readFile(path.join(pluginHome, "plugin.yaml"), "utf8")).toBe(
+        'name: paperclip-sparkmaas\nkind: model-provider\nversion: "1.0.0"\n',
+      );
       const loaded = JSON.parse(execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-c", `
 import json, runpy, sys, types
 
@@ -70,6 +73,10 @@ for reasoning in [None, {"enabled": False}, {"enabled": True}]:
         cases.append({"reasoning": reasoning, "budget": budget, "extras": extras, "overrides": overrides})
 print(json.dumps({
     "name": profile.name,
+    "hostnames": profile.hostnames,
+    "base_url": profile.base_url,
+    "fallback_models": profile.fallback_models,
+    "model_ids": list(profile.model_capabilities),
     "env_vars": profile.env_vars,
     "secret_env_vars": profile.secret_env_vars,
     "default_aux_model": profile.default_aux_model,
@@ -83,6 +90,10 @@ print(json.dumps({
 `, path.join(pluginHome, "__init__.py"), model, route.baseUrl!], { encoding: "utf8", timeout: 10_000 }));
       expect(loaded).toMatchObject({
         name: "paperclip-sparkmaas",
+        hostnames: [new URL(route.baseUrl!).hostname],
+        base_url: route.baseUrl,
+        fallback_models: preset.models!.map(({ id }) => id),
+        model_ids: preset.models!.map(({ id }) => id),
         env_vars: ["OPENAI_API_KEY"],
         secret_env_vars: ["OPENAI_API_KEY"],
         default_aux_model: model,
@@ -103,12 +114,12 @@ print(json.dumps({
     for (const changed of [{ ...route, baseUrl: "https://other.example/v2" }, { ...route, baseUrl: `${route.baseUrl}/other` }]) {
       const other = managedProviderRouting(changed, "opencode_local", "test-credential", model);
       expect(JSON.parse(other.env.OPENCODE_CONFIG_CONTENT).provider.paperclip.models[model]).toEqual({ name: model });
-      expect(managedProviderRouting(changed, "hermes_local", "test-credential", model).hermesProviderPlugin).toBe("");
+      expect(managedProviderRouting(changed, "hermes_local", "test-credential", model).extraFiles).toEqual([]);
       expect(managedProviderRouting(changed, "hermes_local", "test-credential", model).env.CUSTOM_BASE_URL).toBeUndefined();
     }
     const unknown = managedProviderRouting(route, "opencode_local", "test-credential", "future-model");
     expect(JSON.parse(unknown.env.OPENCODE_CONFIG_CONTENT).provider.paperclip.models["future-model"]).toEqual({ name: "future-model" });
-    expect(managedProviderRouting(route, "hermes_local", "test-credential", "future-model").hermesProviderPlugin).toBe("");
+    expect(managedProviderRouting(route, "hermes_local", "test-credential", "future-model").extraFiles).toEqual([]);
     expect(managedProviderRouting(route, "hermes_local", "test-credential", "future-model").env.CUSTOM_BASE_URL).toBeUndefined();
   });
   it.each(["codex_local", "hermes_local"])("keeps generic %s config materialization unchanged", async harness => {
