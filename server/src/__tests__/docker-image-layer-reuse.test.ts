@@ -25,13 +25,25 @@ function stageBody(stageName: string): string {
 
 it("copies installed dependencies as their own linked layer, before the per-commit app files", () => {
   const production = stageBody("production");
-  const dependencies = production.search(/^COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=deps \/app\/node_modules \/app\/node_modules$/m);
+  const dependencies = production.search(/^COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=prod-deps \/app\/node_modules \/app\/node_modules$/m);
   const app = production.search(/^COPY --chown=node:node --exclude=node_modules --from=build \/app \/app$/m);
-  expect(dependencies, "dependencies must come from the deps stage with --link").toBeGreaterThanOrEqual(0);
+  expect(dependencies, "dependencies must come from the prod-deps stage with --link").toBeGreaterThanOrEqual(0);
   expect(app, "the app copy must leave out the root node_modules").toBeGreaterThan(dependencies);
   // A copy of all of /app from the build stage would put the dependencies
   // back into the per-commit layer.
   expect(production).not.toMatch(/^COPY (?!.*--exclude=node_modules).*--from=build \/app \/app$/m);
+});
+
+it("ships runtime dependencies only, never the build and test tooling", () => {
+  // Development packages (Storybook, Vite, Vitest, ...) are not needed at
+  // runtime, and every one in the image shows up in a container scan.
+  const prodDeps = stageBody("prod-deps");
+  expect(prodDeps).toMatch(/^FROM deps AS prod-deps\s*$/m);
+  expect(prodDeps, "pnpm cannot prune a workspace install in place").toMatch(/find \. -name node_modules -type d -prune -exec rm -rf \{\} \+/);
+  expect(prodDeps).toMatch(/pnpm install --frozen-lockfile --prod --offline/);
+
+  const production = stageBody("production");
+  expect(production).not.toMatch(/--from=deps\b/);
 });
 
 it("copies the large provider-pack files as a linked layer with fixed timestamps", () => {
