@@ -57,6 +57,7 @@ export interface ActiveRunForIssue {
 }
 
 export interface LiveRunForIssue {
+  processStartedAt?: string | null;
   execution?: HeartbeatRun["execution"];
   id: string;
   runtimeMode?: "legacy" | "native";
