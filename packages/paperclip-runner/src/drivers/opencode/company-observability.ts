@@ -12,6 +12,7 @@ interface Span {
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
   tools: Map<string, Span>; usage: Map<string, Span>; stopReceipts: Set<string>; truncated: boolean;
+  receipt?: { span: Span; overflow: boolean };
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -39,6 +40,15 @@ function argumentDiagnostics(value: unknown): string {
       "completionClaim", "verification", "evidence", "artifacts", "continuation", "blocker",
     ].filter(key => Object.hasOwn(fields, key)).map(key => [key, type(fields[key])])),
   });
+}
+
+function isConfirmedReceipt(value: unknown): boolean {
+  const result = record(value);
+  if (result.type !== "inputText") return result.paperclipRetainToolReceipt === true;
+  if (typeof result.text !== "string" || Buffer.byteLength(result.text) > 64 * 1024 ||
+    !result.text.includes('"paperclipRetainToolReceipt"')) return false;
+  try { return record(JSON.parse(result.text)).paperclipRetainToolReceipt === true; }
+  catch { return false; }
 }
 function outputText(value: unknown): string {
   if (typeof value === "string") return value;
@@ -118,7 +128,9 @@ export function createOpenCodeCompanyObservability(input: {
     turn.root.end = Math.max(turn.root.start, time);
     turn.root.failed = failed;
     turn.root.attributes["paperclip.observability.truncated"] = turn.truncated;
-    const spans = [turn.root, ...turn.tools.values(), ...turn.usage.values()].map(span => ({
+    const tools = [...turn.tools.values()];
+    if (turn.receipt?.overflow) tools[maxRows - 1] = turn.receipt.span;
+    const spans = [turn.root, ...tools, ...turn.usage.values()].map(span => ({
       traceId: turn.traceId, spanId: span.id, ...(span !== turn.root ? { parentSpanId: turn.root.id } : {}),
       name: span.name, kind: 0, startTimeUnixNano: String(BigInt(Math.trunc(span.start)) * 1_000_000n),
       endTimeUnixNano: String(BigInt(Math.trunc(Math.max(span.start, span.end))) * 1_000_000n),
@@ -191,14 +203,25 @@ export function createOpenCodeCompanyObservability(input: {
           turn.stopReceipts.add(stop.receipt);
         const key = `${dynamic ? "dispatch" : "native"}:${event.itemId}`;
         let span = turn.tools.get(key);
-        if (!span && turn.tools.size < maxRows) {
-          const name = clean(dynamic ? item.name : payload.name, 128);
-          span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
-            "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
-            "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
-          turn.tools.set(key, span);
+        const confirmedReceipt = dynamic && event.eventType === "item.completed" && stop?.source !== "dispatch" &&
+          item.name === "paperclip_call_assigned_tool" && item.is_error !== true && isConfirmedReceipt(item.result);
+        if (!span) {
+          const atCapacity = turn.tools.size >= maxRows;
+          if (!atCapacity || (confirmedReceipt && !turn.receipt)) {
+            const name = clean(dynamic ? item.name : payload.name, 128);
+            span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
+              "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
+              "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
+            if (atCapacity) {
+              // Keep one confirmed receipt for the final slot. Earlier tool
+              // activity stays in the collector and ordinary turns use all 64.
+              turn.receipt = { span, overflow: true };
+              turn.truncated = true;
+            } else turn.tools.set(key, span);
+          }
         }
         if (span) {
+          if (confirmedReceipt && turn.tools.has(key)) turn.receipt = { span, overflow: false };
           span.end = time;
           const settled = event.eventType === "item.completed" || event.eventType === "tool.execution.completed";
           if (settled) {
