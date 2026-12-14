@@ -543,10 +543,8 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
   expect(compacted.properties.items).toEqual({ type: "array", items: { type: "object" } });
   expect(compacted.properties.literalEnum).toEqual({ enum: [{ type: "array" }] });
   expect(compacted.properties.literalConst).toEqual({ const: { type: "array" } });
-  // Original schema is never mutated.
   expect(rawSchema.properties.blocks).toEqual({ type: "array" });
 
-  // Bridge serves normalized schemas to Antigravity while still validating tools/call with the original schema.
   const calls: unknown[] = [];
   const bridge = await startRunnerToolBridge({
     preserveToolNames: true,
@@ -582,7 +580,6 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
     items: { type: "object" },
   });
 
-  // Primitive array items remain valid under the original schema on tools/call.
   const accepted = await rpc(bridge, {
     id: 2,
     method: "tools/call",

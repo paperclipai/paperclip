@@ -190,10 +190,7 @@ function isEmptyOrNonObjectSchema(value: Json): boolean {
  * Drops metadata/format/pattern/range keywords from schema nodes while
  * preserving all property names (including keys named `description` or
  * `title`), nullable types, literal `enum`/`const` values, and `required`
- * lists. Also ensures every array schema carries a non-empty object `items`
- * schema (defaulting to `{ type: "object" }`) so Gemini's `GenerateContentRequest`
- * validator does not reject untyped array parameters with `400 INVALID_ARGUMENT`.
- * Calls are still validated against the original full schema.
+ * lists. Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
