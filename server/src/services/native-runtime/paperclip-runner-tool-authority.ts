@@ -122,7 +122,7 @@ import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
 import { captureRunIdentity } from "../run-identity.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { DEFAULT_ATTACHMENT_CONTENT_TYPE, MAX_ATTACHMENT_BYTES, sniffImageContentType } from "../../attachment-types.js";
 import {
   READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION,
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME,
@@ -1890,7 +1890,7 @@ export class PaperclipRunnerToolAuthority {
       if (file.path) {
         const bytes = await readWorkspaceUploadFile(this.binding.workspaceRoot!, file.path);
         await this.#assertDotApiFileAccess("", { files: [file] });
-        return { bytes, filename: basename(file.path), contentType: "application/octet-stream" };
+        return { bytes, filename: basename(file.path), contentType: sniffImageContentType(bytes) ?? DEFAULT_ATTACHMENT_CONTENT_TYPE };
       }
     }
     if (file.artifactId) {
@@ -1947,7 +1947,7 @@ export class PaperclipRunnerToolAuthority {
       const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
       await this.#boundContext();
       if (bytes.length > RUNNER_API_MAX_BYTES) throw badRequest("Workspace file exceeds API transfer limit");
-      return { bytes, filename: basename(file.path!), contentType: "application/octet-stream" };
+      return { bytes, filename: basename(file.path!), contentType: sniffImageContentType(bytes) ?? DEFAULT_ATTACHMENT_CONTENT_TYPE };
     }
     const resolved = await workspaceFileResourceService(this.db).prepareDownload(this.binding.issueId, { path: file.path!, workspace: "auto" });
     if ("stream" in resolved) {
@@ -1975,7 +1975,8 @@ export class PaperclipRunnerToolAuthority {
         length += bytesRead;
       }
       if (length > RUNNER_API_MAX_BYTES) throw badRequest("Workspace file exceeds API transfer limit");
-      return { bytes: bytes.subarray(0, length), filename: basename(resolved.realPath), contentType: "application/octet-stream" };
+      const read = bytes.subarray(0, length);
+      return { bytes: read, filename: basename(resolved.realPath), contentType: sniffImageContentType(read) ?? DEFAULT_ATTACHMENT_CONTENT_TYPE };
     } finally { await handle.close(); }
   }
 

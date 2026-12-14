@@ -10,6 +10,7 @@ import {
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   parseAllowedTypes,
+  sniffImageContentType,
 } from "../attachment-types.js";
 
 describe("parseAllowedTypes", () => {
@@ -223,6 +224,23 @@ describe("normalizeUploadAttachmentContentType", () => {
         originalFilename: "payload.bin",
       }),
     ).toBe("application/octet-stream");
+  });
+});
+
+describe("sniffImageContentType", () => {
+  it("detects PNG, JPEG, GIF and WebP signatures", () => {
+    expect(sniffImageContentType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]))).toBe("image/png");
+    expect(sniffImageContentType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe("image/jpeg");
+    expect(sniffImageContentType(Buffer.from("GIF89a"))).toBe("image/gif");
+    expect(sniffImageContentType(Buffer.concat([Buffer.from("RIFF"), Buffer.from([1, 2, 3, 4]), Buffer.from("WEBPVP8 ")]))).toBe("image/webp");
+  });
+
+  it("returns null for truncated signatures, other RIFF files, SVG and text", () => {
+    expect(sniffImageContentType(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBeNull();
+    expect(sniffImageContentType(Buffer.alloc(0))).toBeNull();
+    expect(sniffImageContentType(Buffer.concat([Buffer.from("RIFF"), Buffer.from([1, 2, 3, 4]), Buffer.from("WAVE")]))).toBeNull();
+    expect(sniffImageContentType(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'))).toBeNull();
+    expect(sniffImageContentType(Buffer.from("plain text"))).toBeNull();
   });
 });
 
