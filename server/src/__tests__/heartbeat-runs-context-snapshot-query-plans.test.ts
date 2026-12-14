@@ -137,8 +137,7 @@ describe.skipIf(!support.supported)(
         `;
 
         const tieTime = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-        const tieIdLow = "00000000-0000-4000-8000-000000000001";
-        const tieIdHigh = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        const [tieIdLow, tieIdHigh] = [randomUUID(), randomUUID()].sort() as [string, string];
         const runningRunId = randomUUID();
         const extraExecutionRunId = randomUUID();
 
