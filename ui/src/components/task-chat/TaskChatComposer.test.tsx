@@ -487,10 +487,14 @@ beforeEach(() => {
       expect(dictateButton()!.getAttribute("aria-pressed")).toBe("true");
 
       recognition.say("login", false);
-      expect(container.querySelector('[data-testid="task-chat-composer-dictation-status"]')?.textContent).toBe("login");
+      const input = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"]')!;
+      expect(input.classList.contains("paperclip-dictation-preview")).toBe(true);
+      expect(input.style.getPropertyValue("--dictation-preview")).toBe('" login"');
+      expect(editable().textContent).toBe("Fix the");
       recognition.say("login bug", true);
       await flushAsync();
       expect(editable().textContent).toBe("Fix the login bug");
+      expect(input.classList.contains("paperclip-dictation-preview")).toBe(false);
 
       await act(async () => sendButton().click());
       expect(recognition.abort).toHaveBeenCalled();

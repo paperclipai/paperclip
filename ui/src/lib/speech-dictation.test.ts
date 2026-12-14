@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   appendDictatedText,
+  dictationPreviewCssContent,
   dictationErrorMessage,
   getSpeechRecognitionConstructor,
   readDictationEvent,
@@ -21,6 +22,14 @@ describe("speech dictation helpers", () => {
     expect(appendDictatedText("Fix the", "login bug")).toBe("Fix the login bug");
     expect(appendDictatedText("First line\n", "second")).toBe("First line\nsecond");
     expect(appendDictatedText("Keep", "   ")).toBe("Keep");
+  });
+
+  it("quotes the live preview as a CSS string that continues the draft", () => {
+    expect(dictationPreviewCssContent("Fix the", "login")).toBe('" login"');
+    expect(dictationPreviewCssContent("", "  open  settings ")).toBe('"open settings"');
+    expect(dictationPreviewCssContent("Line\n", "next")).toBe('"next"');
+    expect(dictationPreviewCssContent("", 'say "hi" \\ there')).toBe('"say \\"hi\\" \\\\ there"');
+    expect(dictationPreviewCssContent("Draft", "   ")).toBeNull();
   });
 
   it("splits new final text from interim text", () => {

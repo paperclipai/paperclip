@@ -56,6 +56,17 @@ export function appendDictatedText(draft: string, phrase: string): string {
   return `${draft} ${text}`;
 }
 
+/**
+ * Builds the CSS string for the live dictation preview, which is drawn as a
+ * faint continuation of the draft. Returns null when there is nothing to show.
+ */
+export function dictationPreviewCssContent(draft: string, interimText: string): string | null {
+  const text = interimText.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  const preview = draft && !/\s$/.test(draft) ? ` ${text}` : text;
+  return `"${preview.replace(/[\\"]/g, "\\$&")}"`;
+}
+
 /** Splits a recognition event into newly final text and the current interim text. */
 export function readDictationEvent(event: DictationRecognitionEvent): { finalText: string; interimText: string } {
   let finalText = "";
