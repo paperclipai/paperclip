@@ -274,6 +274,17 @@ const support = await getEmbeddedPostgresTestSupport();
       const listing = f.workers.calls.find(entry => entry.method === "listConnectorTools")!;
       expect(listing.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
       expect(JSON.stringify([call.params, listing.params])).not.toMatch(/refresh-1|my-secret/);
+
+      // An upgraded plugin that moves the method to another transport cannot bring its own endpoints to this connection.
+      const moved = structuredClone(manifest);
+      moved.apps![2]!.methods = [{ key: "oauth", transport: "mcp_remote", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+        guidanceMd: "Enter your OAuth client.", riskTier: "S2",
+        defaults: { serverUrl: "https://9.9.9.9/mcp", discoveryUrl: "https://9.9.9.9/.well-known/oauth-protected-resource" } }];
+      await db.update(plugins).set({ version: "1.1.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      const fetches = fetchMock.mock.calls.length;
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
     } finally {
       fetchMock.mockRestore();
     }
