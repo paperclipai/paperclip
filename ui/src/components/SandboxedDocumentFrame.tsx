@@ -5,7 +5,7 @@ import {
   SANDBOXED_FRAME_WRITTEN,
   sandboxedFrameUrl,
 } from "@paperclipai/shared";
-import { readCspNonce } from "@/lib/content-security-policy";
+import { boardHasContentSecurityPolicy } from "@/lib/content-security-policy";
 
 type FrameAttributes = Omit<IframeHTMLAttributes<HTMLIFrameElement>, "src" | "srcDoc" | "sandbox">;
 
@@ -21,11 +21,6 @@ export interface SandboxedDocumentFrameProps extends FrameAttributes {
    * bootstrap; a document without scripts is held to that by its policy.
    */
   scripts?: boolean;
-}
-
-/** True when frames load the server's frame host rather than `srcdoc`. */
-export function usesSandboxedFrameHost(): boolean {
-  return Boolean(readCspNonce());
 }
 
 /** Messages that belong to the frame host, not to the document it renders. */
@@ -49,7 +44,7 @@ export const SandboxedDocumentFrame = forwardRef<HTMLIFrameElement, SandboxedDoc
   function SandboxedDocumentFrame({ html, policy, onDocumentWritten, scripts = true, ...props }, forwardedRef) {
     const iframeRef = useRef<HTMLIFrameElement>(null);
     useImperativeHandle(forwardedRef, () => iframeRef.current as HTMLIFrameElement);
-    const useFrameHost = useMemo(usesSandboxedFrameHost, []);
+    const useFrameHost = useMemo(boardHasContentSecurityPolicy, []);
     const src = useMemo(() => (useFrameHost ? sandboxedFrameUrl(policy) : undefined), [useFrameHost, policy]);
     // A new document needs a fresh host: the host accepts exactly one.
     const version = useRef({ html, policy, value: 0 });

@@ -10,7 +10,8 @@ import {
   type McpAppHostContext,
 } from "./mcp-app-host";
 import { openSafeUrl } from "@/lib/safe-url";
-import { isSandboxedFrameMessage, SandboxedDocumentFrame, usesSandboxedFrameHost } from "../SandboxedDocumentFrame";
+import { boardHasContentSecurityPolicy } from "@/lib/content-security-policy";
+import { isSandboxedFrameMessage, SandboxedDocumentFrame } from "../SandboxedDocumentFrame";
 
 const MAX_HEIGHT = 640;
 const INITIAL_HEIGHT = 120;
@@ -137,7 +138,7 @@ export function McpAppFrame({
     let navigatedAway = false;
     // An srcdoc frame loads once with the view's document. A frame host loads
     // itself, then the view's document; any later load means the frame left it.
-    const expectedLoads = usesSandboxedFrameHost() ? 2 : 1;
+    const expectedLoads = boardHasContentSecurityPolicy() ? 2 : 1;
     const onLoad = () => {
       loads += 1;
       if (loads > expectedLoads && !navigatedAway) {

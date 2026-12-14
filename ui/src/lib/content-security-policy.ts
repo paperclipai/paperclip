@@ -48,3 +48,12 @@ export function prepareContentSecurityPolicy(): void {
   disableSchemaCodeGeneration();
   if (typeof document !== "undefined") installStyleNonce(document);
 }
+
+/**
+ * True when the board runs under the server's policy. Sandboxed documents then
+ * load the server's frame host instead of `srcdoc`, and adapter parsers load
+ * the server's Worker instead of a `blob:` Worker.
+ */
+export function boardHasContentSecurityPolicy(): boolean {
+  return Boolean(readCspNonce());
+}

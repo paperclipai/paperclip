@@ -30,7 +30,7 @@ export type SandboxResponse =
 
 
 import { ADAPTER_PARSER_WORKER_BOOTSTRAP as WORKER_BOOTSTRAP, ADAPTER_PARSER_WORKER_PATH } from "@paperclipai/shared/adapter-parser-worker";
-import { usesSandboxedFrameHost } from "@/components/SandboxedDocumentFrame";
+import { boardHasContentSecurityPolicy } from "@/lib/content-security-policy";
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
@@ -48,7 +48,7 @@ export function getWorkerBootstrapSource(): string {
  * sending parse requests.
  */
 export function createSandboxedWorker(): Worker {
-  if (usesSandboxedFrameHost()) return new Worker(ADAPTER_PARSER_WORKER_PATH);
+  if (boardHasContentSecurityPolicy()) return new Worker(ADAPTER_PARSER_WORKER_PATH);
   const blob = new Blob([WORKER_BOOTSTRAP], { type: "application/javascript" });
   const url = URL.createObjectURL(blob);
   try {
