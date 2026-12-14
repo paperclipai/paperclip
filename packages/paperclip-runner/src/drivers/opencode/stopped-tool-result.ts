@@ -6,7 +6,6 @@ export type OpenCodeToolStop =
   | { source: "dispatch"; receipt?: string }
   | { source: "provider"; receipt: string };
 
-/** The receipt travels in provider metadata and the original content stays in the model reply. */
 export class OpenCodeStoppedToolResult {
   readonly receipt = randomBytes(16).toString("hex");
   constructor(readonly content: unknown) {}

@@ -140,7 +140,6 @@ it.skipIf(!enabled)("exports both cancellation spans on the installed OpenCode s
     })();
     const turn = await session.startTurn({ message: { role: "user", text: "Read the disposable brief." } });
     await expect.poll(() => pendingCall?.method, { timeout: 10_000 }).toBe("item/tool/call");
-    // Runner settles its pending controller RPC before it sends turn/interrupt.
     expect(controller.respond({
       id: pendingCall!.id, result: { success: false, outcome: "cancelled", contentItems: [courtesy] },
     })).toBe(true);

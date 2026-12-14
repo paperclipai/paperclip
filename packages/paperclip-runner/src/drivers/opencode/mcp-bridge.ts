@@ -457,7 +457,6 @@ async function handleRequest(
     outcome = "result";
     writeRpc(response, id, {
       content: [{ type: "text", text }],
-      // OpenCode carries this result metadata into the provider tool part.
       ...(stopped ? { metadata: { [OPEN_CODE_STOP_RECEIPT]: stopped.receipt } } : {}),
     });
   } catch (error) {
