@@ -84,11 +84,11 @@ export function buildGoogleOAuthAgentSetupPrompt({
     `Set up a Google Cloud OAuth 2.0 Web application client so my Paperclip server can connect to ${entry.name}${!hasWorkspaceSelection && capabilityLabel ? ` (${capabilityLabel})` : ""}.`,
     "",
     "How to work with me:",
-    "- Assume I am a non-technical user — I do not know about OAuth, credentials, or Google Cloud, and I may not have the `gcloud` CLI installed. Guide me gently in plain, jargon-free language.",
-    "- It is very important that you USE YOUR BROWSER (your built-in browser, Playwright, Chrome/CDP, etc.) to perform all Google Cloud Console steps for me. I should not have to touch my keyboard, paste scopes, or drive Google Cloud Console myself. It is your responsibility as the agent to drive this entire process yourself — aim to have me only sign in to Google (or approve 2FA) if needed, and nothing else.",
-    `- Pick all good defaults and settings yourself (app name, OAuth client name, scopes, consent screen settings, etc.) so I do not have to think about or decide on anything optional. Name the app and OAuth client "${defaultAppName}".`,
-    "- Always end every turn by telling me the exact one next step I need to do to help you (for example, signing in to Google in the browser window you opened, or replying yes to install a tool). Never dump raw technical status or a long checklist of manual Google Cloud Console instructions for me to follow.",
-    "- Before installing the `gcloud` CLI (or any other tool on my computer), ask for my permission first and explain in plain language why it is needed (it lets you automate parts of Google Cloud setup; if you can do everything in your browser without installing anything, prefer that).",
+    "- Assume I am a non-technical user — I do not know about OAuth, credentials, or Google Cloud. Guide me gently in plain, jargon-free language.",
+    "- It is very important that you USE YOUR BROWSER (your built-in browser, Playwright, Chrome/CDP, etc.) to do the entire setup in Google Cloud Console for me. Do not install `gcloud` CLI or other command-line tools — just use your browser directly. (If `gcloud` is already installed and signed in, you may optionally use it for API enablement, but never ask to install it.)",
+    "- I should not have to touch my keyboard, paste scopes, or drive Google Cloud Console myself. It is your responsibility as the agent to drive this entire process yourself — aim to have me only sign in to Google (or approve 2FA) in your browser if needed, and nothing else.",
+    `- Pick all good defaults and settings yourself (project, app name, OAuth client name, scopes, consent screen settings, etc.) so I do not have to think about or decide on anything optional. Name the project, app, and OAuth client "${defaultAppName}".`,
+    "- Always end every turn by telling me the exact one next step I need to do to help you (for example, signing in to Google in the browser window you opened). Never dump raw technical status or a long checklist of manual Google Cloud Console instructions for me to follow.",
     "- Only ask me to click through Google Cloud Console myself if you genuinely have no browser tool available — and even then, explain it carefully and plainly, one small step at a time.",
     ...(isClosedBeta
       ? ["- When setup is finished, remind me that this manual setup is just for the Paperclip Beta and that the live version will be much easier."]
@@ -136,10 +136,10 @@ export function buildGoogleOAuthAgentSetupPrompt({
   lines.push(
     "",
     "Steps:",
-    `1. Check if \`gcloud\` is installed and signed in (\`gcloud auth list\` and \`gcloud config get-value project\`), or open Google Cloud Console directly in your browser. If \`gcloud\` is not installed and you want to install it, ask me first and explain why it helps. Once signed in, create a dedicated Google Cloud project named "${defaultAppName}" (or reuse an existing Paperclip project) — never modify an unrelated existing project without my explicit confirmation first.`,
-    `2. Enable the required Google APIs in that project${enableApisInstruction}. Use \`gcloud services enable\` where supported, and use your browser in Google Cloud Console to enable any preview or MCP APIs that the CLI cannot enable.`,
-    `3. Use your browser in Google Cloud Console to configure the Google Auth Platform / OAuth consent screen for that project (named "${defaultAppName}"), add all OAuth scopes listed above, and add my Google account as a test user if the app is in Testing mode. Do not ask me to paste scopes myself.`,
-    `4. Use your browser at ${registerUrl} to create (or reuse) a Web application OAuth 2.0 client named "${defaultAppName}" with this exact Authorized redirect URI: ${redirectDisplay} (enable "Use this client for an AI-powered agent" if shown). Retrieve the Client ID and Client secret yourself.`,
+    `1. Open Google Cloud Console (https://console.cloud.google.com/) in your browser. If I need to sign in to Google, ask me gently to sign in there and wait for me. Once signed in, create a dedicated Google Cloud project named "${defaultAppName}" (or reuse an existing Paperclip project) — never modify an unrelated existing project without my explicit confirmation first.`,
+    `2. In your browser in Google Cloud Console, enable the required Google APIs in that project${enableApisInstruction}.`,
+    `3. In your browser in Google Cloud Console, configure the Google Auth Platform / OAuth consent screen for that project (named "${defaultAppName}"), add all OAuth scopes listed above, and add my Google account as a test user if the app is in Testing mode. Do not ask me to paste scopes myself.`,
+    `4. In your browser, open ${registerUrl} and create (or reuse) a Web application OAuth 2.0 client named "${defaultAppName}" with this exact Authorized redirect URI: ${redirectDisplay} (enable "Use this client for an AI-powered agent" if shown). Retrieve the Client ID and Client secret yourself.`,
     deliveryStep,
   );
 
