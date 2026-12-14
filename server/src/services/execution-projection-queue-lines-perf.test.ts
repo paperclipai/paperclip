@@ -1,15 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { orderQueuedRunsForDispatch } from "./heartbeat/queued-run-dispatch-order.js";
 import {
   agentQueueLinesForRuns,
   agentQueuedRunLine,
   clearAgentQueueLineCache,
   listPersonOriginSourceRunIds,
   listPersonTreeIssueIds,
+  personOriginRunSql,
+  queuedRunDispatchFacts,
 } from "./heartbeat/queued-run-line.js";
 import { issueService } from "./issues.js";
 
@@ -258,18 +261,56 @@ function countQueriesDuring<T>(db: ReturnType<typeof createDb>, work: () => Prom
     clearAgentQueueLineCache();
   });
 
-  it("matches single-agent queue lines with exact parity while bounding total SQL queries across 8 full agents", async () => {
+  it("matches queuedRunDispatchFacts and dispatcher ordering for every queued run while bounding total SQL queries across 8 full agents", async () => {
     const issuesSvc = issueService(db);
     const agentRows = await db.select().from(agents).where(eq(agents.companyId, companyId));
     const expectedLineByAgent = new Map<string, string[]>();
+    const allQueuedRunIds: string[] = [];
+
     for (const agent of agentRows) {
-      expectedLineByAgent.set(agent.id, await agentQueuedRunLine(db, issuesSvc, agent, now));
+      const queuedRuns = await db.select({
+        id: heartbeatRuns.id,
+        createdAt: heartbeatRuns.createdAt,
+        wakeupRequestId: heartbeatRuns.wakeupRequestId,
+        retryOfRunId: heartbeatRuns.retryOfRunId,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+      }).from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, agent.id),
+          eq(heartbeatRuns.status, "queued"),
+        ))
+        .orderBy(asc(heartbeatRuns.createdAt));
+      for (const run of queuedRuns) allQueuedRunIds.push(run.id);
+      const issueIds = [...new Set(queuedRuns.flatMap((run) => {
+        const id = typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null;
+        return id ? [id] : [];
+      }))];
+      const dependencyReadiness = issueIds.length
+        ? await issuesSvc.listDependencyReadiness(companyId, issueIds)
+        : new Map<string, { isDependencyReady: boolean }>();
+      const issueRows = issueIds.length
+        ? await db.select({
+          id: issues.id,
+          status: issues.status,
+          priority: issues.priority,
+          createdByUserId: issues.createdByUserId,
+        }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
+        : [];
+      const { facts, dispatchInput } = await queuedRunDispatchFacts(db, {
+        agent,
+        queuedRuns,
+        dependencyReadiness,
+        issueById: new Map(issueRows.map((row) => [row.id, row])),
+        now,
+      });
+      expectedLineByAgent.set(agent.id, orderQueuedRunsForDispatch(facts, dispatchInput).map((entry) => entry.id));
     }
 
     clearAgentQueueLineCache();
     let queueLinesMs = 0;
     let queueLinesQueryCount = 0;
-    const projections = await executionProjectionsForRuns(db, companyId, activeRunIds, now, {
+    const projections = await executionProjectionsForRuns(db, companyId, [...activeRunIds, ...allQueuedRunIds], now, {
       timePhase: async (phase, work) => {
         if (phase !== "queue_lines") return work();
         const t0 = performance.now();
@@ -281,20 +322,97 @@ function countQueriesDuring<T>(db: ReturnType<typeof createDb>, work: () => Prom
     });
 
     for (const agentId of agentIds) {
-      const firstQueuedId = queuedRunIdsByAgent.get(agentId)![0]!;
       const expectedLine = expectedLineByAgent.get(agentId)!;
-      const projection = projections.get(firstQueuedId);
-      expect(projection?.agentQueue).toMatchObject({
-        agentId,
-        maxConcurrentRuns: 2,
-        runningCount: 2,
-        position: expectedLine.indexOf(firstQueuedId) + 1,
-        queuedCount: expectedLine.length,
-      });
+      expect(expectedLine.length).toBe(queuedRunIdsByAgent.get(agentId)!.length);
+      for (let index = 0; index < expectedLine.length; index += 1) {
+        const runId = expectedLine[index]!;
+        const projection = projections.get(runId);
+        expect(projection?.agentQueue).toMatchObject({
+          agentId,
+          maxConcurrentRuns: 2,
+          runningCount: 2,
+          position: index + 1,
+          queuedCount: expectedLine.length,
+        });
+      }
     }
 
     expect(queueLinesQueryCount).toBeLessThanOrEqual(14);
     expect(queueLinesMs).toBeLessThan(1_000);
+  });
+
+  it("preserves person origin for runs without wakeReason or taskRetryRequestId", async () => {
+    const agentId = agentIds[0]!;
+    const userWakeId = randomUUID();
+    const rootRunId = randomUUID();
+    const childRunId = randomUUID();
+    const agentWakeId = randomUUID();
+    const agentRunId = randomUUID();
+
+    await db.insert(agentWakeupRequests).values([
+      {
+        id: userWakeId,
+        companyId,
+        agentId,
+        source: "on_demand",
+        reason: null,
+        status: "completed",
+        requestedByActorType: "user",
+        requestedByActorId: "user-1",
+      },
+      {
+        id: agentWakeId,
+        companyId,
+        agentId,
+        source: "automation",
+        reason: null,
+        status: "completed",
+        requestedByActorType: "agent",
+        requestedByActorId: agentId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        id: rootRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        wakeupRequestId: userWakeId,
+        createdAt: minutesAgo(30),
+        contextSnapshot: {},
+      },
+      {
+        id: childRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        retryOfRunId: rootRunId,
+        createdAt: minutesAgo(10),
+        contextSnapshot: {},
+      },
+      {
+        id: agentRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        wakeupRequestId: agentWakeId,
+        createdAt: minutesAgo(25),
+        contextSnapshot: {},
+      },
+    ]);
+
+    const personRoots = await listPersonOriginSourceRunIds(db, companyId, [rootRunId, childRunId, agentRunId]);
+    expect(new Set(personRoots)).toEqual(new Set([rootRunId, childRunId]));
+
+    const sqlCheckRows = await db.execute<{ id: string; is_person: boolean }>(sql`
+      select hr.id, ${personOriginRunSql(sql`hr.company_id`, sql`hr.id`)} as is_person
+      from ${heartbeatRuns} hr
+      where hr.company_id = ${companyId} and hr.id in (${rootRunId}::uuid, ${childRunId}::uuid, ${agentRunId}::uuid)
+    `);
+    const byId = new Map([...sqlCheckRows].map((row) => [String(row.id), Boolean(row.is_person)]));
+    expect(byId.get(rootRunId)).toBe(true);
+    expect(byId.get(childRunId)).toBe(true);
+    expect(byId.get(agentRunId)).toBe(false);
   });
 
   it("short-circuits single-queued-run agents to 1 query", async () => {
@@ -349,8 +467,10 @@ function countQueriesDuring<T>(db: ReturnType<typeof createDb>, work: () => Prom
               then (source.context_snapshot->>'previousRunId')::uuid end,
             source.retry_of_run_id),
           source.wakeup_request_id,
-          (source.context_snapshot->>'wakeReason' in ('task_retry', 'external_chat_message')
-            or source.context_snapshot->>'taskRetryRequestId' is not null),
+          coalesce(
+            source.context_snapshot->>'wakeReason' in ('task_retry', 'external_chat_message')
+              or source.context_snapshot->>'taskRetryRequestId' is not null,
+            false),
           0
         from heartbeat_runs source
         where source.company_id = $1 and source.id = any($2::uuid[])
@@ -363,8 +483,10 @@ function countQueriesDuring<T>(db: ReturnType<typeof createDb>, work: () => Prom
               then (parent.context_snapshot->>'previousRunId')::uuid end,
             parent.retry_of_run_id),
           parent.wakeup_request_id,
-          (parent.context_snapshot->>'wakeReason' in ('task_retry', 'external_chat_message')
-            or parent.context_snapshot->>'taskRetryRequestId' is not null),
+          coalesce(
+            parent.context_snapshot->>'wakeReason' in ('task_retry', 'external_chat_message')
+              or parent.context_snapshot->>'taskRetryRequestId' is not null,
+            false),
           chain.depth + 1
         from chain
         join heartbeat_runs parent on parent.company_id = $1 and parent.id = chain.next_run_id

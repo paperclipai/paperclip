@@ -83,8 +83,10 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
             then (origin_root.context_snapshot->>'previousRunId')::uuid end,
           origin_root.retry_of_run_id),
         origin_root.wakeup_request_id,
-        (origin_root.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-          or origin_root.context_snapshot->>'taskRetryRequestId' is not null),
+        coalesce(
+          origin_root.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or origin_root.context_snapshot->>'taskRetryRequestId' is not null,
+          false),
         0
       from heartbeat_runs origin_root
       where origin_root.id = ${runId}
@@ -96,8 +98,10 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
             then (parent.context_snapshot->>'previousRunId')::uuid end,
           parent.retry_of_run_id),
         parent.wakeup_request_id,
-        (parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-          or parent.context_snapshot->>'taskRetryRequestId' is not null),
+        coalesce(
+          parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or parent.context_snapshot->>'taskRetryRequestId' is not null,
+          false),
         origin_chain.depth + 1
       from origin_chain
       join heartbeat_runs parent
@@ -146,8 +150,10 @@ export async function listPersonOriginSourceRunIds(db: Db, companyId: string, so
             then (source.context_snapshot->>'previousRunId')::uuid end,
           source.retry_of_run_id),
         source.wakeup_request_id,
-        (source.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-          or source.context_snapshot->>'taskRetryRequestId' is not null),
+        coalesce(
+          source.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or source.context_snapshot->>'taskRetryRequestId' is not null,
+          false),
         0
       from ${heartbeatRuns} source
       where source.company_id = ${companyId} and ${inUuidArray(sql`source.id`, ids)}
@@ -160,8 +166,10 @@ export async function listPersonOriginSourceRunIds(db: Db, companyId: string, so
             then (parent.context_snapshot->>'previousRunId')::uuid end,
           parent.retry_of_run_id),
         parent.wakeup_request_id,
-        (parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-          or parent.context_snapshot->>'taskRetryRequestId' is not null),
+        coalesce(
+          parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or parent.context_snapshot->>'taskRetryRequestId' is not null,
+          false),
         chain.depth + 1
       from chain
       join ${heartbeatRuns} parent
