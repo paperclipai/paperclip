@@ -406,14 +406,15 @@ describe("image build source monitor", () => {
     assert.equal(f.cancellations.length, 1);
   });
 
-  test("a rerun racing a failed job is retried rather than canceling the image", async () => {
+  test("a rerun racing a failed job is retried after the 60s default interval rather than canceling the image", async () => {
     const f = fixture({ jobs: [{ ...proof, name: "General tests", conclusion: "failure" }],
       current: { ...sourceRun, run_attempt: 2 } });
-    let time = 0;
+    let time = 0, waits = [];
     const api = f.api;
     f.api = async path => time > 0 ? fixture().api(path) : api(path);
-    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } });
+    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { waits.push(ms); time += ms; } });
     assert.equal(result.jobId, proof.id);
+    assert.deepEqual(waits, [60_000]);
     assert.deepEqual(f.cancellations, []);
   });
 
@@ -459,21 +460,6 @@ describe("image build source monitor", () => {
     const now = Date.parse(created_at) + 120_000;
     assert.deepEqual(runnerWaits([job, { ...job, status: "completed", conclusion: "skipped" }], now), [{ id: 1, job: "amd64", seconds: 20 }]);
     assert.equal(runnerWaits([{ ...job, status: "queued", runner_id: 0 }], now)[0].seconds, 120);
-  });
-
-  test("default polling interval waits 60 seconds between source verification checks", async () => {
-    const f = fixture({ jobs: [{ ...proof, status: "in_progress", conclusion: null }] });
-    let time = 0;
-    const waits = [];
-    const api = f.api;
-    f.api = async path => time > 0 ? fixture().api(path) : api(path);
-    const result = await watchReleaseSource({
-      ...f,
-      now: () => time,
-      sleep: async ms => { waits.push(ms); time += ms; },
-    });
-    assert.equal(result.jobId, proof.id);
-    assert.deepEqual(waits, [60_000]);
   });
 
   test("a runner wait over 60 seconds produces an Actions warning and summary", async () => {
