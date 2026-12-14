@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
+import * as companyMembers from "@/lib/company-members";
 import { AgentBulkRoster } from "./AgentBulkRoster";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,8 +125,7 @@ describe("AgentBulkRoster column picker and Created by column", () => {
     });
     // Flush user directory + ai connections query promises.
     await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     return queryClient;
   }
@@ -247,5 +247,69 @@ describe("AgentBulkRoster column picker and Created by column", () => {
       "Connection",
       "Created by",
     ]);
+  });
+
+  it("surfaces user-directory load failures with retry while keeping the roster usable", async () => {
+    listUserDirectory.mockRejectedValueOnce(new Error("Directory offline"));
+    const agents = [
+      makeAgent({ id: "agent-1", name: "Alpha", createdByUserId: "user-alice" }),
+      makeAgent({ id: "agent-2", name: "Beta", createdByUserId: null }),
+    ];
+
+    await renderRoster(agents);
+
+    const alert = container.querySelector("[role='alert']");
+    expect(alert?.textContent).toContain("Could not load creator details");
+    const rows = [...container.querySelectorAll("tbody tr")];
+    expect(rows[0].textContent).toContain("Could not load");
+    expect(rows[1].textContent).toContain("—");
+
+    const retryButton = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Retry",
+    )!;
+    expect(retryButton).toBeDefined();
+
+    await act(async () => {
+      retryButton.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(container.querySelectorAll("tbody tr")[0].textContent).toContain("Alice Lovelace");
+  });
+
+  it("keeps creator lookup work bounded across a large roster", async () => {
+    const directoryUsers = Array.from({ length: 100 }, (_, index) => ({
+      principalId: `user-${index}`,
+      status: "active" as const,
+      membershipRole: "member",
+      user: {
+        id: `user-${index}`,
+        name: `Member ${index}`,
+        email: `member-${index}@example.com`,
+        image: null,
+      },
+    }));
+    listUserDirectory.mockResolvedValue({ users: directoryUsers });
+
+    const largeRoster = Array.from({ length: 250 }, (_, index) =>
+      makeAgent({
+        id: `agent-${index}`,
+        name: `Agent ${index}`,
+        createdByUserId: `user-${index % directoryUsers.length}`,
+      }),
+    );
+
+    const mapBuildSpy = vi.spyOn(companyMembers, "buildCompanyUserProfileMap");
+    await renderRoster(largeRoster);
+
+    // Memoized on directory data: built once before load (empty) and once after load, never per row.
+    expect(mapBuildSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    const rows = [...container.querySelectorAll("tbody tr")];
+    expect(rows).toHaveLength(250);
+    expect(rows[0].textContent).toContain("Member 0");
+    expect(rows[249].textContent).toContain("Member 49");
   });
 });

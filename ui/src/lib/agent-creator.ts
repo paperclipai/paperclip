@@ -26,6 +26,12 @@ export function resolveAgentCreatorLabel(
   return creator.user?.name?.trim() || creator.user?.email || "Unknown user";
 }
 
+/**
+ * Resolve creator display name and avatar for an explicit "Created by" column.
+ * Unlike `resolveAgentCreatorLabel` (which suppresses the always-on detail
+ * subtitle in single-human/local workspaces), the roster column is user-toggled
+ * and always attributes the creator when `createdByUserId` is present.
+ */
 export function resolveAgentCreatorProfile(
   createdByUserId: string | null | undefined,
   userProfiles: ReadonlyMap<string, CompanyUserProfile> | undefined,

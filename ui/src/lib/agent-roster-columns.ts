@@ -12,13 +12,7 @@ export const allAgentRosterColumns: readonly AgentRosterColumnId[] = agentRoster
   (column) => column.id,
 );
 
-export const defaultAgentRosterColumns: readonly AgentRosterColumnId[] = [
-  "status",
-  "harness",
-  "model",
-  "connection",
-  "createdBy",
-];
+export const defaultAgentRosterColumns: readonly AgentRosterColumnId[] = allAgentRosterColumns;
 
 export function normalizeAgentRosterColumns(
   value: unknown,

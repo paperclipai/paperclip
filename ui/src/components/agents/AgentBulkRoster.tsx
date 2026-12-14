@@ -172,6 +172,14 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     </div>, document.body)}
     {opening && <p role="status" className="text-sm text-muted-foreground">Loading current agent settings…</p>}
     {openError && <p role="alert" className="text-sm text-destructive">{openError}</p>}
+    {showCreatedBy && userDirectory.isError && (
+      <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        <span>Could not load creator details for the agents list.</span>
+        <Button type="button" size="xs" variant="outline" onClick={() => void userDirectory.refetch()}>
+          Retry
+        </Button>
+      </div>
+    )}
     {notice && <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4" aria-hidden />{notice}</p>}
     <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full text-left text-sm">
       <thead className="text-xs text-muted-foreground [&_th]:px-3 [&_th]:py-3 [&_th]:font-normal"><tr>
@@ -213,6 +221,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
                 size="sm"
                 className={creator.isFormerMember ? "max-w-44 text-muted-foreground" : "max-w-44"}
               />
+            ) : userDirectory.isError && agent.createdByUserId ? (
+              <span className="text-muted-foreground">Could not load</span>
             ) : (
               <span className="text-muted-foreground">—</span>
             )}
