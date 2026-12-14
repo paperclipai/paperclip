@@ -255,7 +255,7 @@ test("secondary chat navigation preserves layout, unique conversations, history,
   }
 });
 
-test("chat list row kebab menu sits left of the pin and opens the agent configuration page", async ({
+test("chat list row pin sits left of the kebab menu, which configures or deletes the agent", async ({
   page,
   request,
 }) => {
@@ -275,7 +275,7 @@ test("chat list row kebab menu sits left of the pin and opens the agent configur
     const unpinnedPinBox = await betaPinButton.boundingBox();
     expect(unpinnedMenuBox).not.toBeNull();
     expect(unpinnedPinBox).not.toBeNull();
-    expect(unpinnedMenuBox!.x + unpinnedMenuBox!.width).toBeLessThanOrEqual(unpinnedPinBox!.x + 1);
+    expect(unpinnedPinBox!.x + unpinnedPinBox!.width).toBeLessThanOrEqual(unpinnedMenuBox!.x + 1);
 
     await betaPinButton.click();
     const betaUnpinButton = nav.getByRole("button", { name: "Unpin Beta", exact: true });
@@ -287,12 +287,11 @@ test("chat list row kebab menu sits left of the pin and opens the agent configur
     const pinnedPinBox = await betaUnpinButton.boundingBox();
     expect(pinnedMenuBox).not.toBeNull();
     expect(pinnedPinBox).not.toBeNull();
-    expect(pinnedMenuBox!.x + pinnedMenuBox!.width).toBeLessThanOrEqual(pinnedPinBox!.x + 1);
+    expect(pinnedPinBox!.x + pinnedPinBox!.width).toBeLessThanOrEqual(pinnedMenuBox!.x + 1);
 
     await betaMenuButton.click();
     const menuItems = page.getByRole("menuitem");
-    await expect(menuItems).toHaveCount(1);
-    await expect(menuItems.first()).toHaveText("Configure Beta");
+    await expect(menuItems).toHaveText(["Configure Beta", "Delete Beta"]);
     await menuItems.first().click();
     await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
     await expect(page.getByRole("heading", { name: "Harness / Runtime", exact: true })).toBeVisible();

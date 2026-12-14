@@ -1,15 +1,26 @@
 import { useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronsUpDown, MoreVertical, PanelLeftOpen, Plus, Search, Settings2, Users, X } from "lucide-react";
+import { ChevronsUpDown, MoreVertical, PanelLeftOpen, Plus, Search, Settings2, Trash2, Users, X } from "lucide-react";
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
 import { Badge } from "./ui/badge";
 import type { Agent } from "@paperclipai/shared";
 import { AgentChatPicker } from "@/components/AgentChatPicker";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -41,6 +52,7 @@ export interface AgentConversationSidebarProps {
   onRetryHistory?: () => void;
   onCreateAgent?: () => void;
   onConfigureAgent?: (agent: Agent) => void;
+  onDeleteAgent?: (agent: Agent) => Promise<void>;
   renderAgentAction?: (agent: Agent) => ReactNode;
   pinnedAgentIds?: readonly string[];
   pinError?: string | null;
@@ -51,10 +63,13 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onDeleteAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Agent | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [search, setSearch] = useState(initialSearch);
   const searchRef = useRef<HTMLInputElement>(null);
   const headingId = useId();
@@ -161,6 +176,11 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
     </div>
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3 scrollbar-auto-hide">
       <span role="status" className="sr-only">{loading ? "Loading agents" : `${visible.length} ${visible.length === 1 ? "agent" : "agents"}`}</span>
+      {onCreateAgent && !loading && !error && <button type="button" onClick={onCreateAgent}
+        className="flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+        <span aria-hidden className="flex size-10 shrink-0 items-center justify-center"><span className="agent-contact-create flex size-8 items-center justify-center bg-muted"><Plus className="size-5 text-foreground" /></span></span>
+        <span className="text-sm font-medium">Create a new agent</span>
+      </button>}
       {historyLoading && <p role="status" className="px-2 text-xs text-muted-foreground">Loading chat history…</p>}
       {historyError && <div role="alert" className="flex flex-col items-start gap-2 px-2 py-3">
         <p className="text-xs text-muted-foreground">Some chat history couldn’t load.</p>
@@ -207,6 +227,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
                   : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-11 pointer-coarse:top-2.5 pointer-coarse:z-10 pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100" />}
               </div>
               <div className="agent-contact-actions pointer-events-none absolute inset-y-1 right-2 pointer-coarse:right-1 flex items-center rounded-md opacity-0 transition-opacity group-hover/agent-pin:pointer-events-auto group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:pointer-events-auto group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:pointer-events-auto group-data-[menu-open=true]/agent-pin:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
+                {renderAgentAction?.(agent)}
                 <DropdownMenu
                   open={menuOpen}
                   onOpenChange={open => {
@@ -236,9 +257,15 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
                         <span className="truncate">Configure {agent.name}</span>
                       </Link>
                     </DropdownMenuItem>
+                    {onDeleteAgent && <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem variant="destructive" onSelect={() => { setDeleteError(null); setDeleteTarget(agent); }}>
+                        <Trash2 aria-hidden="true" className="size-4" />
+                        <span className="truncate">Delete {agent.name}</span>
+                      </DropdownMenuItem>
+                    </>}
                   </DropdownMenuContent>
                 </DropdownMenu>
-                {renderAgentAction?.(agent)}
                 {handle}
               </div>
             </>}
@@ -251,11 +278,6 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         {!agents.length && <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>Choose an agent</Button>}
         {agents.length > 0 && <Button variant="outline" size="sm" onClick={focusSearch}>Clear search</Button>}
       </div>}
-      {onCreateAgent && !loading && !error && <button type="button" onClick={onCreateAgent}
-        className="flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        <span aria-hidden className="flex size-10 shrink-0 items-center justify-center"><span className="agent-contact-create flex size-8 items-center justify-center bg-muted"><Plus className="size-5 text-foreground" /></span></span>
-        <span className="text-sm font-medium">Create a new agent</span>
-      </button>}
     </div>
     {onBrowse && <div className="shrink-0 px-3 py-4">
       <Button variant="ghost" size="sm" className="w-full justify-start gap-2 px-2 text-muted-foreground" onClick={onBrowse}>
@@ -263,5 +285,32 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       </Button>
     </div>}
     {picker}
+    <AlertDialog open={!!deleteTarget} onOpenChange={open => { if (!open && !deleting) setDeleteTarget(null); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{deleteTarget?.status === "terminated" ? `Delete ${deleteTarget.name} permanently?` : `Delete ${deleteTarget?.name}?`}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {deleteTarget?.status === "terminated"
+              ? "This permanently deletes the agent, its replies, its run history, and its activity. Your own messages stay in a task. This can’t be undone."
+              : "This terminates the agent: it stops working, its API keys are revoked, and it leaves active agent lists. Chat and run history are kept. The board has no restore action."}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {deleteError && <p role="alert" className="text-sm text-destructive">{deleteError}</p>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
+          <AlertDialogAction disabled={deleting} className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            onClick={async event => {
+              event.preventDefault();
+              if (!deleteTarget || !onDeleteAgent) return;
+              setDeleting(true); setDeleteError(null);
+              try { await onDeleteAgent(deleteTarget); setDeleteTarget(null); }
+              catch (error) { setDeleteError(error instanceof Error ? error.message : "Couldn’t delete the agent. Try again."); }
+              finally { setDeleting(false); }
+            }}>
+            {deleting ? "Deleting…" : deleteTarget?.status === "terminated" ? "Delete permanently" : "Delete agent"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   </aside>;
 }

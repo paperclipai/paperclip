@@ -20594,7 +20594,9 @@ export function issueRoutes(
     assertCompanyAccess(req, companyId);
     if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
     const conversations = await svc.listConversations(companyId, req.actor.userId);
-    res.json(await withConversationReadState(db, companyId, req.actor.userId, await filterIssuesForActor(req, conversations)));
+    const listed = await withConversationReadState(db, companyId, req.actor.userId, await filterIssuesForActor(req, conversations));
+    const recency = (chat: (typeof listed)[number]) => new Date(chat.lastMessageAt ?? chat.createdAt).getTime();
+    res.json(listed.sort((a, b) => recency(b) - recency(a) || a.id.localeCompare(b.id)));
   });
 
   // GET stays read-only. POST resolves the single chat on explicit add or first send/upload.
