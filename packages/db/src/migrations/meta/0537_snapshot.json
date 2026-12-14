@@ -1,6 +1,6 @@
 {
-  "id": "4aba5405-e445-4014-88a3-a7015b13790b",
-  "prevId": "2da5da2c-c633-4ae4-99c4-99b5429c6377",
+  "id": "fee85b5c-c2c9-4dfb-a6fc-5e7aaf2159ec",
+  "prevId": "8785bed9-e3f5-49f1-8669-f8cd88faeda2",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -38152,6 +38152,34 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_runs_native_succeeded_unpresented_idx": {
+          "name": "heartbeat_runs_native_succeeded_unpresented_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "native_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runtime_mode\" = 'native' AND \"heartbeat_runs\".\"status\" = 'succeeded' AND \"heartbeat_runs\".\"finished_at\" is not null AND \"heartbeat_runs\".\"native_issue_id\" is not null AND jsonb_typeof(\"heartbeat_runs\".\"result_json\" #> '{presentationDecision,commentId}') is distinct from 'string' AND coalesce(\"heartbeat_runs\".\"result_json\" #> '{presentationDecision,commentAction}', '\"create\"'::jsonb) = '\"create\"'::jsonb AND \"heartbeat_runs\".\"result_json\" #>> '{responsePublication,state}' is distinct from 'failed' AND \"heartbeat_runs\".\"context_snapshot\"->'skipIssueComment' is distinct from 'true'::jsonb",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_runs_cancelled_workspace_preservation_idx": {
           "name": "heartbeat_runs_cancelled_workspace_preservation_idx",
           "columns": [
@@ -39002,6 +39030,39 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_runs_company_context_issue_created_idx": {
+          "name": "heartbeat_runs_company_context_issue_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(coalesce(\"context_snapshot\"->>'issueId', \"context_snapshot\"->>'taskId'))",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_runs_legacy_interrupt_queue_idx": {
           "name": "heartbeat_runs_legacy_interrupt_queue_idx",
           "columns": [
@@ -39026,6 +39087,60 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"runtime_mode\" = 'legacy' AND \"heartbeat_runs\".\"status\" = 'cancelled' AND (\"heartbeat_runs\".\"result_json\" ->> 'queuedCommentInterruptQueueId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_native_question_cancellation_idx": {
+          "name": "heartbeat_runs_native_question_cancellation_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"context_snapshot\" -> 'nativeQuestionCancellation' IS NOT NULL AND \"heartbeat_runs\".\"status\" IN ('queued', 'running', 'scheduled_retry', 'failed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_native_workspace_sync_prepared_idx": {
+          "name": "heartbeat_runs_native_workspace_sync_prepared_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runner_profile_json\"->'nativeWorkspaceSync'->>'state' = 'prepared'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_remote_workspace_prepared_idx": {
+          "name": "heartbeat_runs_remote_workspace_prepared_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runner_profile_json\"->'remoteWorkspace'->>'state' = 'prepared'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -43836,6 +43951,66 @@
           ],
           "isUnique": false,
           "where": "\"issue_recovery_actions\".\"cause\" IN ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted') OR (\"issue_recovery_actions\".\"evidence\" ->> 'workspaceRestoreFailure') = 'restore_unsafe_archive' OR ((\"issue_recovery_actions\".\"evidence\" -> 'workspaceRestoreRecovery') ->> 'schema') = 'paperclip.workspace-restore-recovery.v1'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_held_fresh_continuation_idx": {
+          "name": "issue_recovery_actions_held_fresh_continuation_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"evidence\"->'executionReconciliation' is null and \"issue_recovery_actions\".\"evidence\"->'freshContinuation' is null and \"issue_recovery_actions\".\"owner_user_id\" is null and (\"issue_recovery_actions\".\"status\" in ('active', 'escalated') or \"issue_recovery_actions\".\"evidence\"->'automaticRecovery'->>'replay' = 'blocked' or \"issue_recovery_actions\".\"evidence\"#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_legacy_reconciliation_hold_idx": {
+          "name": "issue_recovery_actions_legacy_reconciliation_hold_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"cause\" = 'legacy_execution_requires_reconciliation' and not (\"issue_recovery_actions\".\"evidence\" ? 'systemRecovery') and (\"issue_recovery_actions\".\"status\" in ('active', 'escalated') or \"issue_recovery_actions\".\"evidence\"->'automaticRecovery'->>'replay' = 'blocked')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_pending_continuation_delivery_idx": {
+          "name": "issue_recovery_actions_pending_continuation_delivery_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"status\" = 'resolved' and \"issue_recovery_actions\".\"evidence\"->>'continuationDelivery' = 'pending'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -49592,6 +49767,50 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "native_run_finalizations_observed_lease_idx": {
+          "name": "native_run_finalizations_observed_lease_idx",
+          "columns": [
+            {
+              "expression": "lease_expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"phase\" = 'observed' AND \"native_run_finalizations\".\"result_id\" is null AND \"native_run_finalizations\".\"lease_owner\" is not null AND \"native_run_finalizations\".\"lease_expires_at\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_finalizations_retryable_failure_idx": {
+          "name": "native_run_finalizations_retryable_failure_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"phase\" = 'retryable_failure' AND \"native_run_finalizations\".\"result_id\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -49867,6 +50086,34 @@
           ],
           "isUnique": true,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_results_response_wake_yielded_idx": {
+          "name": "native_run_results_response_wake_yielded_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_results\".\"schema_status\" = 'accepted' AND \"native_run_results\".\"result_json\" #>> '{result,reportedWorkDisposition}' = 'yielded' AND \"native_run_results\".\"result_json\" #>> '{result,continuation,kind}' = 'response_wake'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }

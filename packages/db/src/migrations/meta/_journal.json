@@ -3746,6 +3746,13 @@
       "when": 1797259718924,
       "tag": "0536_real_adam_warlock",
       "breakpoints": true
+    },
+    {
+      "idx": 537,
+      "version": "7",
+      "when": 1797263067593,
+      "tag": "0537_lumpy_warhawk",
+      "breakpoints": true
     }
   ]
 }

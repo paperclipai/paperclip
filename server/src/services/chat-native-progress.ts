@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, like, notExists, or, sql, type Param, type Placeholder } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, like, sql, type Param, type Placeholder } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, chatConversations, chatEndpoints, chatPublications, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
@@ -42,24 +42,42 @@ export type NativeProgressPageBinding = {
   pageSize: Bound<number>;
 };
 
+const safeNativeChatProgressEventTypesSql = sql.join(
+  SAFE_NATIVE_CHAT_PROGRESS_EVENT_TYPES.map((type) => sql.raw(`'${type.replaceAll("'", "''")}'`)),
+  sql`, `,
+);
+
 export function nativeProgressPageQuery(db: Db, bind: NativeProgressPageBinding) {
   const basePublication = alias(
     chatPublications,
     "safe_native_progress_base_publication",
   );
-  const laterEvent = alias(
-    heartbeatRunEvents,
-    "safe_native_progress_later_event",
-  );
   const issueIdFromContext = boundRunIssueIdSql();
+  const latestEvent = db
+    .select({
+      id: heartbeatRunEvents.id,
+      seq: heartbeatRunEvents.seq,
+      agentId: heartbeatRunEvents.agentId,
+      eventType: heartbeatRunEvents.eventType,
+      createdAt: heartbeatRunEvents.createdAt,
+    })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+        sql`${heartbeatRunEvents.companyId} is not distinct from ${heartbeatRuns.companyId}`,
+        sql`${heartbeatRunEvents.eventType} in (${safeNativeChatProgressEventTypesSql})`,
+      ),
+    )
+    .orderBy(desc(heartbeatRunEvents.seq))
+    .limit(1)
+    .as("safe_native_progress_latest_event");
   return db
       .select({
-        eventId: heartbeatRunEvents.id,
-        eventSeq: heartbeatRunEvents.seq,
-        eventType: heartbeatRunEvents.eventType,
-        // Keep PostgreSQL microseconds in the cursor. Date truncation can
-        // repeatedly select the same suppressed page without advancing.
-        eventCreatedAt: sql<string>`${heartbeatRunEvents.createdAt}::text`,
+        eventId: latestEvent.id,
+        eventSeq: latestEvent.seq,
+        eventType: latestEvent.eventType,
+        eventCreatedAt: sql<string>`${latestEvent.createdAt}::text`,
         runId: heartbeatRuns.id,
         agentId: heartbeatRuns.agentId,
         issueId: chatConversations.issueId,
@@ -69,23 +87,13 @@ export function nativeProgressPageQuery(db: Db, bind: NativeProgressPageBinding)
         agentName: agents.name,
         provider: chatEndpoints.provider,
       })
-      .from(heartbeatRunEvents)
-      .innerJoin(
-        heartbeatRuns,
-        and(
-          eq(heartbeatRuns.id, heartbeatRunEvents.runId),
-          eq(heartbeatRuns.companyId, heartbeatRunEvents.companyId),
-          eq(heartbeatRuns.agentId, heartbeatRunEvents.agentId),
-          eq(heartbeatRuns.runtimeMode, "native"),
-          eq(heartbeatRuns.status, "running"),
-        ),
-      )
+      .from(heartbeatRuns)
       .innerJoin(
         chatConversations,
         and(
           eq(chatConversations.companyId, heartbeatRuns.companyId),
           sql`coalesce(${heartbeatRuns.issueId}::text, ${issueIdFromContext}) = ${chatConversations.issueId}::text`,
-          inArray(chatConversations.state, ["active", "waiting"]),
+          sql`${chatConversations.state} in ('active', 'waiting')`,
         ),
       )
       .innerJoin(
@@ -93,7 +101,7 @@ export function nativeProgressPageQuery(db: Db, bind: NativeProgressPageBinding)
         and(
           eq(chatEndpoints.companyId, chatConversations.companyId),
           eq(chatEndpoints.id, chatConversations.endpointId),
-          eq(chatEndpoints.publicationMode, "automatic"),
+          sql`${chatEndpoints.publicationMode} = 'automatic'`,
           allowsAutomaticRunPublication(),
           eq(chatEndpoints.assignedAgentId, heartbeatRuns.agentId),
         ),
@@ -110,38 +118,24 @@ export function nativeProgressPageQuery(db: Db, bind: NativeProgressPageBinding)
           nativeProgressBaseEligible(chatEndpoints.provider, basePublication),
         ),
       )
+      .innerJoinLateral(latestEvent, sql`true`)
       .where(
         and(
-          inArray(heartbeatRunEvents.eventType, [
-            ...SAFE_NATIVE_CHAT_PROGRESS_EVENT_TYPES,
-          ]),
-          gte(heartbeatRunEvents.createdAt, bind.since),
+          sql`${heartbeatRuns.runtimeMode} = 'native'`,
+          sql`${heartbeatRuns.status} = 'running'`,
           bind.companyId !== undefined ? eq(heartbeatRuns.companyId, bind.companyId) : undefined,
           bind.issueId !== undefined ? eq(chatConversations.issueId, bind.issueId) : undefined,
-          nativeProgressEventEligible(chatEndpoints.provider, heartbeatRunEvents.createdAt, basePublication.createdAt),
-          notExists(
-            db
-              .select({ id: laterEvent.id })
-              .from(laterEvent)
-              .where(
-                and(
-                  eq(laterEvent.companyId, heartbeatRunEvents.companyId),
-                  eq(laterEvent.runId, heartbeatRunEvents.runId),
-                  gt(laterEvent.seq, heartbeatRunEvents.seq),
-                  inArray(laterEvent.eventType, [
-                    ...SAFE_NATIVE_CHAT_PROGRESS_EVENT_TYPES,
-                  ]),
-                ),
-              ),
-          ),
+          eq(latestEvent.agentId, heartbeatRuns.agentId),
+          gte(latestEvent.createdAt, bind.since),
+          nativeProgressEventEligible(chatEndpoints.provider, latestEvent.createdAt, basePublication.createdAt),
           bind.cursor
-            ? sql`(${heartbeatRunEvents.createdAt}, ${heartbeatRuns.id}, ${chatConversations.id}) >
+            ? sql`(${latestEvent.createdAt}, ${heartbeatRuns.id}, ${chatConversations.id}) >
                 (${bind.cursor.eventCreatedAt}::timestamptz, ${bind.cursor.runId}::uuid, ${bind.cursor.conversationId}::uuid)`
             : undefined,
         ),
       )
       .orderBy(
-        asc(heartbeatRunEvents.createdAt),
+        asc(latestEvent.createdAt),
         asc(heartbeatRuns.id),
         asc(chatConversations.id),
       )
