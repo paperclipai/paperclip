@@ -44,6 +44,7 @@
     "packages/shared/src/adapter-auth-check-code.ts": "a8995b2d4875834ece1a9d71af04ca2a2c7c742c",
     "packages/shared/src/adapter-auth-session.ts": "1bde62818a6e2a127ceb6e947882ded311798892",
     "packages/shared/src/adapter-login.ts": "312186ee1d541d54dac23d14d10f0ab97d102041",
+    "packages/shared/src/adapter-parser-worker.ts": "148fc47cc2757e4abf186f416abc65e0c157b7eb",
     "packages/shared/src/adapter-type.ts": "5af29dfc580ef18d53404b679cbe32a53587098e",
     "packages/shared/src/adapter-types.test.ts": "49646cb8f85f86cb45d9dd0efda6b84ed0599341",
     "packages/shared/src/agent-appearance.test.ts": "709173240aad4df58d5d6fb0f4d94bef36ac3911",
