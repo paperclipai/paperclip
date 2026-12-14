@@ -57,7 +57,8 @@ import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection } from "./RecordDocumentSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
-import { RecordPropertyCell, RecordRelationPicker } from "./RecordPropertyCell";
+import { RecordPropertyCell } from "./RecordPropertyCell";
+import { RecordRelationTableSection } from "./RecordRelationTableSection";
 import {
   buildColumnOptionsIndex,
   getRecordRelationItems,
@@ -265,7 +266,7 @@ export interface RecordDetailContentProps {
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
   onLinkRelation: (columnKey: string, targetRecordId: string) => void;
-  onUnlinkRelation: (columnKey: string, targetRecordId: string) => void;
+  onUnlinkRelation?: (columnKey: string, targetRecordId: string) => void;
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
   onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
@@ -293,7 +294,6 @@ export function RecordDetailContent({
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
   onLinkRelation,
-  onUnlinkRelation,
   onLinkTask,
   onUnlinkTask,
   onSaveDocumentBody,
@@ -314,6 +314,16 @@ export function RecordDetailContent({
         .slice()
         .sort((a, b) => a.position - b.position || a.key.localeCompare(b.key)),
     [columns],
+  );
+
+  const scalarColumns = useMemo(
+    () => activeColumns.filter((c) => c.kind !== "relation"),
+    [activeColumns],
+  );
+
+  const relationColumns = useMemo(
+    () => activeColumns.filter((c) => c.kind === "relation"),
+    [activeColumns],
   );
 
   const optionsByColumnId = useMemo(
@@ -507,7 +517,7 @@ export function RecordDetailContent({
       ) : null}
 
       <section aria-label="Record properties" className="space-y-0.5">
-        {activeColumns.map((col) => (
+        {scalarColumns.map((col) => (
           <div
             key={col.id}
             className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3"
@@ -521,33 +531,22 @@ export function RecordDetailContent({
             </div>
 
             <div className="w-full min-w-0 py-0.5 sm:flex-1">
-              {col.kind === "relation" ? (
-                <RecordRelationPicker
-                  companyId={companyId}
-                  column={col}
-                  items={getRecordRelationItems(record, col)}
-                  disabled={pending || !canUpdate}
-                  onLink={onLinkRelation}
-                  onUnlink={onUnlinkRelation}
-                />
-              ) : (
-                <RecordPropertyCell
-                  record={record}
-                  column={col}
-                  wrapContent
-                  alignNumbersStart
-                  showEmptyPlaceholder
-                  filesVariant="detail"
-                  columnOptions={optionsByColumnId.get(col.id)}
-                  userLabels={userLabels}
-                  agentLabels={agentLabels}
-                  disabled={pending || !canUpdate}
-                  uploading={uploadingFiles}
-                  onCommit={onUpdateProperty}
-                  onUploadFiles={onUploadPropertyFiles}
-                  onRemoveAttachment={onRemovePropertyAttachment}
-                />
-              )}
+              <RecordPropertyCell
+                record={record}
+                column={col}
+                wrapContent
+                alignNumbersStart
+                showEmptyPlaceholder
+                filesVariant="detail"
+                columnOptions={optionsByColumnId.get(col.id)}
+                userLabels={userLabels}
+                agentLabels={agentLabels}
+                disabled={pending || !canUpdate}
+                uploading={uploadingFiles}
+                onCommit={onUpdateProperty}
+                onUploadFiles={onUploadPropertyFiles}
+                onRemoveAttachment={onRemovePropertyAttachment}
+              />
             </div>
           </div>
         ))}
@@ -560,6 +559,27 @@ export function RecordDetailContent({
           onUnlinkTask={onUnlinkTask}
         />
       </section>
+
+      {relationColumns.length > 0 ? (
+        <section
+          aria-label="Related records"
+          className="space-y-5 border-t border-border/60 pt-4"
+        >
+          {relationColumns.map((col) => (
+            <RecordRelationTableSection
+              key={col.id}
+              companyId={companyId}
+              record={record}
+              column={col}
+              items={getRecordRelationItems(record, col)}
+              userLabels={userLabels}
+              agentLabels={agentLabels}
+              disabled={pending || !canUpdate}
+              onLink={onLinkRelation}
+            />
+          ))}
+        </section>
+      ) : null}
 
       <div className="border-t border-border/60 pt-4">
         <RecordDocumentSection
