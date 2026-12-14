@@ -3096,14 +3096,14 @@ function issueLatestCommentAtExpr(companyId: string) {
   `;
 }
 
-function issueLatestLogAtExpr(companyId: string) {
+function issueLatestLogAtExpr(companyId: string, issueIdExpr: SQL = sql`${issues.id}`) {
   return sql<Date | null>`
     (
       SELECT MAX(${activityLog.createdAt})
       FROM ${activityLog}
       WHERE ${activityLog.companyId} = ${companyId}
         AND ${activityLog.entityType} = 'issue'
-        AND ${activityLog.entityId} = ${issues.id}::text
+        AND ${activityLog.entityId} = ${issueIdExpr}::text
         AND NOT ${automaticReadRecoveryCleanupCondition()}
         AND ${activityLog.action} NOT IN (${sql.join(
           ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
@@ -3113,12 +3113,17 @@ function issueLatestLogAtExpr(companyId: string) {
   `;
 }
 
-function issueCanonicalLastActivityAtExpr(companyId: string) {
-  const latestCommentAt = issueLatestCommentAtExpr(companyId);
-  const latestLogAt = issueLatestLogAtExpr(companyId);
+function issueCanonicalLastActivityAtExpr(
+  companyId: string,
+  options?: { issueId?: SQL; updatedAt?: SQL; latestCommentAt?: SQL },
+) {
+  const issueIdExpr = options?.issueId ?? sql`${issues.id}`;
+  const updatedAtExpr = options?.updatedAt ?? sql`${issues.updatedAt}`;
+  const latestCommentAt = options?.latestCommentAt ?? issueLatestCommentAtExpr(companyId);
+  const latestLogAt = issueLatestLogAtExpr(companyId, issueIdExpr);
   return sql<Date>`
     GREATEST(
-      ${issues.updatedAt},
+      ${updatedAtExpr},
       COALESCE(${latestCommentAt}, to_timestamp(0)),
       COALESCE(${latestLogAt}, to_timestamp(0))
     )
@@ -8813,30 +8818,54 @@ export function issueService(db: Db) {
     },
 
     unreadInboxIssueIds: async (companyId: string, userId: string, readCondition: SQL<boolean>) => {
-      // Rank the visible Mine set before counting unread, just like the inbox.
-      // This projection never reads descriptions, run payloads, or recovery details.
       const participated = mineParticipationIssueIds(db, companyId, userId);
-      const eligible = db.select({ id: issues.id, updatedAt: issues.updatedAt })
-        .from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
-        eq(issues.companyId, companyId),
-        visibleIssueCondition(),
-        nonChatAndPassiveChannelCondition(companyId, userId),
-        nonPluginOperationIssueCondition(),
-        ne(issues.status, "cancelled"),
-        inboxVisibleForUserCondition(companyId, userId),
-        readCondition,
-      )).orderBy(asc(issues.id)).as("issues");
-      const rows = await db.select({ id: eligible.id }).from(eligible)
-        .orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(eligible.updatedAt), desc(eligible.id)).limit(100);
-      if (rows.length === 0) return [];
-      // Keep correlated predicates in WHERE (as in the list's user stats).
-      // A single-table Drizzle SELECT projection unqualifies nested columns.
-      return db.select({ id: issues.id }).from(issues).where(and(
-        eq(issues.companyId, companyId),
-        inArray(issues.id, rows.map((row) => row.id)),
-        unreadForUserCondition(companyId, userId),
-        readCondition,
-      )).then((unread) => unread.map((row) => row.id));
+      const eligible = db.$with("eligible").as(
+        db.select({ id: issues.id, updatedAt: issues.updatedAt })
+          .from(participated)
+          .innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`))
+          .where(and(
+            eq(issues.companyId, companyId),
+            visibleIssueCondition(),
+            nonChatAndPassiveChannelCondition(companyId, userId),
+            nonPluginOperationIssueCondition(),
+            ne(issues.status, "cancelled"),
+            inboxVisibleForUserCondition(companyId, userId),
+            readCondition,
+          )),
+      );
+      const latestComments = db.$with("latest_comments").as(
+        db.select({
+          issueId: issueComments.issueId,
+          latestCommentAt: sql<Date | null>`max(${issueComments.createdAt})`.as("latest_comment_at"),
+        })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, companyId),
+            sql`${issueComments.issueId} in (select id from "eligible")`,
+          ))
+          .groupBy(issueComments.issueId),
+      );
+      const topMine = db.$with("top_mine").as(
+        db.select({ id: eligible.id })
+          .from(eligible)
+          .leftJoin(latestComments, eq(latestComments.issueId, eligible.id))
+          .orderBy(
+            desc(issueCanonicalLastActivityAtExpr(companyId, {
+              issueId: sql`${eligible.id}`,
+              updatedAt: sql`${eligible.updatedAt}`,
+              latestCommentAt: sql`${latestComments.latestCommentAt}`,
+            })),
+            desc(eligible.updatedAt),
+            desc(eligible.id),
+          )
+          .limit(100),
+      );
+      return db.with(eligible, latestComments, topMine)
+        .select({ id: issues.id })
+        .from(topMine)
+        .innerJoin(issues, and(eq(issues.id, topMine.id), eq(issues.companyId, companyId)))
+        .where(unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true }))
+        .then((unread) => unread.map((row) => row.id));
     },
 
     list: async (companyId: string, filters?: IssueFilters, options?: IssueListOptions) => {

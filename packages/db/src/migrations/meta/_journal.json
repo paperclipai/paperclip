@@ -3715,8 +3715,15 @@
     {
       "idx": 532,
       "version": "7",
-      "when": 1797206310927,
-      "tag": "0532_melted_the_santerians",
+      "when": 1797206316678,
+      "tag": "0532_freezing_gertrude_yorkes",
+      "breakpoints": true
+    },
+    {
+      "idx": 533,
+      "version": "7",
+      "when": 1797217106241,
+      "tag": "0533_tense_catseye",
       "breakpoints": true
     }
   ]
