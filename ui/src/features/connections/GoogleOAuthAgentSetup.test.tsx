@@ -188,6 +188,8 @@ describe("GoogleOAuthAgentSetup", () => {
     expect(prompt).toContain("Gmail MCP API");
     expect(prompt).toContain("Google Developer Preview access required");
     expect(prompt).toContain("https://www.googleapis.com/auth/gmail.readonly");
+    expect(prompt).toContain('Name the app and OAuth client "Paperclip Beta"');
+    expect(prompt).toContain("just for the Paperclip Beta and that the live version will be much easier");
     expect(prompt).not.toContain("Google Calendar API");
     expect(prompt).not.toContain("https://www.googleapis.com/auth/spreadsheets");
 
