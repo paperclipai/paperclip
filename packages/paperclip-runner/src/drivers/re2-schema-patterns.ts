@@ -171,6 +171,17 @@ export function compactToolDescription(
 }
 
 const DEFAULT_ARRAY_ITEM_SCHEMA: Record<string, Json> = { type: "object" };
+const MAX_REF_DEPTH = 8;
+const MAX_REF_EXPANSIONS = 32;
+const MAX_REF_EXPANSION_NODES = 256;
+
+interface CompactSchemaContext {
+  root: Json;
+  refExpansions: number;
+  refExpandedNodes: number;
+  expandingRef: boolean;
+  normalizedRefCache: Map<string, { schema: Record<string, Json>; nodeCount: number }>;
+}
 
 function isPlainSchemaObject(value: Json): value is Record<string, Json> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -232,19 +243,27 @@ function resolveSimpleItemType(schema: Json): string | null {
 
 function normalizeArrayItemsFromBranches(
   branches: Json[],
-  root: Json,
+  ctx: CompactSchemaContext,
   seenRefs: ReadonlySet<string>,
 ): Record<string, Json> {
   const nonNullBranches = branches.filter(
     (branch) => !(isPlainSchemaObject(branch) && branch.type === "null"),
   );
   if (nonNullBranches.length === 0) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
-  if (nonNullBranches.length === 1) {
-    return normalizeArrayItems(nonNullBranches[0], root, seenRefs);
+  const seenBranchRefs = new Set<string>();
+  const uniqueBranches = nonNullBranches.filter((branch) => {
+    if (isPlainSchemaObject(branch) && typeof branch.$ref === "string") {
+      if (seenBranchRefs.has(branch.$ref)) return false;
+      seenBranchRefs.add(branch.$ref);
+    }
+    return true;
+  });
+  if (uniqueBranches.length === 1) {
+    return normalizeArrayItems(uniqueBranches[0], ctx, seenRefs);
   }
-  const resolvedBranches = nonNullBranches.map((branch) =>
+  const resolvedBranches = uniqueBranches.map((branch) =>
     isPlainSchemaObject(branch) && typeof branch.$ref === "string"
-      ? normalizeArrayItems(branch, root, seenRefs)
+      ? normalizeArrayItems(branch, ctx, seenRefs)
       : branch,
   );
   const enumParts = resolvedBranches.map(extractStringEnumValues);
@@ -261,33 +280,66 @@ function normalizeArrayItemsFromBranches(
   }
   const firstResolvableIndex = resolvedTypes.findIndex((entry) => entry !== null);
   if (firstResolvableIndex >= 0) {
-    return normalizeArrayItems(resolvedBranches[firstResolvableIndex], root, seenRefs);
+    return normalizeArrayItems(resolvedBranches[firstResolvableIndex], ctx, seenRefs);
   }
   return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
 }
 
 function normalizeArrayItems(
   value: Json,
-  root: Json,
+  ctx: CompactSchemaContext,
   seenRefs: ReadonlySet<string>,
 ): Record<string, Json> {
   if (Array.isArray(value)) {
-    return normalizeArrayItemsFromBranches(value, root, seenRefs);
+    return normalizeArrayItemsFromBranches(value, ctx, seenRefs);
   }
   if (!isPlainSchemaObject(value) || Object.keys(value).length === 0) {
     return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
   }
   if (typeof value.$ref === "string" && value.$ref.length > 0) {
-    if (seenRefs.has(value.$ref)) {
+    if (
+      seenRefs.has(value.$ref) ||
+      seenRefs.size >= MAX_REF_DEPTH ||
+      ctx.refExpansions >= MAX_REF_EXPANSIONS ||
+      ctx.refExpandedNodes >= MAX_REF_EXPANSION_NODES
+    ) {
       return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
     }
-    const target = resolveLocalRef(value.$ref, root);
+    const cached = seenRefs.size === 0 ? ctx.normalizedRefCache.get(value.$ref) : undefined;
+    if (cached) {
+      ctx.refExpansions += 1;
+      if (ctx.refExpandedNodes + cached.nodeCount > MAX_REF_EXPANSION_NODES) {
+        return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+      }
+      ctx.refExpandedNodes += cached.nodeCount;
+      return structuredClone(cached.schema);
+    }
+    const target = resolveLocalRef(value.$ref, ctx.root);
     if (!target) {
       return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
     }
+    ctx.refExpansions += 1;
     const nextSeen = new Set(seenRefs);
     nextSeen.add(value.$ref);
-    return normalizeArrayItems(compactSchemaNode(target, root, nextSeen), root, nextSeen);
+    const prevExpanding = ctx.expandingRef;
+    const nodesBefore = ctx.refExpandedNodes;
+    ctx.expandingRef = true;
+    const compactedTarget = compactSchemaNode(target, ctx, nextSeen);
+    const normalized =
+      ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES
+        ? { ...DEFAULT_ARRAY_ITEM_SCHEMA }
+        : normalizeArrayItems(compactedTarget, ctx, nextSeen);
+    ctx.expandingRef = prevExpanding;
+    if (ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    if (seenRefs.size === 0) {
+      ctx.normalizedRefCache.set(value.$ref, {
+        schema: structuredClone(normalized),
+        nodeCount: Math.max(1, ctx.refExpandedNodes - nodesBefore),
+      });
+    }
+    return normalized;
   }
   if (typeof value.type === "string" && value.type !== "null") {
     return value;
@@ -303,7 +355,7 @@ function normalizeArrayItems(
     if (types.length >= 1) {
       const normalized: Record<string, Json> = { ...value, type: types[0]! };
       if (types[0] === "array") {
-        normalized.items = normalizeArrayItems(normalized.items, root, seenRefs);
+        normalized.items = normalizeArrayItems(normalized.items, ctx, seenRefs);
       }
       return normalized;
     }
@@ -314,7 +366,7 @@ function normalizeArrayItems(
     if (!inferredType) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
     const normalized: Record<string, Json> = { ...value, type: inferredType };
     if (inferredType === "array") {
-      normalized.items = normalizeArrayItems(normalized.items, root, seenRefs);
+      normalized.items = normalizeArrayItems(normalized.items, ctx, seenRefs);
     }
     return normalized;
   }
@@ -324,48 +376,90 @@ function normalizeArrayItems(
       ? value.oneOf
       : null;
   if (unionBranches) {
-    return normalizeArrayItemsFromBranches(unionBranches, root, seenRefs);
+    return normalizeArrayItemsFromBranches(unionBranches, ctx, seenRefs);
   }
   return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
 }
 
 function compactSchemaNode(
   schema: Json,
-  root: Json,
+  ctx: CompactSchemaContext,
   seenRefs: ReadonlySet<string>,
 ): Json {
-  if (Array.isArray(schema)) return schema.map((entry) => compactSchemaNode(entry, root, seenRefs));
+  if (ctx.expandingRef) {
+    ctx.refExpandedNodes += 1;
+    if (ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+  }
+  if (Array.isArray(schema)) {
+    const out: Json[] = [];
+    for (const entry of schema) {
+      if (ctx.expandingRef && ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) break;
+      out.push(compactSchemaNode(entry, ctx, seenRefs));
+    }
+    return out;
+  }
   if (schema === null || typeof schema !== "object") return schema;
   const record = schema as Record<string, Json>;
   const hasStringEnumOrConst =
     (Array.isArray(record.enum) && record.enum.length > 0 && record.enum.every((value) => typeof value === "string")) ||
     typeof record.const === "string";
   const result: Record<string, Json> = {};
+  const deferredDefs: Array<[string, Json]> = [];
   for (const [key, value] of Object.entries(record)) {
+    if (ctx.expandingRef && ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && typeof value === "boolean") continue;
     if (key === "type" && value === "string" && hasStringEnumOrConst) continue;
+    if (key === "$defs" || key === "definitions") {
+      deferredDefs.push([key, value]);
+      continue;
+    }
     if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
+      if (ctx.expandingRef) {
+        ctx.refExpandedNodes += Array.isArray(value) ? value.length : 1;
+        if (ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+          return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+        }
+      }
       result[key] = structuredClone(value);
     } else if ((key === "patternProperties" || SCHEMA_MAP_KEYWORDS.has(key)) && value !== null && typeof value === "object" && !Array.isArray(value)) {
       const entries: Record<string, Json> = {};
-      const isDefsMap = key === "$defs" || key === "definitions";
       for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
-        if (isDefsMap) {
-          const entrySeen = new Set(seenRefs);
-          entrySeen.add(`#/${key}/${propName.replace(/~/g, "~0").replace(/\//g, "~1")}`);
-          entries[propName] = compactSchemaNode(propSchema, root, entrySeen);
-        } else {
-          entries[propName] = compactSchemaNode(propSchema, root, seenRefs);
+        if (ctx.expandingRef && ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+          return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
         }
+        entries[propName] = compactSchemaNode(propSchema, ctx, seenRefs);
       }
       result[key] = entries;
     } else {
-      result[key] = compactSchemaNode(value, root, seenRefs);
+      result[key] = compactSchemaNode(value, ctx, seenRefs);
+    }
+  }
+  for (const [key, value] of deferredDefs) {
+    if (ctx.expandingRef && ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const entries: Record<string, Json> = {};
+      for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
+        if (ctx.expandingRef && ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES) {
+          return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+        }
+        const entrySeen = new Set(seenRefs);
+        entrySeen.add(`#/${key}/${propName.replace(/~/g, "~0").replace(/\//g, "~1")}`);
+        entries[propName] = compactSchemaNode(propSchema, ctx, entrySeen);
+      }
+      result[key] = entries;
+    } else {
+      result[key] = compactSchemaNode(value, ctx, seenRefs);
     }
   }
   if (isArraySchemaType(result.type)) {
-    result.items = normalizeArrayItems(result.items, root, seenRefs);
+    result.items = normalizeArrayItems(result.items, ctx, seenRefs);
   }
   return result;
 }
@@ -380,5 +474,12 @@ function compactSchemaNode(
  * lists. Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
-  return compactSchemaNode(schema, schema, new Set());
+  const ctx: CompactSchemaContext = {
+    root: schema,
+    refExpansions: 0,
+    refExpandedNodes: 0,
+    expandingRef: false,
+    normalizedRefCache: new Map(),
+  };
+  return compactSchemaNode(schema, ctx, new Set());
 }

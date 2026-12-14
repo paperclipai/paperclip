@@ -661,3 +661,60 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
   });
   expect(rejected.result.isError).toBe(true);
 });
+
+it("bounds DAG and duplicate anyOf $ref expansion in compactToolInputSchema to prevent exponential blowup", () => {
+  const objectDagDefs: Record<string, unknown> = {};
+  const levels = 14;
+  for (let i = 0; i < levels; i += 1) {
+    objectDagDefs[`D${i}`] = {
+      type: "object",
+      properties: {
+        left: { type: "array", items: { $ref: `#/$defs/D${i + 1}` } },
+        right: { type: "array", items: { $ref: `#/$defs/D${i + 1}` } },
+      },
+    };
+  }
+  objectDagDefs[`D${levels}`] = { type: "string" };
+
+  const objectDagSchema = {
+    type: "object",
+    $defs: objectDagDefs,
+    properties: {
+      root: { type: "array", items: { $ref: "#/$defs/D0" } },
+    },
+  };
+
+  const compactedDag = compactToolInputSchema(objectDagSchema) as {
+    properties: { root: { type: string; items: Record<string, unknown> } };
+  };
+  expect(JSON.stringify(compactedDag).length).toBeLessThan(32_000);
+  expect(compactedDag.properties.root.items.type).toBe("object");
+
+  const anyOfDagDefs: Record<string, unknown> = {};
+  for (let i = 0; i < levels; i += 1) {
+    anyOfDagDefs[`U${i}`] = {
+      type: "array",
+      items: {
+        anyOf: [
+          { $ref: `#/$defs/U${i + 1}` },
+          { $ref: `#/$defs/U${i + 1}` },
+        ],
+      },
+    };
+  }
+  anyOfDagDefs[`U${levels}`] = { type: "string" };
+
+  const anyOfDagSchema = {
+    type: "object",
+    $defs: anyOfDagDefs,
+    properties: {
+      root: { type: "array", items: { $ref: "#/$defs/U0" } },
+    },
+  };
+
+  const compactedAnyOf = compactToolInputSchema(anyOfDagSchema) as {
+    properties: { root: { type: string; items: Record<string, unknown> } };
+  };
+  expect(JSON.stringify(compactedAnyOf).length).toBeLessThan(32_000);
+  expect(compactedAnyOf.properties.root.items.type).toBe("array");
+});
