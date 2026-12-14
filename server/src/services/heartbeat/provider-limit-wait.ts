@@ -18,6 +18,7 @@ import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+import { SCHEDULER_TRANSIENT_RETRY_REASON } from "../recovery/continuation-ledger.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -268,14 +269,16 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.status, "scheduled_retry"),
-      sql`${heartbeatRuns.scheduledRetryReason} is distinct from ${AI_CONNECTION_POOL_WAIT_RETRY_REASON}`,
+      // Only the quota failure's own transient retry. Later retries copy the
+      // snapshot, whose errorFamily can describe an earlier failure, so the
+      // family is read from the failed run itself.
+      eq(heartbeatRuns.scheduledRetryReason, SCHEDULER_TRANSIENT_RETRY_REASON),
       gt(heartbeatRuns.scheduledRetryAt, now),
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),
       or(
         eq(waitRun.errorCode, "provider_quota"),
         sql`${waitRun.resultJson} ->> 'errorFamily' = 'provider_quota'`,
-        sql`${heartbeatRuns.contextSnapshot} ->> 'errorFamily' = 'provider_quota'`,
       ),
     ));
   let released = [...candidates, ...quotaRetries];

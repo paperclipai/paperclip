@@ -130,6 +130,32 @@ describePostgres("provider quota retry release on AI connection change", () => {
     expect(promoted.status).toBe("queued");
   }, 60_000);
 
+  it("leaves later waits whose copied snapshot still names a provider quota failure, and logs each release once", async () => {
+    const f = await seed();
+    const later = new Date(Date.now() + 60 * 60_000);
+    // Each later retry copied a snapshot that still says provider_quota from an earlier failure.
+    async function laterRetry(errorCode: string, scheduledRetryReason: string, resultJson: Record<string, unknown> = {}) {
+      const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
+        invocationSource: "automation", triggerDetail: "system", errorCode, resultJson,
+        contextSnapshot: { issueId: f.issueId, errorFamily: "provider_quota" } }).returning();
+      const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "scheduled_retry",
+        invocationSource: "automation", triggerDetail: "system", retryOfRunId: source.id, scheduledRetryReason, scheduledRetryAt: later,
+        contextSnapshot: { issueId: f.issueId, errorFamily: "provider_quota" } }).returning();
+      return retry;
+    }
+    const busy = await laterRetry("ai_connection_busy", "ai_connection_busy");
+    const otherFailure = await laterRetry("adapter_failed", "transient_failure");
+    const limitWait = await laterRetry("provider_limit_wait", "provider_limit_wait",
+      { errorFamily: "provider_quota", providerLimitWait: { sourceRunId: null } });
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "ai_connection_changed" }))
+      .toEqual([limitWait.id]);
+    for (const held of [busy, otherFailure]) {
+      const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held.id));
+      expect(row.scheduledRetryAt!.getTime()).toBe(later.getTime());
+    }
+    expect(await db.select().from(activityLog).where(eq(activityLog.runId, limitWait.id))).toHaveLength(1);
+  }, 60_000);
+
   it("releases a provider quota retry when the account it failed on is revoked, and only that account's", async () => {
     const revoked = randomUUID(), kept = randomUUID();
     const f = await seed();
