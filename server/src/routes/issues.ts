@@ -5,6 +5,8 @@ import {
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
+import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
@@ -3880,7 +3882,7 @@ export function issueRoutes(
       issueId: string;
       interactionId: string;
       actionRequestId: string;
-      actor: { agentId?: string | null; userId?: string | null };
+      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
     }) => Promise<unknown>;
     approveSecretProposal?: (input: {
       companyId: string;
@@ -19180,6 +19182,13 @@ export function issueRoutes(
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
+    if (isCloudSupportSession(req.actor)) {
+      // Google Workspace tool reviews carry the owner's Google data in their
+      // previews; a Paperclip support session never sees them.
+      const google = await interactionsCarryingGoogleWorkspaceAction(db, issue.companyId, interactions.map(interaction => interaction.id));
+      res.json(interactions.filter(interaction => !google.has(interaction.id)).map(presentReviewQuestion));
+      return;
+    }
     res.json(req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion));
   });
 
@@ -19443,6 +19452,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            supportSession: isCloudSupportSession(req.actor),
           },
         });
         res.json(await interactionSvc.getById(current.id));
@@ -19500,6 +19510,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            supportSession: isCloudSupportSession(req.actor),
           },
         });
         const approval = readObject(approvalResult);
