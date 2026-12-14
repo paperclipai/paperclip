@@ -111,6 +111,11 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
+import { workspaceRootsFor } from "../../tool-file-changes.js";
+import {
+  mergeOpenCodeWorkspaceChange,
+  openCodeWorkspaceFilesFromPart,
+} from "./workspace-changes.js";
 import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
@@ -631,6 +636,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #interruptedTurnId: string | null = null;
   #pendingToolCalls = 0;
   readonly #runningNativeToolParts = new Set<string>();
+  readonly #recordedWorkspaceToolParts = new Set<string>();
   #abort = new AbortController();
 
   constructor(input: {
@@ -2270,38 +2276,19 @@ class OpenCodeHarnessSession implements HarnessSession {
       // counts as this turn's work.
       if (turnId === this.#activeTurnId) this.#toolWorkTurnId = turnId;
     }
-    if (partType === "patch") {
-      const paths = Array.isArray(part.files) ? part.files : [];
-      const files = paths
-        .slice(0, 2_000)
-        .flatMap((value): Record<string, unknown>[] => {
-          const path = text(value).replaceAll("\\", "/");
-          if (!path || path.startsWith("/") || path.split("/").includes(".."))
-            return [];
-          return [
-            {
-              path,
-              operation: "modify",
-              previousPath: null,
-              additions: null,
-              deletions: null,
-              binary: false,
-              diff: null,
-            },
-          ];
-        });
-      if (files.length > 0) {
-        const previous = this.#workspaceChangesByTurn.get(turnId);
-        const payload = {
-          schema: "paperclip.workspace.diff.v1",
-          changeSetId: `${turnId}:workspace`,
-          revision: Number(record(previous).revision ?? 0) + 1,
-          source: "harness_reported",
-          complete: false,
-          files,
-          totals: { files: files.length, additions: null, deletions: null },
-          patchArtifactRef: null,
-        };
+    const isCompletedToolPart =
+      ["tool", "tool-call", "tool_call"].includes(partType) &&
+      text(record(part.state).status).toLowerCase() === "completed";
+    const workspaceKey = `${turnId}:${partId}`;
+    if (partType === "patch" || (isCompletedToolPart && !this.#recordedWorkspaceToolParts.has(workspaceKey))) {
+      const files = openCodeWorkspaceFilesFromPart(part, workspaceRootsFor(this.#workingDirectory));
+      const payload = mergeOpenCodeWorkspaceChange(
+        this.#workspaceChangesByTurn.get(turnId),
+        turnId,
+        files,
+      );
+      if (payload) {
+        if (isCompletedToolPart) this.#recordedWorkspaceToolParts.add(workspaceKey);
         this.#workspaceChangesByTurn.set(turnId, payload);
         this.#emit("workspace.change.updated", payload, {
           turnId,
@@ -2795,9 +2782,6 @@ async function startRuntime(input: {
       small_model: input.options.model,
       share: "disabled",
       autoupdate: false,
-      // Paperclip manages workspace snapshots externally; disabling OpenCode's
-      // per-step git snapshot/diff tracking prevents full working-tree diffs on
-      // untracked directories from bloating SSE payloads and OpenCode RSS.
       snapshot: false,
       ...(performanceDiagnostics ? { experimental: { openTelemetry: true } } : {}),
       // The configured entry is already composed exactly once into the session
