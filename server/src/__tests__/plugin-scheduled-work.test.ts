@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { createDb, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk/protocol";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
@@ -87,6 +88,36 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   }
 
   it("does not query repeatedly after an empty startup reconciliation", async () => { await start(); await quiet(); });
+  it("saves job summaries on the corresponding success and failure runs", async () => {
+    const row = await job("report", "");
+    await start();
+    rpc.mockResolvedValueOnce({
+      kind: "paperclip.job-result.v1",
+      logs: ["Delivery accepted", "x".repeat(1025), "Null\u0000byte", "x".repeat(1023) + "😀", "Kept 😀",
+        ...Array<string>(100).fill("Details")],
+    }).mockRejectedValueOnce(new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "Delivery rejected",
+      data: { kind: "paperclip.job-result.v1", logs: ["No delivery receipt"] },
+    })).mockResolvedValueOnce(null);
+
+    const success = await scheduler!.triggerJob(row.id);
+    await completed();
+    const failure = await scheduler!.triggerJob(row.id);
+    await completed(2);
+    const legacy = await scheduler!.triggerJob(row.id);
+    await completed(3);
+    const records = new Map((await runs()).map(run => [run.id, run]));
+    expect(records.get(success.runId)).toMatchObject({ status: "succeeded", error: null });
+    expect(records.get(success.runId)?.logs).toEqual([
+      "Delivery accepted", "x".repeat(1024), "Null\uFFFDbyte", "x".repeat(1023) + "\uFFFD", "Kept 😀",
+      ...Array<string>(95).fill("Details"),
+    ]);
+    expect(records.get(failure.runId)).toMatchObject({
+      status: "failed", error: "Delivery rejected", logs: ["No delivery receipt"],
+    });
+    expect(records.get(legacy.runId)).toMatchObject({ status: "succeeded", error: null, logs: [] });
+  });
   it("bounds full refreshes while many job status writes arrive sequentially", async () => {
     await pluginJobStore(db).syncJobDeclarations(pluginId, Array.from({ length: 40 }, (_, i) => ({ jobKey: `manual-${i}`, displayName: `Manual ${i}`, schedule: "" })));
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.pluginId, pluginId));

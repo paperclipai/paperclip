@@ -29,6 +29,7 @@ import type {
   PluginEntityRecord,
   PluginEntityUpsert,
   PluginJobContext,
+  PluginJobResult,
   PluginLauncherRegistration,
   PluginEvent,
   ResourceLifecycleEvent,
@@ -80,7 +81,7 @@ import type {
   PluginPerformActionActorContext,
   PluginPerformActionContext,
 } from "./protocol.js";
-import { validateProjectSnapshotRequest } from "./protocol.js";
+import { normalizeJobResult, validateProjectSnapshotRequest } from "./protocol.js";
 
 export interface TestHarnessOptions {
   /** Plugin manifest used to seed capability checks and metadata. */
@@ -136,7 +137,7 @@ export interface TestHarness {
   /** Dispatch a host or plugin event to registered handlers. */
   emit(eventType: PluginEventType | `plugin.${string}`, payload: unknown, base?: Partial<PluginEvent>): Promise<void>;
   /** Execute a previously-registered scheduled job handler. */
-  runJob(jobKey: string, partial?: Partial<PluginJobContext>): Promise<void>;
+  runJob(jobKey: string, partial?: Partial<PluginJobContext>): Promise<PluginJobResult | null>;
   /** Invoke a `ctx.data.register(...)` handler by key. */
   getData<T = unknown>(key: string, params?: Record<string, unknown>): Promise<T>;
   /** Invoke a `ctx.actions.register(...)` handler by key. */
@@ -606,7 +607,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const sessionEventCallbacks = new Map<string, (event: AgentSessionEvent) => void>();
 
   const events: EventRegistration[] = [];
-  const jobs = new Map<string, (job: PluginJobContext) => Promise<void>>();
+  const jobs = new Map<string, (job: PluginJobContext) => Promise<void | PluginJobResult>>();
   const launchers = new Map<string, PluginLauncherRegistration>();
   const dataHandlers = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
   const actionHandlers = new Map<
@@ -2725,12 +2726,13 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
     async runJob(jobKey, partial = {}) {
       const handler = jobs.get(jobKey);
       if (!handler) throw new Error(`No job handler registered for '${jobKey}'`);
-      await handler({
+      const result = await handler({
         jobKey,
         runId: partial.runId ?? randomUUID(),
         trigger: partial.trigger ?? "manual",
         scheduledAt: partial.scheduledAt ?? new Date().toISOString(),
       });
+      return normalizeJobResult(result) ?? null;
     },
     async getData<T = unknown>(key: string, params: Record<string, unknown> = {}) {
       const handler = dataHandlers.get(key);
