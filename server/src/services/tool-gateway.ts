@@ -5132,7 +5132,7 @@ export function createToolGatewayService(
     return stableHash(value);
   }
 
-  async function resolveConnectedCredentialVersion(
+  async function buildConnectedCredentialVersionSnapshot(
     connection: typeof toolConnections.$inferSelect,
     input: {
       secretId: string;
@@ -5141,42 +5141,37 @@ export function createToolGatewayService(
       refHash: string;
       requireResolved: boolean;
     },
+    resolved: { ok: true; version: number; identityEpoch: number } | { ok: false; error: unknown },
   ): Promise<ConnectedCredentialVersionSnapshot> {
     const versionSelector = input.versionSelector ?? "latest";
-    try {
-      const identity = await secrets.resolveSecretVersionIdentity(
-        connection.companyId,
-        input.secretId,
-        versionSelector,
-      );
+    if (resolved.ok) {
       return {
         refHash: input.refHash,
         versionSelector: String(versionSelector),
-        resolvedVersion: identity.version,
+        resolvedVersion: resolved.version,
         ...(connection.authKind === "oauth" && versionSelector === "latest" &&
           ["oauth.access_token", "oauth.refresh_token"].includes(input.configPath)
-          ? { identityEpoch: identity.identityEpoch } : {}),
-      };
-    } catch {
-      await markRemoteConnectionHealth(
-        connection,
-        "missing_secret",
-        "A configured credential secret could not be resolved.",
-      );
-      if (input.requireResolved) {
-        throw new ToolGatewayHttpError(
-          422,
-          "A configured credential secret could not be resolved.",
-          "mcp_remote_missing_secret",
-          { connectionId: connection.id, credential: input.configPath },
-        );
-      }
-      return {
-        refHash: input.refHash,
-        versionSelector: String(versionSelector),
-        resolvedVersion: -1,
+          ? { identityEpoch: resolved.identityEpoch } : {}),
       };
     }
+    await markRemoteConnectionHealth(
+      connection,
+      "missing_secret",
+      "A configured credential secret could not be resolved.",
+    );
+    if (input.requireResolved) {
+      throw new ToolGatewayHttpError(
+        422,
+        "A configured credential secret could not be resolved.",
+        "mcp_remote_missing_secret",
+        { connectionId: connection.id, credential: input.configPath },
+      );
+    }
+    return {
+      refHash: input.refHash,
+      versionSelector: String(versionSelector),
+      resolvedVersion: -1,
+    };
   }
 
   async function connectedCredentialVersionSnapshots(
@@ -5187,9 +5182,13 @@ export function createToolGatewayService(
     headerCredentialVersions: ConnectedCredentialVersionSnapshot[];
     credentialSecretVersions: ConnectedCredentialVersionSnapshot[];
   }> {
-    const headerCredentialVersions: ConnectedCredentialVersionSnapshot[] = [];
-    const credentialSecretVersions: ConnectedCredentialVersionSnapshot[] = [];
-
+    const headerInputs: Array<{
+      secretId: string;
+      versionSelector: SecretVersionSelector | undefined;
+      configPath: string;
+      refHash: string;
+      requireResolved: boolean;
+    }> = [];
     for (const ref of connection.credentialRefs ?? []) {
       if (ref.placement !== "header" && ref.placement !== "url") continue;
       const typedRef = ref as McpConnectionCredentialRef;
@@ -5199,41 +5198,71 @@ export function createToolGatewayService(
         typedRef.placement === "url"
           ? REMOTE_URL_SECRET_CONFIG_PATH
           : grantRef.configPath;
-      headerCredentialVersions.push(
-        await resolveConnectedCredentialVersion(connection, {
+      headerInputs.push({
+        secretId: grantRef.secretId,
+        versionSelector: grantRef.versionSelector,
+        configPath,
+        refHash: credentialVersionRefHash({
+          kind: typedRef.placement === "url" ? "url" : "header",
+          name: typedRef.name,
           secretId: grantRef.secretId,
-          versionSelector: grantRef.versionSelector,
+          placement: typedRef.placement,
+          key: typedRef.key,
+          prefix: typedRef.prefix ?? null,
           configPath,
-          refHash: credentialVersionRefHash({
-            kind: typedRef.placement === "url" ? "url" : "header",
-            name: typedRef.name,
-            secretId: grantRef.secretId,
-            placement: typedRef.placement,
-            key: typedRef.key,
-            prefix: typedRef.prefix ?? null,
-            configPath,
-          }),
-          requireResolved: options.requireResolved,
         }),
+        requireResolved: options.requireResolved,
+      });
+    }
+
+    const secretInputs: Array<{
+      secretId: string;
+      versionSelector: SecretVersionSelector | undefined;
+      configPath: string;
+      refHash: string;
+      requireResolved: boolean;
+    }> = [];
+    for (const ref of grant.credentialSecretRefs ?? []) {
+      const typedRef = ref as ToolCredentialSecretRef;
+      secretInputs.push({
+        secretId: typedRef.secretId,
+        versionSelector: typedRef.versionSelector,
+        configPath: typedRef.configPath,
+        refHash: credentialVersionRefHash({
+          kind: "secret_ref",
+          secretId: typedRef.secretId,
+          configPath: typedRef.configPath,
+          required: typedRef.required ?? true,
+          label: typedRef.label ?? null,
+        }),
+        requireResolved: options.requireResolved,
+      });
+    }
+
+    const allInputs = [...headerInputs, ...secretInputs];
+    const resolvedAll = await secrets.resolveSecretVersionIdentities(
+      connection.companyId,
+      allInputs.map((item) => ({
+        secretId: item.secretId,
+        version: item.versionSelector ?? "latest",
+      })),
+    );
+
+    const headerCredentialVersions: ConnectedCredentialVersionSnapshot[] = [];
+    for (let i = 0; i < headerInputs.length; i += 1) {
+      headerCredentialVersions.push(
+        await buildConnectedCredentialVersionSnapshot(connection, headerInputs[i]!, resolvedAll[i]!),
       );
     }
 
-    for (const ref of grant.credentialSecretRefs ?? []) {
-      const typedRef = ref as ToolCredentialSecretRef;
+    const credentialSecretVersions: ConnectedCredentialVersionSnapshot[] = [];
+    for (let i = 0; i < secretInputs.length; i += 1) {
       credentialSecretVersions.push(
-        await resolveConnectedCredentialVersion(connection, {
-          secretId: typedRef.secretId,
-          versionSelector: typedRef.versionSelector,
-          configPath: typedRef.configPath,
-          refHash: credentialVersionRefHash({
-            kind: "secret_ref",
-            secretId: typedRef.secretId,
-            configPath: typedRef.configPath,
-            required: typedRef.required ?? true,
-            label: typedRef.label ?? null,
-          }),
-          requireResolved: options.requireResolved,
-        }),
+        await buildConnectedCredentialVersionSnapshot(
+          connection,
+          secretInputs[i]!,
+          resolvedAll[headerInputs.length + i]!,
+        ),
       );
     }
 
@@ -6294,9 +6323,10 @@ export function createToolGatewayService(
     // The answer is remembered, since processes are started for each call.
     const eraKey = mcpEraKey(input.connection.id, `stdio:${input.template.templateId}`);
     const clientInfo = { name: "paperclip-tool-gateway", version: "0.3.1" };
+    const declareMcpApps = (input.protocolMethod ?? "tools/call") !== "tools/call" || !input.entry || input.entry.riskLevel === "read";
     const withMeta = (protocolVersion: string, params: Record<string, unknown>) => isModernMcpProtocolVersion(protocolVersion)
       ? { ...params, _meta: { ...asRecord(params._meta), "io.modelcontextprotocol/protocolVersion": protocolVersion,
-          "io.modelcontextprotocol/clientCapabilities": mcpClientCapabilities(protocolVersion), "io.modelcontextprotocol/clientInfo": clientInfo } }
+          "io.modelcontextprotocol/clientCapabilities": mcpClientCapabilities(protocolVersion, { declareMcpApps }), "io.modelcontextprotocol/clientInfo": clientInfo } }
       : params;
     const probe = async (): Promise<string> => {
       const id = nextId;
@@ -6348,7 +6378,7 @@ export function createToolGatewayService(
         try {
           await request("initialize", {
             protocolVersion,
-            capabilities: mcpClientCapabilities(protocolVersion),
+            capabilities: mcpClientCapabilities(protocolVersion, { declareMcpApps }),
             clientInfo,
           });
         } catch (error) {
@@ -8667,6 +8697,13 @@ export function createToolGatewayService(
       }
       const sendForNegotiation = (init: RequestInit) =>
         dispatchRemote(endpoint, { ...init, redirect: "manual", signal: controller.signal });
+      // Paperclip renders MCP App views after a read call completes, not as a
+      // blocking interactive form that defers mutating tools (such as GitHub's
+      // create_pull_request). Omit io.modelcontextprotocol/ui on mutating tool
+      // calls so servers execute approved writes directly instead of returning
+      // a form-deferral stub.
+      const declareMcpApps = tool.risk === "read";
+      const appsScope = declareMcpApps ? "mcp-apps" : "no-mcp-apps";
       let requestHeaders = headers;
       const knownVersion = knownMcpProtocolVersion(eraKey);
       if (isModernMcpProtocolVersion(knownVersion)) {
@@ -8674,8 +8711,9 @@ export function createToolGatewayService(
       } else if (connectionRequiresMcpSession(connection)) {
         // Tool calls answer an older server's questions, so their session
         // declares form questions; it is kept apart from sessions that only
-        // read (resources, prompts, listing), which declare none.
-        const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${endpoint}`;
+        // read (resources, prompts, listing), which declare none. Mutating
+        // tool calls also stay on a separate session without MCP Apps UI.
+        const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
         const openSession = () => getMcpHttpSession({
           scope,
           send: sendForNegotiation,
@@ -8683,6 +8721,7 @@ export function createToolGatewayService(
           requestId,
           eraKey,
           elicitationForm: true,
+          declareMcpApps,
         });
         try {
           requestHeaders = await openSession();
@@ -8796,6 +8835,7 @@ export function createToolGatewayService(
           // A person can answer the app's form questions in the task chat.
           elicitationForm: Boolean(elicitationCall),
           declareClientCredentials: usesClientCredentials(connection),
+          declareMcpApps,
         }),
         redirect: "manual",
         signal: controller.signal,
@@ -8904,8 +8944,8 @@ export function createToolGatewayService(
             requestHeaders = { ...headers, "MCP-Protocol-Version": retryVersion };
           } else {
             // The same form-capable tool session as a first call (see above).
-            const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${endpoint}`;
-            requestHeaders = await getMcpHttpSession({ scope, send: sendForNegotiation, headers, requestId: `${requestId}-version`, eraKey, elicitationForm: true });
+            const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
+            requestHeaders = await getMcpHttpSession({ scope, send: sendForNegotiation, headers, requestId: `${requestId}-version`, eraKey, elicitationForm: true, declareMcpApps });
             const sessionId = new Headers(requestHeaders).get("mcp-session-id");
             if (sessionId) mcpSession = { scope, headers, sessionId };
           }
@@ -14520,7 +14560,7 @@ export function createToolGatewayService(
         // the row to failed, and emits — an earlier success emit would make one
         // execution report both outcomes.
         void emitConnectionInvoked(db, invocationId);
-        if (connectedMcpExecution) {
+        if (connectedMcpExecution && tool.risk === "read") {
           await recordMcpAppView(db, {
             session,
             tool,

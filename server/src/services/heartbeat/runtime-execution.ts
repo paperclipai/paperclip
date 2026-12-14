@@ -14,7 +14,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
-import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
+import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "../native-runtime/native-plugin-workspace-finalization.js";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
@@ -380,7 +380,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       : undefined;
     if (plan) pluginWorkspaceFinalizationRecord = workspaceRecord;
     const pluginWorkspaceTaskLease = plan?.kind === "finalize" ? plan.taskLease : undefined;
-    await workspaceOperationRecorder.recordOperation({
+    let pluginWorkspaceFailureError: unknown = null;
+    try {
+      await workspaceOperationRecorder.recordOperation({
       phase: "workspace_finalize", cwd: executionWorkspace.cwd,
       metadata: { adapterType: agent.adapterType, executionTargetKind: executionTarget?.kind ?? "local",
         ...(pluginWorkspaceTaskLease ? { pluginWorkspaceTaskLease } : {}),
@@ -391,7 +393,21 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         let finalizeBranchRepairMetadata: Record<string, unknown> | null =
           null;
         if (status === "succeeded") {
-          const branchInspection = await inspectFinalizeWorkspaceBranch(workspaceRecord, plan);
+          let branchInspection: Awaited<ReturnType<typeof inspectFinalizeWorkspaceBranch>>;
+          try {
+            branchInspection = await inspectFinalizeWorkspaceBranch(workspaceRecord, plan);
+          } catch (error) {
+            if (isPluginWorkspaceFinalizationError(error)) {
+              pluginWorkspaceFailureError = error;
+              return {
+                status: "failed",
+                exitCode: 1,
+                stderr: `${error.code}\n`,
+                metadata: { pluginWorkspaceFailure: { code: error.code, ...error.details } },
+              };
+            }
+            throw error;
+          }
           if (branchInspection) {
             let inspection = branchInspection.inspection;
             const initialManagedGitWorktreeBranch =
@@ -560,6 +576,17 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         } };
       },
     });
+    } catch (recordErr) {
+      // Preserve the original plugin workspace failure if recording its log
+      // or operation row fails, so callers still classify the mismatch instead
+      // of treating it as a generic sync-out error.
+      if (pluginWorkspaceFailureError) throw pluginWorkspaceFailureError;
+      throw recordErr;
+    }
+    if (pluginWorkspaceFailureError) {
+      adapterFinalizeOutcome = "failed";
+      throw pluginWorkspaceFailureError;
+    }
     // Only mark the outcome after the row landed, so a transient write
     // failure on the succeeded path can still be recovered by recording
     // finalize=failed from the catch path below.

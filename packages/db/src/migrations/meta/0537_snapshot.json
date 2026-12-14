@@ -1,6 +1,6 @@
 {
-  "id": "2da5da2c-c633-4ae4-99c4-99b5429c6377",
-  "prevId": "dfa6915f-c839-48cf-a122-28eb5c05347f",
+  "id": "13bf98ba-defe-4549-b34c-28a5289d4866",
+  "prevId": "8785bed9-e3f5-49f1-8669-f8cd88faeda2",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -38152,6 +38152,34 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_runs_native_succeeded_unpresented_idx": {
+          "name": "heartbeat_runs_native_succeeded_unpresented_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "native_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runtime_mode\" = 'native' AND \"heartbeat_runs\".\"status\" = 'succeeded' AND \"heartbeat_runs\".\"finished_at\" is not null AND \"heartbeat_runs\".\"native_issue_id\" is not null AND jsonb_typeof(\"heartbeat_runs\".\"result_json\" #> '{presentationDecision,commentId}') is distinct from 'string' AND coalesce(\"heartbeat_runs\".\"result_json\" #> '{presentationDecision,commentAction}', '\"create\"'::jsonb) = '\"create\"'::jsonb AND \"heartbeat_runs\".\"result_json\" #>> '{responsePublication,state}' is distinct from 'failed' AND \"heartbeat_runs\".\"context_snapshot\"->'skipIssueComment' is distinct from 'true'::jsonb",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_runs_cancelled_workspace_preservation_idx": {
           "name": "heartbeat_runs_cancelled_workspace_preservation_idx",
           "columns": [
@@ -38998,6 +39026,121 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running', 'scheduled_retry')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_context_issue_created_idx": {
+          "name": "heartbeat_runs_company_context_issue_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(coalesce(\"context_snapshot\"->>'issueId', \"context_snapshot\"->>'taskId'))",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_legacy_interrupt_queue_idx": {
+          "name": "heartbeat_runs_legacy_interrupt_queue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"result_json\" ->> 'queuedCommentInterruptQueueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runtime_mode\" = 'legacy' AND \"heartbeat_runs\".\"status\" = 'cancelled' AND (\"heartbeat_runs\".\"result_json\" ->> 'queuedCommentInterruptQueueId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_native_question_cancellation_idx": {
+          "name": "heartbeat_runs_native_question_cancellation_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"context_snapshot\" -> 'nativeQuestionCancellation' IS NOT NULL AND \"heartbeat_runs\".\"status\" IN ('queued', 'running', 'scheduled_retry', 'failed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_native_workspace_sync_prepared_idx": {
+          "name": "heartbeat_runs_native_workspace_sync_prepared_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runner_profile_json\"->'nativeWorkspaceSync'->>'state' = 'prepared'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_remote_workspace_prepared_idx": {
+          "name": "heartbeat_runs_remote_workspace_prepared_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runner_profile_json\"->'remoteWorkspace'->>'state' = 'prepared'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -49564,6 +49707,50 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "native_run_finalizations_observed_lease_idx": {
+          "name": "native_run_finalizations_observed_lease_idx",
+          "columns": [
+            {
+              "expression": "lease_expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"phase\" = 'observed' AND \"native_run_finalizations\".\"result_id\" is null AND \"native_run_finalizations\".\"lease_owner\" is not null AND \"native_run_finalizations\".\"lease_expires_at\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_finalizations_retryable_failure_idx": {
+          "name": "native_run_finalizations_retryable_failure_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"phase\" = 'retryable_failure' AND \"native_run_finalizations\".\"result_id\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -49839,6 +50026,34 @@
           ],
           "isUnique": true,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_results_response_wake_yielded_idx": {
+          "name": "native_run_results_response_wake_yielded_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_results\".\"schema_status\" = 'accepted' AND \"native_run_results\".\"result_json\" #>> '{result,reportedWorkDisposition}' = 'yielded' AND \"native_run_results\".\"result_json\" #>> '{result,continuation,kind}' = 'response_wake'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -66935,6 +67150,109 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.tool_invocation_result_artifacts": {
+      "name": "tool_invocation_result_artifacts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "invocation_id": {
+          "name": "invocation_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "content": {
+          "name": "content",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "tool_invocation_result_artifacts_invocation_uq": {
+          "name": "tool_invocation_result_artifacts_invocation_uq",
+          "columns": [
+            {
+              "expression": "invocation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tool_invocation_result_artifacts_company_idx": {
+          "name": "tool_invocation_result_artifacts_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "tool_invocation_result_artifacts_company_id_companies_id_fk": {
+          "name": "tool_invocation_result_artifacts_company_id_companies_id_fk",
+          "tableFrom": "tool_invocation_result_artifacts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk": {
+          "name": "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk",
+          "tableFrom": "tool_invocation_result_artifacts",
+          "tableTo": "tool_invocations",
+          "columnsFrom": [
+            "invocation_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

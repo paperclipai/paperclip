@@ -70,6 +70,7 @@ import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
+import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -7370,12 +7371,23 @@ export function agentRoutes(
     const offsetParam = req.query.offset as string | undefined;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : undefined;
     const summary = req.query.summary === "true" || req.query.summary === "1";
-    const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset });
-    const runs = req.query.latestFailuresOnly === "true" ? latestFailedRunsByAgent(recentRuns) : recentRuns;
-    const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
-    res.json(await runRedactions.redactForRuns(companyId, runs.map((run, index) =>
-      readDecisions[index] ? run : redactHeartbeatRunListRow(run)),
-      req.actor.type === "board" ? getActorInfo(req).actorId : null));
+    const latestFailuresOnly = req.query.latestFailuresOnly === "true";
+    const listOptions = latestFailuresOnly
+      ? { summary, offset, latestFailuresOnly: true }
+      : { summary, offset };
+    const recentRuns = await heartbeat.list(companyId, agentId, limit, listOptions);
+    const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
+    const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
+      verifiedCompanyScopeReadId: companyId,
+    });
+    const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
+    const payload = runs.map((run, index) => (readDecisions[index] ? run : redactHeartbeatRunListRow(run)));
+    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+    res.json(
+      preloadedRegistries
+        ? await runRedactions.redactForRuns(companyId, payload, viewerUserId, { preloadedRegistries })
+        : await runRedactions.redactForRuns(companyId, payload, viewerUserId),
+    );
   });
 
   router.get("/companies/:companyId/provider-traces", async (req, res) => {

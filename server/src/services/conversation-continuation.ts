@@ -262,11 +262,6 @@ export async function listConversationOwnershipBlockers(
   const uniqueIds = [...new Set(issueIds)];
   const result = new Map<string, ConversationOwnershipBlocker>();
   if (!uniqueIds.length) return result;
-  if (uniqueIds.length === 1) {
-    const blocker = await getConversationOwnershipBlocker(db, companyId, uniqueIds[0]!);
-    if (blocker) result.set(uniqueIds[0]!, blocker);
-    return result;
-  }
 
   const uuidIssueIds = uniqueIds.filter(id => CANONICAL_UUID_RE.test(id));
   const commonWhere = and(
@@ -306,18 +301,24 @@ export async function listConversationOwnershipBlockers(
   };
   const hasOwnershipSignal = or(directOwnershipSignal, isNotNull(unsettledLeaseProbe.present));
 
+  const ctxIssueFilter = uniqueIds.length === 1
+    ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${uniqueIds[0]!}`
+    : inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, uniqueIds);
   const ctxBranch = db
     .select({ issueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`.as("ownership_issue_id"), ...baseFields })
     .from(heartbeatRuns)
     .leftJoinLateral(unsettledLeaseProbe, sql`true`)
-    .where(and(commonWhere, isNull(heartbeatRuns.nativeIssueId), inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, uniqueIds), hasOwnershipSignal));
+    .where(and(commonWhere, isNull(heartbeatRuns.nativeIssueId), ctxIssueFilter, hasOwnershipSignal));
 
+  const nativeIssueFilter = uuidIssueIds.length === 1
+    ? eq(heartbeatRuns.nativeIssueId, uuidIssueIds[0]!)
+    : inArray(heartbeatRuns.nativeIssueId, uuidIssueIds);
   const rawCandidates = uuidIssueIds.length
     ? await unionAll(
         db.select({ issueId: sql<string>`${heartbeatRuns.nativeIssueId}::text`.as("ownership_issue_id"), ...baseFields })
           .from(heartbeatRuns)
           .leftJoinLateral(unsettledLeaseProbe, sql`true`)
-          .where(and(commonWhere, inArray(heartbeatRuns.nativeIssueId, uuidIssueIds), hasOwnershipSignal)),
+          .where(and(commonWhere, nativeIssueFilter, hasOwnershipSignal)),
         ctxBranch,
       )
     : await ctxBranch;
@@ -355,39 +356,5 @@ export async function listConversationOwnershipBlockers(
  * Other adapters keep their existing bootstrap and ownership protocols.
  */
 export async function getConversationOwnershipBlocker(db: Db, companyId: string, issueId: string) {
-  const activeLease = sql<boolean>`exists (select 1 from ${environmentLeases}
-    where ${environmentLeases.companyId} = "heartbeat_runs"."company_id"
-      and ${environmentLeases.heartbeatRunId} = "heartbeat_runs"."id"
-      and (${environmentLeases.releasedAt} is null
-        or ${environmentLeases.status} = 'pending_cleanup'
-        or ${environmentLeases.cleanupStatus} = 'failed'))`;
-  const candidates = await db.select({
-    run: {
-      id: heartbeatRuns.id,
-      agentId: heartbeatRuns.agentId,
-      processPid: heartbeatRuns.processPid,
-      processGroupId: heartbeatRuns.processGroupId,
-      processStartedAt: heartbeatRuns.processStartedAt,
-      resultJson: ownershipResultJson.as("ownership_result_json"),
-    },
-    activeLease,
-  }).from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
-      conversationRunPredicate(),
-      or(
-        eq(heartbeatRuns.nativeIssueId, canonicalExecutionUuid(sql`${issueId}::text`)),
-        and(isNull(heartbeatRuns.nativeIssueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
-      ),
-      inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
-      or(isNotNull(heartbeatRuns.processPid), isNotNull(heartbeatRuns.processGroupId), activeLease,
-        sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`),
-    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-  if (!candidates.length) return null;
-  const evaluated = await evaluateConversationOwnershipCandidates(
-    db,
-    companyId,
-    new Map([[issueId, candidates.map(({ run, activeLease: leaseHeld }) => ({ ...run, activeLease: Boolean(leaseHeld) }))]]),
-  );
-  return evaluated.get(issueId) ?? null;
+  return (await listConversationOwnershipBlockers(db, companyId, [issueId])).get(issueId) ?? null;
 }

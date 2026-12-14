@@ -3930,7 +3930,7 @@ impl CodexProvider {
         for request in pending.into_values() {
             if let Err(error) = self.send_courtesy_response(&json!({
                 "id": request.rpc_id,
-                "result": codex_tool_failure("Paperclip stopped the active provider turn"),
+                "result": stopped_tool_reply(&self.config.provider),
             })) {
                 first_error.get_or_insert(error);
             }
@@ -4420,6 +4420,14 @@ fn codex_tool_failure(message: &str) -> Value {
         "success": false,
         "contentItems": [{"type": "inputText", "text": message}],
     })
+}
+
+fn stopped_tool_reply(provider: &str) -> Value {
+    let mut reply = codex_tool_failure("Paperclip stopped the active provider turn");
+    if provider == "opencode" {
+        reply["outcome"] = json!("cancelled");
+    }
+    reply
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {
@@ -5171,6 +5179,18 @@ fn newest_turn_page_proves_no_new_turn(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
+        let expected = json!({
+            "success": false,
+            "contentItems": [{ "type": "inputText", "text": "Paperclip stopped the active provider turn" }],
+        });
+        assert_eq!(super::stopped_tool_reply("codex"), expected);
+        let mut opencode = expected;
+        opencode["outcome"] = json!("cancelled");
+        assert_eq!(super::stopped_tool_reply("opencode"), opencode);
+    }
 
     #[test]
     fn read_only_codex_turns_use_native_plan_collaboration_mode() {

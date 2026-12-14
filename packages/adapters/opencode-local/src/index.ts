@@ -53,6 +53,7 @@ export function isValidOpenCodeModelId(value: unknown): value is string {
 
 export const models: Array<{ id: string; label: string }> = [
   { id: DEFAULT_OPENCODE_LOCAL_MODEL, label: DEFAULT_OPENCODE_LOCAL_MODEL },
+  { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra" },
   { id: "openai/gpt-6.2-sol", label: "openai/gpt-6.2-sol" },
   { id: "openai/gpt-6.2-astra", label: "openai/gpt-6.2-astra" },
   { id: "openai/gpt-6-astra", label: "openai/gpt-6-astra" },
