@@ -28,6 +28,21 @@ import { authorizationService, type AuthorizationActor } from "../services/autho
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
+// Lets one test mark a run as having used Google Workspace; every other
+// lookup is the real one.
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
+
 describe("live-event run read boundaries", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: Db;
@@ -231,6 +246,47 @@ describe("live-event run read boundaries", () => {
       await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
       expect((await burst(20)).delivered).toEqual([]);
     } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it.each([false, true])("withholds Google-using run output from a Paperclip support session (support=%s)", async supportSession => {
+    const companyId = randomUUID(), owner = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Support reads", issuePrefix: `SR${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Mail agent", adapterType: "process" }).returning();
+    const [googleRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    const [plainRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    googleRunIds.add(googleRun.id);
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: owner, companyIds: [companyId], ...(supportSession ? { supportSession: true } : {}) }) });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const barrier = randomUUID();
+      for (const runId of [googleRun.id, plainRun.id]) {
+        publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId, chunk: `log-${runId}` } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId, seq: 1,
+          payload: { prpEvent: { eventType: "item.delta", payload: { text: `text-${runId}` } } } } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.status", payload: { runId, status: "running" } });
+      }
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrier, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload?.agentId === barrier), { timeout: 20_000 }).toBe(true);
+      const output = (runId: string) => messages.filter(message =>
+        ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type) && message.payload?.runId === runId);
+      expect(output(googleRun.id)).toHaveLength(supportSession ? 0 : 2);
+      expect(output(plainRun.id)).toHaveLength(2);
+      expect(messages.filter(message => message.type === "heartbeat.run.status")).toHaveLength(2);
+    } finally {
+      googleRunIds.clear();
       socket.terminate();
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
       await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));

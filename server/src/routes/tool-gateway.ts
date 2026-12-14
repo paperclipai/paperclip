@@ -729,7 +729,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         actor: {
           agentId: actor.agentId,
           userId: req.actor.type === "board" ? req.actor.userId : null,
-          supportSession: isCloudSupportSession(req.actor),
+          ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
         },
       });
       res.json(actionRequest);

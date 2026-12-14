@@ -1,5 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -6384,6 +6384,7 @@ export function agentRoutes(
 
   router.post("/agents/:id/keys", validate(createAgentKeySchema), async (req, res) => {
     assertBoard(req);
+    assertSupportSessionMayMintCredentials(req.actor);
     assertBoardKeyCanManageAgentKeys(req);
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
@@ -7848,6 +7849,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunContentReadAllowed(req, runId, run);
 
       const trace = await providerTraces.getByRun(run.id, run.companyId);
       let unavailable: WorkspaceDiffReprojectionSkipReason | null = null;
@@ -7914,6 +7916,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunContentReadAllowed(req, runId, run);
       const frame = await providerTraces.revealFrame(
         run.id,
         run.companyId,
@@ -7950,6 +7953,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunContentReadAllowed(req, runId, run);
       const download = await providerTraces.download(run.id, run.companyId);
       if (!download) throw notFound("Provider trace not found");
       await logActivity(db, {

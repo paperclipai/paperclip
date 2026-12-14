@@ -5,7 +5,7 @@ import {
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
-import { isCloudSupportSession } from "../services/cloud-support-session.js";
+import { isCloudSupportSession, supportSessionGoogleDataRestricted } from "../services/cloud-support-session.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -8917,6 +8917,16 @@ export function issueRoutes(
   });
 
   /**
+   * Google Workspace tool reviews carry the owner's Google data in their
+   * previews; a Paperclip support session never receives them.
+   */
+  async function withoutGoogleReviewsForSupportSession<T extends { id: string }>(req: Request, companyId: string, interactions: T[]) {
+    if (!isCloudSupportSession(req.actor)) return interactions;
+    const google = await interactionsCarryingGoogleWorkspaceAction(db, companyId, interactions.map(interaction => interaction.id));
+    return interactions.filter(interaction => !google.has(interaction.id));
+  }
+
+  /**
    * One task's chat bootstrap payload, shared by the batch and single-task
    * routes. Each field is the payload of the named single endpoint; the caller
    * has already resolved the task and authorized the read.
@@ -8940,7 +8950,8 @@ export function issueRoutes(
         skipLivenessBackfill: true,
         precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
       }),
-      issueThreadInteractionService(db).listForIssue(issue.id, issue),
+      issueThreadInteractionService(db).listForIssue(issue.id, issue)
+        .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
       presencePromise,
     ]);
@@ -19183,10 +19194,7 @@ export function issueRoutes(
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
     if (isCloudSupportSession(req.actor)) {
-      // Google Workspace tool reviews carry the owner's Google data in their
-      // previews; a Paperclip support session never sees them.
-      const google = await interactionsCarryingGoogleWorkspaceAction(db, issue.companyId, interactions.map(interaction => interaction.id));
-      res.json(interactions.filter(interaction => !google.has(interaction.id)).map(presentReviewQuestion));
+      res.json((await withoutGoogleReviewsForSupportSession(req, issue.companyId, interactions)).map(presentReviewQuestion));
       return;
     }
     res.json(req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion));
@@ -19452,7 +19460,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
-            supportSession: isCloudSupportSession(req.actor),
+            ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
           },
         });
         res.json(await interactionSvc.getById(current.id));
@@ -19510,7 +19518,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
-            supportSession: isCloudSupportSession(req.actor),
+            ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
           },
         });
         const approval = readObject(approvalResult);
@@ -19780,6 +19788,9 @@ export function issueRoutes(
       ) {
         if (!opts.declineToolActionRequest)
           throw unprocessable("Tool review resolution is unavailable");
+        if ((await withoutGoogleReviewsForSupportSession(req, issue.companyId, [current])).length === 0) {
+          throw supportSessionGoogleDataRestricted();
+        }
         await opts.declineToolActionRequest({
           companyId: issue.companyId,
           issueId: issue.id,

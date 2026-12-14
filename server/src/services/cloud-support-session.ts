@@ -28,6 +28,21 @@ export function supportSessionGoogleDataRestricted() {
   );
 }
 
+export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_restricted";
+
+/**
+ * A support session must not mint credentials that outlive it or drop its
+ * marker: API keys, CLI access, agent keys and invites would all act as the
+ * owner without the support restrictions.
+ */
+export function assertSupportSessionMayMintCredentials(actor: ActorLike) {
+  if (!isCloudSupportSession(actor)) return;
+  throw forbidden(
+    "Paperclip support sessions can't create keys, CLI access or invites in this workspace. The workspace owner can.",
+    { code: SUPPORT_SESSION_CREDENTIALS_CODE },
+  );
+}
+
 /** The subset of `connectionIds` (in one company) that are Google Workspace connections. */
 export async function googleConnectionIdsAmong(
   db: Pick<Db, "select">,

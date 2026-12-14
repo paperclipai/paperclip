@@ -4,6 +4,7 @@ const runsThatUsedGoogleWorkspace = vi.hoisted(() => vi.fn(async () => new Set<s
 vi.mock("./tool-access/connections/google-content-retention.js", () => ({ runsThatUsedGoogleWorkspace }));
 
 import {
+  assertSupportSessionMayMintCredentials,
   assertSupportSessionMayReadRun,
   assertSupportSessionMayUseConnections,
   isCloudSupportSession,
@@ -62,5 +63,11 @@ describe("cloud support session", () => {
     runsThatUsedGoogleWorkspace.mockClear();
     await expect(assertSupportSessionMayReadRun(db, owner, { id: "run-google", companyId: "company" })).resolves.toBeUndefined();
     expect(runsThatUsedGoogleWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("refuses credential minting to a support session only", () => {
+    expect(() => assertSupportSessionMayMintCredentials(support))
+      .toThrow(expect.objectContaining({ status: 403, details: { code: "support_session_credentials_restricted" } }));
+    expect(() => assertSupportSessionMayMintCredentials(owner)).not.toThrow();
   });
 });

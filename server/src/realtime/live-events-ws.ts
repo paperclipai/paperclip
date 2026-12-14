@@ -1,4 +1,6 @@
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
+import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -67,6 +69,8 @@ export interface CloudUpgradeActor {
   userId: string;
   /** Companies this actor may subscribe to (primary stack company + real memberships). */
   companyIds: string[];
+  /** Cloud marked this as a Paperclip staff support session. */
+  supportSession?: boolean;
 }
 
 interface IncomingMessageWithContext extends IncomingMessage {
@@ -176,7 +180,8 @@ async function authorizeUpgrade(
           companyId,
           actorType: "board",
           actorId: cloudActor.userId,
-          actor: { type: "board", userId: cloudActor.userId, source: "cloud_tenant", companyIds: cloudActor.companyIds },
+          actor: { type: "board", userId: cloudActor.userId, source: "cloud_tenant", companyIds: cloudActor.companyIds,
+            ...(cloudActor.supportSession ? { supportSession: true } : {}) },
         };
       }
     }
@@ -340,6 +345,14 @@ export function setupLiveEventsWebSocketServer(
           actor: context!.actor, action: "company_scope:read",
           resource: { type: "company", companyId: event.companyId } })).allowed);
         if (!allowed) return null;
+        // A Paperclip support session never sees the output of a run that
+        // used the owner's Google Workspace connections.
+        if (isCloudSupportSession(context!.actor)) {
+          if (!runId) return null;
+          const usedGoogle = await sharedDeliveryRead(reads, `support-google:${runId}`, async () =>
+            (await runsThatUsedGoogleWorkspace(db, event.companyId, [runId])).has(runId));
+          if (usedGoogle) return null;
+        }
       }
       const readBindings: Parameters<typeof getHeartbeatRunReadDecisions>[3][number][] = [];
       let navigationTask: { id: string; parentId: string | null } | undefined;
