@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +24,7 @@ import {
   workAssessments,
   type Db,
 } from "@paperclipai/db";
+import { buildProjectMentionHref } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -388,7 +389,7 @@ describe.skipIf(!support.supported)("cross-storage native_completion_review", ()
         workspaceProjectContext,
         boundSourceWorkspace: null,
         hasSelectedWorkspaceSource: Boolean(issueRef?.projectWorkspaceId),
-        taskWorkspaceIntent: null,
+        taskWorkspaceIntent: issueRef?.workspaceSelection ?? null,
         responsibleUserId: null,
       },
       policy: {
@@ -486,6 +487,7 @@ describe.skipIf(!support.supported)("cross-storage native_completion_review", ()
         context: input.context,
         responsibleUserId: null,
         previousSessionParams: null,
+        workspaceSelection: issueRef?.workspaceSelection ?? null,
       },
       policy: {
         trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
@@ -1014,6 +1016,15 @@ describe.skipIf(!support.supported)("cross-storage native_completion_review", ()
         projectWorkspaceId: coreProjectWs!.id,
         executionWorkspaceId: remoteWorkerWs!.id,
         executionWorkspacePreference: "reuse_existing",
+        workspaceSelection: {
+          version: 1,
+          source: "explicit",
+          selection: {
+            kind: "configured_source",
+            projectWorkspaceId: coreProjectWs!.id,
+            mode: "managed_isolated",
+          },
+        },
         createdByAgentId: pluginReviewer!.id,
         assigneeAgentId: worker!.id,
       })
@@ -1158,6 +1169,120 @@ describe.skipIf(!support.supported)("cross-storage native_completion_review", ()
       useIsolatedTaskDirectory: false,
     });
     expect((await db.select().from(issues).where(eq(issues.id, samePluginIssue!.id)))[0]?.executionWorkspaceId).toBe(workerWs!.id);
+  });
+
+  it("detaches a local non-ephemeral review with configured_source and project mentions without attaching mentioned repositories", async () => {
+    process.env.PAPERCLIP_EPHEMERAL_SERVER = "false";
+    process.env.PAPERCLIP_STORAGE_PROVIDER = "local_disk";
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Local review mentions", issuePrefix: "LRM" });
+    const computer = await seedPluginComputerStorage(companyId);
+    const localEnv = await environmentService(db).ensureLocalEnvironment(companyId);
+    const [mentionedProject] = await db.insert(projects).values({ companyId, name: "Mentioned repo project" }).returning();
+    const mentionedCwd = joinPath(home, `mentioned-${randomUUID()}`);
+    await mkdir(mentionedCwd, { recursive: true });
+    await db.insert(projectWorkspaces).values({
+      companyId,
+      projectId: mentionedProject!.id,
+      name: "Mentioned repo",
+      cwd: mentionedCwd,
+      isPrimary: true,
+    });
+    const [localReviewer] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Local Reviewer",
+        role: "ceo",
+        status: "active",
+        adapterType: "process",
+        defaultEnvironmentId: localEnv.id,
+      })
+      .returning();
+    const [worker] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Computer Worker",
+        role: "engineer",
+        status: "active",
+        adapterType: "paperclip_runner",
+        defaultEnvironmentId: computer.env.id,
+      })
+      .returning();
+    const [workerWs] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId,
+        projectId: computer.input.projectId,
+        projectWorkspaceId: computer.input.projectWorkspaceId,
+        name: "Computer worker workspace",
+        cwd: `/workspaces/${computer.input.projectWorkspaceId}`,
+        providerType: "adapter_managed",
+        strategyType: "project_primary",
+        mode: "isolated_workspace",
+        status: "active",
+        metadata: {
+          runnerTaskWorkspaceOwner: {
+            agentId: worker!.id,
+            environmentId: computer.env.id,
+            pluginKey: computer.pluginKey,
+            driverKey: "tasks",
+          },
+          workspaceProvider: {
+            pluginId: computer.pluginId,
+            pluginKey: computer.pluginKey,
+            driverKey: "tasks",
+            environmentId: computer.env.id,
+          },
+        },
+      })
+      .returning();
+    const [issue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Local review with saved source and mentions",
+        description: `Check [Mentioned repo project](${buildProjectMentionHref(mentionedProject!.id, "Mentioned repo project")})`,
+        status: "in_progress",
+        workMode: "standard",
+        projectId: computer.input.projectId,
+        projectWorkspaceId: computer.input.projectWorkspaceId,
+        executionWorkspaceId: workerWs!.id,
+        executionWorkspacePreference: "reuse_existing",
+        workspaceSelection: {
+          version: 1,
+          source: "explicit",
+          selection: {
+            kind: "configured_source",
+            projectWorkspaceId: computer.input.projectWorkspaceId,
+            mode: "managed_isolated",
+          },
+        },
+        createdByAgentId: localReviewer!.id,
+        assigneeAgentId: worker!.id,
+      })
+      .returning();
+
+    const review = await commitReviewWake({
+      companyId,
+      issueId: issue!.id,
+      workerId: worker!.id,
+      reviewerId: localReviewer!.id,
+    });
+    const outcome = await prepareRunWorkspaceLikeHeartbeat({
+      agent: localReviewer!,
+      issueId: issue!.id,
+      run: review.reviewRun,
+      context: (review.reviewRun.contextSnapshot ?? {}) as Record<string, unknown>,
+    });
+
+    expect(outcome.selection).toMatchObject({
+      detachedCrossStorageReview: true,
+      useIsolatedTaskDirectory: true,
+    });
+    expect(outcome.prepared.executionWorkspace.additionalWorkspaces).toEqual([]);
+    expect((await db.select().from(issues).where(eq(issues.id, issue!.id)))[0]?.executionWorkspaceId).toBe(workerWs!.id);
   });
 });
 

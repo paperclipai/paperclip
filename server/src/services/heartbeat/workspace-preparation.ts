@@ -593,10 +593,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }
         return resolveWorkspaceForRun(agent, context, previousSessionParams, {
           executionEnvironmentDriver: selectedEnvironmentForConfig?.driver ?? null,
+          skipAdditionalWorkspaces: detachedCrossStorageReview,
+          ignoreIssueWorkspaceSelection: detachedCrossStorageReview,
           anchorWorkspace: {
             cwd,
             source: "task_session",
-            projectId: reusableExistingExecutionWorkspace?.projectId ?? null,
+            projectId: detachedCrossStorageReview ? null : (reusableExistingExecutionWorkspace?.projectId ?? null),
             workspaceId: null,
             repoUrl: null,
             repoRef: null,
@@ -634,6 +636,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           useProjectWorkspace:
             !detachedCrossStorageReview && requestedExecutionWorkspaceMode !== "agent_default",
           skipAdditionalWorkspaces: detachedCrossStorageReview,
+          ignoreIssueWorkspaceSelection: detachedCrossStorageReview,
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
           storageProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
           anchorWorkspace: !pluginTaskWorkspace && requestedShouldReuseExisting && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
