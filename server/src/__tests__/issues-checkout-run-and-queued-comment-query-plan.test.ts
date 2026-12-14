@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -224,6 +224,8 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
       from generate_series(1, 20000) g
     `;
 
+    const largeIncompressiblePayload = randomBytes(6000).toString("hex");
+
     await db.$client`
       insert into heartbeat_runs (
         company_id, agent_id, scope_kind, runtime_mode,
@@ -242,7 +244,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
           'issueId', ${contextIssueId}::text,
           'wakeCommentId', gen_random_uuid()::text,
           'wakeCommentIds', jsonb_build_array(gen_random_uuid()::text),
-          'paperclipTaskMarkdown', repeat('x', 8000)
+          'paperclipTaskMarkdown', ${largeIncompressiblePayload}::text || g::text
         )
       from generate_series(1, 2000) g
     `;
@@ -271,6 +273,13 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
 
     await db.$client.unsafe("VACUUM ANALYZE issues");
     await db.$client.unsafe("VACUUM ANALYZE heartbeat_runs");
+
+    const [toastStats] = await db.$client<{ toastBytes: string }[]>`
+      select pg_relation_size(reltoastrelid)::text as "toastBytes"
+      from pg_class
+      where oid = 'heartbeat_runs'::regclass
+    `;
+    expect(Number(toastStats?.toastBytes ?? 0)).toBeGreaterThan(1024 * 1024);
 
     const lockCapture = await captureTransactionQueries(db, async (wrappedDb) => {
       const adapter = createPostgresWakeQueueAdapter(wrappedDb, stubDeps);
