@@ -305,9 +305,13 @@ export function errorHandler(
   // mobile network, cancelled upload): Node surfaces it as `Error: aborted`
   // with ECONNRESET. There is no server fault to report and nobody left to
   // answer, so skip the error sinks and just close out the response.
+  const errorCode = (rootError as NodeJS.ErrnoException).code;
+  const isAbortedBodyRead =
+    errorCode === "ECONNABORTED" &&
+    "type" in rootError && rootError.type === "request.aborted" &&
+    "status" in rootError && rootError.status === 400;
   if (
-    rootError.message === "aborted" &&
-    (rootError as NodeJS.ErrnoException).code === "ECONNRESET" &&
+    (isAbortedBodyRead || (rootError.message === "aborted" && errorCode === "ECONNRESET")) &&
     !isStorageUnavailableError(rootError)
   ) {
     if (!res.headersSent) res.status(499);
@@ -322,6 +326,19 @@ export function errorHandler(
   if (isMultipartClientDisconnect(rootError, req)) {
     if (!res.headersSent) res.status(499);
     res.end();
+    return;
+  }
+
+  if (isMalformedMultipartBody(rootError, req)) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, contentLength: req.headers["content-length"], reason: rootError.message },
+      "Rejected a malformed multipart request body",
+    );
+    if (!res.headersSent) {
+      res.status(400).json({ error: "Malformed multipart body" });
+    } else {
+      res.end();
+    }
     return;
   }
 
@@ -421,6 +438,23 @@ function isMultipartClientDisconnect(error: Error, req: Request) {
     MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
     (error as NodeJS.ErrnoException).code === undefined &&
     req.readableAborted === true
+  );
+}
+
+const MALFORMED_MULTIPART_BODY_MESSAGES = new Set([
+  "Unexpected end of form",
+  "Unexpected end of file",
+  "Malformed part header",
+  "Multipart: Boundary not found",
+  "Malformed content type",
+]);
+
+function isMalformedMultipartBody(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MALFORMED_MULTIPART_BODY_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    /^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")
   );
 }
 

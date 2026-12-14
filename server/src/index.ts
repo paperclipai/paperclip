@@ -43,6 +43,7 @@ import { registerToolReviewExpiryWork } from "./services/tool-review-expiry-work
 import { registerGatewayCredentialExpiryWork } from "./services/gateway-credential-expiry-work.js";
 import { registerMcpTaskWork } from "./services/mcp-task-work.js";
 import { registerSecretProposalExpiryWork } from "./services/secret-proposal-expiry-work.js";
+import { registerCloudPluginNotifications } from "./services/cloud-plugin-notifications.js";
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
@@ -69,7 +70,6 @@ import { markGitRestorePointExpired } from "./services/git-restore-point-storage
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
-import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
@@ -82,6 +82,7 @@ import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
 import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
+import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
 // Kicks off the OTel bootstrap as early as possible (no-op unless
@@ -170,6 +171,7 @@ import {
   createManagedEnvironmentRecovery,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
+  tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
   environmentCustomImageService,
   decisionService,
@@ -190,6 +192,8 @@ import {
   workspaceOperationService,
 } from "./services/index.js";
 import { questionResponseDeliveryService, registerQuestionResponseDeliveryWork } from "./services/question-response-delivery.js";
+import { moveAgentsOffRetiredEnvironments, retireUninstalledPluginEnvironments } from "./services/managed-plugin-uninstall.js";
+import { createAgentLifecycle } from "./services/agent-lifecycle.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { registerStatusCardEvaluationWork, statusCardEvaluationService } from "./services/status-card-evaluation.js";
 import { createSecretProposalsService } from "./services/secret-proposals.js";
@@ -342,6 +346,7 @@ async function startServerWithDatabaseTeardown(
   // sentry.ts.
   await sentryReady;
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
+  initializeCloudBootstrapDiagnostics();
   if ("deploymentMode" in startupConfig) {
     assertEphemeralServerConfig(startupConfig);
     ensureDecisionSigningSecret();
@@ -472,7 +477,7 @@ async function startServerWithDatabaseTeardown(
 
   const LOCAL_BOARD_USER_ID = "local-board";
   const LOCAL_BOARD_USER_EMAIL = "local@paperclip.local";
-  const LOCAL_BOARD_USER_NAME = "Board";
+  const LOCAL_BOARD_USER_NAME = "Local user";
   
   async function ensureLocalTrustedBoardPrincipal(db: any): Promise<void> {
     const now = new Date();
@@ -863,6 +868,10 @@ async function startServerWithDatabaseTeardown(
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
   }
+  const taggedConnectionTokens = await tagConnectionOAuthTokenSecrets(db as any);
+  if (taggedConnectionTokens > 0) {
+    logger.info({ taggedConnectionTokens }, "Labelled connection OAuth tokens as server-only secrets");
+  }
   const confirmationSweep = await issueThreadInteractionService(db as any)
     .sweepSupersededPendingRequestConfirmations();
   if (confirmationSweep.expired > 0) {
@@ -1046,6 +1055,7 @@ async function startServerWithDatabaseTeardown(
     pluginWorkerManager,
     decisionServiceOptions,
     managedPluginAutoInstall,
+    managedPluginUninstall: managedConfig?.plugins.uninstall ?? [],
   });
   
   startupTimeline.mark("app_created");
@@ -1105,8 +1115,9 @@ async function startServerWithDatabaseTeardown(
     // Cloud-proxied browsers carry trusted x-paperclip-cloud-* headers instead
     // of a local Better Auth session; without this lane every live-events
     // upgrade behind the Cloud front door 403s forever. The resolver is
-    // self-gating: it returns null unless PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN
-    // is configured and the request presents the matching trust token, so
+    // self-gating: it returns null unless a Cloud server credential
+    // (PAPERCLIP_CLOUD_TENANT_STACK_TOKEN or PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN)
+    // is configured and the request presents it for this workspace's id, so
     // self-hosted deployments never take this path.
     resolveCloudActor: async (req) => {
       const actor = await resolveCloudTenantActor(
@@ -1297,14 +1308,24 @@ async function startServerWithDatabaseTeardown(
   // row of a provider that did not come up).
   try {
     const appLocals = (app as {
-      locals?: { bundledPluginsStartup?: Promise<unknown>; managedBundledPluginKeys?: readonly string[] };
+      locals?: { bundledPluginsStartup?: Promise<unknown>; managedBundledPluginKeys?: readonly string[]; managedUninstalledPluginKeys?: readonly string[] };
     }).locals;
-    const managedEnvironmentsResult = await startupTimeline.precondition("managed_environments", () => applyManagedEnvironments(db as any, managedConfig, {
-      recovery: managedEnvironmentRecovery,
-      pluginsReady: appLocals?.bundledPluginsStartup,
-      autoInstalledPluginKeys: appLocals?.managedBundledPluginKeys,
-      workerManager: pluginWorkerManager,
-    }));
+    const managedEnvironmentsResult = await startupTimeline.precondition("managed_environments", async () => {
+      await appLocals?.bundledPluginsStartup;
+      const retiredEnvironmentIds = await retireUninstalledPluginEnvironments(db as any, appLocals?.managedUninstalledPluginKeys ?? [], { logger })
+        .catch((err) => { logger.error({ err }, "could not retire environments of uninstalled managed plugins"); return [] as string[]; });
+      const result = await applyManagedEnvironments(db as any, managedConfig, {
+        recovery: managedEnvironmentRecovery,
+        pluginsReady: appLocals?.bundledPluginsStartup,
+        autoInstalledPluginKeys: appLocals?.managedBundledPluginKeys,
+        workerManager: pluginWorkerManager,
+      });
+      if (managedConfig) {
+        await moveAgentsOffRetiredEnvironments(db as any, retiredEnvironmentIds, managedConfig, { lifecycle: createAgentLifecycle(db as any), logger })
+          .catch((err) => logger.error({ err }, "could not move agents off retired environments"));
+      }
+      return result;
+    });
     if (managedEnvironmentsResult) {
       logger.warn(managedEnvironmentsResult, "managed environments ensured from managed config");
     }
@@ -1538,12 +1559,6 @@ async function startServerWithDatabaseTeardown(
   skillPackageWork(db).start(deliveryWork);
   const runtimeAssetCleanup = runtimeAssetRetention(db).start(deliveryWork);
   server.on("close", () => { void runtimeAssetCleanup.stop(); });
-  const caseHandoffDeliveries = caseHandoffDeliveryService(db as any, { heartbeat: environmentLeaseCleanupHeartbeat });
-  deliveryWork.register(DELIVERY_QUEUES.caseHandoffs, {
-    retryMs: 5_000,
-    run: signal => caseHandoffDeliveries.sweepPending(signal),
-    hasPending: () => caseHandoffDeliveries.hasPending(),
-  });
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
   let unsubscribeNativeResponsePresentation: (() => void) | undefined;
   let unsubscribeNativeWorkspaceFinalization: (() => void) | undefined;
@@ -2032,6 +2047,8 @@ async function startServerWithDatabaseTeardown(
         work().catch((err: unknown) => {
           logger.error({ err, startupStep: name }, "startup housekeeping step failed");
         });
+      await step("plugin_availability_notifications", async () => registerCloudPluginNotifications(db, deliveryWork,
+        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby())?.ready);
       await step("secret_proposal_expiry", () => registerSecretProposalExpiryWork(deliveryWork, secretProposals,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
       await step("custom_image_setup_cleanup", () => registerCustomImageCleanupWork(deliveryWork, environmentCustomImages,

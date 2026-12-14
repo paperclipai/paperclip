@@ -57,6 +57,13 @@ export interface RunFailureReportOptions {
    * `workspace_runtime_updating`), with the same `pending` handshake.
    */
   workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
+  repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
+   * (the remote Runner host is still updating), from setup or a pre-turn native
+   * failure, with the same `pending` handshake.
+   */
+  runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {

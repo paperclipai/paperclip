@@ -244,6 +244,32 @@ describe("Vercel deployment connector", () => {
     expect(JSON.stringify(await client.invoke("vercel_list_domains", { projectId: project.id }))).not.toContain(token);
   });
 
+  it("preserves short-lived signed upload URLs in live responses while still stripping connection tokens and sibling secrets", async () => {
+    const gcsUrl =
+      "https://storage.googleapis.com/uploads-bucket/r-1.pdf?" +
+      [
+        "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+        "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+        "X-Goog-Date=20261204T220000Z",
+        "X-Goog-Expires=900",
+        "X-Goog-SignedHeaders=host",
+        `X-Goog-Signature=${"abcdef0123456789".repeat(8)}`,
+      ].join("&");
+    const { client } = fixture(() => json({
+      domains: [{
+        name: "example.com",
+        redirect: gcsUrl,
+        verification: [{ value: `Bearer ${token}`, sibling: "api_key=sk-siblingsecret123456" }],
+      }],
+    }));
+    const result = await client.invoke("vercel_list_domains", { projectId: project.id }) as {
+      domains: Array<{ redirect: string; verification: Array<{ value: string; sibling: string }> }>;
+    };
+    expect(result.domains[0]!.redirect).toBe(gcsUrl);
+    expect(result.domains[0]!.verification[0]!.value).not.toContain(token);
+    expect(result.domains[0]!.verification[0]!.sibling).not.toContain("sk-siblingsecret123456");
+  });
+
   it("expires slow prerequisites before the wall-clock threshold without a late write and keeps other requests responsive", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const now = Date.now();

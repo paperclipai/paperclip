@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQueries, useQueryClient, type QueryKey, type UseQueryResult } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
+import { issueListOlderPageKey, issueListOlderPagesPrefix } from "../lib/queryKeys";
 
 const NO_ISSUES: Issue[] = [];
 
@@ -27,7 +28,7 @@ export function useIssueListPages({ queryKey, query, fetchPage, enabled = true, 
   const count = paging.scope === scope ? paging.count : 0;
   const older = useQueries({
     queries: Array.from({ length: count }, (_, index) => ({
-      queryKey: [...key, "older", (index + 1) * pageSize],
+      queryKey: issueListOlderPageKey(key, (index + 1) * pageSize),
       queryFn: ({ signal }: { signal: AbortSignal }) => fetchPage((index + 1) * pageSize, signal),
       enabled: enabled && query.isSuccess,
       refetchOnWindowFocus: false,
@@ -47,7 +48,7 @@ export function useIssueListPages({ queryKey, query, fetchPage, enabled = true, 
   const loadMore = useCallback(() => {
     if (!hasMore || query.isFetching || older.isFetching) return;
     if (older.error) {
-      void client.refetchQueries({ queryKey: [...key, "older"], type: "active", predicate: q => q.state.status === "error" });
+      void client.refetchQueries({ queryKey: issueListOlderPagesPrefix(key), type: "active", predicate: q => q.state.status === "error" });
       return;
     }
     setPaging(current => current.scope === scope && current.count !== count

@@ -116,6 +116,7 @@ export interface TaskSidePanelProps {
   issueLinkState?: unknown;
   onAddSubIssue?: () => void;
   onUpdate: (data: Record<string, unknown>) => void;
+  onFocusExecutionDecision?: () => void;
   inline?: boolean;
   mobile?: boolean;
   hasActiveRun?: boolean;
@@ -186,7 +187,7 @@ function useTaskSidePanelFileRouting() {
   const state = useMemo(() => readFileViewerStateFromSearch(location.search), [location.search]);
   const browseState = useMemo(() => readBrowseStateFromSearch(location.search), [location.search]);
   const navigateSearch = useCallback((nextSearch: string, replace = false) => {
-    if (!shouldNavigateFileViewerSearch(nextSearch, location.search)) return;
+    if (!shouldNavigateFileViewerSearch(nextSearch, location.search, location.pathname)) return;
     navigate(
       { pathname: location.pathname, hash: location.hash, search: nextSearch },
       { ...FILE_VIEWER_NAVIGATE_OPTIONS, replace, state: location.state },
@@ -277,6 +278,7 @@ function TaskSidePanelForScope({
   issueLinkState,
   onAddSubIssue,
   onUpdate,
+  onFocusExecutionDecision,
   inline = false,
   mobile = false,
   hasActiveRun = false,
@@ -837,6 +839,7 @@ function TaskSidePanelForScope({
         issueLinkState={issueLinkState}
         onAddSubIssue={onAddSubIssue}
         onUpdate={onUpdate}
+        onFocusExecutionDecision={onFocusExecutionDecision}
         inline={inline}
         hasActiveRun={hasActiveRun}
         externalObjects={externalObjects}

@@ -610,6 +610,77 @@ describe("AgentConfigForm session replay masking", () => {
     expect(container.textContent).not.toContain("Unsaved changes");
   });
 
+  it.each([
+    { name: "keeps refresh status and model choices with the selected Codex environment", returnToLocal: false },
+    { name: "shows a refresh error after returning to the original Codex environment", returnToLocal: true },
+  ])("$name", async ({ returnToLocal }) => {
+    let rejectLocalRefresh!: (error: Error) => void;
+    const localRefresh = new Promise((_, reject) => { rejectLocalRefresh = reject; });
+    mockAgentsApi.adapterModels.mockImplementation(async (_companyId, _adapterType, options) => {
+      if (options?.environmentId === "sandbox-1") {
+        return options.refresh
+          ? [{ id: "sandbox-new", label: "Refreshed sandbox model" }]
+          : [{ id: "sandbox-old", label: "Sandbox model" }];
+      }
+      if (options?.refresh) return localRefresh;
+      return [{ id: "local-old", label: "Local model" }];
+    });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <TooltipProvider>
+            <AgentConfigForm mode="edit" agent={makeAgent({
+              adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "local-old" },
+            })} onSave={vi.fn()} hidePromptTemplate />
+          </TooltipProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    ));
+    await flushReact();
+
+    const modelPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!;
+    await act(() => modelPicker.click());
+    await clickByText(document.body, "Refresh models");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshing..."));
+
+    const environmentPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Environment override"]')!;
+    async function selectEnvironment(id: string) {
+      await act(() => environmentPicker.click());
+      await flushReact();
+      await act(() => document.body.querySelector<HTMLButtonElement>(`[data-value="${id}"]`)!.click());
+      await flushReact();
+      if (modelPicker.getAttribute("aria-expanded") !== "true") await act(() => modelPicker.click());
+    }
+    await selectEnvironment("sandbox-1");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Sandbox model"));
+
+    if (returnToLocal) {
+      await selectEnvironment("");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshing..."));
+      await act(() => rejectLocalRefresh(new Error("Local catalog refresh failed")));
+      await vi.waitFor(() => expect(container.textContent).toContain("Local catalog refresh failed"));
+      return;
+    }
+
+    const refresh = Array.from(document.body.querySelectorAll("button")).find(button => button.textContent?.trim() === "Refresh models");
+    expect(refresh?.disabled).toBe(false);
+    await act(() => refresh!.click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshed sandbox model"));
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("company-1", "codex_local", expect.objectContaining({
+      environmentId: "sandbox-1", provider: "codex", refresh: true,
+    }));
+
+    await act(() => rejectLocalRefresh(new Error("Local catalog refresh failed")));
+    await flushReact();
+    expect(container.textContent).not.toContain("Local catalog refresh failed");
+    await clickByText(document.body, "Refreshed sandbox model");
+    expect(modelPicker.textContent).toBe("Refreshed sandbox model");
+  });
+
   it("keeps native ACPX harnesses opt-in on AdapterTypeDropdown so raw adapter callers never offer them", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);

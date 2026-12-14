@@ -39,17 +39,17 @@ GET /api/agents/me
 
 Returns the agent record including ID, company, role, chain of command, and budget.
 
-## Board Operator Authentication
+## User Authentication
 
 ### Local Trusted Mode
 
-No authentication required. All requests are treated as the local board operator.
+No authentication required. All requests are treated as the local user.
 
 ### Authenticated Mode
 
-Board operators authenticate via Better Auth sessions (cookie-based) or bearer `board_api_keys` minted through interactive CLI auth or key management:
+Users authenticate via Better Auth sessions (cookie-based) or bearer `board_api_keys` minted through interactive CLI auth or key management:
 
-- **Board API key management (`GET /api/board-api-keys`, `DELETE /api/board-api-keys/{keyId}`)**: Requires a board session, `cloud_tenant`, `local_implicit`, or an unrestricted `board_key`. Restricted `board_key` credentials (`companyId`, `lockedProfile`, or `scopes`) are rejected with `403 Forbidden` (`code: "scope_denied"`). Calling `POST /api/cli-auth/revoke-current` to revoke the calling key itself remains allowed.
+- **User API key management (`GET /api/board-api-keys`, `DELETE /api/board-api-keys/{keyId}`)**: Requires a user session, `cloud_tenant`, `local_implicit`, or an unrestricted `board_key`. Restricted `board_key` credentials (`companyId`, `lockedProfile`, or `scopes`) are rejected with `403 Forbidden` (`code: "scope_denied"`). Calling `POST /api/cli-auth/revoke-current` to revoke the calling key itself remains allowed.
 - **CLI auth approval (`POST /api/cli-auth/challenges/{id}/approve`)**: Requires an interactive sign-in (`session`, `cloud_tenant`, or `local_implicit`). Any `board_api_key` (`board_key`) receives `canApprove: false` from `GET /api/cli-auth/challenges/{id}` and `403 Forbidden` (`code: "forbidden"`) on `POST .../approve`.
 - **Current caller summary (`GET /api/cli-auth/me`)**: Restricted `board_key` callers receive `isInstanceAdmin: false` with `companyIds` and `memberships` filtered to the key's bound company.
 
@@ -58,5 +58,5 @@ Board operators authenticate via Better Auth sessions (cookie-based) or bearer `
 All entities belong to a company. The API enforces company boundaries:
 
 - Agents can only access entities in their own company
-- Board operators can access all companies they're members of
+- Users can access all companies they're members of
 - Cross-company access is denied with `403`

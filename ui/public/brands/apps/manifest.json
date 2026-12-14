@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "providers": [
     {
+      "slug": "21st-dev",
+      "provider": "21st Dev",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/21st-dev.svg",
+      "aliases": [
+        "21st",
+        "21st.dev",
+        "Magic MCP"
+      ]
+    },
+    {
       "slug": "1password",
       "provider": "1Password",
       "catalogVisible": true,
@@ -290,6 +301,16 @@
       ]
     },
     {
+      "slug": "google-workspace-closed-beta",
+      "provider": "Google Workspace Paperclip Closed Beta",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/google-people.svg",
+      "aliases": [
+        "google workspace beta",
+        "google workspace self managed"
+      ]
+    },
+    {
       "slug": "hugging-face",
       "provider": "Hugging Face",
       "catalogVisible": true,
@@ -309,6 +330,12 @@
       "provider": "Kernel",
       "catalogVisible": false,
       "localAsset": "/brands/apps/kernel.svg"
+    },
+    {
+      "slug": "kitful",
+      "provider": "Kitful",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kitful.svg"
     },
     {
       "slug": "linear",
@@ -466,6 +493,12 @@
     {
       "slug": "slack",
       "provider": "Slack",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/slack.svg"
+    },
+    {
+      "slug": "slackbot",
+      "provider": "Slackbot",
       "catalogVisible": true,
       "localAsset": "/brands/apps/slack.svg"
     },
@@ -757,6 +790,81 @@
       "provider": "Tailscale",
       "catalogVisible": false,
       "localAsset": "/brands/apps/tailscale.png"
+    },
+    {
+      "slug": "spreadjam",
+      "provider": "SpreadJam",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/spreadjam.svg"
+    },
+    {
+      "slug": "okara",
+      "provider": "Okara",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/okara.svg",
+      "darkAsset": "/brands/apps/okara-dark.svg"
+    },
+    {
+      "slug": "buffer",
+      "provider": "Buffer",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/buffer.svg",
+      "darkAsset": "/brands/apps/buffer-dark.svg"
+    },
+    {
+      "slug": "trello",
+      "provider": "Trello",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/trello.svg"
+    },
+    {
+      "slug": "customer-io",
+      "provider": "Customer.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/customer-io.svg"
+    },
+    {
+      "slug": "figma",
+      "provider": "Figma",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/figma.svg"
+    },
+    {
+      "slug": "hubspot",
+      "provider": "HubSpot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/hubspot.svg"
+    },
+    {
+      "slug": "dropbox",
+      "provider": "Dropbox",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dropbox.svg"
+    },
+    {
+      "slug": "attio",
+      "provider": "Attio",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/attio.svg",
+      "darkAsset": "/brands/apps/attio-dark.svg"
+    },
+    {
+      "slug": "canva",
+      "provider": "Canva",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/canva.png"
+    },
+    {
+      "slug": "otter-ai",
+      "provider": "Otter.ai",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/otter-ai.png"
+    },
+    {
+      "slug": "apollo",
+      "provider": "Apollo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/apollo.svg"
     }
   ]
 }

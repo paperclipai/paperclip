@@ -55,6 +55,8 @@ describe("isReplayableIssueUpdate", () => {
     expect(isReplayableIssueUpdate({ status: "done", assigneeAgentId: null })).toBe(true);
     expect(isReplayableIssueUpdate({ comment: "hi" })).toBe(false);
     expect(isReplayableIssueUpdate({ interrupt: true })).toBe(false);
+    expect(isReplayableIssueUpdate({ status: "done", expectedExecutionStageId: "11111111-1111-4111-8111-111111111111" })).toBe(false);
+    expect(isReplayableIssueUpdate({ status: "done", expectedExecutionStageAttemptId: "22222222-2222-4222-8222-222222222222" })).toBe(false);
   });
 });
 
@@ -121,6 +123,26 @@ describe("useUpdateIssueMutation", () => {
     expect(statusIn(queryKeys.issues.list("company-1"))).toBe("in_progress");
     expect(statusIn(queryKeys.issues.listByProject("company-1", "project-1"))).toBe("in_progress");
     await act(async () => resolve({ ...issue({ status: "in_progress" }), changes: {} }));
+  });
+
+  it("does not optimistically flip status when expectedExecutionStageId is present", async () => {
+    let resolve!: (value: unknown) => void;
+    mockUpdate.mockReturnValue(new Promise((done) => { resolve = done; }));
+    queryClient.setQueryData(queryKeys.issues.detail("PAP-1"), issue({ status: "in_review" }));
+    queryClient.setQueryData(queryKeys.issues.list("company-1"), [issue({ status: "in_review" })]);
+    render();
+    act(() => current.mutate({
+      id: "PAP-1",
+      data: {
+        status: "done",
+        comment: "Approved stage 1",
+        expectedExecutionStageId: "11111111-1111-4111-8111-111111111111",
+      },
+    }));
+    await act(async () => {});
+    expect(statusIn(queryKeys.issues.detail("PAP-1"))).toBe("in_review");
+    expect(statusIn(queryKeys.issues.list("company-1"))).toBe("in_review");
+    await act(async () => resolve({ ...issue({ status: "in_review" }), changes: {} }));
   });
 
   it("rolls back and shows readable copy instead of failing silently", async () => {

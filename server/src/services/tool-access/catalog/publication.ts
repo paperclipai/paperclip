@@ -17,7 +17,7 @@ import {
   paperclipDefinedTool,
   shippedPaperclipSchemaHashes,
 } from "../../connectors/paperclip-defined-tools.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { isRemoteMcpConnectorMethod } from "@paperclipai/shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -153,7 +153,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       existingRows.map((entry) => [entry.toolName, entry]),
     );
     const nativeProvider = Boolean(nativeProviderCatalogFor(connection) || restConnectorFor(connection));
-    if (connection.config.sourceTemplateKey === "google-workspace" || connection.transport === "plugin"
+    if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) || connection.transport === "plugin"
       || nativeProvider || isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)) {
       const discoveredNames = new Set(descriptors.map((descriptor) => descriptor.name));
       // The catalog is shared, but discovery uses only the caller's grant. A
@@ -161,7 +161,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       // still supports. Never combine scopes from different grants into authority.
       let otherWorkspaceGrants: string[][] = [];
       let selectedWorkspaceScopes: string[] = [];
-      if (connection.config.sourceTemplateKey === "google-workspace") {
+      if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)) {
         const selected = await vaultGrantForConnection(connection, actor);
         selectedWorkspaceScopes = googleWorkspaceGrantedScopes(selected);
         const grants = await db.select().from(connectionGrants).where(and(
@@ -369,7 +369,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       (entry) => entry.status === "active",
     );
     const preserveMcpAccess = connection.config.mcpPreserveAccess === true
-      && isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey);
+      && (
+        isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
+        || (connection.transport === "mcp_remote" && !connection.config.sourceTemplateKey)
+      );
     if (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess) {
       await publish(tx => enableCatalogEntriesByDefault({
         connection: updatedConnection,

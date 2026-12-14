@@ -14,7 +14,7 @@ import {
   User,
 } from "lucide-react";
 import { toolTaxonomy } from "../task-chat/tool-taxonomy";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 /** Family glyph for a tool block/row; the taxonomy falls back to Wrench. */
 function ToolFamilyIcon({ name, className }: { name: string; className?: string }) {
@@ -922,6 +922,9 @@ function TranscriptMessageBlock({
         </div>
       )}
       <MarkdownBody
+        // The agent's reply is chat text. The user message is the run's
+        // prompt, which stays masked like the rest of the run diagnostics.
+        replayContent={isAssistant ? chatReplayContent({ partial: block.streaming }) : "customer"}
         className={cn(
           "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
           // Match the default view's chat message body (IssueChatThread:
@@ -958,6 +961,7 @@ function TranscriptThinkingBlock({
 }) {
   return (
     <MarkdownBody
+      replayContent={chatReplayContent({ partial: block.streaming })}
       className={cn(
         // Match the default view's chain-of-thought text (IssueChatThread:
         // `text-(length:--text-compact) italic leading-5 text-muted-foreground/70`)
@@ -1490,6 +1494,7 @@ function TranscriptEventRow({
         <div className="min-w-0 flex-1">
           {block.label === "result" && block.tone !== "error" ? (
             <MarkdownBody
+              replayContent="work"
               className={cn(
                 "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0 text-sky-700 dark:text-sky-300",
                 compact ? "text-(length:--text-micro) leading-5" : "text-xs leading-5",

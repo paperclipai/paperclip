@@ -55,7 +55,6 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
-import { canActorReadCase } from "../services/case-access.js";
 
 interface UpgradeContext {
   actor: AuthorizationActor;
@@ -144,16 +143,13 @@ export async function authorizeUpgrade(
   db: Db,
   req: IncomingMessage,
   companyId: string,
-  url: URL,
   opts: {
     deploymentMode: DeploymentMode;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
 ): Promise<UpgradeContext | null> {
-  const queryToken = url.searchParams.get("token")?.trim() ?? "";
-  const authToken = parseBearerToken(req.headers.authorization);
-  const token = authToken ?? (queryToken.length > 0 ? queryToken : null);
+  const token = parseBearerToken(req.headers.authorization);
 
   // Browser board context has no bearer token in local_trusted and authenticated modes.
   if (!token) {
@@ -292,8 +288,7 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
-      if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
-        || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
+      if (event.payload.entityType === "case") return null;
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
         // Recents receipts are personal: only the owner's connections receive
         // them, with no details, so the owner's other clients refetch the list.
@@ -392,9 +387,6 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
-        // A handoff can attach the first case to a task. Its already-authorized
-        // task identity lets an empty cases panel refresh without exposing content.
-        ...(payload.entityType === "case" && String(payload.action).startsWith("case.handoff_") && issueId ? { issueId } : {}),
         // A closed boolean derived from details, so task pickers can tell a
         // created, deleted, hidden or renamed task from routine progress.
         ...(payload.entityType === "issue"
@@ -478,8 +470,9 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
+    const logPath = req.url?.split("?")[0];
     const onRawSocketError = (err: Error) => {
-      logger.warn({ err, path: req.url?.split("?")[0] }, "live websocket upgrade socket error");
+      logger.warn({ err, path: logPath }, "live websocket upgrade socket error");
     };
     const cleanupRawSocketListeners = () => {
       socket.off("error", onRawSocketError);
@@ -501,9 +494,14 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
+    if (url.searchParams.has("token")) {
+      rejectUpgrade(socket, "400 Bad Request", "credentials are not accepted in the URL");
+      return;
+    }
+
     // Upgrade admission precedes this async authentication. An idle hold or
     // socket close must not make its accepted database writes disappear.
-    void trackIdleWork(authorizeUpgrade(db, req, companyId, url, {
+    void trackIdleWork(authorizeUpgrade(db, req, companyId, {
       deploymentMode: opts.deploymentMode,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
       resolveCloudActor: opts.resolveCloudActor,
@@ -528,7 +526,7 @@ export function setupLiveEventsWebSocketServer(
         });
       })
       .catch((err) => {
-        logger.error({ err, path: req.url?.split("?")[0] }, "failed websocket upgrade authorization");
+        logger.error({ err, path: logPath }, "failed websocket upgrade authorization");
         rejectUpgrade(socket, "500 Internal Server Error", "upgrade failed");
       }));
   });

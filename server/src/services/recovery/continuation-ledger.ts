@@ -1,5 +1,6 @@
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
 export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";
@@ -30,7 +31,11 @@ export async function sharedContinuationAttempts(db: Db, companyId: string, issu
       sql`coalesce(${activityLog.details}->>'continuedFromSavedWork', '') <> 'true'`)).limit(64),
     db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-      inArray(heartbeatRuns.scheduledRetryReason, AUTOMATIC_RETRY_REASONS), gte(heartbeatRuns.createdAt, since),
+      or(
+        inArray(heartbeatRuns.scheduledRetryReason, AUTOMATIC_RETRY_REASONS),
+        sql`${heartbeatRuns.contextSnapshot}->>'source' = ${STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE}`,
+      ),
+      gte(heartbeatRuns.createdAt, since),
       startedOrPendingAutomaticRetry())).limit(64),
     freshContinuationTimes(db, companyId, issueId, since),
   ]);

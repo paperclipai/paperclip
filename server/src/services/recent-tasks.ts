@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues, userRecentTasks } from "@paperclipai/db";
 import { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "@paperclipai/shared";
@@ -50,6 +50,40 @@ export function recentTaskService(db: Db) {
         .where(scope(companyId, userId))
         .orderBy(desc(userRecentTasks.recordedAt), desc(userRecentTasks.id))
         .limit(RECENT_TASKS_MAX_ENTRIES);
+      return { entries: rows.map(toRecord) };
+    },
+
+    /**
+     * Reads up to `RECENT_TASKS_MAX_ENTRIES` recent entries and filters them
+     * against the caller's SQL task-read condition in one database round-trip,
+     * preserving the cap-before-filter semantics of `list`.
+     */
+    async listReadable(
+      companyId: string,
+      userId: string,
+      readCondition: SQL<boolean>,
+    ): Promise<RecentTaskList> {
+      const recent = db
+        .select({
+          id: userRecentTasks.id,
+          companyId: userRecentTasks.companyId,
+          issueId: userRecentTasks.issueId,
+          recordedAt: userRecentTasks.recordedAt,
+        })
+        .from(userRecentTasks)
+        .where(scope(companyId, userId))
+        .orderBy(desc(userRecentTasks.recordedAt), desc(userRecentTasks.id))
+        .limit(RECENT_TASKS_MAX_ENTRIES)
+        .as("recent");
+      const rows = await db
+        .select({ issueId: recent.issueId, recordedAt: recent.recordedAt })
+        .from(recent)
+        .innerJoin(
+          issues,
+          and(eq(issues.id, recent.issueId), eq(issues.companyId, recent.companyId)),
+        )
+        .where(readCondition)
+        .orderBy(desc(recent.recordedAt), desc(recent.id));
       return { entries: rows.map(toRecord) };
     },
 

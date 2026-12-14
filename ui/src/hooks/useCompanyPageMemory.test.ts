@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getRememberedPathOwnerCompanyId,
+  readRememberedCompanyPaths,
+  rememberCompanyPath,
   sanitizeRememberedPathForCompany,
 } from "../lib/company-page-memory";
 
@@ -103,5 +105,55 @@ describe("sanitizeRememberedPathForCompany", () => {
         companyPrefix: "PAP",
       }),
     ).toBe("/skills/skill-123/files/SKILL.md");
+  });
+});
+
+function memoryStorage(): Storage {
+  const values = new Map<string, string>();
+  return {
+    get length() {
+      return values.size;
+    },
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    key: (index) => [...values.keys()][index] ?? null,
+    removeItem: (key) => {
+      values.delete(key);
+    },
+    setItem: (key, value) => {
+      values.set(key, String(value));
+    },
+  };
+}
+
+describe("remembered company paths storage", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("saves and reads the last path for each company", () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+
+    rememberCompanyPath("pap", "/issues/PAP-12");
+    rememberCompanyPath("for", "/dashboard");
+
+    expect(readRememberedCompanyPaths()).toEqual({ pap: "/issues/PAP-12", for: "/dashboard" });
+  });
+
+  it("does not throw when the browser exposes localStorage as null", () => {
+    vi.stubGlobal("localStorage", null);
+
+    expect(() => rememberCompanyPath("pap", "/issues/PAP-12")).not.toThrow();
+    expect(readRememberedCompanyPaths()).toEqual({});
+  });
+
+  it("does not throw when writing to storage fails", () => {
+    const storage = memoryStorage();
+    storage.setItem = () => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+    vi.stubGlobal("localStorage", storage);
+
+    expect(() => rememberCompanyPath("pap", "/issues/PAP-12")).not.toThrow();
   });
 });

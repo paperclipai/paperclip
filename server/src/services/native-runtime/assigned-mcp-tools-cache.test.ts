@@ -11,8 +11,18 @@ import {
   ASSIGNED_CATALOG_RETAIN_ENTRIES,
   ASSIGNED_CATALOG_RETAIN_TTL_MS,
   ASSIGNED_CATALOG_WARNING_DEDUP_MS,
+  ASSIGNED_RAW_SCHEMA_CACHE_BYTES,
+  ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES,
+  ASSIGNED_TOOL_NAME_CACHE_ENTRIES,
+  RUNNER_TOOL_DESCRIPTION_MAX_BYTES,
   assignedCatalogCacheStats,
+  assignedRawSchemaCacheStats,
   assignedRetainedCatalogCacheStats,
+  assignedSchemaCacheStats,
+  assignedToolName,
+  assignedToolNameCacheSize,
   createAssignedMcpTools,
 } from "./assigned-mcp-tools.js";
 
@@ -349,5 +359,119 @@ describe("shared assigned tool catalogs", () => {
     expect(assignedCatalogCacheStats()).toEqual({ entries: 0, bytes: 0 });
     expect(assignedRetainedCatalogCacheStats().entries).toBeLessThanOrEqual(ASSIGNED_CATALOG_RETAIN_ENTRIES);
     expect(assignedRetainedCatalogCacheStats().bytes).toBeLessThanOrEqual(ASSIGNED_CATALOG_RETAIN_BYTES);
+  }, 30_000);
+
+  it("reuses deeply frozen canonical nested schemas across catalog misses while isolating top-level identity and blocking mutations", async () => {
+    const nestedSource = {
+      $schema: "https://json-schema.org/draft/2020-12/schema#",
+      type: "object",
+      properties: {
+        filter: {
+          type: "object",
+          properties: {
+            tags: { type: "array", items: { type: "string", enum: ["a", "b"] } },
+          },
+          required: ["tags"],
+        },
+      },
+      required: ["filter"],
+    };
+    const makeListing = () => [{
+      ...descriptor("shared-nested:query"),
+      parametersSchema: structuredClone(nestedSource),
+    }];
+    const companyA = await session(makeListing, `company-nested-a-${randomUUID()}`);
+    const companyB = await session(makeListing, `company-nested-b-${randomUUID()}`);
+    const schemaA = schemas(companyA)[0] as {
+      $schema: string;
+      properties: { filter: { properties: { tags: { items: { enum: string[] } } }; required: string[] } };
+      required: string[];
+    };
+    const schemaB = schemas(companyB)[0] as typeof schemaA;
+    expect(schemaA).not.toBe(schemaB);
+    expect(schemaA).toEqual(schemaB);
+    expect(schemaA.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+    expect(schemaA.properties).toBe(schemaB.properties);
+    expect(Object.isFrozen(schemaA)).toBe(true);
+    expect(Object.isFrozen(schemaB)).toBe(true);
+    expect(Object.isFrozen(schemaA.properties)).toBe(true);
+    expect(Object.isFrozen(schemaA.properties.filter)).toBe(true);
+    expect(Object.isFrozen(schemaA.properties.filter.properties.tags.items.enum)).toBe(true);
+    expect(() => { schemaA.required.push("x"); }).toThrow(TypeError);
+    expect(() => { schemaB.properties.filter.properties.tags.items.enum.push("c"); }).toThrow(TypeError);
+    companyA.close();
+    companyB.close();
+  });
+
+  it("handles missing parametersSchema with a deeply frozen default schema and preserves work-mode overlong description filtering", async () => {
+    const overlongDescription = "d".repeat(RUNNER_TOOL_DESCRIPTION_MAX_BYTES + 64);
+    const listing = () => [
+      { ...descriptor("default-schema:read", "read"), parametersSchema: undefined } as unknown as ToolGatewayDescriptor,
+      { ...descriptor("overlong:write", "write"), description: overlongDescription },
+    ];
+    const company = `company-overlong-${randomUUID()}`;
+    const standard = await session(listing, company, "standard");
+    const ask = await session(listing, company, "ask");
+    expect(standard.definitions().map(tool => tool.name)).toEqual(["paperclip_search_assigned_tools", "paperclip_call_assigned_tool"]);
+    expect(ask.definitions()).toHaveLength(1);
+    const defaultSchema = ask.definitions()[0]!.inputSchema as { type: string; properties: Record<string, unknown> };
+    expect(defaultSchema).toEqual({ type: "object", properties: {} });
+    expect(Object.isFrozen(defaultSchema)).toBe(true);
+    expect(Object.isFrozen(defaultSchema.properties)).toBe(true);
+    standard.close();
+    ask.close();
+  });
+
+  it("keeps assignedToolName, schema admission, and raw schema caches strictly bounded", async () => {
+    const sampleName = `mcp.app-gallery-github:list_issues_${randomUUID()}`;
+    const firstProjected = assignedToolName(sampleName);
+    expect(assignedToolName(sampleName)).toBe(firstProjected);
+    const oversizedName = `mcp:${"a".repeat(600)}:${randomUUID()}`;
+    expect(assignedToolName(oversizedName)).toBe(assignedToolName(oversizedName));
+    for (let index = 0; index < ASSIGNED_TOOL_NAME_CACHE_ENTRIES + 128; index += 1) {
+      assignedToolName(`bounded-name-provider-${index}:action_${index}`);
+    }
+    expect(assignedToolNameCacheSize()).toBeLessThanOrEqual(ASSIGNED_TOOL_NAME_CACHE_ENTRIES);
+
+    const canonicalBatch = Array.from({ length: 36 }, (_, index) => ({
+      ...descriptor(`canonical-bounded:tool_${index}`),
+      parametersSchema: sizedSchema(500 * 1024),
+    }));
+    for (let index = 0; index < canonicalBatch.length; index += 1) {
+      const entrySession = await session(() => [canonicalBatch[index]!], `company-canonical-${index}-${randomUUID()}`);
+      entrySession.close();
+    }
+    const schemaStats = assignedSchemaCacheStats();
+    expect(schemaStats.entries).toBeLessThanOrEqual(ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES);
+    expect(schemaStats.bytes).toBeGreaterThan(0);
+    expect(schemaStats.bytes).toBeLessThanOrEqual(ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES);
+
+    const rebuiltFirst = await session(() => [structuredClone(canonicalBatch[0]!)], `company-canonical-rebuilt-${randomUUID()}`);
+    const rebuiltSchema = schemas(rebuiltFirst)[0] as { description: string; properties: Record<string, unknown> };
+    expect(rebuiltSchema).toEqual(canonicalBatch[0]!.parametersSchema);
+    expect(Object.isFrozen(rebuiltSchema)).toBe(true);
+    expect(Object.isFrozen(rebuiltSchema.properties)).toBe(true);
+    rebuiltFirst.close();
+
+    const oversizedListing = Array.from({ length: 16 }, (_, index) => ({
+      ...descriptor(`raw-bounded:tool_${index}`),
+      parametersSchema: sizedSchema(600 * 1024),
+    }));
+    const rawSession = await session(() => oversizedListing, `company-raw-${randomUUID()}`);
+    const rawStats = assignedRawSchemaCacheStats();
+    expect(rawStats.entries).toBeLessThanOrEqual(ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES);
+    expect(rawStats.entries).toBeLessThan(oversizedListing.length);
+    expect(rawStats.bytes).toBeGreaterThan(0);
+    expect(rawStats.bytes).toBeLessThanOrEqual(ASSIGNED_RAW_SCHEMA_CACHE_BYTES);
+    rawSession.close();
+
+    const rebuiltRaw = await session(() => [structuredClone(oversizedListing[0]!)], `company-raw-rebuilt-${randomUUID()}`);
+    const firstChunk = await rebuiltRaw.execute({
+      tool: searchName,
+      arguments: { query: "", schemaTool: "raw-bounded:tool_0", schemaOffset: 0 },
+    }) as { schemaJson: string; nextSchemaOffset: number | null };
+    expect(firstChunk.schemaJson).toContain(String(oversizedListing[0]!.parametersSchema.description).slice(0, 36));
+    expect(firstChunk.nextSchemaOffset).not.toBeNull();
+    rebuiltRaw.close();
   }, 30_000);
 });

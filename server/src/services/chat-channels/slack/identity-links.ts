@@ -15,12 +15,12 @@ type DbOrTransaction = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ConfirmationRuntime = { credentialFingerprint: string; generation: number };
 export type SlackIdentityEffectStager = (database: DbOrTransaction, input: {
   endpoint: EndpointRow; principalId: string; providerActionId: string;
-  payload: { version: 1; effect: "ephemeral_message"; authorizationMode: "safe_notice"; threadId: string; userId: string; text: string; settleDelivery: false };
+  payload: { version: 1; effect: "ephemeral_message" | "thread_message"; authorizationMode: "safe_notice"; threadId: string; userId: string; text: string; settleDelivery: false };
   runtimeContext: ConfirmationRuntime;
 }) => Promise<{ id: string } | null>;
 
 type SlackIdentityLinkOptions = {
-  previewIdentityLink: (token: string, userId: string) => Promise<{ selfService: boolean; canConfirm: boolean; companyId: string; endpointId: string }>;
+  previewIdentityLink: (token: string, userId: string) => Promise<{ selfService: boolean; canConfirm: boolean; companyId: string; endpointId: string; provider: string }>;
   stageProviderEffect: SlackIdentityEffectStager;
 };
 
@@ -93,10 +93,11 @@ export function createSlackIdentityLinks(db: Db, { previewIdentityLink, stagePro
       )).then((rows) => rows[0]);
       if (existing) return { status: "pending_approval" as const };
       const now = new Date();
+      const source = `${preview.provider}_identity_link`;
       const [invite] = await tx.insert(invites).values({
         companyId: preview.companyId, tokenHash: createHash("sha256").update(randomBytes(32)).digest("hex"),
         inviteType: "company_join", allowedJoinTypes: "human", acceptedAt: now, expiresAt: now,
-        defaultsPayload: { human: { role: "operator" }, source: "slack_identity_link" },
+        defaultsPayload: { human: { role: "operator" }, source },
       }).returning({ id: invites.id });
       await notifyRetentionWork(tx, "join_request");
       const [request] = await tx.insert(joinRequests).values({
@@ -105,7 +106,7 @@ export function createSlackIdentityLinks(db: Db, { previewIdentityLink, stagePro
       }).returning({ id: joinRequests.id });
       await logActivity(tx as unknown as Db, {
         companyId: preview.companyId, actorType: "user", actorId: userId, action: "join.requested",
-        entityType: "join_request", entityId: request.id, details: { requestType: "human", source: "slack_identity_link", endpointId: preview.endpointId },
+        entityType: "join_request", entityId: request.id, details: { requestType: "human", source, endpointId: preview.endpointId },
       });
       return { status: "pending_approval" as const };
     });

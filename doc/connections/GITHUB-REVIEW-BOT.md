@@ -159,6 +159,10 @@ permissions. Ordinary discussion does not change a review score. Repeat review
 mentions and pushes continue the existing task; inline replies return to the
 task owning that thread.
 
+When Paperclip stops a review because a newer review is queued, it can start
+the saved request after the old run settles. The request must still be
+authorized for the same conversation and must be new to the agent.
+
 A successful native execution can still be resolving its visible response.
 Without a confirmed reply for that run, maintenance waits for its committed
 presentation decision before choosing a completion fallback. It then uses the same saved request to settle the wait,
@@ -229,6 +233,10 @@ the review instructions generated for existing bots. Publication also removes
 leading copied score headings for the current bot, with a plain or Markdown-escaped
 name, or the legacy **Paperclip Review** name. Other review sections and the saved
 assessment remain intact.
+
+Each `coverage.limitations` entry can contain up to 256 characters after
+trimming. Check each entry before submitting and shorten any longer note
+while preserving what could not be verified.
 
 | Score | Assessment rubric |
 | --- | --- |

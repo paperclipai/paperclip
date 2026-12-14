@@ -42,6 +42,14 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
 
+/** The remote project authentication check could not finish; no conflict was found or ruled out. */
+export class ManagedProjectAuthCheckUnavailableError extends Error {
+  constructor(readonly outcome: string) {
+    super(`Paperclip could not check the environment's project authentication settings (${outcome}). The run did not start; it can be retried.`);
+    this.name = "ManagedProjectAuthCheckUnavailableError";
+  }
+}
+
 function projectAuthConflict(files: string[]) {
   return unprocessable(
     `This agent's managed AI connection conflicts with project authentication settings in ${files.join(" or ")}. Remove the API key, token or apiKeyHelper settings from that project file, or choose a different AI connection for this agent.`,
@@ -159,10 +167,21 @@ while :; do
   for relative in "$@"; do
     file="$directory/$relative"
     if test -f "$file"; then
-      grep -Eq "$pattern" "$file"
-      result=$?
-      if test "$result" -eq 0; then exit 42; fi
-      if test "$result" -ne 1; then exit 43; fi
+      if test "$relative" = ".codex/config.toml"; then
+        awk -v pattern="$pattern" '
+          /^[[:space:]]*#/ { next }
+          $0 ~ pattern { found=1 }
+          END { if (found) exit 42 }
+        ' "$file"
+        result=$?
+        if test "$result" -eq 42; then exit 42; fi
+        if test "$result" -ne 0; then exit 43; fi
+      else
+        grep -Eq "$pattern" "$file"
+        result=$?
+        if test "$result" -eq 0; then exit 42; fi
+        if test "$result" -ne 1; then exit 43; fi
+      fi
     fi
   done
   parent=$(dirname "$directory")
@@ -185,8 +204,8 @@ done`,
     if (result.exitCode === 42) throw projectAuthConflict(files);
     // The check fails closed, but an unfinished check is not a found conflict.
     if (result.exitCode !== 0)
-      throw new Error(
-        `Paperclip could not check the environment's project authentication settings (${result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`}). The run did not start; it can be retried.`,
+      throw new ManagedProjectAuthCheckUnavailableError(
+        result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`,
       );
     return;
   }
@@ -196,9 +215,12 @@ done`,
     for (const relative of files) {
       try {
         const content = await readFile(path.join(directory, relative), "utf8");
+        const inspected = relative === ".codex/config.toml"
+          ? content.split(/\r?\n/).filter(line => !/^\s*#/.test(line)).join("\n")
+          : content;
         if (
           /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
-            content,
+            inspected,
           )
         ) {
           throw projectAuthConflict([relative]);
@@ -317,7 +339,7 @@ export async function prepareManagedAiRuntime(
         `paperclip-ai-${input.companyId}-${selection.grant.id}-`,
       ),
     );
-    if (harness === "antigravity_runtime") home = await realpath(home);
+    home = await realpath(home);
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
@@ -378,8 +400,11 @@ export async function prepareManagedAiRuntime(
       env.GEMINI_HOME = providerHome;
       const antigravityHome = path.join(providerHome, "antigravity-acp");
       await mkdir(antigravityHome, { mode: 0o700 });
+      const aiMetadata = selection.connection.config?.ai as { usePaidCredits?: boolean } | undefined;
+      const usePaidCredits = aiMetadata?.usePaidCredits !== false;
       await writeFile(path.join(antigravityHome, "settings.json"), JSON.stringify({
         auth: { type: antigravitySubscription ? "oauth-personal" : "gemini-api-key" },
+        ...(antigravitySubscription && !usePaidCredits ? { usePaidCredits: false } : {}),
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
