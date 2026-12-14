@@ -4205,6 +4205,9 @@ export function secretService(db: Db | DbTransaction) {
     loadBindings: boolean;
     loadDeclarations: boolean;
   }) {
+    if (Array.isArray(input.context?.allowedBindingIds)) {
+      return null;
+    }
     const validSecretIds = [...new Set(
       input.secretRefs
         .map((ref) => ref.secretId)
