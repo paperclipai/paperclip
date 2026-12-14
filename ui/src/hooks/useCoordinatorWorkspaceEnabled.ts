@@ -1,7 +1,9 @@
-import { useContext } from "react";
+import { useContext, useLayoutEffect, useRef } from "react";
 import { QueryClient, QueryClientContext } from "@tanstack/react-query";
 import type { BoardBootstrapSession, WorkspacePreference } from "@paperclipai/shared";
 import { useBootstrapQuery } from "@/api/bootstrap-query";
+import { errorStatus } from "@/api/errors";
+import { bindAccount } from "@/lib/account-scope";
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { useResolvedViewerId } from "./useResolvedViewerId";
 import { workspacePreferencesApi } from "@/api/workspacePreferences";
@@ -43,10 +45,28 @@ export function useCoordinatorWorkspaceEnabled() {
       client.setQueryData(queryKeys.workspacePreferences.mine(result.userId), result);
     },
   }, client);
-  const classicWorkspaceEnabled = !!userId && preference.isSuccess
-    && preference.data?.userId === userId && preference.data.coordinatorWorkspaceEnabled === false;
+  const lastWorkspace = useRef<{ userId: string; classic: boolean; account: ReturnType<typeof bindAccount> } | null>(null);
+  const cachedSession = sessionState?.data;
+  const cachedUserId = cachedSession?.user?.id ?? cachedSession?.session?.userId;
+  const previousWorkspace = lastWorkspace.current;
+  const retainWorkspace = !!contextClient && !userId && errorStatus(viewer.error) === 500
+    && previousWorkspace?.userId === cachedUserId && previousWorkspace?.account.isCurrentAccount();
+  const hasWorkspace = !!userId && preference.isSuccess && preference.data?.userId === userId;
+  const classicWorkspaceEnabled = hasWorkspace && preference.data?.coordinatorWorkspaceEnabled === false;
+
+  useLayoutEffect(() => {
+    if (contextClient && userId && hasWorkspace) {
+      const account = bindAccount(client);
+      if (account.isCurrentAccount()) {
+        lastWorkspace.current = { userId, classic: classicWorkspaceEnabled, account };
+        return;
+      }
+    }
+    if (!retainWorkspace) lastWorkspace.current = null;
+  }, [client, contextClient, userId, hasWorkspace, classicWorkspaceEnabled, retainWorkspace]);
+
   return {
-    enabled: !!contextClient && !classicWorkspaceEnabled,
+    enabled: !!contextClient && !(retainWorkspace ? previousWorkspace?.classic : classicWorkspaceEnabled),
     loaded: !contextClient || (viewer.loaded && (!userId || preferenceLoaded)),
     userId,
     error: viewer.error ?? preference.error

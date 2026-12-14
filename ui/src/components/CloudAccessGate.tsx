@@ -11,10 +11,11 @@ import { healthApi } from "@/api/health";
 import { errorStatus } from "@/api/errors";
 import { isTemporaryApiError } from "@/api/response";
 import { useConnectivityStore } from "@/lib/connectivity";
-import { reconnectDelayFor, retryWhileTransient } from "@/lib/query-client";
+import { reconnectDelayFor, retryWhileTransient, shouldRetryRequest } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { BootstrapPendingPage } from "@/components/BootstrapPendingPage";
 import { PaperclipLoading } from "@/components/AnimatedPaperclipIcon";
+import { QueryErrorState } from "@/components/QueryView";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { CloudSignIn } from "@/components/CloudSignIn";
@@ -102,7 +103,9 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
     enabled: isAuthenticatedMode,
-    retry: retryWhileTransient,
+    retry: (failureCount, error) => retryWhileTransient(failureCount, error) ||
+      (errorStatus(error) === 500 && shouldRetryRequest(failureCount, error) && !!openedFor &&
+        queryClient.getQueryData<Awaited<ReturnType<typeof authApi.getSession>>>(queryKeys.auth.session)?.user.id === openedFor),
     retryDelay: reconnectDelayFor,
   });
 
@@ -237,5 +240,19 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
 
   // Outages after the board opened are shown by the app-level
   // `ConnectionStatusBanner`, not here.
-  return <Outlet />;
+  return (
+    <>
+      <Outlet />
+      {isAuthenticatedMode && userId && openedFor === userId && errorStatus(sessionQuery.error) === 500 && (
+        <QueryErrorState
+          size="inline"
+          error={sessionQuery.error}
+          action="refresh your session"
+          className="fixed top-(--connection-banner-top) right-4 z-(--z-120) rounded-md border bg-background px-3 py-2 shadow-sm"
+          onRetry={() => { void sessionQuery.refetch(); }}
+          retrying={sessionQuery.isFetching}
+        />
+      )}
+    </>
+  );
 }
