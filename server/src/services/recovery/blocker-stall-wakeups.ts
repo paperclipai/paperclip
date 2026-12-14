@@ -87,7 +87,7 @@ export function issueBlockerStalledWakeKey(input: { waiterIssueId: string; stall
  */
 export function recoveryActionSweepCondition() {
   return or(
-    inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
     and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
       eq(issueRecoveryActions.ownerType, "board"),
       sql`exists (select 1 from ${issues} stalled where stalled.id = ${issueRecoveryActions.sourceIssueId}
