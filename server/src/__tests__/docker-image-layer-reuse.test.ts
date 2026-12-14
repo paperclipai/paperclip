@@ -70,10 +70,8 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
 
 it("checks that the managed plugin runtime loader resolves from the production install", () => {
   // bundled-plugin-runtime.ts starts managed plugin workers with tsx's loader
-  // from cli/node_modules. With a production-only install, tsx must be a
+  // from server/node_modules. With a production-only install, tsx must be a
   // declared runtime dependency, and the image build must prove it resolves.
-  const cli = JSON.parse(readFileSync(path.join(repoRoot, "cli/package.json"), "utf8"));
-  expect(cli.dependencies?.tsx, "cli must declare tsx as a runtime dependency").toBeTruthy();
   const server = JSON.parse(readFileSync(path.join(repoRoot, "server/package.json"), "utf8"));
   expect(server.dependencies?.tsx, "server must declare tsx as a runtime dependency").toBeTruthy();
 
