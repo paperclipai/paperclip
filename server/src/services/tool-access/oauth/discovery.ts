@@ -440,6 +440,12 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     const galleryMethod = galleryEntry
       ? connectionMethodForConnection(galleryEntry, connection)
       : null;
+    // A connection keeps the transport it was saved with. A plugin connection
+    // takes endpoints only from its settings and every other transport may take
+    // them from the definition, so an upgraded plugin that moves the method
+    // across that line cannot bring its own endpoints to a saved connection.
+    if (galleryMethod && (galleryMethod.transport === "plugin") !== (connection.transport === "plugin"))
+      throw unprocessable("This connector changed how it connects. Remove this connection and add it again.", { code: "connection_method_transport_changed" });
     // Pinned endpoints describe the provider's console-registered OAuth app.
     // A method that also offers dynamic registration registers against the MCP
     // server's own authorization server (Linear: mcp.linear.app, not
