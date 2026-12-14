@@ -984,7 +984,7 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
       }
     });
 
-    it("still reports bundle frames, mixed stacks, other origins, built-in-only stacks, and captured errors", async () => {
+    it("still reports bundle frames, mixed stacks, other origins, plugin blob modules, built-in-only stacks, and captured errors", async () => {
       const captured: Record<string, unknown>[] = [];
       const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
       try {
@@ -1001,6 +1001,18 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
         reject(webkitError(new TypeError("other origin"), [
           "Gk@https://translate.example.com/element/main:236:427",
         ]));
+        // A plugin module loaded from a same-origin `blob:` URL is Paperclip
+        // code, not the page document. WebKit names it `fn@blob:<origin>/<id>`
+        // (also when the function is anonymous) and V8 keeps the `blob:` URL.
+        reject(webkitError(new TypeError("plugin blob module"), [
+          `render@blob:${window.location.origin}/0b5f1f4e-module:7:11`,
+        ]));
+        reject(webkitError(new TypeError("anonymous plugin blob module"), [
+          `@blob:${window.location.origin}/0b5f1f4e-module:9:3`,
+        ]));
+        const v8Blob = new TypeError("v8 plugin blob module");
+        v8Blob.stack = `TypeError: v8 plugin blob module\n    at render (blob:${window.location.origin}/0b5f1f4e-module:7:11)`;
+        reject(v8Blob);
         reject(webkitError(new TypeError("built-in only"), ["forEach@[native code]"]));
         Sentry.captureException(webkitError(new TypeError("caught by app code"), [
           `Gk@${page("/ACME/dashboard")}:236:427`,
@@ -1011,6 +1023,9 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
           "vite dev module",
           "document frame over app code",
           "other origin",
+          "plugin blob module",
+          "anonymous plugin blob module",
+          "v8 plugin blob module",
           "built-in only",
           "caught by app code",
         ]);

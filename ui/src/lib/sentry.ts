@@ -242,7 +242,7 @@ function isGlobalUnhandledRejection(event: { exception?: { values?: Array<{ mech
   ) ?? false;
 }
 
-type StackFrameShape = { filename?: string; lineno?: number };
+type StackFrameShape = { filename?: string; function?: string; lineno?: number };
 type ExceptionShape = { stacktrace?: { frames?: StackFrameShape[] } };
 
 const EVALUATED_SCRIPT_FILENAME = "<anonymous>";
@@ -281,15 +281,26 @@ function readPageOrigin(): string | undefined {
   }
 }
 
+/**
+ * The SDK's WebKit/Gecko stack parser splits a `render@blob:https://host/id`
+ * frame into the function `render@blob:` and the filename `https://host/id`.
+ */
+const SPLIT_BLOB_FUNCTION = /(?:^|@)blob:$/;
+
 function isPageDocumentFrame(frame: StackFrameShape, pageOrigin: string): boolean {
   if (typeof frame.filename !== "string" || typeof frame.lineno !== "number") return false;
+  // A plugin module runs from a same-origin `blob:` URL, which has the page's
+  // origin too but is never the page document.
+  if (typeof frame.function === "string" && SPLIT_BLOB_FUNCTION.test(frame.function)) return false;
   let url: URL;
   try {
     url = new URL(frame.filename);
   } catch {
     return false;
   }
-  return url.origin === pageOrigin && !SCRIPT_RESOURCE_PATH.test(url.pathname);
+  return (url.protocol === "http:" || url.protocol === "https:")
+    && url.origin === pageOrigin
+    && !SCRIPT_RESOURCE_PATH.test(url.pathname);
 }
 
 /**
