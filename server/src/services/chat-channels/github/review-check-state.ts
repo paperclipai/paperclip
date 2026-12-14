@@ -119,14 +119,20 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
-  const published = await publishedGitHubAssessmentForHead(db, {
-    companyId: action.companyId,
-    endpointId: action.endpointId,
-    repositoryId: event.repositoryId,
-    pullNumber: event.pullNumber,
-    headSha: event.headSha,
-  });
-  if (published) return { disposition: "assessment_owns_check" as const, reviewId: published.id };
+  const isDiscussionCorrection =
+    review && (review.event.event === "mention" || review.event.event === "comment");
+  if (isDiscussionCorrection) {
+    const published = await publishedGitHubAssessmentForHead(db, {
+      companyId: action.companyId,
+      endpointId: action.endpointId,
+      repositoryId: event.repositoryId,
+      pullNumber: event.pullNumber,
+      headSha: event.headSha,
+      issueId: review.issueId,
+      excludeRunId: review.runId ?? undefined,
+    });
+    if (published) return { disposition: "assessment_owns_check" as const, reviewId: published.id };
+  }
   let run = review?.runId
     ? (
         await db
