@@ -524,6 +524,8 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
       constStringItems: { type: "array", items: { type: "string", const: "only" } },
       constNumberItems: { type: "array", items: { const: 42 } },
       nestedArray: { type: "array", items: { type: "array" } },
+      refItems: { type: "array", items: { $ref: "#/$defs/Block" } },
+      propertiesOnlyItems: { type: "array", items: { properties: { id: { type: "string" } } } },
       typedStrings: { type: "array", items: { type: "string", description: "Tag" } },
       enumStrings: { type: "array", items: { type: "string", enum: ["a", "b"] } },
       items: { type: "array" },
@@ -551,6 +553,14 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
   expect(compacted.properties.nestedArray).toEqual({
     type: "array",
     items: { type: "array", items: { type: "object" } },
+  });
+  expect(compacted.properties.refItems).toEqual({
+    type: "array",
+    items: { $ref: "#/$defs/Block" },
+  });
+  expect(compacted.properties.propertiesOnlyItems).toEqual({
+    type: "array",
+    items: { type: "object", properties: { id: { type: "string" } } },
   });
   expect(compacted.properties.typedStrings).toEqual({ type: "array", items: { type: "string" } });
   expect(compacted.properties.enumStrings).toEqual({ type: "array", items: { enum: ["a", "b"] } });

@@ -237,11 +237,14 @@ function normalizeArrayItems(value: Json): Record<string, Json> {
   if (typeof value.type === "string" && value.type !== "null") {
     return value;
   }
+  if (typeof value.$ref === "string" && value.$ref.length > 0) {
+    return value;
+  }
   if (Array.isArray(value.enum) && value.enum.length > 0) {
     return value;
   }
   if (isPlainSchemaObject(value.properties)) {
-    return value;
+    return { ...value, type: "object" };
   }
   if (Array.isArray(value.type)) {
     const types = nonNullSchemaTypes(value.type);
