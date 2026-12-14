@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -65,7 +65,8 @@ describe.skipIf(!support.supported)("wakeup requests and heartbeat_runs scope qu
     const pastDue = new Date(now.getTime() - 10_000);
     const futureDue = new Date(now.getTime() + 60_000);
 
-    await db.insert(companies).values(
+    try {
+      await db.insert(companies).values(
       companyIds.map((id, i) => ({
         id,
         name: `Plan Proof Co ${i}`,
@@ -297,5 +298,11 @@ describe.skipIf(!support.supported)("wakeup requests and heartbeat_runs scope qu
     expect(existingDispatchNodes.some((n) => n.type === "Seq Scan")).toBe(false);
     expect(existingDispatchNodes.some((n) => n.index === "agent_wakeup_requests_company_system_dispatch_actor_idx")).toBe(true);
     expect(totalSharedBuffers(existingDispatchTree)).toBeLessThan(15);
+    } finally {
+      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, companyIds));
+      await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, companyIds));
+      await db.delete(agents).where(inArray(agents.companyId, companyIds));
+      await db.delete(companies).where(inArray(companies.id, companyIds));
+    }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });
