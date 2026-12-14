@@ -129,10 +129,11 @@ describe("plugin connector settings schemas", () => {
       methods: [{ ...method(endpoints), auth: "oauth", ...overrides }] }] }).success;
     expect(parse({})).toBe(true);
     expect(parse({ settingsSchema: undefined, defaults: { authorizationEndpoint: "https://login.example/authorize", tokenEndpoint: "https://login.example/token" } })).toBe(true);
-    // No endpoints anywhere, optional endpoints, a Paperclip-owned client, or a built-in's strategy.
+    // No endpoints anywhere, optional endpoints, a client that is not the customer's, or a built-in's strategy.
     expect(parse({ settingsSchema: undefined })).toBe(false);
     expect(parse({ settingsSchema: { ...endpoints, required: ["authorizationUrl"] } })).toBe(false);
     expect(parse({ ownershipModes: ["platform_shared"] })).toBe(false);
+    expect(parse({ ownershipModes: ["customer", "dcr"] })).toBe(false);
     expect(parse({ oauthStrategy: "paperclip_cloud_connector" })).toBe(false);
   });
 
