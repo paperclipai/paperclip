@@ -170,17 +170,108 @@ export function compactToolDescription(
   return `${trimmed}...`;
 }
 
+const DEFAULT_ARRAY_ITEM_SCHEMA: Record<string, Json> = { type: "object" };
+
+function isPlainSchemaObject(value: Json): value is Record<string, Json> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function isArraySchemaType(type: Json): boolean {
   return type === "array" || (Array.isArray(type) && type.includes("array"));
 }
 
-function isEmptyOrNonObjectSchema(value: Json): boolean {
-  return (
-    value === null ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    Object.keys(value as Record<string, Json>).length === 0
+function inferJsonSchemaType(value: Json): string | null {
+  if (typeof value === "string") return "string";
+  if (typeof value === "number") return "number";
+  if (typeof value === "boolean") return "boolean";
+  if (Array.isArray(value)) return "array";
+  if (value !== null && typeof value === "object") return "object";
+  return null;
+}
+
+function nonNullSchemaTypes(type: Json): string[] {
+  if (typeof type === "string") return type === "null" ? [] : [type];
+  if (Array.isArray(type)) {
+    return type.filter((entry): entry is string => typeof entry === "string" && entry !== "null");
+  }
+  return [];
+}
+
+function resolveSimpleItemType(schema: Json): string | null {
+  if (!isPlainSchemaObject(schema)) return null;
+  const types = nonNullSchemaTypes(schema.type);
+  if (types.length === 1) return types[0]!;
+  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every((value) => typeof value === "string")) {
+    return "string";
+  }
+  if ("const" in schema) return inferJsonSchemaType(schema.const);
+  if (isPlainSchemaObject(schema.properties)) return "object";
+  return null;
+}
+
+function normalizeArrayItemsFromBranches(branches: Json[]): Record<string, Json> {
+  const nonNullBranches = branches.filter(
+    (branch) => !(isPlainSchemaObject(branch) && branch.type === "null"),
   );
+  if (nonNullBranches.length === 0) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  if (nonNullBranches.length === 1) {
+    return normalizeArrayItems(nonNullBranches[0]);
+  }
+  const resolvedTypes = nonNullBranches.map(resolveSimpleItemType);
+  const firstType = resolvedTypes[0];
+  if (firstType && resolvedTypes.every((entry) => entry === firstType)) {
+    return firstType === "array"
+      ? { type: "array", items: { ...DEFAULT_ARRAY_ITEM_SCHEMA } }
+      : { type: firstType };
+  }
+  return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+}
+
+function normalizeArrayItems(value: Json): Record<string, Json> {
+  if (Array.isArray(value)) {
+    return normalizeArrayItemsFromBranches(value);
+  }
+  if (!isPlainSchemaObject(value) || Object.keys(value).length === 0) {
+    return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  }
+  if (typeof value.type === "string" && value.type !== "null") {
+    return value;
+  }
+  if (Array.isArray(value.enum) && value.enum.length > 0) {
+    return value;
+  }
+  if (isPlainSchemaObject(value.properties)) {
+    return value;
+  }
+  if (Array.isArray(value.type)) {
+    const types = nonNullSchemaTypes(value.type);
+    if (types.length === 1) {
+      const normalized: Record<string, Json> = { ...value, type: types[0]! };
+      if (types[0] === "array") {
+        normalized.items = normalizeArrayItems(normalized.items);
+      }
+      return normalized;
+    }
+    return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  }
+  if ("const" in value) {
+    const inferredType = inferJsonSchemaType(value.const);
+    if (!inferredType) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    const normalized: Record<string, Json> = { ...value, type: inferredType };
+    if (inferredType === "array") {
+      normalized.items = normalizeArrayItems(normalized.items);
+    }
+    return normalized;
+  }
+  const unionBranches = Array.isArray(value.anyOf)
+    ? value.anyOf
+    : Array.isArray(value.oneOf)
+      ? value.oneOf
+      : null;
+  if (unionBranches) {
+    return normalizeArrayItemsFromBranches(unionBranches);
+  }
+  return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
 }
 
 /**
@@ -216,8 +307,8 @@ export function compactToolInputSchema(schema: Json): Json {
       result[key] = compactToolInputSchema(value);
     }
   }
-  if (isArraySchemaType(result.type) && isEmptyOrNonObjectSchema(result.items)) {
-    result.items = { type: "object" };
+  if (isArraySchemaType(result.type)) {
+    result.items = normalizeArrayItems(result.items);
   }
   return result;
 }

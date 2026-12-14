@@ -516,6 +516,13 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
       metadataOnlyItems: { type: "array", items: { description: "Any value" } },
       booleanItems: { type: "array", items: true },
       tupleItems: { type: "array", items: [{ type: "string" }, { type: "number" }] },
+      homogeneousTupleItems: { type: "array", items: [{ type: "string" }, { type: "string" }] },
+      nullableStringItems: { type: "array", items: { type: ["string", "null"] } },
+      nullableAnyOfNumberItems: { type: "array", items: { anyOf: [{ type: "number" }, { type: "null" }] } },
+      nullableOneOfBooleanItems: { type: "array", items: { oneOf: [{ type: "boolean" }, { type: "null" }] } },
+      heterogeneousAnyOfItems: { type: "array", items: { anyOf: [{ type: "string" }, { type: "object" }] } },
+      constStringItems: { type: "array", items: { type: "string", const: "only" } },
+      constNumberItems: { type: "array", items: { const: 42 } },
       nestedArray: { type: "array", items: { type: "array" } },
       typedStrings: { type: "array", items: { type: "string", description: "Tag" } },
       enumStrings: { type: "array", items: { type: "string", enum: ["a", "b"] } },
@@ -534,6 +541,13 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
   expect(compacted.properties.metadataOnlyItems).toEqual({ type: "array", items: { type: "object" } });
   expect(compacted.properties.booleanItems).toEqual({ type: "array", items: { type: "object" } });
   expect(compacted.properties.tupleItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.homogeneousTupleItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.nullableStringItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.nullableAnyOfNumberItems).toEqual({ type: "array", items: { type: "number" } });
+  expect(compacted.properties.nullableOneOfBooleanItems).toEqual({ type: "array", items: { type: "boolean" } });
+  expect(compacted.properties.heterogeneousAnyOfItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.constStringItems).toEqual({ type: "array", items: { type: "string", const: "only" } });
+  expect(compacted.properties.constNumberItems).toEqual({ type: "array", items: { type: "number", const: 42 } });
   expect(compacted.properties.nestedArray).toEqual({
     type: "array",
     items: { type: "array", items: { type: "object" } },
