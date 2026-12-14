@@ -381,7 +381,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     if (plan) pluginWorkspaceFinalizationRecord = workspaceRecord;
     const pluginWorkspaceTaskLease = plan?.kind === "finalize" ? plan.taskLease : undefined;
     let pluginWorkspaceFailureError: unknown = null;
-    await workspaceOperationRecorder.recordOperation({
+    try {
+      await workspaceOperationRecorder.recordOperation({
       phase: "workspace_finalize", cwd: executionWorkspace.cwd,
       metadata: { adapterType: agent.adapterType, executionTargetKind: executionTarget?.kind ?? "local",
         ...(pluginWorkspaceTaskLease ? { pluginWorkspaceTaskLease } : {}),
@@ -575,6 +576,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         } };
       },
     });
+    } catch (recordErr) {
+      // Preserve the original plugin workspace failure if recording its log
+      // or operation row fails, so callers still classify the mismatch instead
+      // of treating it as a generic sync-out error.
+      if (pluginWorkspaceFailureError) throw pluginWorkspaceFailureError;
+      throw recordErr;
+    }
     if (pluginWorkspaceFailureError) {
       adapterFinalizeOutcome = "failed";
       throw pluginWorkspaceFailureError;
