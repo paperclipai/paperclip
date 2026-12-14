@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { chmod, copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -116,13 +117,20 @@ it.each(["idle-after-settle", "idle-before-settle", "aborted-error"] as const)(
         const content = { type: "inputText", text: "Paperclip stopped the active provider turn" };
         const stopped = new OpenCodeStoppedToolResult(content);
         releaseTool(stopped);
-        const { result } = await (await toolResponse).json();
+        const reply: unknown = await (await toolResponse).json();
+        assert.ok(reply && typeof reply === "object" && "result" in reply, "MCP reply has no result");
+        const { result } = reply;
+        assert.ok(result && typeof result === "object" && "content" in result && "metadata" in result,
+          "MCP result must contain content and metadata");
         expect(result.content).toEqual([{ type: "text", text: JSON.stringify(content) }]);
         expect(result.metadata).toEqual({ "paperclip.stopReceipt": stopped.receipt });
+        assert.ok(Array.isArray(result.content));
+        const [output]: unknown[] = result.content;
+        assert.ok(output && typeof output === "object" && "text" in output && typeof output.text === "string");
         emit({ type: "message.part.updated", properties: { part: {
           id: "stopped-provider-tool", messageID: "tool-message", sessionID: ownedSessionId,
           type: "tool", tool: "paperclip_call_assigned_tool", callID: "provider-call",
-          state: { status: "completed", input: {}, output: result.content[0].text, metadata: result.metadata },
+          state: { status: "completed", input: {}, output: output.text, metadata: result.metadata },
         } } });
         await expect.poll(() => observed.some(event => event.eventType === "tool.execution.completed"))
           .toBe(true);
