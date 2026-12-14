@@ -35,7 +35,7 @@ import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } fr
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, workspaceOperationService } from "../services/index.js";
-import { conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
@@ -340,15 +340,17 @@ export function projectRoutes(db: Db) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional() }).strict()), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional(), defaultRepositoryId: z.string().regex(/^\d+$/).optional() }).strict()), async (req, res) => {
     assertBoard(req);
+    const defaultRepositoryId: string | undefined = req.body.defaultRepositoryId;
+    if (defaultRepositoryId && !req.body.repositoryIds.includes(defaultRepositoryId)) throw badRequest("defaultRepositoryId must be one of repositoryIds");
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
     const result = await db.transaction(async tx => {
-      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories);
+      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories, defaultRepositoryId);
       const publication = req.body.gitAuthorizationGrantId
         ? await projectGitAuthorizationService(tx as unknown as Db).setInTransaction(project.companyId, project.id,
           req.actor.userId!, req.body.gitAuthorizationGrantId) : null;
@@ -360,7 +362,7 @@ export function projectRoutes(db: Db) {
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
       action: "project.repositories_updated", entityType: "project", entityId: project.id,
-      details: { repositoryIds: repositories.map((repo) => repo.id) },
+      details: { repositoryIds: repositories.map((repo) => repo.id), ...(defaultRepositoryId ? { defaultRepositoryId } : {}) },
     });
     res.json(updated);
   });

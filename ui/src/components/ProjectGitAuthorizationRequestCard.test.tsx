@@ -184,7 +184,7 @@ describe("contextual project GitHub consent", () => {
       await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
       vi.mocked(projectsApi.setRepositories).mockResolvedValue(project);
       await act(async () => save.click());
-      expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["1"], "grant");
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["1"], "grant", undefined);
     } finally { await view.cleanup(); }
   });
   it("does not request standing access for a provider that manages its own Git credentials", async () => {

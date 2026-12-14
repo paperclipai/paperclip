@@ -169,7 +169,6 @@ interface IssueWorkspaceCardProps {
     executionWorkspacePolicy?: {
       enabled?: boolean;
       defaultMode?: string | null;
-      defaultProjectWorkspaceId?: string | null;
       environmentId?: string | null;
     } | null;
     workspaces?: Array<{ id: string; isPrimary: boolean }>;
