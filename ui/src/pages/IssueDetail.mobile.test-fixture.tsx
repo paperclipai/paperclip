@@ -386,7 +386,7 @@ export function setupMobileIssueDetailHarness() {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); // query-error-ok: shared test fixture
   });
 
   afterEach(async () => {
