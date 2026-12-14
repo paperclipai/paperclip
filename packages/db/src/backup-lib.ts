@@ -1,5 +1,5 @@
 import { connectPostgres } from "./postgres-connection.js";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, linkSync, readdirSync, rmSync, statSync, unlinkSync, openSync, fsyncSync, closeSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -19,6 +19,11 @@ export type RunDatabaseBackupOptions = {
   connectionString: string;
   backupDir: string;
   retention: BackupRetentionPolicy;
+  /** Bypass retention during incident recovery. */
+  preserveExisting?: boolean;
+  /** Whole backup deadline, including compression and verification. Default: 30 minutes. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
   filenamePrefix?: string;
   connectTimeoutSeconds?: number;
   /**
@@ -30,8 +35,9 @@ export type RunDatabaseBackupOptions = {
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
-  /** Optional durability gate. A rejected archive must not prune history. */
-  verifyBeforePrune?: (backupFile: string) => Promise<void>;
+  /** Verifies the staged archive before publication/pruning. Honor signal and
+   * settle after owned work stops; the backup guard remains held until settlement. */
+  verifyBeforePrune?: (backupFile: string, signal?: AbortSignal) => Promise<void>;
 };
 
 export type RunDatabaseBackupResult = {
@@ -325,39 +331,70 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   }
 }
 
+/** A separate control connection is used only after cancellation or engine failure. The random
+ * application name restricts termination to sessions created by this invocation,
+ * including pg_dump; no other application session is eligible. */
+async function terminateBackupSessions(connectionString: string, applicationName: string): Promise<void> {
+  const control = connectPostgres(connectionString, {
+    max: 1, connect_timeout: 2,
+    connection: { application_name: "paperclip-backup-cleanup", statement_timeout: 3000 },
+  });
+  const timer = setTimeout(() => { void control.end({ timeout: 0 }).catch(() => {}); }, 5000);
+  try {
+    const rows = await control<{ stopped: boolean }[]>`
+      SELECT pg_terminate_backend(pid, 2000) AS stopped
+      FROM pg_stat_activity
+      WHERE application_name = ${applicationName}
+        AND usename = current_user AND pid <> pg_backend_pid()
+    `;
+    if (rows.some(row => !row.stopped)) throw new Error("Backup session termination was not confirmed");
+  } finally {
+    clearTimeout(timer);
+    await control.end({ timeout: 0 });
+  }
+}
+
 async function runPgDumpBackup(opts: {
   connectionString: string;
   backupFile: string;
   connectTimeout: number;
+  signal: AbortSignal;
+  applicationName: string;
 }): Promise<void> {
+  opts.signal.throwIfAborted();
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
-  const child = spawn(
-    pgDumpBin,
-    [
-      `--dbname=${opts.connectionString}`,
-      "--format=plain",
-      "--clean",
-      "--if-exists",
-      "--no-owner",
-      "--no-privileges",
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PGCONNECT_TIMEOUT: String(opts.connectTimeout),
-      },
-    },
-  );
-
-  if (!child.stdout) {
-    throw new Error("pg_dump did not expose stdout");
+  const dumpUrl = new URL(opts.connectionString);
+  dumpUrl.searchParams.set("application_name", opts.applicationName);
+  const child = spawn(pgDumpBin, [
+    `--dbname=${dumpUrl.toString()}`, "--format=plain", "--clean",
+    "--if-exists", "--no-owner", "--no-privileges",
+  ], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, PGCONNECT_TIMEOUT: String(opts.connectTimeout) },
+  });
+  // close includes stdio closure; exit alone is not a cleanup receipt.
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+  const terminate = () => { child.kill("SIGKILL"); };
+  opts.signal.addEventListener("abort", terminate, { once: true });
+  const controller = new AbortController();
+  const signal = AbortSignal.any([opts.signal, controller.signal]);
+  const fail = (error: unknown): never => {
+    controller.abort(error);
+    terminate();
+    throw error;
+  };
+  const exit = waitForChildExit(child, pgDumpBin).catch(fail);
+  const compressed = pipeline(child.stdout!, createGzip(),
+    createWriteStream(opts.backupFile, { flags: "wx", mode: 0o600 }), { signal }).catch(fail);
+  try {
+    const results = await Promise.allSettled([exit, compressed]);
+    await closed;
+    opts.signal.throwIfAborted();
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  } finally {
+    opts.signal.removeEventListener("abort", terminate);
   }
-
-  await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
-    waitForChildExit(child, pgDumpBin),
-  ]);
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
@@ -450,8 +487,11 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
   }
 }
 
-export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES) {
-  const filePromise = openFile(filePath, "w");
+export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes = DEFAULT_BACKUP_WRITE_BUFFER_BYTES, signal?: AbortSignal) {
+  let ownsFile = false;
+  const filePromise = openFile(filePath, "wx", 0o600).then(file => { ownsFile = true; return file; });
+  // Observe an early open/write failure even before the producer next drains.
+  void filePromise.catch(() => {});
   const flushThreshold = Math.max(1, Math.trunc(maxBufferedBytes));
   let bufferedLines: string[] = [];
   let bufferedBytes = 0;
@@ -460,12 +500,10 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
   let pendingWrite = Promise.resolve();
 
   const writeChunk = async (chunk: string | Buffer): Promise<void> => {
+    signal?.throwIfAborted();
     const file = await filePromise;
-    if (typeof chunk === "string") {
-      await file.write(chunk, null, "utf8");
-    } else {
-      await file.write(chunk);
-    }
+    // writeFile handles short writes, unlike a single FileHandle.write call.
+    await file.writeFile(chunk);
   };
 
   const flushBufferedLines = () => {
@@ -477,10 +515,12 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
     const chunk = firstChunk ? chunkBody : `\n${chunkBody}`;
     firstChunk = false;
     pendingWrite = pendingWrite.then(() => writeChunk(chunk));
+    void pendingWrite.catch(() => {});
   };
 
   return {
     emit(line: string) {
+      signal?.throwIfAborted();
       if (closed) {
         throw new Error(`Cannot write to closed backup file: ${filePath}`);
       }
@@ -504,24 +544,23 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
       flushBufferedLines();
       firstChunk = false;
       pendingWrite = pendingWrite.then(() => writeChunk(chunk));
+      void pendingWrite.catch(() => {});
       await pendingWrite;
     },
     async close() {
       if (closed) return;
       closed = true;
       flushBufferedLines();
-      await pendingWrite;
-      const file = await filePromise;
-      await file.close();
+      try { await pendingWrite; }
+      finally { await filePromise.then(file => file.close()); }
     },
     async abort() {
-      if (closed) return;
       closed = true;
       bufferedLines = [];
       bufferedBytes = 0;
       await pendingWrite.catch(() => {});
       await filePromise.then((file) => file.close()).catch(() => {});
-      if (existsSync(filePath)) {
+      if (ownsFile && existsSync(filePath)) {
         try {
           unlinkSync(filePath);
         } catch {
@@ -532,31 +571,89 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
   };
 }
 
+/** Publish a complete archive with a no-clobber atomic link in the same filesystem.
+ * The promise settles only after all owned producers and streams have stopped. */
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
-  const filenamePrefix = opts.filenamePrefix ?? "paperclip";
-  const retention = opts.retention;
+  const timeoutMs = opts.timeoutMs ?? 30 * 60 * 1000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+    throw new Error("Backup timeoutMs must be a positive timer-safe integer");
+  }
+  const prefix = opts.filenamePrefix ?? "paperclip";
+  if (!prefix || basename(prefix) !== prefix || prefix === "." || prefix === "..") {
+    throw new Error("Backup filenamePrefix must be a filename component");
+  }
+  const deadline = Date.now() + timeoutMs;
+  const controller = new AbortController();
+  const timeoutError = new Error(`Database backup deadline exceeded (${timeoutMs}ms)`);
+  const timer = setTimeout(() => controller.abort(timeoutError), timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+  const checkDeadline = () => {
+    if (Date.now() >= deadline) controller.abort(timeoutError);
+    signal.throwIfAborted();
+  };
+  let staging: string | undefined;
+  let published: string | undefined;
+  try {
+    checkDeadline();
+    mkdirSync(opts.backupDir, { recursive: true });
+    staging = mkdtempSync(resolve(opts.backupDir, `.${prefix}-partial-`));
+    const backupFile = resolve(opts.backupDir, `${prefix}-${timestamp()}-${randomUUID()}.sql.gz`);
+    const stagedFile = resolve(staging, "backup.sql.gz");
+    const sizeBytes = await writeDatabaseBackup(opts, stagedFile, signal);
+    checkDeadline();
+    await opts.verifyBeforePrune?.(stagedFile, signal);
+    checkDeadline();
+    // Persist the bytes before exposing the final name. linkSync fails on an
+    // existing target instead of replacing any historical recovery point.
+    const fd = openSync(stagedFile, "r");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    checkDeadline();
+    linkSync(stagedFile, backupFile);
+    published = backupFile;
+    const directory = openSync(opts.backupDir, "r");
+    try { fsyncSync(directory); } finally { closeSync(directory); }
+    checkDeadline();
+    // Publication is complete. A later retention failure must not erase it.
+    published = undefined;
+    const prunedCount = opts.preserveExisting ? 0 : pruneOldBackups(opts.backupDir, opts.retention, prefix);
+    return { backupFile, sizeBytes, prunedCount };
+  } catch (error) {
+    if (published) unlinkSync(published);
+    throw signal.aborted ? new Error(String(signal.reason?.message ?? signal.reason), { cause: error }) : error;
+  } finally {
+    clearTimeout(timer);
+    // Only this invocation's exclusive directory is removed, never old partials.
+    if (staging) rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+async function writeDatabaseBackup(opts: RunDatabaseBackupOptions, backupFile: string, signal: AbortSignal): Promise<number> {
   const connectTimeout = Math.max(1, Math.trunc(opts.connectTimeoutSeconds ?? 5));
   const backupEngine = opts.backupEngine ?? "auto";
-  let effectiveBackupEngine = backupEngine;
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
-  let sqlClosed = false;
-  const closeSql = async () => {
-    if (sqlClosed) return;
-    sqlClosed = true;
-    await sql.end();
+  const applicationName = `paperclip-backup-${randomUUID()}`;
+  const createSource = () => connectPostgres(opts.connectionString, {
+    max: 1, connect_timeout: connectTimeout, connection: { application_name: applicationName },
+  });
+  let sql: ReturnType<typeof postgres> = createSource();
+  let closing: Promise<void> | undefined;
+  const closeSql = () => closing ??= sql.end({ timeout: 0 });
+  let stopping: Promise<void> | undefined;
+  const abortSql = () => {
+    // Closing a socket alone does not interrupt a backend waiting on a lock.
+    // Reap that backend as well, then settle the library promise/owner guard.
+    stopping ??= terminateBackupSessions(opts.connectionString, applicationName);
+    void stopping.catch(() => {});
+    void closeSql().catch(() => {});
   };
-  mkdirSync(opts.backupDir, { recursive: true });
-  // Initial and final sleep checks can run within the same second. A failed
-  // second checkpoint must never overwrite the first verified recovery point.
-  const checkpointSuffix = opts.verifyBeforePrune ? `-${randomUUID()}` : "";
-  const sqlFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}${checkpointSuffix}.sql`);
-  const backupFile = `${sqlFile}.gz`;
-  const writer = createBufferedTextFileWriter(sqlFile);
+  signal.addEventListener("abort", abortSql, { once: true });
+  const sqlFile = `${backupFile}.sql.partial`;
+  const writer = createBufferedTextFileWriter(sqlFile, DEFAULT_BACKUP_WRITE_BUFFER_BYTES, signal);
 
   try {
+    signal.throwIfAborted();
     if (backupEngine === "pg_dump" || (backupEngine === "auto" && canUsePgDump)) {
       await sql`SELECT 1`;
       let dumped = false;
@@ -566,41 +663,41 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           connectionString: opts.connectionString,
           backupFile,
           connectTimeout,
+          signal,
+          applicationName,
         });
         dumped = true;
       } catch (error) {
+        if (!signal.aborted) await terminateBackupSessions(opts.connectionString, applicationName);
         if (existsSync(backupFile)) {
           try { unlinkSync(backupFile); } catch { /* ignore */ }
         }
+        signal.throwIfAborted();
         if (backupEngine === "pg_dump") {
           throw error;
         }
-        effectiveBackupEngine = "javascript";
-        sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
-        sqlClosed = false;
+        sql = createSource();
+        closing = undefined;
       }
       if (dumped) {
         // Only an engine failure can select the JavaScript fallback. Once
         // pg_dump succeeds, archive verification or persistence failures
         // must retain their original error and must not reuse a closed writer.
         await writer.abort();
-        const sizeBytes = statSync(backupFile).size;
-        await opts.verifyBeforePrune?.(backupFile);
-        const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
-        return { backupFile, sizeBytes, prunedCount };
+        return statSync(backupFile).size;
       }
     }
 
-    await sql`SELECT 1`;
+    // A single connection owns all catalog and cursor reads in one snapshot.
+    await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
     const emit = (line: string) => writer.emit(line);
     const emitStatement = (statement: string) => {
       emit(statement);
       emit(STATEMENT_BREAKPOINT);
     };
-    const emitStatementBoundary = () => {
-      emit(STATEMENT_BREAKPOINT);
-    };
+
+    const emitStatementBoundary = () => emit(STATEMENT_BREAKPOINT);
 
     emit("-- Paperclip database backup");
     emit(`-- Created: ${new Date().toISOString()}`);
@@ -977,26 +1074,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
 
       const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
-      if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
-        emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
-        await writer.writeRaw("\n");
-        const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
-        try {
-          const copyStream = await copySql
-            .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
-            .readable();
-          for await (const chunk of copyStream) {
-            await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-          }
-        } finally {
-          await copySql.end();
-        }
-        await writer.writeRaw("\\.\n");
-        emitStatementBoundary();
-        emit("");
-        continue;
-      }
-
+      // Cursor reads share the source snapshot and avoid COPY socket stalls.
       const binaryArray = (column: (typeof cols)[number]) => column.data_type === "ARRAY"
         && column.udt_schema === "pg_catalog" && column.udt_name === "_bytea";
       const projection = cols.some(binaryArray) ? cols.map(column => binaryArray(column)
@@ -1063,6 +1141,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       emit("");
     }
 
+    await sql.unsafe("COMMIT");
     emitStatement("COMMIT;");
     emit("");
 
@@ -1070,19 +1149,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     // Compress the SQL file with gzip
     const sqlReadStream = createReadStream(sqlFile);
-    const gzWriteStream = createWriteStream(backupFile);
-    await pipeline(sqlReadStream, createGzip(), gzWriteStream);
+    const gzWriteStream = createWriteStream(backupFile, { flags: "wx", mode: 0o600 });
+    await pipeline(sqlReadStream, createGzip(), gzWriteStream, { signal });
     unlinkSync(sqlFile);
 
-    const sizeBytes = statSync(backupFile).size;
-    await opts.verifyBeforePrune?.(backupFile);
-    const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
-
-    return {
-      backupFile,
-      sizeBytes,
-      prunedCount,
-    };
+    return statSync(backupFile).size;
   } catch (error) {
     await writer.abort();
     if (existsSync(backupFile)) {
@@ -1093,7 +1164,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     }
     throw error;
   } finally {
-    await closeSql();
+    try {
+      await closeSql();
+      await stopping;
+    } finally {
+      signal.removeEventListener("abort", abortSql);
+    }
   }
 }
 
