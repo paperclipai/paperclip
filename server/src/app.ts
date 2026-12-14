@@ -529,7 +529,7 @@ export async function createApp(
     pluginWorkerManager?: PluginWorkerManager;
     decisionServiceOptions: DecisionServiceOptions;
     betterAuthHandler?: express.RequestHandler;
-    /** Defaults to `isPasswordAuthDisabled()` (always true when Cloud-managed). */
+    /** Defaults to `isPasswordAuthDisabled()` (`PAPERCLIP_AUTH_DISABLE_PASSWORD`). */
     passwordAuthDisabled?: boolean;
     resolveSession?: (
       req: ExpressRequest,

@@ -14,13 +14,11 @@ const ORIGIN = "http://127.0.0.1:41998";
 const PASSWORD = "correct-horse-battery-staple";
 
 describe("password auth policy", () => {
-  it("is closed on Cloud-managed instances and open on self-hosted ones by default", () => {
+  it("is open by default and closed only by the explicit switch", () => {
     expect(isPasswordAuthDisabled({})).toBe(false);
-    expect(isPasswordAuthDisabled({ PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token" })).toBe(true);
-    expect(isPasswordAuthDisabled({ PAPERCLIP_MANAGED_CONFIG: "{}" })).toBe(true);
+    expect(isPasswordAuthDisabled({ PAPERCLIP_AUTH_DISABLE_PASSWORD: "false" })).toBe(false);
     expect(isPasswordAuthDisabled({ PAPERCLIP_AUTH_DISABLE_PASSWORD: "true" })).toBe(true);
-    // A Cloud-managed instance cannot opt back in.
-    expect(isPasswordAuthDisabled({ PAPERCLIP_MANAGED_CONFIG: "{}", PAPERCLIP_AUTH_DISABLE_PASSWORD: "false" })).toBe(true);
+    expect(isPasswordAuthDisabled({ PAPERCLIP_AUTH_DISABLE_PASSWORD: " TRUE " })).toBe(true);
   });
 
   it("matches every password route, including case and slash variants, and nothing else", () => {
@@ -52,7 +50,7 @@ describe("password auth policy", () => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-describeEmbeddedPostgres("password auth on a Cloud-managed instance", () => {
+describeEmbeddedPostgres("password auth switch against the real auth mount", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db!: ReturnType<typeof createDb>;
 
@@ -88,10 +86,10 @@ describeEmbeddedPostgres("password auth on a Cloud-managed instance", () => {
     return { auth, app };
   }
 
-  it("refuses email sign-up and sign-in and creates no user", async () => {
-    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
+  it("refuses email sign-up and sign-in and creates no user when switched off", async () => {
+    vi.stubEnv("PAPERCLIP_AUTH_DISABLE_PASSWORD", "true");
     const { auth, app } = mount();
-    const email = "cloud-signup@example.com";
+    const email = "closed-signup@example.com";
     const signUp = await request(app).post("/api/auth/sign-up/email").set("origin", ORIGIN)
       .set("authorization", "Basic x").send({ email, password: PASSWORD, name: "Nobody" });
     expect(signUp.status).toBe(404);
@@ -109,9 +107,8 @@ describeEmbeddedPostgres("password auth on a Cloud-managed instance", () => {
     expect(await db.select().from(authUsers)).toHaveLength(0);
   });
 
-  it("keeps email sign-up and sign-in working on a self-hosted instance", async () => {
-    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "");
-    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", undefined);
+  it("keeps email sign-up and sign-in working by default", async () => {
+    vi.stubEnv("PAPERCLIP_AUTH_DISABLE_PASSWORD", undefined);
     const { app } = mount();
     const email = "self-hosted@example.com";
     const signUp = await request(app).post("/api/auth/sign-up/email").set("origin", ORIGIN)

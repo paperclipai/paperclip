@@ -1,14 +1,11 @@
 import type { RequestHandler } from "express";
-import { isCloudManagedInstance, type CloudInstanceEnv } from "../services/cloud-instance.js";
 
 /**
- * Email/password sign-up and sign-in are a self-hosted feature. A
- * Cloud-managed instance takes its identity from the control plane, so its
- * password routes stay closed. Self-hosted operators can also close them with
+ * Email/password sign-up, sign-in and password reset stay open by default.
+ * A deployment whose identity comes from somewhere else closes them with
  * `PAPERCLIP_AUTH_DISABLE_PASSWORD=true`.
  */
-export function isPasswordAuthDisabled(env: CloudInstanceEnv = process.env): boolean {
-  if (isCloudManagedInstance(env)) return true;
+export function isPasswordAuthDisabled(env: Record<string, string | undefined> = process.env): boolean {
   return env.PAPERCLIP_AUTH_DISABLE_PASSWORD?.trim().toLowerCase() === "true";
 }
 
