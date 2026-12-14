@@ -623,4 +623,173 @@ describe("inherited GitHub review wait projection", () => {
       await planDb.$client.end({ timeout: 1 });
     }
   });
+
+  it("resolves single-run multi-hop provenance in one SQL statement with and without a preloaded context", async () => {
+    const base = await seedGitHubReviewWait(db);
+    const { companyId, agentId, issueId, commentId } = base;
+    let parentCtxId = base.activeIdentityContextId!;
+    let leafRunId = base.run.id;
+    let leafCtxId = parentCtxId;
+
+    for (let i = 0; i < 10; i += 1) {
+      const runId = randomUUID();
+      const ctxId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        responsibleUserId: "operator",
+        activeIdentityContextId: ctxId,
+        status: "succeeded",
+      });
+      await db.insert(runIdentityContexts).values({
+        id: ctxId,
+        companyId,
+        runId,
+        revision: 1,
+        responsibleUserId: "operator",
+        messageId: null,
+        parentContextId: parentCtxId,
+        cause: "dispatch",
+        correlationId: `single-hop-${i}`,
+        status: "accepted",
+      });
+      parentCtxId = ctxId;
+      leafRunId = runId;
+      leafCtxId = ctxId;
+    }
+
+    const [leafRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, leafRunId));
+    const [leafCtx] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, leafCtxId));
+    const [baseCtx] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, base.activeIdentityContextId!));
+
+    const withoutCtx = await withStatements(db, () => chatRunSourceMessageId(db, leafRun!, { provider: "github", allowLegacyWakeComment: true }));
+    expect(withoutCtx.result).toBe(commentId);
+    expect(withoutCtx.sql).toHaveLength(1);
+
+    const withCtx = await withStatements(db, () => chatRunSourceMessageId(db, leafRun!, { context: leafCtx! }));
+    expect(withCtx.result).toBe(commentId);
+    expect(withCtx.sql).toHaveLength(1);
+
+    const withCtxProvider = await withStatements(db, () => chatRunSourceMessageId(db, leafRun!, { context: leafCtx!, provider: "github" }));
+    expect(withCtxProvider.result).toBe(commentId);
+    expect(withCtxProvider.sql).toHaveLength(1);
+
+    const withNullCtx = await withStatements(db, () => chatRunSourceMessageId(db, leafRun!, { context: null, provider: "github" }));
+    expect(withNullCtx.result).toBe(commentId);
+    expect(withNullCtx.sql).toHaveLength(1);
+
+    const directHit = await withStatements(db, () => chatRunSourceMessageId(db, base.run, { context: baseCtx! }));
+    expect(directHit.result).toBe(commentId);
+    expect(directHit.sql).toHaveLength(0);
+
+    const directHitProvider = await withStatements(db, () => chatRunSourceMessageId(db, base.run, { context: baseCtx!, provider: "github" }));
+    expect(directHitProvider.result).toBe(commentId);
+    expect(directHitProvider.sql).toHaveLength(1);
+
+    const terminalLeaf = await withStatements(db, () => chatRunSourceMessageId(db, {
+      ...leafRun!,
+      contextSnapshot: { wakeCommentId: "legacy-wake-id" },
+    }, {
+      context: { ...leafCtx!, messageId: null, parentContextId: null },
+      allowLegacyWakeComment: true,
+    }));
+    expect(terminalLeaf.result).toBe("legacy-wake-id");
+    expect(terminalLeaf.sql).toHaveLength(0);
+
+    const invalidContexts = [
+      { ...leafCtx!, status: "pending" as const },
+      { ...leafCtx!, responsibleUserId: "someone-else" },
+      { ...leafCtx!, companyId: randomUUID() },
+      { ...leafCtx!, runId: randomUUID() },
+      { ...leafCtx!, id: randomUUID() },
+    ];
+    for (const invalidCtx of invalidContexts) {
+      const captured = await withStatements(db, async () => {
+        try {
+          await chatRunSourceMessageId(db, leafRun!, { context: invalidCtx });
+          return null;
+        } catch (error) {
+          return error;
+        }
+      });
+      expect(captured.result).toBeInstanceOf(HttpError);
+      expect((captured.result as HttpError).status).toBe(403);
+      expect((captured.result as HttpError).message).toBe("Chat requester provenance changed");
+      expect(captured.sql).toHaveLength(0);
+    }
+
+    const otherCompanyId = randomUUID();
+    const crossCompanyParentCtxId = randomUUID();
+    const crossCompanyRunId = randomUUID();
+    const crossCompanyChildRunId = randomUUID();
+    const crossCompanyChildCtxId = randomUUID();
+    await db.insert(companies).values({ id: otherCompanyId, name: "Cross Company", issuePrefix: otherCompanyId });
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({ id: otherAgentId, companyId: otherCompanyId, name: "Other Agent", adapterType: "process" });
+    await db.insert(heartbeatRuns).values([
+      { id: crossCompanyRunId, companyId: otherCompanyId, agentId: otherAgentId, nativeIssueId: issueId, responsibleUserId: "operator", status: "succeeded" },
+      { id: crossCompanyChildRunId, companyId, agentId, nativeIssueId: issueId, responsibleUserId: "operator", activeIdentityContextId: crossCompanyChildCtxId, status: "succeeded" },
+    ]);
+    await db.insert(runIdentityContexts).values([
+      { id: crossCompanyParentCtxId, companyId: otherCompanyId, runId: crossCompanyRunId, revision: 1, responsibleUserId: "operator", messageId: commentId, cause: "chat", correlationId: "cross-parent", status: "accepted" },
+      { id: crossCompanyChildCtxId, companyId, runId: crossCompanyChildRunId, revision: 1, responsibleUserId: "operator", messageId: null, parentContextId: crossCompanyParentCtxId, cause: "dispatch", correlationId: "cross-child", status: "accepted" },
+    ]);
+    const [crossChildRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, crossCompanyChildRunId));
+    const [crossChildCtx] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, crossCompanyChildCtxId));
+    await expect(chatRunSourceMessageId(db, crossChildRun!, { context: crossChildCtx! })).rejects.toMatchObject({
+      status: 403,
+      message: "Chat requester provenance changed",
+    });
+
+    const pendingParentCtxId = randomUUID();
+    const pendingParentRunId = randomUUID();
+    const pendingChildRunId = randomUUID();
+    const pendingChildCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: pendingParentRunId, companyId, agentId, nativeIssueId: issueId, responsibleUserId: "operator", status: "succeeded" },
+      { id: pendingChildRunId, companyId, agentId, nativeIssueId: issueId, responsibleUserId: "operator", activeIdentityContextId: pendingChildCtxId, status: "succeeded" },
+    ]);
+    await db.insert(runIdentityContexts).values([
+      { id: pendingParentCtxId, companyId, runId: pendingParentRunId, revision: 1, responsibleUserId: "operator", messageId: commentId, cause: "chat", correlationId: "pending-parent", status: "pending" },
+      { id: pendingChildCtxId, companyId, runId: pendingChildRunId, revision: 1, responsibleUserId: "operator", messageId: null, parentContextId: pendingParentCtxId, cause: "dispatch", correlationId: "pending-child", status: "accepted" },
+    ]);
+    const [pendingChildRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, pendingChildRunId));
+    const [pendingChildCtx] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, pendingChildCtxId));
+    await expect(chatRunSourceMessageId(db, pendingChildRun!, { context: pendingChildCtx! })).rejects.toMatchObject({
+      status: 403,
+      message: "Chat requester provenance changed",
+    });
+
+    const selfCycleRunId = randomUUID();
+    const selfCycleCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: selfCycleRunId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      responsibleUserId: "operator",
+      activeIdentityContextId: selfCycleCtxId,
+      status: "succeeded",
+    });
+    await db.insert(runIdentityContexts).values({
+      id: selfCycleCtxId,
+      companyId,
+      runId: selfCycleRunId,
+      revision: 1,
+      responsibleUserId: "operator",
+      messageId: null,
+      parentContextId: selfCycleCtxId,
+      cause: "test",
+      correlationId: "self-cycle",
+      status: "accepted",
+    });
+    const [selfCycleRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, selfCycleRunId));
+    const [selfCycleCtx] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, selfCycleCtxId));
+    await expect(chatRunSourceMessageId(db, selfCycleRun!, { context: selfCycleCtx! })).rejects.toMatchObject({
+      status: 403,
+      message: "Chat source provenance could not be verified",
+    });
+  });
 });
