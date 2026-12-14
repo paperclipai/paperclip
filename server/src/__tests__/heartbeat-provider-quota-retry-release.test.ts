@@ -63,7 +63,7 @@ describePostgres("provider quota retry release on AI connection change", () => {
   }
 
   /** A provider quota failure, and the transient retry held until that account's reset. */
-  async function quotaRetry(f: Awaited<ReturnType<typeof seed>>, grantId: string | null) {
+  async function quotaRetry(f: Awaited<ReturnType<typeof seed>>, grantId: string | null, scheduledRetryReason = "transient_failure") {
     const resetAt = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
     const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
       invocationSource: "automation", triggerDetail: "system", errorCode: "provider_quota",
@@ -72,7 +72,7 @@ describePostgres("provider quota retry release on AI connection change", () => {
       contextSnapshot: { issueId: f.issueId, ...(grantId ? { aiConnection: { grantId } } : {}) } }).returning();
     const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "scheduled_retry",
       invocationSource: "automation", triggerDetail: "system", retryOfRunId: source.id, scheduledRetryAttempt: 1,
-      scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(resetAt),
+      scheduledRetryReason, scheduledRetryAt: new Date(resetAt),
       contextSnapshot: { issueId: f.issueId, errorFamily: "provider_quota", scheduledRetryAt: resetAt,
         transientRetryNotBefore: resetAt, providerQuotaRetryNotBefore: resetAt } }).returning();
     return retry;
@@ -154,6 +154,15 @@ describePostgres("provider quota retry release on AI connection change", () => {
       expect(row.scheduledRetryAt!.getTime()).toBe(later.getTime());
     }
     expect(await db.select().from(activityLog).where(eq(activityLog.runId, limitWait.id))).toHaveLength(1);
+  }, 60_000);
+
+  it("releases the recovery monitor's provider quota retry on a connection change", async () => {
+    const f = await seed();
+    const retry = await quotaRetry(f, null, "provider_quota_recovery");
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "ai_connection_changed" }))
+      .toEqual([retry.id]);
+    const [released] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(released.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
   }, 60_000);
 
   it("releases a provider quota retry when the account it failed on is revoked, and only that account's", async () => {

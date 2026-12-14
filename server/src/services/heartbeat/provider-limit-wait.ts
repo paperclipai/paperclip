@@ -269,10 +269,11 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.status, "scheduled_retry"),
-      // Only the quota failure's own transient retry. Later retries copy the
-      // snapshot, whose errorFamily can describe an earlier failure, so the
-      // family is read from the failed run itself.
-      eq(heartbeatRuns.scheduledRetryReason, SCHEDULER_TRANSIENT_RETRY_REASON),
+      // Only retries scheduled for the quota failure itself: its transient
+      // retry, or the recovery monitor's retry at the same reset. Later retries
+      // copy the snapshot, whose errorFamily can describe an earlier failure,
+      // so the family is read from the failed run itself.
+      inArray(heartbeatRuns.scheduledRetryReason, [SCHEDULER_TRANSIENT_RETRY_REASON, "provider_quota_recovery"]),
       gt(heartbeatRuns.scheduledRetryAt, now),
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),
