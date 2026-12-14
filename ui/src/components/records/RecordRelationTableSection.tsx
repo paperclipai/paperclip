@@ -42,6 +42,9 @@ export interface RecordRelationTableSectionProps {
   disabled?: boolean;
   onLink: (columnKey: string, targetRecordId: string) => void;
   onOpenRecord?: (recordId: string) => void;
+  /** Optional deterministic instrumentation callbacks for render-cost testing. */
+  onOptionIndexEntry?: () => void;
+  onRowRender?: (recordId: string) => void;
 }
 
 function buildFallbackRecord(
@@ -83,6 +86,8 @@ export function RecordRelationTableSection({
   disabled = false,
   onLink,
   onOpenRecord,
+  onOptionIndexEntry,
+  onRowRender,
 }: RecordRelationTableSectionProps) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -377,6 +382,45 @@ export function RecordRelationTableSection({
     [navigate, onOpenRecord],
   );
 
+  const { mutate: mutateUpdateProperty } = updatePropertyMutation;
+  const { mutate: mutateLinkNestedRelation } = linkNestedRelationMutation;
+  const { mutate: mutateUnlinkNestedRelation } = unlinkNestedRelationMutation;
+  const { mutateAsync: mutateUploadFiles } = uploadFilesMutation;
+  const { mutateAsync: mutateRemoveAttachment } = removeAttachmentMutation;
+
+  const handleUpdateProperty = useCallback(
+    (targetRecord: CompanyRecord, columnKey: string, nextValue: unknown) => {
+      mutateUpdateProperty({ targetRecord, columnKey, nextValue });
+    },
+    [mutateUpdateProperty],
+  );
+
+  const handleLinkNestedRelation = useCallback(
+    (targetRecord: CompanyRecord, columnKey: string, targetRecordId: string) => {
+      mutateLinkNestedRelation({ targetRecord, columnKey, targetRecordId });
+    },
+    [mutateLinkNestedRelation],
+  );
+
+  const handleUnlinkNestedRelation = useCallback(
+    (targetRecord: CompanyRecord, columnKey: string, targetRecordId: string) => {
+      mutateUnlinkNestedRelation({ targetRecord, columnKey, targetRecordId });
+    },
+    [mutateUnlinkNestedRelation],
+  );
+
+  const handleUploadFiles = useCallback(
+    (targetRecord: CompanyRecord, columnKey: string, files: File[]) =>
+      mutateUploadFiles({ targetRecord, columnKey, files }),
+    [mutateUploadFiles],
+  );
+
+  const handleRemoveAttachment = useCallback(
+    (targetRecord: CompanyRecord, columnKey: string, assetId: string) =>
+      mutateRemoveAttachment({ targetRecord, columnKey, assetId }).then(() => undefined),
+    [mutateRemoveAttachment],
+  );
+
   const fallbackRecords = useMemo(
     () =>
       visibleItems.map((item, idx) =>
@@ -612,31 +656,13 @@ export function RecordRelationTableSection({
             uploadingFiles={uploadFilesMutation.isPending}
             onSortColumn={targetDb ? handleSortColumn : undefined}
             onOpenRecord={handleOpenRecord}
-            onUpdateProperty={(targetRecord, columnKey, nextValue) =>
-              updatePropertyMutation.mutate({ targetRecord, columnKey, nextValue })
-            }
-            onLinkRelation={(targetRecord, columnKey, targetRecordId) =>
-              linkNestedRelationMutation.mutate({
-                targetRecord,
-                columnKey,
-                targetRecordId,
-              })
-            }
-            onUnlinkRelation={(targetRecord, columnKey, targetRecordId) =>
-              unlinkNestedRelationMutation.mutate({
-                targetRecord,
-                columnKey,
-                targetRecordId,
-              })
-            }
-            onUploadFiles={(targetRecord, columnKey, files) =>
-              uploadFilesMutation.mutateAsync({ targetRecord, columnKey, files })
-            }
-            onRemoveAttachment={(targetRecord, columnKey, assetId) =>
-              removeAttachmentMutation
-                .mutateAsync({ targetRecord, columnKey, assetId })
-                .then(() => undefined)
-            }
+            onUpdateProperty={handleUpdateProperty}
+            onLinkRelation={handleLinkNestedRelation}
+            onUnlinkRelation={handleUnlinkNestedRelation}
+            onUploadFiles={handleUploadFiles}
+            onRemoveAttachment={handleRemoveAttachment}
+            onOptionIndexEntry={onOptionIndexEntry}
+            onRowRender={onRowRender}
           />
 
           {redactedCount > 0 ? (

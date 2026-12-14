@@ -11,6 +11,7 @@ import type {
   RecordDatabaseDetail,
 } from "@paperclipai/shared";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
+import { RecordRelationTableSection } from "@/components/records/RecordRelationTableSection";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -452,5 +453,100 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       'button[aria-label*="Edit Window"]',
     ) as HTMLButtonElement | null;
     expect(editWindowBtn?.disabled).toBe(true);
+  });
+
+  it("flattens 250 linked records across 3 pages with linear O(N) row renders", async () => {
+    const makeWavePage = (start: number, count: number): CompanyRecord[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = start + idx;
+        return {
+          ...WAVE_RECORDS[0]!,
+          id: `rec-wave-${n}`,
+          recordKey: `wave-${n}`,
+          title: `Wave ${n}`,
+          properties: { window: `D+${n}` },
+          rawValues: { "col-wave-window": `D+${n}` },
+          position: n,
+        };
+      });
+
+    const page1 = makeWavePage(0, 100);
+    const page2 = makeWavePage(100, 100);
+    const page3 = makeWavePage(200, 50);
+
+    // Include one duplicate across page boundary to verify dedupe
+    mockRecordsApi.queryRecords
+      .mockResolvedValueOnce({ records: page1, nextCursor: "cursor-2" })
+      .mockResolvedValueOnce({
+        records: [page1[99]!, ...page2],
+        nextCursor: "cursor-3",
+      })
+      .mockResolvedValueOnce({ records: page3, nextCursor: null });
+
+    const allHydratedItems = Array.from({ length: 250 }, (_, idx) => ({
+      id: `rec-wave-${idx}`,
+      recordKey: `wave-${idx}`,
+      title: `Wave ${idx}`,
+    }));
+
+    const renderedRowIds: string[] = [];
+    let optionIndexEntries = 0;
+
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={allHydratedItems}
+        onLink={vi.fn()}
+        onOptionIndexEntry={() => {
+          optionIndexEntries += 1;
+        }}
+        onRowRender={(recordId) => {
+          renderedRowIds.push(recordId);
+        }}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("tbody tr").length).toBe(100);
+    });
+
+    // Clear initial placeholder/page-1 counts so we can measure incremental append cost
+    const countAfterPage1 = renderedRowIds.length;
+    const optionBuildsAfterPage1 = optionIndexEntries;
+
+    // Load page 2 (+100 unique rows, 1 overlapping row deduped)
+    const loadMore1 = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Load more",
+    )!;
+    await act(async () => {
+      loadMore1.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("tbody tr").length).toBe(200);
+    });
+    const page2Delta = renderedRowIds.length - countAfterPage1;
+    // Existing 100 rows from page 1 must NOT re-render when page 2 appends
+    expect(page2Delta).toBe(100);
+
+    // Load page 3 (+50 rows)
+    const countAfterPage2 = renderedRowIds.length;
+    const loadMore2 = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Load more",
+    )!;
+    await act(async () => {
+      loadMore2.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("tbody tr").length).toBe(250);
+    });
+    const page3Delta = renderedRowIds.length - countAfterPage2;
+    expect(page3Delta).toBe(50);
+
+    // Option index should not rebuild on pagination
+    expect(optionIndexEntries).toBe(optionBuildsAfterPage1);
   });
 });
