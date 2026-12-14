@@ -433,18 +433,45 @@ describe("shared assigned tool catalogs", () => {
     }
     expect(assignedToolNameCacheSize()).toBeLessThanOrEqual(ASSIGNED_TOOL_NAME_CACHE_ENTRIES);
 
+    const canonicalBatch = Array.from({ length: 36 }, (_, index) => ({
+      ...descriptor(`canonical-bounded:tool_${index}`),
+      parametersSchema: sizedSchema(500 * 1024),
+    }));
+    for (let index = 0; index < canonicalBatch.length; index += 1) {
+      const entrySession = await session(() => [canonicalBatch[index]!], `company-canonical-${index}-${randomUUID()}`);
+      entrySession.close();
+    }
     const schemaStats = assignedSchemaCacheStats();
     expect(schemaStats.entries).toBeLessThanOrEqual(ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES);
+    expect(schemaStats.bytes).toBeGreaterThan(0);
     expect(schemaStats.bytes).toBeLessThanOrEqual(ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES);
 
-    const oversizedListing = Array.from({ length: 4 }, (_, index) => ({
+    const rebuiltFirst = await session(() => [structuredClone(canonicalBatch[0]!)], `company-canonical-rebuilt-${randomUUID()}`);
+    const rebuiltSchema = schemas(rebuiltFirst)[0] as { description: string; properties: Record<string, unknown> };
+    expect(rebuiltSchema).toEqual(canonicalBatch[0]!.parametersSchema);
+    expect(Object.isFrozen(rebuiltSchema)).toBe(true);
+    expect(Object.isFrozen(rebuiltSchema.properties)).toBe(true);
+    rebuiltFirst.close();
+
+    const oversizedListing = Array.from({ length: 16 }, (_, index) => ({
       ...descriptor(`raw-bounded:tool_${index}`),
       parametersSchema: sizedSchema(600 * 1024),
     }));
     const rawSession = await session(() => oversizedListing, `company-raw-${randomUUID()}`);
     const rawStats = assignedRawSchemaCacheStats();
     expect(rawStats.entries).toBeLessThanOrEqual(ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES);
+    expect(rawStats.entries).toBeLessThan(oversizedListing.length);
+    expect(rawStats.bytes).toBeGreaterThan(0);
     expect(rawStats.bytes).toBeLessThanOrEqual(ASSIGNED_RAW_SCHEMA_CACHE_BYTES);
     rawSession.close();
-  });
+
+    const rebuiltRaw = await session(() => [structuredClone(oversizedListing[0]!)], `company-raw-rebuilt-${randomUUID()}`);
+    const firstChunk = await rebuiltRaw.execute({
+      tool: searchName,
+      arguments: { query: "", schemaTool: "raw-bounded:tool_0", schemaOffset: 0 },
+    }) as { schemaJson: string; nextSchemaOffset: number | null };
+    expect(firstChunk.schemaJson).toContain(String(oversizedListing[0]!.parametersSchema.description).slice(0, 36));
+    expect(firstChunk.nextSchemaOffset).not.toBeNull();
+    rebuiltRaw.close();
+  }, 30_000);
 });
