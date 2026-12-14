@@ -3725,6 +3725,13 @@
       "when": 1797253313889,
       "tag": "0533_cultured_praxagora",
       "breakpoints": true
+    },
+    {
+      "idx": 534,
+      "version": "7",
+      "when": 1797256252024,
+      "tag": "0534_lively_living_lightning",
+      "breakpoints": true
     }
   ]
 }
