@@ -966,7 +966,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        eq(agentWakeupRequests.reason, "task_retry"),
+        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         sql`${agentWakeupRequests.payload}->'taskRetry'->>'chatActionId' is null`,
         sql`${agentWakeupRequests.payload}->'taskRetry'->>'queuedChatRequestId' is null`,
         notInArray(issues.status, ["done", "cancelled"])))
