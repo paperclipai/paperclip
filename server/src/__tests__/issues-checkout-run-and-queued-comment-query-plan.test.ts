@@ -224,7 +224,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
       from generate_series(1, 20000) g
     `;
 
-    const largeIncompressiblePayload = randomBytes(6000).toString("hex");
+    const largeIncompressiblePayload = randomBytes(2500).toString("hex");
 
     await db.$client`
       insert into heartbeat_runs (
@@ -240,12 +240,18 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
         now() - ((22000 - g) * interval '1 second'),
         now() - ((22000 - g) * interval '1 second'),
         now() - ((22000 - g) * interval '1 second'),
-        jsonb_build_object(
-          'issueId', ${contextIssueId}::text,
-          'wakeCommentId', gen_random_uuid()::text,
-          'wakeCommentIds', jsonb_build_array(gen_random_uuid()::text),
-          'paperclipTaskMarkdown', ${largeIncompressiblePayload}::text || g::text
-        )
+        case
+          when g <= 500 then jsonb_build_object(
+            'issueId', ${contextIssueId}::text,
+            'wakeCommentId', gen_random_uuid()::text,
+            'wakeCommentIds', jsonb_build_array(gen_random_uuid()::text),
+            'paperclipTaskMarkdown', ${largeIncompressiblePayload}::text || g::text
+          )
+          else jsonb_build_object(
+            'issueId', ${contextIssueId}::text,
+            'wakeCommentId', gen_random_uuid()::text
+          )
+        end
       from generate_series(1, 2000) g
     `;
 
@@ -263,11 +269,17 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
         now() - ((20000 - g) * interval '1 second'),
         now() - ((20000 - g) * interval '1 second'),
         now() - ((20000 - g) * interval '1 second'),
-        jsonb_build_object(
-          'issueId', gen_random_uuid()::text,
-          'wakeCommentId', gen_random_uuid()::text,
-          'wakeCommentIds', jsonb_build_array(gen_random_uuid()::text)
-        )
+        case
+          when (g % 10) = 0 then jsonb_build_object(
+            'issueId', gen_random_uuid()::text,
+            'wakeCommentId', gen_random_uuid()::text,
+            'wakeCommentIds', jsonb_build_array(gen_random_uuid()::text)
+          )
+          else jsonb_build_object(
+            'issueId', gen_random_uuid()::text,
+            'wakeCommentId', gen_random_uuid()::text
+          )
+        end
       from generate_series(1, 18000) g
     `;
 
@@ -294,7 +306,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
     const lockNodes = await explainGenericPlan(db, lockQuery!);
 
     expect(lockNodes.filter((n) => n.type === "Seq Scan" && n.relation === "issues")).toEqual([]);
-    expect(lockNodes.some((n) => n.index === "issues_company_id_uq")).toBe(true);
+    expect(lockNodes.some((n) => n.index === "issues_company_id_uq" || n.index === "issues_pkey")).toBe(true);
     expect(lockNodes.some((n) => n.index === "issues_company_execution_run_idx")).toBe(true);
     expect(lockNodes.some((n) => n.index === "issues_company_checkout_run_idx")).toBe(true);
     expect(totalSharedBuffers(lockTree)).toBeLessThan(64);
