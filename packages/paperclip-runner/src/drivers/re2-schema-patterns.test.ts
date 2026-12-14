@@ -675,20 +675,29 @@ it("bounds DAG and duplicate anyOf $ref expansion in compactToolInputSchema to p
     };
   }
   objectDagDefs[`D${levels}`] = { type: "string" };
+  objectDagDefs.Legit = { type: "object", properties: { id: { type: "string" } } };
 
   const objectDagSchema = {
     type: "object",
     $defs: objectDagDefs,
     properties: {
       root: { type: "array", items: { $ref: "#/$defs/D0" } },
+      legit: { type: "array", items: { $ref: "#/$defs/Legit" } },
     },
   };
 
   const compactedDag = compactToolInputSchema(objectDagSchema) as {
-    properties: { root: { type: string; items: Record<string, unknown> } };
+    properties: {
+      root: { type: string; items: Record<string, unknown> };
+      legit: { type: string; items: Record<string, unknown> };
+    };
   };
   expect(JSON.stringify(compactedDag).length).toBeLessThan(32_000);
-  expect(compactedDag.properties.root.items.type).toBe("object");
+  expect(compactedDag.properties.root.items).toEqual({ type: "object" });
+  expect(compactedDag.properties.legit.items).toEqual({
+    type: "object",
+    properties: { id: { type: "string" } },
+  });
 
   const anyOfDagDefs: Record<string, unknown> = {};
   for (let i = 0; i < levels; i += 1) {
@@ -717,4 +726,74 @@ it("bounds DAG and duplicate anyOf $ref expansion in compactToolInputSchema to p
   };
   expect(JSON.stringify(compactedAnyOf).length).toBeLessThan(32_000);
   expect(compactedAnyOf.properties.root.items.type).toBe("array");
+});
+
+it("preserves all legitimate moderate $ref array item shapes across many properties within resource limits", () => {
+  const expectedItem = {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      name: { type: "string" },
+      status: { enum: ["open", "closed"] },
+      priority: { type: "integer" },
+      active: { type: "boolean" },
+      tags: { type: "array", items: { type: "string" } },
+    },
+    required: ["id", "name"],
+  };
+
+  const defs: Record<string, unknown> = {
+    SharedItem: {
+      type: "object",
+      description: "Moderate shared object definition",
+      properties: {
+        id: { type: "string", description: "Identifier" },
+        name: { type: "string", description: "Display name" },
+        status: { type: "string", enum: ["open", "closed"] },
+        priority: { type: "integer", minimum: 0 },
+        active: { type: "boolean" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["id", "name"],
+    },
+  };
+
+  const properties: Record<string, unknown> = {};
+  for (let i = 0; i < 30; i += 1) {
+    properties[`shared_${i}`] = { type: "array", items: { $ref: "#/$defs/SharedItem" } };
+  }
+  for (let i = 0; i < 10; i += 1) {
+    defs[`DistinctItem${i}`] = {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        name: { type: "string" },
+        status: { type: "string", enum: ["open", "closed"] },
+        priority: { type: "integer" },
+        active: { type: "boolean" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["id", "name"],
+    };
+    properties[`distinct_${i}`] = { type: "array", items: { $ref: `#/$defs/DistinctItem${i}` } };
+  }
+
+  const compacted = compactToolInputSchema({
+    type: "object",
+    $defs: defs,
+    properties,
+  }) as { properties: Record<string, { type: string; items: Record<string, unknown> }> };
+
+  for (let i = 0; i < 30; i += 1) {
+    expect(compacted.properties[`shared_${i}`]).toEqual({
+      type: "array",
+      items: expectedItem,
+    });
+  }
+  for (let i = 0; i < 10; i += 1) {
+    expect(compacted.properties[`distinct_${i}`]).toEqual({
+      type: "array",
+      items: expectedItem,
+    });
+  }
 });
