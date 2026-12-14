@@ -1,6 +1,13 @@
 import type { CompanyUserDirectoryEntry } from "../api/access";
+import type { CompanyUserProfile } from "./company-members";
 
 const LOCAL_BOARD_USER_ID = "local-board";
+
+export interface AgentCreatorProfile {
+  label: string;
+  avatarUrl: string | null;
+  isFormerMember?: boolean;
+}
 
 export function humanAgentCreatorUserId(createdByUserId: string | null | undefined): string | null {
   return createdByUserId && createdByUserId !== LOCAL_BOARD_USER_ID ? createdByUserId : null;
@@ -17,4 +24,21 @@ export function resolveAgentCreatorLabel(
   const creator = humans.find((entry) => entry.principalId === creatorUserId);
   if (!creator) return "Former member";
   return creator.user?.name?.trim() || creator.user?.email || "Unknown user";
+}
+
+export function resolveAgentCreatorProfile(
+  createdByUserId: string | null | undefined,
+  userProfiles: ReadonlyMap<string, CompanyUserProfile> | undefined,
+  directoryLoaded: boolean,
+): AgentCreatorProfile | null {
+  if (!createdByUserId) return null;
+  const profile = userProfiles?.get(createdByUserId);
+  if (profile) {
+    return { label: profile.label, avatarUrl: profile.image };
+  }
+  if (createdByUserId === LOCAL_BOARD_USER_ID) {
+    return { label: "Local user", avatarUrl: null };
+  }
+  if (!directoryLoaded) return null;
+  return { label: "Former member", avatarUrl: null, isFormerMember: true };
 }
