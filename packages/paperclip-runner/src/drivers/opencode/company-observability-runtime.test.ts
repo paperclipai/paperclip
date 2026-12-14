@@ -79,3 +79,94 @@ it.skipIf(!enabled).each([true, false])("exports the current request through ins
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode and the MCP bridge", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-review-receipt-"));
+  const toolName = "paperclip_call_assigned_tool";
+  const review = "app_github_bot_12345678__submit_review_19185306238d";
+  const receipt = { status: "processed", receipt: { summaryUrl: "https://example.invalid/review" } };
+  const unmarkedReceipt = { status: "processed", receipt: { summaryUrl: "https://example.invalid/unmarked-review" } };
+  const exports: any[] = [];
+  let requests = 0;
+  let dispatches = 0;
+  const model = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    const name = body.tools?.find((tool: any) => tool.function.name.endsWith(toolName))?.function.name;
+    const step = requests++;
+    const send = (delta: object, finish_reason: string | null = null) => {
+      response.write(`data: ${JSON.stringify({ id: `chatcmpl-${step}`, object: "chat.completion.chunk", created: 1, model: "qualification", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    send({ role: "assistant" });
+    if (name && step < 3) {
+      const calls = step === 0 ? Array.from({ length: 64 }, (_, index) => ({
+        name: "fixture_read", arguments: { index },
+      })) : [{ name: step === 1 ? "fixture_unmarked" : review, arguments: { body: "private-review-body" } }];
+      send({ tool_calls: calls.map((args, index) => ({
+        index, id: `call_${step}_${index}`, type: "function", function: { name, arguments: JSON.stringify(args) },
+      })) });
+      send({}, "tool_calls");
+    } else {
+      send({ content: "Review request finished." });
+      send({}, "stop");
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  const receiver = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    exports.push(JSON.parse(Buffer.concat(chunks).toString()));
+    response.end("{}");
+  });
+  let session: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+  try {
+    const modelUrl = await listen(model), receiverUrl = await listen(receiver);
+    const driver = new OpenCodeServerDriver({
+      command: process.env.PAPERCLIP_TEST_OPENCODE_BINARY ?? "opencode", model: "paperclip/qualification",
+      runtimeDirectory: root, conversationMode: "prepared", permissionMode: "deny",
+      environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: `${modelUrl}/v1`, PAPERCLIP_AI_PROVIDER_KEY: "local-fixture-only",
+        PAPERCLIP_OBSERVABILITY_OPENCODE: "1", OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `${receiverUrl}/v1/traces`,
+        OTEL_LOG_TOOL_DETAILS: "1", OTEL_LOG_TOOL_CONTENT: "1" },
+      dynamicTools: [{ name: toolName, inputSchema: { type: "object" } }],
+      dynamicToolHandler: async call => {
+        const name = (call.arguments as { name: string }).name;
+        if (name === "fixture_read") { dispatches++; return { read: true }; }
+        if (name === "fixture_unmarked" && dispatches === 64) {
+          return { content: JSON.stringify(unmarkedReceipt), data: unmarkedReceipt };
+        }
+        if (name === review && dispatches === 64) {
+          return { content: JSON.stringify(receipt), data: receipt, paperclipRetainToolReceipt: true };
+        }
+        throw new Error("Unexpected fixture invocation");
+      },
+    });
+    session = await driver.openSession({ runId: "review-run", normalizedSessionId: "review-session", workingDirectory: root });
+    await session.startTurn({ message: { role: "user", text: "Review the fixture." } });
+    for await (const event of session.events()) {
+      if (["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) {
+        expect(event.eventType).toBe("turn.completed");
+        break;
+      }
+    }
+    await session.close({ reason: "test" });
+    session = undefined;
+    expect(dispatches).toBe(64);
+    expect(exports).toHaveLength(1);
+    const [turn, ...spans]: Array<{
+      attributes: Array<{ key: string; value: { stringValue?: string; boolValue?: boolean } }>;
+    }> = exports[0].resourceSpans[0].scopeSpans[0].spans;
+    expect(spans).toHaveLength(64);
+    expect(turn?.attributes).toContainEqual({ key: "paperclip.observability.truncated", value: { boolValue: true } });
+    expect(spans.find(span => span.attributes.some(attribute =>
+      attribute.key === "braintrust.output" && attribute.value.stringValue?.includes(receipt.receipt.summaryUrl),
+    ))).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
+    expect(JSON.stringify(exports)).not.toContain(unmarkedReceipt.receipt.summaryUrl);
+    expect(JSON.stringify(exports)).not.toContain("private-review-body");
+  } finally {
+    await session?.close({ reason: "test" });
+    await Promise.all([close(model), close(receiver)]);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);

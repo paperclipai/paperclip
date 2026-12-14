@@ -446,6 +446,7 @@ export async function createAssignedMcpTools(input: {
   });
   const listing: AssignedListingEntry[] = [];
   const listedNames = new Map<string, string>();
+  const reviewPublicationTools = new Set<string>();
   for (const descriptor of deduplicateToolDescriptors(listed)) {
     const name = assignedToolName(descriptor.name);
     const previous = listedNames.get(name);
@@ -455,6 +456,9 @@ export async function createAssignedMcpTools(input: {
         "assigned_mcp_tool_name_collision");
     }
     listedNames.set(name, descriptor.name);
+    if (descriptor.providerType === "paperclip_github_chat" && descriptor.upstreamToolName === "submit_review") {
+      reviewPublicationTools.add(descriptor.name);
+    }
     const raw = (descriptor.parametersSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
     const serialized = JSON.stringify(raw);
     listing.push({
@@ -630,6 +634,17 @@ export async function createAssignedMcpTools(input: {
       // provider response from being reported as successful through PRP.
       if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
         throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+      }
+      if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+        const response = result.result as Record<string, unknown>;
+        const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+        if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
+          return { ...response, paperclipRetainToolReceipt: true };
+        }
+        if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+          const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+          return unmarked;
+        }
       }
       return result.result;
     },
