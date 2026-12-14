@@ -91,18 +91,9 @@ export async function explainOnlineWorkspaceSource(db: ReadDb, workspace: Worksp
   const ordinaryUnproven = explained && "unproven" in explained ? explained.unproven : null;
   let nestedGit: WorkspaceGitSourceRoots[] = [];
   if (ordinary) {
-    // A real repository at the root suppresses nested discovery. A harmless
-    // marker does not: an empty or ignore-only `.git` is not a repository, so
-    // nested discovery still runs, matching the marker handling inside
-    // readNestedWorkspaceGitSourceRoots.
     let rootRepository = false;
     try { rootRepository = (await readWorkspaceGitSourceRoots(ordinary.root)) !== null; }
-    catch (error) {
-      // Malformed Git metadata keeps the marker-present path: the identity
-      // checks below report it, as they did before nested discovery ran here.
-      if (error instanceof Error && error.message === "workspace_git_source_unproven") rootRepository = true;
-      else throw error;
-    }
+    catch { rootRepository = true; }
     if (!rootRepository) {
       try { nestedGit = await readNestedWorkspaceGitSourceRoots(ordinary.root); } catch { return unproven("nested_git_unreadable"); }
       if (!nestedGit.length) return { ...ordinary, kind: "ordinary", projectIds: ordinary.projectId ? [ordinary.projectId] : [], companions: [] };
