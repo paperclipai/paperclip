@@ -141,16 +141,15 @@ async function authorizeUpgrade(
   db: Db,
   req: IncomingMessage,
   companyId: string,
-  url: URL,
   opts: {
     deploymentMode: DeploymentMode;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
 ): Promise<UpgradeContext | null> {
-  const queryToken = url.searchParams.get("token")?.trim() ?? "";
-  const authToken = parseBearerToken(req.headers.authorization);
-  const token = authToken ?? (queryToken.length > 0 ? queryToken : null);
+  // Credentials come only from the Authorization header, a session cookie,
+  // or trusted Cloud headers. A URL can end up in logs and proxies.
+  const token = parseBearerToken(req.headers.authorization);
 
   // Browser board context has no bearer token in local_trusted and authenticated modes.
   if (!token) {
@@ -492,9 +491,14 @@ export function setupLiveEventsWebSocketServer(
       return;
     }
 
+    if (url.searchParams.has("token")) {
+      rejectUpgrade(socket, "400 Bad Request", "credentials are not accepted in the URL");
+      return;
+    }
+
     // Upgrade admission precedes this async authentication. An idle hold or
     // socket close must not make its accepted database writes disappear.
-    void trackIdleWork(authorizeUpgrade(db, req, companyId, url, {
+    void trackIdleWork(authorizeUpgrade(db, req, companyId, {
       deploymentMode: opts.deploymentMode,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
       resolveCloudActor: opts.resolveCloudActor,
