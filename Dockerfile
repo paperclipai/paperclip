@@ -3,7 +3,7 @@ FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl git wget ripgrep python3 tini lsof procps \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 
@@ -17,18 +17,37 @@ ARG TARGETARCH
 WORKDIR /out
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) digest=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7 ;; \
-      arm64) digest=e900b0e6e25023a1e504b2c237ce2a32ea0535e006f8c1a1097a490886493b6c ;; \
+      amd64) digest=260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60 ;; \
+      arm64) digest=1b73d75f98f3cbc86783b6a8354e1c1935946b025703311cf3dee2ba473b0c14 ;; \
       *) echo "Unsupported Tailscale architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
-      "https://pkgs.tailscale.com/stable/tailscale_1.104.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
+      "https://pkgs.tailscale.com/stable/tailscale_1.106.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
     printf '%s  tailscale.tgz\n' "$digest" > tailscale.sha256; \
     sha256sum -c tailscale.sha256; \
     tar -xzf tailscale.tgz --strip-components=1; \
     gosu node /out/tailscale version; \
     gosu node /out/tailscaled --version
 COPY docker/tailscale.LICENSE /out/LICENSE
+
+# GitHub CLI from its upstream release, pinned by version and checksum.
+# Debian's package lags upstream by many releases and its security fixes.
+FROM base AS gh-client
+ARG TARGETARCH
+WORKDIR /out
+RUN set -eu; \
+    version=2.107.0; \
+    case "$TARGETARCH" in \
+      amd64) digest=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270 ;; \
+      arm64) digest=2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f ;; \
+      *) echo "Unsupported GitHub CLI architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
+      "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_${TARGETARCH}.tar.gz" -o gh.tgz; \
+    printf '%s  gh.tgz\n' "$digest" > gh.sha256; \
+    sha256sum -c gh.sha256; \
+    tar -xzf gh.tgz --strip-components=1; \
+    gosu node /out/bin/gh --version
 
 FROM base AS runner-lockfile
 WORKDIR /runner-lockfile
@@ -383,8 +402,8 @@ FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
 # Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# the @latest CLI tools advance weekly). Without it the cached layer would
-# freeze the tools until an unrelated cache bust.
+# the @latest CLI tools and Debian security updates advance weekly). Without
+# it the cached layer would freeze them until an unrelated cache bust.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
@@ -394,6 +413,7 @@ WORKDIR /app
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
@@ -402,6 +422,9 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
 COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 RUN gosu node tailscale version && gosu node tailscaled --version
+COPY --from=gh-client /out/bin/gh /usr/local/bin/gh
+COPY --from=gh-client /out/LICENSE /usr/local/share/licenses/gh/LICENSE
+RUN gosu node gh --version
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
