@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -516,69 +517,35 @@ describeEmbeddedPostgres("routineService.list fast path", () => {
 
     await db.execute(sql`ANALYZE routines, routine_triggers, routine_runs, issues, heartbeat_runs, plugin_managed_resources, plugins`);
 
+    let capturedQuery: SQL | null = null;
+    const captureDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return (query: SQL) => {
+            capturedQuery = query;
+            return target.execute(query);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const svc = routineService(captureDb);
+    const listed = await svc.list(companyId);
+    expect(listed).toHaveLength(50);
+    expect(capturedQuery).not.toBeNull();
+
+    const compiled = new PgDialect().sqlToQuery(capturedQuery!);
+    const execArgs = compiled.params
+      .map((param) => `'${String(param).replace(/'/g, "''")}'`)
+      .join(", ");
+
     const planText = await db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL plan_cache_mode = force_generic_plan`);
       await tx.execute(sql.raw(`DEALLOCATE ALL`));
-      await tx.execute(
-        sql.raw(`
-          PREPARE routines_list_plan(uuid) AS
-          WITH matched_routines AS MATERIALIZED (
-            SELECT * FROM routines WHERE company_id = $1 ORDER BY updated_at DESC, title ASC
-          ),
-          live_runs AS MATERIALIZED (
-            SELECT
-              hr.id,
-              CASE
-                WHEN (hr.context_snapshot ->> 'issueId') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-                THEN (hr.context_snapshot ->> 'issueId')::uuid
-                ELSE NULL
-              END AS ctx_issue_id
-            FROM heartbeat_runs hr
-            WHERE hr.company_id = $1 AND hr.status IN ('queued', 'running', 'scheduled_retry')
-          ),
-          active_issue_candidates AS (
-            SELECT 0 AS match_priority, i.origin_id, i.id, i.identifier, i.title, i.status, i.priority, i.updated_at, i.created_at
-            FROM issues i
-            INNER JOIN live_runs lr ON lr.id = i.execution_run_id
-            WHERE i.company_id = $1
-              AND i.origin_kind = 'routine_execution'
-              AND i.origin_id IS NOT NULL
-              AND i.execution_run_id IS NOT NULL
-              AND i.hidden_at IS NULL
-              AND i.harness_kind IS NULL
-              AND i.status IN ('backlog', 'todo', 'in_progress', 'in_review', 'blocked')
-            UNION ALL
-            SELECT 1 AS match_priority, i.origin_id, i.id, i.identifier, i.title, i.status, i.priority, i.updated_at, i.created_at
-            FROM live_runs lr
-            INNER JOIN issues i ON i.id = lr.ctx_issue_id
-            WHERE lr.ctx_issue_id IS NOT NULL
-              AND i.company_id = $1
-              AND i.origin_kind = 'routine_execution'
-              AND i.origin_id IS NOT NULL
-              AND i.hidden_at IS NULL
-              AND i.harness_kind IS NULL
-              AND i.status IN ('backlog', 'todo', 'in_progress', 'in_review', 'blocked')
-          ),
-          active_issues AS (
-            SELECT DISTINCT ON (origin_id) origin_id, id, identifier, title, status, priority, updated_at
-            FROM active_issue_candidates
-            ORDER BY origin_id, match_priority ASC, updated_at DESC, created_at DESC
-          )
-          SELECT r.id, lr.id AS last_run_id, ai.id AS active_issue_id
-          FROM matched_routines r
-          LEFT JOIN LATERAL (
-            SELECT rr.id
-            FROM routine_runs rr
-            WHERE rr.company_id = $1 AND rr.routine_id = r.id
-            ORDER BY rr.created_at DESC, rr.id DESC
-            LIMIT 1
-          ) lr ON true
-          LEFT JOIN active_issues ai ON ai.origin_id = r.id::text
-          ORDER BY r.updated_at DESC, r.title ASC
-        `),
-      );
+      await tx.execute(sql.raw(`PREPARE routines_list_plan AS ${compiled.sql}`));
       const rows = (await tx.execute(
-        sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE routines_list_plan('${companyId}')`),
+        sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE routines_list_plan(${execArgs})`),
       )) as unknown as Array<{ "QUERY PLAN": string }>;
       return rows.map((r) => r["QUERY PLAN"]).join("\n");
     });
