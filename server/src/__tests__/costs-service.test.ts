@@ -22,6 +22,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 function makeDb(overrides: Record<string, unknown> = {}) {
   const selectChain = {
@@ -768,28 +769,22 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     `);
     await db.execute(sql`analyze heartbeat_runs`);
 
-    const plans: string[] = [];
-    const explainingDb = new Proxy(db, {
-      get(target, key) {
-        if (key === "execute") {
-          return async (query: Parameters<typeof db.execute>[0]) => {
-            plans.push(JSON.stringify(await target.execute(sql`explain (analyze, buffers, format json) ${query}`)));
-            return target.execute(query);
-          };
-        }
-        const value = Reflect.get(target, key);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-
-    const summary = await costService(explainingDb).summary(companyId, {
-      from: new Date("2026-06-01T00:00:00.000Z"),
-      to: now,
-    });
-    expect(summary.pendingRunCount).toBe(1);
-    expect(plans).toHaveLength(1);
-    expect(plans[0]).toContain("heartbeat_runs_cost_data_quality_idx");
-    expect(plans[0]).not.toContain("\"Rows Removed by Filter\":4999");
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const { result: summary, queries } = await captureClientQueries(planDb, () =>
+        costService(planDb).summary(companyId, {
+          from: new Date("2026-06-01T00:00:00.000Z"),
+          to: now,
+        }),
+      );
+      expect(summary.pendingRunCount).toBe(1);
+      expect(queries).toHaveLength(1);
+      const planNodes = await explainGenericPlan(planDb, queries[0]!);
+      expect(planNodes.some((node) => node.index === "heartbeat_runs_cost_data_quality_idx")).toBe(true);
+      expect(planNodes.some((node) => node.type === "Seq Scan" && node.relation === "heartbeat_runs")).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 
   it("marks metered usage with no known price as unpriced in the agent, model and project reports", async () => {
