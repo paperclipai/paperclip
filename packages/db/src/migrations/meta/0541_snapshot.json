@@ -1,5 +1,5 @@
 {
-  "id": "5c73559a-cd89-4ede-8c79-4ceeb11da13c",
+  "id": "9ed04d26-7a6b-40db-8df0-7f5f742daf4e",
   "prevId": "cafb7061-5962-45b9-9fb5-3519b4a05405",
   "version": "7",
   "dialect": "postgresql",
@@ -39236,6 +39236,22 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_runs_wake_comment_ids_gin_idx": {
+          "name": "heartbeat_runs_wake_comment_ids_gin_idx",
+          "columns": [
+            {
+              "expression": "(\"context_snapshot\" -> 'wakeCommentIds')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'wakeCommentIds') = 'array'",
+          "concurrently": true,
+          "method": "gin",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -48062,6 +48078,28 @@
           ],
           "isUnique": false,
           "where": "\"issues\".\"execution_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_checkout_run_idx": {
+          "name": "issues_company_checkout_run_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "checkout_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"checkout_run_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -67400,109 +67438,6 @@
             "id"
           ],
           "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.tool_invocation_result_artifacts": {
-      "name": "tool_invocation_result_artifacts",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "invocation_id": {
-          "name": "invocation_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "content": {
-          "name": "content",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "tool_invocation_result_artifacts_invocation_uq": {
-          "name": "tool_invocation_result_artifacts_invocation_uq",
-          "columns": [
-            {
-              "expression": "invocation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tool_invocation_result_artifacts_company_idx": {
-          "name": "tool_invocation_result_artifacts_company_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "tool_invocation_result_artifacts_company_id_companies_id_fk": {
-          "name": "tool_invocation_result_artifacts_company_id_companies_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk": {
-          "name": "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "tool_invocations",
-          "columnsFrom": [
-            "invocation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
