@@ -690,6 +690,8 @@ async function writeDatabaseBackup(opts: RunDatabaseBackupOptions, backupFile: s
 
     // A single connection owns all catalog and cursor reads in one snapshot.
     await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    // Temporal text must have an unambiguous format on both source and restore.
+    await sql.unsafe("SET LOCAL DateStyle TO 'ISO, YMD'");
 
     const emit = (line: string) => writer.emit(line);
     const emitStatement = (statement: string) => {
@@ -706,6 +708,7 @@ async function writeDatabaseBackup(opts: RunDatabaseBackupOptions, backupFile: s
     emitStatement("SET LOCAL session_replication_role = replica;");
     emitStatement("SET LOCAL client_min_messages = warning;");
     emitStatement("SET LOCAL check_function_bodies = false;");
+    emitStatement("SET LOCAL DateStyle TO 'ISO, YMD';");
     emit("");
 
     const allTables = await sql<TableDefinition[]>`
@@ -1075,11 +1078,13 @@ async function writeDatabaseBackup(opts: RunDatabaseBackupOptions, backupFile: s
 
       const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
       // Cursor reads share the source snapshot and avoid COPY socket stalls.
-      const binaryArray = (column: (typeof cols)[number]) => column.data_type === "ARRAY"
-        && column.udt_schema === "pg_catalog" && column.udt_name === "_bytea";
-      const projection = cols.some(binaryArray) ? cols.map(column => binaryArray(column)
+      // Keep PostgreSQL temporal text: JS Date loses microseconds and cannot
+      // represent all PostgreSQL dates. Text also preserves array bounds/NULLs.
+      const preserveText = (column: (typeof cols)[number]) => column.udt_schema === "pg_catalog"
+        && ["date", "timestamp", "timestamptz", "_date", "_timestamp", "_timestamptz", "_bytea"].includes(column.udt_name);
+      const projection = cols.map(column => preserveText(column)
         ? `${quoteIdentifier(column.column_name)}::text AS ${quoteIdentifier(column.column_name)}`
-        : quoteIdentifier(column.column_name)).join(", ") : "*";
+        : quoteIdentifier(column.column_name)).join(", ");
       const rowCursor = sql
         .unsafe(`SELECT ${projection} FROM ${qualifiedTableName}`)
         .values()

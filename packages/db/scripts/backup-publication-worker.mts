@@ -33,6 +33,22 @@ try {
     CREATE TABLE z_epoch (id integer PRIMARY KEY REFERENCES a_epoch(id), epoch integer NOT NULL);
     INSERT INTO a_epoch VALUES (1,0); INSERT INTO z_epoch VALUES (1,0);
     INSERT INTO m_filler SELECT n, repeat('synthetic fixture ',32) FROM generate_series(1,4000) n;
+    CREATE TABLE temporal_precision (
+      id integer PRIMARY KEY,
+      local_time timestamp UNIQUE,
+      instant timestamptz UNIQUE,
+      local_times timestamp[],
+      instants timestamptz[],
+      day date
+    );
+    INSERT INTO temporal_precision VALUES
+      (1, '2026-12-14 12:34:56.123456', '2026-12-14 12:34:56.123456+05:30',
+       ARRAY['2026-12-14 12:34:56.123456'::timestamp, NULL, 'infinity'::timestamp],
+       ARRAY['2026-12-14 12:34:56.123456+05:30'::timestamptz, NULL, '-infinity'::timestamptz], '2026-12-14'),
+      (2, '2026-12-14 12:34:56.123457', '2026-12-14 12:34:56.123457+05:30',
+       ARRAY['0001-01-01 00:00:00.654321 BC'::timestamp],
+       ARRAY['0001-01-01 00:00:00.654321+00 BC'::timestamptz], '0001-01-01 BC'),
+      (3, NULL, NULL, ARRAY[]::timestamp[], ARRAY[]::timestamptz[], 'infinity');
     CREATE SCHEMA drizzle;
     CREATE TABLE drizzle.__drizzle_migrations (id serial PRIMARY KEY, hash text NOT NULL);
     INSERT INTO drizzle.__drizzle_migrations(hash) VALUES ('synthetic');
@@ -43,7 +59,10 @@ try {
   const historical = path.join(backups, "fixture-20000101-000000.sql.gz");
   fs.writeFileSync(historical, "historical sentinel");
   fs.utimesSync(historical, new Date(0), new Date(0));
-  const options = { connectionString: sourceUrl, backupDir: backups, filenamePrefix: "fixture",
+  const backupUrl = new URL(sourceUrl);
+  backupUrl.searchParams.set("DateStyle", "SQL, DMY");
+  backupUrl.searchParams.set("TimeZone", "Asia/Kolkata");
+  const options = { connectionString: backupUrl.toString(), backupDir: backups, filenamePrefix: "fixture",
     retention: { dailyDays: 0, weeklyWeeks: 0, monthlyMonths: 0 }, preserveExisting: true, timeoutMs: 10000 };
   const visible = () => fs.readdirSync(backups).filter(name => name.endsWith(".sql") || name.endsWith(".sql.gz"));
   const failure = new Error("forced verification failure");
@@ -72,22 +91,29 @@ try {
       commits++;
     }
   })();
-  for (const engine of ["javascript", "auto"] as const) {
+  for (const engine of ["auto", "javascript"] as const) {
     const before = commits;
     const result = await runDatabaseBackup({ ...options, backupEngine: engine });
     assert.equal(result.prunedCount, 0);
     assert.equal(fs.statSync(result.backupFile).mode & 0o777, 0o600);
     assert(gunzipSync(fs.readFileSync(result.backupFile)).toString().includes("COMMIT;"));
     await sql.unsafe(`CREATE DATABASE restore_${engine}`);
+    await sql.unsafe(`ALTER DATABASE restore_${engine} SET DateStyle TO 'SQL, DMY'`);
     const url = sourceUrl.replace("/postgres", `/restore_${engine}`);
     await runDatabaseRestore({ connectionString: url, backupFile: result.backupFile });
     const target = connect(url);
+    await target.unsafe("SET DateStyle TO 'ISO, YMD'");
+    await sql.unsafe("SET DateStyle TO 'ISO, YMD'");
     const [epochs] = await target.unsafe("SELECT a.epoch a,z.epoch z FROM a_epoch a JOIN z_epoch z USING(id)");
     assert.equal(epochs.a, epochs.z);
     assert.equal((await target.unsafe("SELECT count(*)::int n FROM m_filler"))[0].n, 4000);
     assert.equal((await target.unsafe("SELECT count(*)::int n FROM drizzle.__drizzle_migrations"))[0].n, 1);
     assert.equal((await target.unsafe("SELECT count(*)::int n FROM pg_indexes WHERE indexname='filler_payload_id'"))[0].n, 1);
     await assert.rejects(target.unsafe("INSERT INTO z_epoch VALUES(2,0)"), error => (error as any).code === "23503");
+    const temporalQuery = "SELECT id, local_time::text, instant::text, local_times::text, instants::text, day::text FROM temporal_precision ORDER BY id";
+    assert.deepEqual([...await target.unsafe(temporalQuery)], [...await sql.unsafe(temporalQuery)],
+      `${engine}: restore must preserve microseconds, unique timestamps, arrays, BC dates, infinities and NULL`);
+    results[`${engine}TemporalPrecisionRestore`] = "PASS";
     assert(commits > before);
     results[`${engine}SnapshotAndRestore`] = "PASS";
   }

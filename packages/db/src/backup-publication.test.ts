@@ -61,6 +61,7 @@ it("qualifies publication and bounded cleanup against disposable PostgreSQL", as
     expect(result).toMatchObject({ fixtureOnly: true,
       verificationFailureAtomicity: "PASS", javascriptSnapshotAndRestore: "PASS",
       autoSnapshotAndRestore: "PASS", databaseTimeoutThenSuccess: "PASS",
+      autoTemporalPrecisionRestore: "PASS", javascriptTemporalPrecisionRestore: "PASS",
       configuredApplicationNameJavascriptAndFallback: "PASS", unrelatedSessionSurvivesCancellation: "PASS",
       childTimeoutFailureThenSuccess: "PASS", uniquePublicationAndNoPruning: "PASS",
       pgDumpProtocolSuccess: "PASS", verifierTimeoutThenSuccess: "PASS" });
