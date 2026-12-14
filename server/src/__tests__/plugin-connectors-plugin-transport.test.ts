@@ -66,7 +66,7 @@ const manifest = pluginManifestV1Schema.parse({
       guidanceMd: "Enter your OAuth client.", riskTier: "S2",
       settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
         required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
-      tools: { kind: "static", list: [{ name: "get", risk: "read", parametersSchema: { type: "object" } }] } }],
+      tools: { kind: "dynamic" } }],
   }],
 }) as PaperclipPluginManifestV1;
 
@@ -243,6 +243,11 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     try {
       const redirectUri = "https://paperclip.example.com/api/tools/oauth/callback";
+      // An endpoint that is not a usable URL is refused before a connection is saved.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "not a url", tokenUrl: "https://8.8.8.8/token" },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor)).rejects.toMatchObject({ status: 422 });
+      expect(await db.select().from(toolConnections).where(eq(toolConnections.companyId, f.company.id))).toHaveLength(0);
       const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth",
         settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/token", scopes: "read write" },
         oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor);
@@ -266,7 +271,9 @@ const support = await getEmbeddedPostgresTestSupport();
       const call = f.workers.calls.find(entry => entry.method === "executeTool")!;
       // The worker gets the access token only: no refresh token, no client secret.
       expect(call.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
-      expect(JSON.stringify(call.params)).not.toMatch(/refresh-1|my-secret/);
+      const listing = f.workers.calls.find(entry => entry.method === "listConnectorTools")!;
+      expect(listing.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
+      expect(JSON.stringify([call.params, listing.params])).not.toMatch(/refresh-1|my-secret/);
     } finally {
       fetchMock.mockRestore();
     }
