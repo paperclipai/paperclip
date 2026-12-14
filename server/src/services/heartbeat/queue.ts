@@ -5250,6 +5250,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .from(heartbeatRuns)
       .where(
         and(
+          eq(heartbeatRuns.companyId, agent.companyId),
           eq(heartbeatRuns.agentId, agentId),
           sql`${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')`,
         ),

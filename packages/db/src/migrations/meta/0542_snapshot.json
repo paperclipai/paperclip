@@ -1,5 +1,5 @@
 {
-  "id": "ddc50193-cd05-4cb0-8e08-74fed5e613db",
+  "id": "d4fd814c-9230-49e4-8cce-af6b102e20b7",
   "prevId": "9ed04d26-7a6b-40db-8df0-7f5f742daf4e",
   "version": "7",
   "dialect": "postgresql",
@@ -39372,7 +39372,7 @@
             }
           ],
           "isUnique": false,
-          "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running', 'scheduled_retry')",
+          "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running')",
           "concurrently": true,
           "method": "btree",
           "with": {}

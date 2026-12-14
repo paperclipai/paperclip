@@ -905,7 +905,11 @@ export function questionResponseDeliveryService(
         and(
           eq(heartbeatRuns.companyId, interaction.companyId),
           eq(heartbeatRuns.agentId, assigneeAgentId),
-          sql`${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')`,
+          inArray(heartbeatRuns.status, [
+            "queued",
+            "running",
+            "scheduled_retry",
+          ]),
         ),
       )
       .orderBy(asc(heartbeatRuns.createdAt));

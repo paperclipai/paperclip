@@ -365,7 +365,7 @@ export const heartbeatRuns = pgTable(
       .concurrently(),
     agentActiveStatusIdx: index("heartbeat_runs_agent_active_status_idx")
       .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
-      .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
+      .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
   }),
 );
