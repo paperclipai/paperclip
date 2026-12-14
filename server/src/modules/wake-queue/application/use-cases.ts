@@ -9,6 +9,14 @@ import {
   decideWakeOutcome,
   deriveImmediateRecoveryContextLabels,
 } from "../domain/policy.js";
+import { carriesRunLivenessContinuation } from "../domain/context.js";
+import {
+  carriesCurrentExecutionStage,
+  decideExecutionWakeFreshness,
+  STALE_EXECUTION_WAKE_REASON,
+  withExecutionWakeReasonRestored,
+  withoutStaleExecutionContext,
+} from "../domain/execution-wake-freshness.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -181,6 +189,18 @@ async function runReleaseDrain(
       continue;
     }
 
+    const stageFreshness = decideExecutionWakeFreshness({ wake: candidate, issue });
+    if (stageFreshness === "stale") {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: STALE_EXECUTION_WAKE_REASON,
+        now: input.now,
+      });
+      continue;
+    }
+
     // A lead can post its closing comment before committing Done. Check
     // again when the source run releases its queue, using every original
     // comment ID so coalesced human or unrelated input is never hidden.
@@ -276,7 +296,9 @@ async function runReleaseDrain(
       liveNonSelfCommentIdsLength: liveness.liveNonSelfCommentIds.length,
       liveCommentIdsDiffer,
       containedSelfAuthoredComment: liveness.containedSelfAuthoredComment,
-      preservesIndependentContinuation: candidate.preservesIndependentContinuation,
+      preservesIndependentContinuation: candidate.preservesIndependentContinuation ||
+        carriesCurrentExecutionStage({ wake: candidate, issue }) ||
+        carriesRunLivenessContinuation(candidate.deferredContextSeed),
     });
 
     if (commentAction.kind === "cancel_empty") {
@@ -297,6 +319,7 @@ async function runReleaseDrain(
     }
 
     let workingCandidate = candidate;
+    let storedPayload = candidate.payload;
     if (commentAction.kind === "normalize") {
       const normalized = await ports.transaction.normalizeDeferredWakeCommentIds({
         companyId: run.companyId,
@@ -307,7 +330,23 @@ async function runReleaseDrain(
       });
       if (!normalized) continue;
       workingCandidate = normalized;
+      storedPayload = normalized.payload;
     }
+
+    if (stageFreshness === "stale_part") {
+      if (decideExecutionWakeFreshness({ wake: workingCandidate, issue }) === "stale") {
+        await ports.transaction.cancelDeferredWake({
+          companyId: run.companyId,
+          wakeId: workingCandidate.id,
+          agentId: workingCandidate.agentId,
+          reason: STALE_EXECUTION_WAKE_REASON,
+          now: input.now,
+        });
+        continue;
+      }
+      workingCandidate = withoutStaleExecutionContext(workingCandidate, issue);
+    }
+    workingCandidate = withExecutionWakeReasonRestored(workingCandidate, issue);
 
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
@@ -321,6 +360,16 @@ async function runReleaseDrain(
     }
 
     if (wakeOutcome.kind === "defer_agent_pause") {
+      if (workingCandidate.payload !== storedPayload) {
+        const stored = await ports.transaction.normalizeDeferredWakeCommentIds({
+          companyId: run.companyId,
+          wakeId: workingCandidate.id,
+          payload: workingCandidate.payload,
+          liveCommentIds: workingCandidate.queuedCommentIds,
+          now: input.now,
+        });
+        if (!stored) continue;
+      }
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }

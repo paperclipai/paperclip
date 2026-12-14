@@ -145,7 +145,6 @@ export interface WakeQueueTransaction {
   normalizeDeferredWakeCommentIds(input: {
     companyId: string;
     wakeId: string;
-    /** The wake's current payload, as already read by `findNextDeferredWake`, used as the rewrite base. */
     payload: Record<string, unknown>;
     liveCommentIds: string[];
     now: Date;

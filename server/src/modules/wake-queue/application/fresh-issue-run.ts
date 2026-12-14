@@ -7,6 +7,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
+import { carriesWorkBeyondQueuedComments } from "../domain/execution-wake-freshness.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
@@ -90,6 +91,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   return !wake.idempotencyKey?.startsWith("chat-inbound:") &&
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
+    !carriesWorkBeyondQueuedComments(payload) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
