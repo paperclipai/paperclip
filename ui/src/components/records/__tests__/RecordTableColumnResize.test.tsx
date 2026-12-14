@@ -709,7 +709,7 @@ describe("RecordTableView column resizing and persistence", () => {
     expect(getCol("col-query").style.width).toBe(`${DEFAULT_COLUMN_WIDTH + 130}px`);
   });
 
-  it("fills its container width when total column widths are narrower than the panel", async () => {
+  it("fills its container width via an unsized trailing spacer column without stretching data columns", async () => {
     const record = makeRecord(1);
 
     await act(async () => {
@@ -720,6 +720,8 @@ describe("RecordTableView column resizing and persistence", () => {
             records={[record]}
             columns={SAMPLE_COLUMNS}
             primaryTitleLabel="Name"
+            nextCursor="cursor-2"
+            onLoadMore={() => {}}
             onOpenRecord={() => {}}
             onUpdateProperty={() => {}}
           />
@@ -733,5 +735,23 @@ describe("RecordTableView column resizing and persistence", () => {
       `${DEFAULT_TITLE_COLUMN_WIDTH + DEFAULT_COLUMN_WIDTH * SAMPLE_COLUMNS.length}px`,
     );
     expect(table!.style.minWidth).toBe("100%");
+
+    const cols = Array.from(table!.querySelectorAll("colgroup > col"));
+    expect(cols).toHaveLength(SAMPLE_COLUMNS.length + 2);
+    const spacerCol = cols[cols.length - 1] as HTMLTableColElement;
+    expect(spacerCol.getAttribute("data-column-spacer")).toBe("true");
+    expect(spacerCol.style.width).toBe("");
+
+    const headerCells = table!.querySelectorAll("thead > tr > th");
+    expect(headerCells).toHaveLength(SAMPLE_COLUMNS.length + 2);
+    expect(headerCells[headerCells.length - 1]!.getAttribute("aria-hidden")).toBe("true");
+
+    const bodyCells = table!.querySelectorAll("tbody > tr > td");
+    expect(bodyCells).toHaveLength(SAMPLE_COLUMNS.length + 2);
+    expect(bodyCells[bodyCells.length - 1]!.getAttribute("aria-hidden")).toBe("true");
+
+    const footerCell = table!.querySelector<HTMLTableCellElement>("tfoot > tr > td");
+    expect(footerCell).not.toBeNull();
+    expect(footerCell!.colSpan).toBe(SAMPLE_COLUMNS.length + 2);
   });
 });

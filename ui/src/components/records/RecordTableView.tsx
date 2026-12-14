@@ -237,6 +237,7 @@ const RecordTableRow = memo(function RecordTableRow({
           />
         </td>
       ))}
+      <td aria-hidden="true" className="p-0" />
     </tr>
   );
 });
@@ -315,7 +316,8 @@ export function RecordTableView({
     return primarySort.direction === "asc" ? "ascending" : "descending";
   };
 
-  const totalColSpan = activeColumns.length + 1;
+  // Title column + active property columns + trailing unsized spacer column.
+  const totalColSpan = activeColumns.length + 2;
   const titleWidth = getColumnWidth(RECORD_TABLE_TITLE_COLUMN_KEY);
   const totalTableWidth =
     titleWidth + activeColumns.reduce((sum, col) => sum + getColumnWidth(col.id), 0);
@@ -338,6 +340,7 @@ export function RecordTableView({
               style={{ width: `${getColumnWidth(col.id)}px` }}
             />
           ))}
+          <col aria-hidden="true" data-column-spacer="true" />
         </colgroup>
         <thead>
           <tr className="border-b border-border text-xs text-muted-foreground">
@@ -461,6 +464,7 @@ export function RecordTableView({
                 </th>
               );
             })}
+            <th aria-hidden="true" className="p-0" />
           </tr>
         </thead>
 
