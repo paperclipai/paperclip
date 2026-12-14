@@ -35,6 +35,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
+import { textAsUuid } from "../../../database-id-filter.js";
 import { withOperationAccountingTransaction } from "../../../services/accounting-transaction.js";
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -1098,14 +1099,16 @@ export function createPostgresRunDispatchAdapter(
   async function deferUnstartedUserComment(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
     if (!run.wakeupRequestId || !await isPreDispatchExecutionWaitVerified(tx, run)) return null;
     const wait = parseObject(run.resultJson?.executionWait);
+    const recoveryActionId = typeof wait.recoveryActionId === "string" ? wait.recoveryActionId : null;
     const [preservation] = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-      sql`${issueRecoveryActions.id}::text = ${wait.recoveryActionId}`,
+      eq(issueRecoveryActions.id, textAsUuid(sql`${recoveryActionId}::text`)),
     )).for("update");
+    const sourceRunId = typeof preservation?.evidence.runId === "string" ? preservation.evidence.runId : null;
     const [source] = preservation ? await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["cancelled", "failed"]),
-      sql`${heartbeatRuns.id}::text = ${preservation.evidence.runId}`,
+      eq(heartbeatRuns.id, textAsUuid(sql`${sourceRunId}::text`)),
     )) : [];
     // A user-stopped run can settle as failed when its unreachable runner's
     // transport fails closed. Only that recorded Stop makes a failed source eligible.
