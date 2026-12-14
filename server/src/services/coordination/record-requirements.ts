@@ -1,15 +1,22 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
+  databaseRequirementRules,
   recordRequirements,
   records,
   requirements,
+  responsibilities,
   type Db,
   type RecordRequirementRow,
   type RequirementRow,
 } from "@paperclipai/db";
-import type {
-  RecordRequirementDto,
-  SetRecordRequirementsInput,
+import {
+  humanizeCelFragment,
+  segmentsToPlainText,
+  type DatabaseRequirementRuleDto,
+  type PutDatabaseRequirementRulesInput,
+  type RecordRequirementDto,
+  type RequirementDto,
+  type SetRecordRequirementsInput,
 } from "@paperclipai/shared";
 import { forbidden, notFound } from "../../errors.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
@@ -25,7 +32,16 @@ import {
   syncRecordRequirementDependencyEdgesInTx,
   wakeTasksUnblockedByRequirements,
 } from "./evaluation.js";
-import { hydrateRecordRequirementDtosInTx } from "./requirements.js";
+import {
+  attachAutoRulesToExistingDatabaseRecordsInTx,
+  defaultRequirementScopeFinalized,
+  hydrateRecordRequirementDtosInTx,
+  hydrateRequirementDtosInTx,
+} from "./requirements.js";
+import {
+  assertResponsibilityCoordinationAccessInTx,
+  filterReadableDatabaseIdsInTx,
+} from "./responsibility-access.js";
 
 export async function listRecordRequirements(
   db: Db,
@@ -157,10 +173,14 @@ export async function setRecordRequirements(
         continue;
       }
 
+      const requiresHumanDecision =
+        reqRow.strength === "required" ||
+        (reqRow.kind === "quality" && reqRow.reviewConfig?.reviewerKind === "human");
+
       if (item.overrideOutcome === "waived") {
-        if (actor?.actorType === "agent" && reqRow.strength === "required") {
+        if (actor?.actorType === "agent" && requiresHumanDecision) {
           throw forbidden(
-            "Only a board user can waive a 'required' requirement",
+            "Only a board user can waive a required or human-reviewed requirement",
             { code: "human_gate_invariant" },
           );
         }
@@ -168,10 +188,10 @@ export async function setRecordRequirements(
       if (
         item.overrideOutcome === "not_applicable" &&
         actor?.actorType === "agent" &&
-        reqRow.strength === "required"
+        requiresHumanDecision
       ) {
         throw forbidden(
-          "Required requirements cannot be skipped as not_applicable by an agent; use strength 'expected' or request a human waiver",
+          "Required or human-reviewed requirements cannot be skipped as not_applicable by an agent; request a human decision",
           { code: "human_gate_invariant" },
         );
       }
@@ -221,7 +241,7 @@ export async function setRecordRequirements(
             recordId,
             requirementId: reqRow.id,
             position: item.position ?? idx,
-            scopeFinalized: item.scopeFinalized ?? true,
+            scopeFinalized: item.scopeFinalized ?? defaultRequirementScopeFinalized(reqRow),
             overrideOutcome: item.overrideOutcome ?? null,
             resolutionReason: item.overrideOutcome ? (item.resolutionReason ?? null) : null,
             resolvedByUserId: item.overrideOutcome ? (actor?.userId ?? null) : null,
@@ -319,4 +339,243 @@ export async function setRecordRequirements(
   }
 
   return dtos;
+}
+
+export async function listDatabaseRequirementRules(
+  db: Db,
+  companyId: string,
+  dbRef: string,
+  actor?: RecordServiceActor,
+): Promise<DatabaseRequirementRuleDto[]> {
+  const database = await resolveDatabaseOrThrow(db, companyId, dbRef);
+  await assertDatabasePermission(db, database, actor, "read");
+
+  const rows = await db
+    .select({
+      rule: databaseRequirementRules,
+      req: requirements,
+      respTitle: responsibilities.title,
+    })
+    .from(databaseRequirementRules)
+    .innerJoin(requirements, eq(requirements.id, databaseRequirementRules.requirementId))
+    .leftJoin(responsibilities, eq(responsibilities.id, databaseRequirementRules.responsibilityId))
+    .where(
+      and(
+        eq(databaseRequirementRules.companyId, companyId),
+        eq(databaseRequirementRules.databaseId, database.id),
+        isNull(requirements.archivedAt),
+      ),
+    )
+    .orderBy(asc(databaseRequirementRules.position), asc(databaseRequirementRules.createdAt));
+
+  const reqDtos = await hydrateRequirementDtosInTx(
+    db,
+    companyId,
+    rows.map((r) => r.req),
+  );
+
+  return rows.map(({ rule, req, respTitle }) => ({
+    id: rule.id,
+    companyId: rule.companyId,
+    databaseId: rule.databaseId,
+    responsibilityId: rule.responsibilityId ?? null,
+    responsibilityTitle: respTitle ?? null,
+    requirementId: rule.requirementId,
+    appliesWhenCel: rule.appliesWhenCel,
+    humanAppliesWhen: segmentsToPlainText(humanizeCelFragment(rule.appliesWhenCel)),
+    position: rule.position,
+    enabled: rule.enabled,
+    requirement: reqDtos.get(req.id)!,
+    createdAt: rule.createdAt.toISOString(),
+    updatedAt: rule.updatedAt.toISOString(),
+  }));
+}
+
+export async function putDatabaseRequirementRules(
+  db: Db,
+  companyId: string,
+  dbRef: string,
+  input: PutDatabaseRequirementRulesInput,
+  actor?: RecordServiceActor,
+): Promise<DatabaseRequirementRuleDto[]> {
+  await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
+    const database = await resolveDatabaseOrThrow(tx, companyId, dbRef);
+    await assertDatabasePermission(tx, database, actor, "manage_schema");
+
+    if (actor?.actorType === "agent") {
+      const existingRules = await tx
+        .select({
+          rule: databaseRequirementRules,
+          req: requirements,
+        })
+        .from(databaseRequirementRules)
+        .innerJoin(requirements, eq(requirements.id, databaseRequirementRules.requirementId))
+        .where(
+          and(
+            eq(databaseRequirementRules.companyId, companyId),
+            eq(databaseRequirementRules.databaseId, database.id),
+            eq(databaseRequirementRules.enabled, true),
+            isNull(requirements.archivedAt),
+          ),
+        );
+      const nextByReqId = new Map(input.rules.map((r) => [r.requirementId, r]));
+      for (const { rule, req } of existingRules) {
+        const isProtected =
+          req.strength === "required" || req.reviewConfig?.reviewerKind === "human";
+        if (!isProtected) continue;
+        const next = nextByReqId.get(req.id);
+        if (
+          !next ||
+          next.enabled === false ||
+          (next.appliesWhenCel ?? "true") !== rule.appliesWhenCel
+        ) {
+          throw forbidden(
+            "Only a human user can remove, disable, or narrow an existing required or human-reviewed standing rule",
+            { code: "human_gate_invariant" },
+          );
+        }
+      }
+    }
+
+    await tx
+      .delete(databaseRequirementRules)
+      .where(
+        and(
+          eq(databaseRequirementRules.companyId, companyId),
+          eq(databaseRequirementRules.databaseId, database.id),
+        ),
+      );
+
+    if (input.rules.length > 0) {
+      const reqIds = [...new Set(input.rules.map((r) => r.requirementId))];
+      const foundReqs = await tx
+        .select({ id: requirements.id })
+        .from(requirements)
+        .where(and(eq(requirements.companyId, companyId), inArray(requirements.id, reqIds)));
+      if (foundReqs.length !== reqIds.length) {
+        throw notFound("One or more referenced requirements were not found in this company");
+      }
+
+      const now = new Date();
+      await tx.insert(databaseRequirementRules).values(
+        input.rules.map((rule, idx) => ({
+          companyId,
+          databaseId: database.id,
+          responsibilityId: rule.responsibilityId ?? null,
+          requirementId: rule.requirementId,
+          appliesWhenCel: rule.appliesWhenCel ?? "true",
+          position: rule.position ?? idx,
+          enabled: rule.enabled ?? true,
+          createdAt: now,
+          updatedAt: now,
+        })),
+      );
+
+      await attachAutoRulesToExistingDatabaseRecordsInTx({
+        tx,
+        companyId,
+        databaseId: database.id,
+      });
+    }
+  });
+
+  return listDatabaseRequirementRules(db, companyId, dbRef, actor);
+}
+
+export async function getRequirement(
+  db: Db,
+  companyId: string,
+  requirementId: string,
+  actor?: RecordServiceActor,
+): Promise<RequirementDto> {
+  const [row] = await db
+    .select()
+    .from(requirements)
+    .where(and(eq(requirements.companyId, companyId), eq(requirements.id, requirementId)))
+    .limit(1);
+  if (!row) throw notFound("Requirement not found");
+  if (row.ownerDatabaseId) {
+    const ownerDb = await resolveDatabaseOrThrow(db, companyId, row.ownerDatabaseId, {
+      includeArchived: true,
+    });
+    await assertDatabasePermission(db, ownerDb, actor, "read");
+  }
+  if (row.ownerResponsibilityId) {
+    await assertResponsibilityCoordinationAccessInTx({
+      tx: db,
+      responsibilityId: row.ownerResponsibilityId,
+      actor,
+      action: "read",
+    });
+  }
+  if (row.localRecordId) {
+    const [localRec] = await db
+      .select({ databaseId: records.databaseId })
+      .from(records)
+      .where(and(eq(records.companyId, companyId), eq(records.id, row.localRecordId)))
+      .limit(1);
+    if (localRec) {
+      const recDb = await resolveDatabaseOrThrow(db, companyId, localRec.databaseId, {
+        includeArchived: true,
+      });
+      await assertDatabasePermission(db, recDb, actor, "read");
+    }
+  }
+  const hydrated = await hydrateRequirementDtosInTx(db, companyId, [row]);
+  return hydrated.get(row.id)!;
+}
+
+export async function listRequirements(
+  db: Db,
+  companyId: string,
+  filters: {
+    responsibilityId?: string;
+    databaseId?: string;
+    includeArchived?: boolean;
+  } = {},
+  actor?: RecordServiceActor,
+): Promise<RequirementDto[]> {
+  if (filters.databaseId) {
+    const dbRow = await resolveDatabaseOrThrow(db, companyId, filters.databaseId, {
+      includeArchived: true,
+    });
+    await assertDatabasePermission(db, dbRow, actor, "read");
+  }
+  if (filters.responsibilityId) {
+    await assertResponsibilityCoordinationAccessInTx({
+      tx: db,
+      responsibilityId: filters.responsibilityId,
+      actor,
+      action: "read",
+    });
+  }
+
+  const clauses = [eq(requirements.companyId, companyId)];
+  if (!filters.includeArchived) {
+    clauses.push(isNull(requirements.archivedAt));
+  }
+  if (filters.responsibilityId) {
+    clauses.push(eq(requirements.ownerResponsibilityId, filters.responsibilityId));
+  }
+  if (filters.databaseId) {
+    clauses.push(eq(requirements.ownerDatabaseId, filters.databaseId));
+  }
+
+  const rawRows = await db
+    .select()
+    .from(requirements)
+    .where(and(...clauses))
+    .orderBy(asc(requirements.createdAt));
+
+  const ownerDbIds = rawRows
+    .map((r) => r.ownerDatabaseId)
+    .filter((id): id is string => Boolean(id));
+  const readableDbIds = await filterReadableDatabaseIdsInTx(db, companyId, ownerDbIds, actor);
+  const rows = rawRows.filter(
+    (r) => !r.ownerDatabaseId || readableDbIds.has(r.ownerDatabaseId),
+  );
+
+  const hydrated = await hydrateRequirementDtosInTx(db, companyId, rows);
+  return rows.map((r) => hydrated.get(r.id)!);
 }

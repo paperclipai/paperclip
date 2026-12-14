@@ -3,7 +3,9 @@ import {
   coordinationDependencyEdges,
   issueRequirementLinks,
   issues,
+  recordRelations,
   recordRequirements,
+  records,
   requirements,
   type Db,
   type RecordRequirementRow,
@@ -24,11 +26,13 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import type { DbOrTx } from "../records/common.js";
 import {
+  CollectionLimitExceededError,
   isApprovedSnapshotStale,
   loadCanonicalRecordViewInTx,
   loadCollectionCanonicalViewsInTx,
   loadOneHopRelationsInTx,
 } from "./canonical-record.js";
+import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
 
 export interface RecordRequirementBlockerSummary {
   recordRequirementId: string;
@@ -220,67 +224,82 @@ export async function evaluateRecordRequirementLiveInTx(params: {
     };
   }
 
-  const predResult = await evaluateCoordinationPredicate(requirement.predicate, {
-    now,
-    subjectRecord: subjectView,
-    scopeFinalized: recordRequirement.scopeFinalized,
-    resolveRecord: async (recordId) => {
-      const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
-      if (!loaded) return { record: null, relations: {} };
-      const relations = await loadOneHopRelationsInTx(
-        tx,
-        companyId,
-        loaded.row.id,
-        loaded.activeColumns,
-      );
-      return { record: loaded.view, relations };
-    },
-    resolveCollection: async (source) =>
-      loadCollectionCanonicalViewsInTx(tx, companyId, subjectView!.id, source),
-    resolveIssue: async (issueId): Promise<CanonicalIssueView | null> => {
-      const [iss] = await tx
-        .select({
-          id: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          assigneeAgentId: issues.assigneeAgentId,
-        })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
-        .limit(1);
-      if (!iss) return null;
+  let predResult: Awaited<ReturnType<typeof evaluateCoordinationPredicate>>;
+  try {
+    predResult = await evaluateCoordinationPredicate(requirement.predicate, {
+      now,
+      subjectRecord: subjectView,
+      scopeFinalized: recordRequirement.scopeFinalized,
+      resolveRecord: async (recordId) => {
+        const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
+        if (!loaded) return { record: null, relations: {} };
+        const relations = await loadOneHopRelationsInTx(
+          tx,
+          companyId,
+          loaded.row.id,
+          loaded.activeColumns,
+        );
+        return { record: loaded.view, relations };
+      },
+      resolveCollection: async (source) =>
+        loadCollectionCanonicalViewsInTx(tx, companyId, subjectView!.id, source),
+      resolveIssue: async (issueId): Promise<CanonicalIssueView | null> => {
+        const [iss] = await tx
+          .select({
+            id: issues.id,
+            identifier: issues.identifier,
+            title: issues.title,
+            status: issues.status,
+            assigneeAgentId: issues.assigneeAgentId,
+          })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+          .limit(1);
+        if (!iss) return null;
+        return {
+          id: iss.id,
+          identifier: iss.identifier ?? null,
+          title: iss.title,
+          status: iss.status as IssueStatus,
+          assigneeAgentId: iss.assigneeAgentId ?? null,
+        };
+      },
+      resolveRecordRequirement: async (targetRrId) => {
+        const [found] = await tx
+          .select({
+            rr: recordRequirements,
+            reqTitle: requirements.title,
+          })
+          .from(recordRequirements)
+          .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+          .where(
+            and(
+              eq(recordRequirements.companyId, companyId),
+              eq(recordRequirements.id, targetRrId),
+            ),
+          )
+          .limit(1);
+        if (!found) return null;
+        return {
+          outcome: found.rr.cachedOutcome,
+          resolvedAt: found.rr.resolvedAt ?? found.rr.lastReviewedAt ?? null,
+          title: found.reqTitle,
+        };
+      },
+    });
+  } catch (err) {
+    if (err instanceof CollectionLimitExceededError) {
       return {
-        id: iss.id,
-        identifier: iss.identifier ?? null,
-        title: iss.title,
-        status: iss.status as IssueStatus,
-        assigneeAgentId: iss.assigneeAgentId ?? null,
+        outcome: "unmet",
+        effectiveReviewPhase,
+        isStaleReview,
+        reason: err.message,
+        progressLabel: null,
+        nextEvalAt: null,
       };
-    },
-    resolveRecordRequirement: async (targetRrId) => {
-      const [found] = await tx
-        .select({
-          rr: recordRequirements,
-          reqTitle: requirements.title,
-        })
-        .from(recordRequirements)
-        .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
-        .where(
-          and(
-            eq(recordRequirements.companyId, companyId),
-            eq(recordRequirements.id, targetRrId),
-          ),
-        )
-        .limit(1);
-      if (!found) return null;
-      return {
-        outcome: found.rr.cachedOutcome,
-        resolvedAt: found.rr.resolvedAt ?? found.rr.lastReviewedAt ?? null,
-        title: found.reqTitle,
-      };
-    },
-  });
+    }
+    throw err;
+  }
 
   return {
     outcome: predResult.satisfied ? "met" : "unmet",
@@ -307,6 +326,7 @@ export async function refreshRecordRequirementCacheInTx(params: {
   const { tx, companyId, recordRequirement, requirement } = params;
   const now = params.now ?? new Date();
   const previousOutcome = recordRequirement.cachedOutcome;
+  const wasStale = Boolean(recordRequirement.cachedIsStaleReview);
 
   const evaluated = await evaluateRecordRequirementLiveInTx({
     tx,
@@ -351,6 +371,35 @@ export async function refreshRecordRequirementCacheInTx(params: {
     )
     .returning();
 
+  // Rising-edge stale review event: fire review_event 'stale' triggers when an approved review becomes stale
+  if (!wasStale && evaluated.isStaleReview) {
+    const loaded =
+      params.subjectView
+        ? await tx
+            .select({ databaseId: records.databaseId })
+            .from(records)
+            .where(and(eq(records.companyId, companyId), eq(records.id, recordRequirement.recordId)))
+            .limit(1)
+            .then((rows) => (rows[0] ? { databaseId: rows[0].databaseId, view: params.subjectView! } : null))
+        : await loadCanonicalRecordViewInTx(tx, companyId, recordRequirement.recordId).then((res) =>
+            res ? { databaseId: res.row.databaseId, view: res.view } : null,
+          );
+    if (loaded) {
+      await bufferMatchingReviewEventTriggersInTx({
+        tx,
+        companyId,
+        databaseId: loaded.databaseId,
+        recordId: recordRequirement.recordId,
+        requirementId: requirement.id,
+        recordRequirementId: recordRequirement.id,
+        reviewEventType: "stale",
+        afterView: loaded.view,
+        note: null,
+        now,
+      });
+    }
+  }
+
   return {
     previousOutcome,
     evaluated,
@@ -366,7 +415,10 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   afterView: CanonicalRecordView;
   activeColumns: Parameters<typeof loadOneHopRelationsInTx>[3];
   now?: Date;
-}): Promise<void> {
+}): Promise<{
+  newlySatisfiedRecordRequirementIds: string[];
+  changedRecordRequirementIds: string[];
+}> {
   const { tx, companyId, recordId, beforeView, afterView, activeColumns } = params;
   const now = params.now ?? new Date();
 
@@ -384,16 +436,20 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
       ),
     );
 
-  if (attached.length === 0) return;
+  if (attached.length === 0) {
+    return { newlySatisfiedRecordRequirementIds: [], changedRecordRequirementIds: [] };
+  }
 
   const afterRelations = await loadOneHopRelationsInTx(tx, companyId, recordId, activeColumns);
   const nowIso = now.toISOString();
   const blockers: RecordRequirementBlockerSummary[] = [];
+  const newlySatisfiedRecordRequirementIds: string[] = [];
+  const changedRecordRequirementIds: string[] = [];
 
   for (const { rr, req } of attached) {
     if (req.archivedAt !== null) continue;
 
-    const { evaluated } = await refreshRecordRequirementCacheInTx({
+    const { previousOutcome, evaluated } = await refreshRecordRequirementCacheInTx({
       tx,
       companyId,
       recordRequirement: rr,
@@ -401,6 +457,12 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
       subjectView: afterView,
       now,
     });
+    if (previousOutcome !== evaluated.outcome) {
+      changedRecordRequirementIds.push(rr.id);
+      if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
+        newlySatisfiedRecordRequirementIds.push(rr.id);
+      }
+    }
 
     if (!req.blocksWhenCel) continue;
     if (req.strength === "optional") continue;
@@ -441,15 +503,19 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   if (blockers.length > 0) {
     throw new RecordRequirementBlockedError(blockers);
   }
+
+  return { newlySatisfiedRecordRequirementIds, changedRecordRequirementIds };
 }
 
 export async function reconcileDependentsForEntityInTx(params: {
   tx: DbOrTx;
   companyId: string;
   recordId?: string;
+  recordIds?: readonly string[];
   databaseId?: string;
   issueId?: string;
   recordRequirementId?: string;
+  recordRequirementIds?: readonly string[];
   now?: Date;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const { tx, companyId } = params;
@@ -457,9 +523,62 @@ export async function reconcileDependentsForEntityInTx(params: {
   const visited = new Set<string>();
   const newlySatisfied = new Set<string>();
 
+  const targetRecordIds = new Set<string>();
+  if (params.recordId) targetRecordIds.add(params.recordId);
+  for (const id of params.recordIds ?? []) targetRecordIds.add(id);
+
+  const targetRrIds = new Set<string>();
+  if (params.recordRequirementId) targetRrIds.add(params.recordRequirementId);
+  for (const id of params.recordRequirementIds ?? []) targetRrIds.add(id);
+
+  // If a recordRequirement changed (e.g. review approved on a child asset), also treat its owning record as changed for relation fan-in watchers
+  if (targetRrIds.size > 0) {
+    const rrRecs = await tx
+      .select({ recordId: recordRequirements.recordId })
+      .from(recordRequirements)
+      .where(
+        and(
+          eq(recordRequirements.companyId, companyId),
+          inArray(recordRequirements.id, [...targetRrIds]),
+        ),
+      );
+    for (const r of rrRecs) targetRecordIds.add(r.recordId);
+  }
+
   const seedClauses = [];
-  if (params.recordId) {
-    seedClauses.push(eq(coordinationDependencyEdges.watchRecordId, params.recordId));
+  if (targetRecordIds.size > 0) {
+    const recIdList = [...targetRecordIds];
+    seedClauses.push(inArray(coordinationDependencyEdges.watchRecordId, recIdList));
+
+    // Also find 1-hop relation neighbors (both forward and reverse) whose relation collection predicates watch these records!
+    const relLinks = await tx
+      .select({
+        fromRecordId: recordRelations.fromRecordId,
+        toRecordId: recordRelations.toRecordId,
+      })
+      .from(recordRelations)
+      .where(
+        and(
+          eq(recordRelations.companyId, companyId),
+          or(
+            inArray(recordRelations.fromRecordId, recIdList),
+            inArray(recordRelations.toRecordId, recIdList),
+          ),
+        ),
+      );
+    const neighborIds = new Set<string>();
+    for (const link of relLinks) {
+      neighborIds.add(link.fromRecordId);
+      neighborIds.add(link.toRecordId);
+    }
+    if (neighborIds.size > 0) {
+      seedClauses.push(
+        and(
+          eq(coordinationDependencyEdges.watchKind, "relation"),
+          inArray(coordinationDependencyEdges.watchRecordId, [...neighborIds]),
+        )!,
+      );
+    }
   }
   if (params.databaseId) {
     seedClauses.push(eq(coordinationDependencyEdges.watchDatabaseId, params.databaseId));
@@ -467,9 +586,9 @@ export async function reconcileDependentsForEntityInTx(params: {
   if (params.issueId) {
     seedClauses.push(eq(coordinationDependencyEdges.watchIssueId, params.issueId));
   }
-  if (params.recordRequirementId) {
+  if (targetRrIds.size > 0) {
     seedClauses.push(
-      eq(coordinationDependencyEdges.watchRecordRequirementId, params.recordRequirementId),
+      inArray(coordinationDependencyEdges.watchRecordRequirementId, [...targetRrIds]),
     );
   }
   if (seedClauses.length === 0) {

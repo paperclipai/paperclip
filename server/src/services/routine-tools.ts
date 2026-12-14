@@ -184,8 +184,11 @@ async function updateRoutine(call: ApiCall, companyId: string, args: unknown, pr
         payload.watchDatabaseId = db.id;
       }
     }
-    const res = await call("POST", `/routines/${id}/event-triggers`, payload) as { trigger: unknown };
-    savedEventTriggers.push(res.trigger);
+    const res = await call("POST", `/routines/${id}/event-triggers`, payload) as {
+      eventTrigger?: unknown;
+      trigger?: unknown;
+    };
+    savedEventTriggers.push(res.eventTrigger ?? res.trigger);
   }
   const after = await call("GET", `/routines/${id}`) as RoutineDetail;
   const enabledSchedules = (triggers: readonly ScheduleTrigger[]) =>

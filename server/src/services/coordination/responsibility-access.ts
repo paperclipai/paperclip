@@ -1,22 +1,42 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
+  companyMemberships,
   documentRevisions,
   documents,
+  instanceUserRoles,
+  issueRelations,
+  issues,
+  projects,
+  recordDatabasePermissions,
+  recordDatabases,
+  recordRequirements,
+  records,
   responsibilities,
   responsibilityDatabaseLinks,
   responsibilityLinks,
   responsibilityPermissions,
   routineRuns,
   type Db,
+  type RecordDatabasePermissionRow,
+  type RecordDatabaseRow,
   type ResponsibilityPermissionRow,
 } from "@paperclipai/db";
 import type {
+  CreateCoordinatedTasksInput,
   ResponsibilityAccessMode,
   ResponsibilityPermissionDto,
   ResponsibilityPermissionPrincipalType,
 } from "@paperclipai/shared";
-import { forbidden, notFound } from "../../errors.js";
-import type { DbOrTx, RecordServiceActor } from "../records/common.js";
+import { badRequest, forbidden, notFound } from "../../errors.js";
+import { assertAssignableAgent } from "../agent-assignability.js";
+import { authorizationService } from "../authorization.js";
+import {
+  assertDatabasePermission,
+  evaluateEffectivePermissions,
+  toAuthorizationActorForRecords,
+  type DbOrTx,
+  type RecordServiceActor,
+} from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 
 const SKILL_REF_RE = /(?:^|[\s(`])(?:\/|\$)([a-z0-9][a-z0-9_-]{1,80})\b/gi;
@@ -298,7 +318,7 @@ export async function putResponsibilityPermissions(
   responsibilityId: string,
   input: {
     accessMode: ResponsibilityAccessMode;
-    permissions: ReadonlyArray<{
+    permissions?: ReadonlyArray<{
       principalType: ResponsibilityPermissionPrincipalType;
       principalId: string;
       canRead: boolean;
@@ -313,7 +333,7 @@ export async function putResponsibilityPermissions(
 }> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const { responsibility } = await assertResponsibilityCoordinationAccessInTx({
+    const { responsibility, permRows } = await assertResponsibilityCoordinationAccessInTx({
       tx,
       responsibilityId,
       actor,
@@ -329,38 +349,41 @@ export async function putResponsibilityPermissions(
       })
       .where(eq(responsibilities.id, responsibility.id));
 
-    await tx
-      .delete(responsibilityPermissions)
-      .where(
-        and(
-          eq(responsibilityPermissions.companyId, responsibility.companyId),
-          eq(responsibilityPermissions.responsibilityId, responsibility.id),
-        ),
-      );
+    let effectiveRows: ResponsibilityPermissionRow[] = permRows;
+    if (input.permissions !== undefined) {
+      await tx
+        .delete(responsibilityPermissions)
+        .where(
+          and(
+            eq(responsibilityPermissions.companyId, responsibility.companyId),
+            eq(responsibilityPermissions.responsibilityId, responsibility.id),
+          ),
+        );
 
-    let inserted: ResponsibilityPermissionRow[] = [];
-    if (input.permissions.length > 0) {
-      inserted = await tx
-        .insert(responsibilityPermissions)
-        .values(
-          input.permissions.map((p) => ({
-            companyId: responsibility.companyId,
-            responsibilityId: responsibility.id,
-            principalType: p.principalType,
-            principalId: p.principalId,
-            canRead: p.canRead,
-            canEdit: p.canEdit,
-            canManage: p.canManage,
-            createdAt: now,
-            updatedAt: now,
-          })),
-        )
-        .returning();
+      effectiveRows = [];
+      if (input.permissions.length > 0) {
+        effectiveRows = await tx
+          .insert(responsibilityPermissions)
+          .values(
+            input.permissions.map((p) => ({
+              companyId: responsibility.companyId,
+              responsibilityId: responsibility.id,
+              principalType: p.principalType,
+              principalId: p.principalId,
+              canRead: p.canRead,
+              canEdit: p.canEdit,
+              canManage: p.canManage,
+              createdAt: now,
+              updatedAt: now,
+            })),
+          )
+          .returning();
+      }
     }
 
     return {
       accessMode: input.accessMode,
-      permissions: inserted.map((r) => ({
+      permissions: effectiveRows.map((r) => ({
         id: r.id,
         companyId: r.companyId,
         responsibilityId: r.responsibilityId,
@@ -391,6 +414,7 @@ export async function attachDatabaseToResponsibility(
       action: "edit",
     });
     const database = await resolveDatabaseOrThrow(tx, responsibility.companyId, dbRef);
+    await assertDatabasePermission(tx, database, actor, "read");
 
     const [maxPos] = await tx
       .select({
@@ -442,6 +466,7 @@ export async function detachDatabaseFromResponsibility(
     const database = await resolveDatabaseOrThrow(tx, responsibility.companyId, dbRef, {
       includeArchived: true,
     });
+    await assertDatabasePermission(tx, database, actor, "read");
 
     const removed = await tx
       .delete(responsibilityDatabaseLinks)
@@ -515,4 +540,369 @@ export async function loadResponsibilityStandardsForIssueInTx(
       title: r.title,
       standardsMarkdown: r.body,
     }));
+}
+
+export async function filterReadableDatabaseIdsInTx(
+  tx: DbOrTx,
+  companyId: string,
+  databaseIds: readonly string[],
+  actor?: RecordServiceActor,
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(databaseIds)];
+  if (uniqueIds.length === 0) return new Set();
+  if (!actor) return new Set(uniqueIds);
+
+  const [dbRows, permRows] = await Promise.all([
+    tx
+      .select()
+      .from(recordDatabases)
+      .where(and(eq(recordDatabases.companyId, companyId), inArray(recordDatabases.id, uniqueIds))),
+    tx
+      .select()
+      .from(recordDatabasePermissions)
+      .where(
+        and(
+          eq(recordDatabasePermissions.companyId, companyId),
+          inArray(recordDatabasePermissions.databaseId, uniqueIds),
+        ),
+      ),
+  ]);
+
+  const permsByDb = new Map<string, RecordDatabasePermissionRow[]>();
+  for (const p of permRows) {
+    const list = permsByDb.get(p.databaseId) ?? [];
+    list.push(p);
+    permsByDb.set(p.databaseId, list);
+  }
+
+  const readable = new Set<string>();
+  for (const dbRow of dbRows) {
+    const effective = evaluateEffectivePermissions(actor, dbRow, permsByDb.get(dbRow.id) ?? []);
+    if (effective.read) {
+      readable.add(dbRow.id);
+    }
+  }
+  return readable;
+}
+
+export async function resolveBoardUserRecordActor(
+  tx: DbOrTx,
+  companyId: string,
+  userId: string,
+): Promise<RecordServiceActor> {
+  const isLocalImplicit = userId === "board" || userId === "local-board";
+  if (isLocalImplicit) {
+    return {
+      actorType: "user",
+      actorId: userId,
+      userId,
+      agentId: null,
+      isLocalImplicit: true,
+      isInstanceAdmin: false,
+      membershipRole: "owner",
+    };
+  }
+
+  const [adminRow, membershipRow] = await Promise.all([
+    tx
+      .select({ id: instanceUserRoles.id })
+      .from(instanceUserRoles)
+      .where(
+        and(
+          eq(instanceUserRoles.userId, userId),
+          eq(instanceUserRoles.role, "instance_admin"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+    tx
+      .select({ membershipRole: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId),
+          eq(companyMemberships.status, "active"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+  ]);
+
+  return {
+    actorType: "user",
+    actorId: userId,
+    userId,
+    agentId: null,
+    isLocalImplicit: false,
+    isInstanceAdmin: Boolean(adminRow),
+    membershipRole: membershipRow?.membershipRole ?? null,
+  };
+}
+
+export async function assertCoordinatedTaskItemAuthorizedInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  item: CreateCoordinatedTasksInput["tasks"][number];
+  actor?: RecordServiceActor;
+  dbCache?: Map<string, RecordDatabaseRow>;
+}): Promise<{ effectiveProjectId: string | null }> {
+  const { tx, companyId, item, actor } = params;
+  const dbCache = params.dbCache ?? new Map<string, RecordDatabaseRow>();
+
+  const loadDb = async (databaseId: string): Promise<RecordDatabaseRow> => {
+    const cached = dbCache.get(databaseId);
+    if (cached) return cached;
+    const row = await resolveDatabaseOrThrow(tx, companyId, databaseId, { includeArchived: true });
+    dbCache.set(databaseId, row);
+    return row;
+  };
+
+  if (
+    actor?.actorType === "user" &&
+    actor.membershipRole === "viewer" &&
+    !actor.isInstanceAdmin &&
+    !actor.isLocalImplicit
+  ) {
+    throw forbidden("Company viewers cannot create tasks", {
+      code: "viewer_cannot_create_tasks",
+    });
+  }
+
+  if (item.records?.length) {
+    const recIds = [...new Set(item.records.map((r) => r.recordId))];
+    const foundRecs = await tx
+      .select({ id: records.id, databaseId: records.databaseId })
+      .from(records)
+      .where(and(eq(records.companyId, companyId), inArray(records.id, recIds)));
+    if (foundRecs.length !== recIds.length) {
+      throw notFound("One or more linked records were not found in this company");
+    }
+    const dbIds = [...new Set(foundRecs.map((r) => r.databaseId))];
+    for (const dbId of dbIds) {
+      const dbRow = await loadDb(dbId);
+      await assertDatabasePermission(tx, dbRow, actor, "update");
+    }
+  }
+
+  const fulfillIds = [...new Set(item.fulfillsRecordRequirementIds ?? [])];
+  const blockerIds = [...new Set(item.blockedByRecordRequirementIds ?? [])];
+  const allRrIds = [...new Set([...fulfillIds, ...blockerIds])];
+
+  if (allRrIds.length > 0) {
+    const foundRrs = await tx
+      .select({ id: recordRequirements.id, databaseId: records.databaseId })
+      .from(recordRequirements)
+      .innerJoin(records, eq(records.id, recordRequirements.recordId))
+      .where(
+        and(
+          eq(recordRequirements.companyId, companyId),
+          inArray(recordRequirements.id, allRrIds),
+        ),
+      );
+    if (foundRrs.length !== allRrIds.length) {
+      throw notFound("One or more referenced record requirements were not found");
+    }
+    const fulfillSet = new Set(fulfillIds);
+    for (const rr of foundRrs) {
+      const dbRow = await loadDb(rr.databaseId);
+      const action = fulfillSet.has(rr.id) ? "update" : "read";
+      await assertDatabasePermission(tx, dbRow, actor, action);
+    }
+  }
+
+  if (item.responsibilityId) {
+    await assertResponsibilityCoordinationAccessInTx({
+      tx,
+      responsibilityId: item.responsibilityId,
+      actor,
+      action: "edit",
+    });
+  }
+
+  let parentProjectId: string | null = null;
+  const authz = actor ? authorizationService(tx as Db) : null;
+  const authActor = actor ? toAuthorizationActorForRecords(actor, companyId) : null;
+
+  if (item.parentId) {
+    const [parentIssue] = await tx
+      .select({ id: issues.id, projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, item.parentId)))
+      .limit(1);
+    if (!parentIssue) throw notFound("Parent issue not found");
+    parentProjectId = parentIssue.projectId ?? null;
+
+    if (authz && authActor) {
+      const readDec = await authz.decide({
+        actor: authActor,
+        action: "issue:read",
+        resource: { type: "issue", companyId, issueId: parentIssue.id },
+      });
+      if (!readDec.allowed) {
+        throw forbidden(readDec.explanation || "Parent issue is not readable by this actor");
+      }
+      const mutateDec = await authz.decide({
+        actor: authActor,
+        action: "issue:mutate",
+        resource: { type: "issue", companyId, issueId: parentIssue.id },
+      });
+      if (!mutateDec.allowed) {
+        throw forbidden(mutateDec.explanation || "Parent issue cannot be modified by this actor");
+      }
+    }
+  }
+
+  const effectiveProjectId = item.projectId ?? parentProjectId ?? null;
+  if (effectiveProjectId) {
+    const [proj] = await tx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.id, effectiveProjectId)))
+      .limit(1);
+    if (!proj) throw notFound("Project not found");
+
+    if (authz && authActor) {
+      const projDec = await authz.decide({
+        actor: authActor,
+        action: "project:read",
+        resource: { type: "project", companyId, projectId: effectiveProjectId },
+      });
+      if (!projDec.allowed) {
+        throw forbidden(projDec.explanation || "Project is not accessible to this actor");
+      }
+    }
+  }
+
+  if (item.blockedByIssueIds?.length) {
+    const uniqueBlockers = [...new Set(item.blockedByIssueIds)];
+    const foundBlockers = await tx
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueBlockers)));
+    if (foundBlockers.length !== uniqueBlockers.length) {
+      throw notFound("One or more blocker issues were not found");
+    }
+    if (authz && authActor) {
+      for (const b of foundBlockers) {
+        const bDec = await authz.decide({
+          actor: authActor,
+          action: "issue:read",
+          resource: { type: "issue", companyId, issueId: b.id },
+        });
+        if (!bDec.allowed) {
+          throw forbidden(bDec.explanation || "Blocker issue is not readable by this actor");
+        }
+      }
+    }
+  }
+
+  if (authz && authActor && (actor?.actorType === "agent" || Boolean(item.assigneeAgentId))) {
+    const scope = {
+      projectId: effectiveProjectId,
+      parentIssueId: item.parentId ?? null,
+      assigneeAgentId: item.assigneeAgentId ?? null,
+      assigneeUserId: null,
+    };
+    const assignDec = await authz.decide({
+      actor: authActor,
+      action: "tasks:assign",
+      resource: { type: "issue", companyId, ...scope },
+      scope,
+    });
+    if (!assignDec.allowed) {
+      throw forbidden(assignDec.explanation || "Missing permission: tasks:assign");
+    }
+  }
+
+  if (item.assigneeAgentId) {
+    await assertAssignableAgent(tx as Db, companyId, item.assigneeAgentId, { kind: "work" });
+  }
+
+  return { effectiveProjectId };
+}
+
+export async function lockRecordRequirementsForDedupInTx(
+  tx: DbOrTx,
+  companyId: string,
+  recordRequirementIds: readonly string[],
+): Promise<void> {
+  const uniqueSorted = [...new Set(recordRequirementIds)].sort();
+  if (uniqueSorted.length === 0) return;
+  await (tx as Db)
+    .select({ id: recordRequirements.id })
+    .from(recordRequirements)
+    .where(
+      and(
+        eq(recordRequirements.companyId, companyId),
+        inArray(recordRequirements.id, uniqueSorted),
+      ),
+    )
+    .orderBy(asc(recordRequirements.id))
+    .for("update");
+}
+
+export async function assertResolvedIssueGraphAcyclicInTx(
+  tx: DbOrTx,
+  companyId: string,
+  proposedEdges: ReadonlyArray<{ blockerId: string; blockedId: string }>,
+): Promise<void> {
+  if (proposedEdges.length === 0) return;
+  for (const edge of proposedEdges) {
+    if (edge.blockerId === edge.blockedId) {
+      throw badRequest(
+        "Dependency cycle detected across resolved tasks (self-dependency after deduplication)",
+        { code: "dependency_cycle_detected" },
+      );
+    }
+  }
+
+  const existingEdges = await tx
+    .select({
+      blockerId: issueRelations.issueId,
+      blockedId: issueRelations.relatedIssueId,
+    })
+    .from(issueRelations)
+    .where(
+      and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks")),
+    );
+
+  const blockersByBlocked = new Map<string, Set<string>>();
+  const addEdge = (blockerId: string, blockedId: string) => {
+    let set = blockersByBlocked.get(blockedId);
+    if (!set) {
+      set = new Set<string>();
+      blockersByBlocked.set(blockedId, set);
+    }
+    set.add(blockerId);
+  };
+
+  for (const e of existingEdges) addEdge(e.blockerId, e.blockedId);
+  for (const e of proposedEdges) addEdge(e.blockerId, e.blockedId);
+
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (issueId: string) => {
+    const cur = state.get(issueId);
+    if (cur === "done") return;
+    if (cur === "visiting") {
+      throw badRequest("Dependency cycle detected across resolved tasks", {
+        code: "dependency_cycle_detected",
+      });
+    }
+    state.set(issueId, "visiting");
+    for (const blockerId of blockersByBlocked.get(issueId) ?? []) {
+      visit(blockerId);
+    }
+    state.set(issueId, "done");
+  };
+
+  const candidateRoots = new Set<string>();
+  for (const e of proposedEdges) {
+    candidateRoots.add(e.blockedId);
+    candidateRoots.add(e.blockerId);
+  }
+  for (const issueId of candidateRoots) {
+    visit(issueId);
+  }
 }

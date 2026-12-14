@@ -232,9 +232,13 @@ export const responsibilityLinkLookupQuerySchema = z.object({
   projectId: z.string().uuid().optional(),
   routineId: z.string().uuid().optional(),
   skillId: z.string().uuid().optional(),
+  recordDatabaseId: z.string().uuid().optional(),
 }).refine(
-  (value) => [value.projectId, value.issueId, value.routineId, value.skillId].filter((id) => id !== undefined).length === 1,
-  { message: "Provide exactly one of issueId, projectId, routineId or skillId" },
+  (value) =>
+    [value.projectId, value.issueId, value.routineId, value.skillId, value.recordDatabaseId].filter(
+      (id) => id !== undefined,
+    ).length === 1,
+  { message: "Provide exactly one of issueId, projectId, routineId, skillId or recordDatabaseId" },
 );
 
 export type ResponsibilityLinkLookupQuery = z.infer<typeof responsibilityLinkLookupQuerySchema>;

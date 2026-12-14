@@ -46,7 +46,11 @@ import {
   validateCompanyPrincipalsInValues,
 } from "./records-relations.js";
 import { validateAndSyncRecordFileColumnsInTx } from "./records-attachments.js";
-import { onRecordCreatedInTx, onRecordPatchedInTx } from "../coordination/index.js";
+import {
+  flushCoordinationUnblocksAfterRecordTx,
+  onRecordCreatedInTx,
+  onRecordPatchedInTx,
+} from "../coordination/index.js";
 
 async function loadAllColumnsForDatabase(
   tx: DbOrTx,
@@ -221,7 +225,8 @@ export async function createRecord(
   input: CreateCompanyRecordInput,
   actor?: RecordServiceActor,
 ): Promise<CompanyRecordDetail> {
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const detail = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
     const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
@@ -341,7 +346,14 @@ export async function createRecord(
       });
     }
 
-    await onRecordCreatedInTx({ tx, companyId, database, recordRow: createdRow, activeColumns });
+    const createdCoord = await onRecordCreatedInTx({
+      tx,
+      companyId,
+      database,
+      recordRow: createdRow,
+      activeColumns,
+    });
+    newlySatisfiedIds.push(...createdCoord.newlySatisfiedRecordRequirementIds);
 
     return hydrateCompanyRecordDetailInTx({
       tx,
@@ -352,6 +364,12 @@ export async function createRecord(
       actor,
     });
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return detail;
 }
 
 async function applyRecordPatchToExistingInTx(params: {
@@ -373,6 +391,7 @@ async function applyRecordPatchToExistingInTx(params: {
     issueIds?: string[];
   };
   actor?: RecordServiceActor;
+  newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const {
     tx,
@@ -582,7 +601,16 @@ async function applyRecordPatchToExistingInTx(params: {
     });
   }
 
-  await onRecordPatchedInTx({ tx, companyId, database, beforeRow: existingRecord, beforeDocMeta, afterRow: updatedRow, activeColumns });
+  const patchedCoord = await onRecordPatchedInTx({
+    tx,
+    companyId,
+    database,
+    beforeRow: existingRecord,
+    beforeDocMeta,
+    afterRow: updatedRow,
+    activeColumns,
+  });
+  params.newlySatisfiedIds?.push(...patchedCoord.newlySatisfiedRecordRequirementIds);
 
   return hydrateCompanyRecordDetailInTx({
     tx,
@@ -601,7 +629,8 @@ export async function updateRecord(
   input: UpdateCompanyRecordInput,
   actor?: RecordServiceActor,
 ): Promise<CompanyRecordDetail> {
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const detail = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const prelim = await findRecordWithDatabaseByIdOrThrow(
       tx,
@@ -645,8 +674,15 @@ export async function updateRecord(
       activeColumns,
       patch: input,
       actor,
+      newlySatisfiedIds,
     });
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return detail;
 }
 
 async function findExistingRecordForUpsertInTx(params: {
@@ -751,7 +787,8 @@ export async function upsertRecord(
   input: UpsertCompanyRecordInput,
   actor?: RecordServiceActor,
 ): Promise<UpsertCompanyRecordResponse> {
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
     const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
@@ -815,6 +852,7 @@ export async function upsertRecord(
           ...(input.issueIds !== undefined ? { issueIds: input.issueIds } : {}),
         },
         actor,
+        newlySatisfiedIds,
       });
       return { record: detail, created: false };
     };
@@ -954,7 +992,14 @@ export async function upsertRecord(
           });
         }
 
-        await onRecordCreatedInTx({ tx: sp, companyId, database, recordRow: inserted!, activeColumns });
+        const createdCoord = await onRecordCreatedInTx({
+          tx: sp,
+          companyId,
+          database,
+          recordRow: inserted!,
+          activeColumns,
+        });
+        newlySatisfiedIds.push(...createdCoord.newlySatisfiedRecordRequirementIds);
 
         const detail = await hydrateCompanyRecordDetailInTx({
           tx: sp,
@@ -984,4 +1029,10 @@ export async function upsertRecord(
       return updateMatchedRecord(racedRecord);
     }
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return res;
 }

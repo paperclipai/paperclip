@@ -564,6 +564,8 @@ export function RecordDetailContent({
       <RecordRequirementsSection
         companyId={companyId}
         recordId={record.id}
+        recordGeneration={record.generation}
+        documentRevision={record.document?.latestRevisionNumber ?? null}
         readOnly={!canUpdate}
       />
 

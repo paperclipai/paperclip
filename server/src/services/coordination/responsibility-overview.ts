@@ -36,6 +36,7 @@ import type {
   ResponsibilityCoordinationOverview,
   ResponsibilityCoordinationRoutineSummary,
   ResponsibilityCoordinationSkillSummary,
+  ResponsibilityMetricDirection,
   ResponsibilityPermissionDto,
   ResponsibilityPermissionPrincipalType,
 } from "@paperclipai/shared";
@@ -46,6 +47,7 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { buildMetricSummary, formatMetricValue, healthFromAttainment } from "../responsibilities.js";
 import { listRoutineEventTriggersForRoutinesInTx } from "./event-triggers.js";
 import { inspectWorkFrontier } from "./frontier.js";
 import { hydrateRequirementDtosInTx } from "./requirements.js";
@@ -55,6 +57,7 @@ import {
   detachDatabaseFromResponsibility,
   evaluateResponsibilityEffectivePermissions,
   extractReferencedSkillSlugs,
+  filterReadableDatabaseIdsInTx,
   loadResponsibilityStandardsForIssueInTx,
   putResponsibilityPermissions,
   putResponsibilityStandards,
@@ -76,7 +79,7 @@ export async function getResponsibilityCoordinationOverview(
   responsibilityId: string,
   actor?: RecordServiceActor,
 ): Promise<ResponsibilityCoordinationOverview> {
-  const { responsibility, effective } = await assertResponsibilityCoordinationAccessInTx({
+  const { responsibility, effective, permRows } = await assertResponsibilityCoordinationAccessInTx({
     tx: db,
     responsibilityId,
     actor,
@@ -110,22 +113,38 @@ export async function getResponsibilityCoordinationOverview(
   const standardsRevisionNumber = standardsDoc?.latestRevisionNumber ?? 0;
 
   // Optional numeric evaluation (only present when configured — never synthetic!)
+  const toNum = (v: number | string | null | undefined): number | null =>
+    v === null || v === undefined ? null : Number(v);
   let evaluation: ResponsibilityCoordinationOverview["responsibility"]["evaluation"] = null;
   if (responsibility.metricName) {
-    const unit = responsibility.metricUnit ? ` ${responsibility.metricUnit}` : "";
+    const metricSummary = buildMetricSummary({
+      kind: responsibility.metricKind,
+      name: responsibility.metricName,
+      unit: responsibility.metricUnit,
+      target: toNum(responsibility.metricTarget),
+      low: toNum(responsibility.metricLow),
+      high: toNum(responsibility.metricHigh),
+      current: toNum(responsibility.metricCurrent),
+      direction: (responsibility.metricDirection ?? null) as ResponsibilityMetricDirection | null,
+      updatedAt: responsibility.metricUpdatedAt ?? null,
+    });
     const valueLabel =
-      responsibility.metricCurrent !== null && responsibility.metricCurrent !== undefined
-        ? `${responsibility.metricCurrent}${unit}`
+      metricSummary?.current !== null && metricSummary?.current !== undefined
+        ? metricSummary.kind === "yes_no"
+          ? metricSummary.current >= 1
+            ? "Yes"
+            : "No"
+          : formatMetricValue(metricSummary.current, metricSummary.unit)
         : "Not measured yet";
     const targetLabel =
-      responsibility.metricKind === "range"
-        ? `${responsibility.metricLow ?? 0}–${responsibility.metricHigh ?? 0}${unit}`
-        : responsibility.metricKind === "yes_no"
+      metricSummary?.kind === "range"
+        ? `${formatMetricValue(metricSummary.low ?? 0, metricSummary.unit, false)}–${formatMetricValue(metricSummary.high ?? 0, metricSummary.unit)}`
+        : metricSummary?.kind === "yes_no"
           ? "Yes"
-          : `${responsibility.metricDirection === "at_most" ? "≤" : "≥"} ${responsibility.metricTarget ?? 0}${unit}`;
+          : `${metricSummary?.direction === "at_most" ? "≤" : "≥"} ${formatMetricValue(metricSummary?.target ?? 0, metricSummary?.unit ?? null)}`;
     const health =
       (responsibility.healthOverride as "on_track" | "at_risk" | "behind" | null) ??
-      (responsibility.metricCurrent === null ? "not_measured" : "on_track");
+      healthFromAttainment(metricSummary?.attainment ?? null);
     evaluation = {
       name: responsibility.metricName,
       valueLabel,
@@ -134,6 +153,7 @@ export async function getResponsibilityCoordinationOverview(
       updatedAt: responsibility.metricUpdatedAt
         ? responsibility.metricUpdatedAt.toISOString()
         : null,
+      metricSummary,
     };
   } else {
     const [primaryMetric] = await db
@@ -155,16 +175,40 @@ export async function getResponsibilityCoordinationOverview(
         .where(eq(responsibilityMetricReadings.metricId, primaryMetric.id))
         .orderBy(desc(responsibilityMetricReadings.recordedAt))
         .limit(1);
+      const metricSummary = buildMetricSummary({
+        kind: null,
+        name: primaryMetric.title,
+        unit: primaryMetric.unit ?? null,
+        target: toNum(primaryMetric.target),
+        low: null,
+        high: null,
+        current: latestReading ? toNum(latestReading.value) : null,
+        direction: (primaryMetric.direction ?? null) as ResponsibilityMetricDirection | null,
+        updatedAt: latestReading?.recordedAt ?? null,
+      });
       const unit = primaryMetric.unit ? ` ${primaryMetric.unit}` : "";
+      const health =
+        (responsibility.healthOverride as "on_track" | "at_risk" | "behind" | null) ??
+        (metricSummary?.target !== null && metricSummary?.target !== undefined
+          ? healthFromAttainment(metricSummary.attainment)
+          : latestReading
+            ? "on_track"
+            : "not_measured");
       evaluation = {
         name: primaryMetric.title,
-        valueLabel: latestReading ? `${latestReading.value}${unit}` : "Not measured yet",
+        valueLabel:
+          metricSummary?.current !== null && metricSummary?.current !== undefined
+            ? formatMetricValue(metricSummary.current, metricSummary.unit)
+            : latestReading
+              ? `${latestReading.value}${unit}`
+              : "Not measured yet",
         targetLabel:
-          primaryMetric.target !== null
-            ? `${primaryMetric.direction === "at_most" ? "≤" : "≥"} ${primaryMetric.target}${unit}`
+          metricSummary?.target !== null && metricSummary?.target !== undefined
+            ? `${metricSummary.direction === "at_most" ? "≤" : "≥"} ${formatMetricValue(metricSummary.target, metricSummary.unit)}`
             : "Tracked",
-        health: latestReading ? "on_track" : "not_measured",
+        health,
         updatedAt: latestReading ? latestReading.recordedAt.toISOString() : null,
+        metricSummary,
       };
     }
   }
@@ -207,7 +251,7 @@ export async function getResponsibilityCoordinationOverview(
           ),
         )
         .orderBy(asc(routineTriggers.createdAt)),
-      listRoutineEventTriggersForRoutinesInTx(db, companyId, routineIds),
+      listRoutineEventTriggersForRoutinesInTx(db, companyId, routineIds, actor),
       db
         .select({
           routineId: routineRuns.routineId,
@@ -308,8 +352,8 @@ export async function getResponsibilityCoordinationOverview(
     }
   }
 
-  // Linked databases (`M:N` via responsibility_database_links)
-  const dbLinkRows = await db
+  // Linked databases (`M:N` via responsibility_database_links), filtered by actor read permission
+  const rawDbLinkRows = await db
     .select({
       database: recordDatabases,
       position: responsibilityDatabaseLinks.position,
@@ -330,6 +374,13 @@ export async function getResponsibilityCoordinationOverview(
     )
     .orderBy(asc(responsibilityDatabaseLinks.position), asc(responsibilityDatabaseLinks.createdAt));
 
+  const readableLinkedDbIds = await filterReadableDatabaseIdsInTx(
+    db,
+    companyId,
+    rawDbLinkRows.map((d) => d.database.id),
+    actor,
+  );
+  const dbLinkRows = rawDbLinkRows.filter((d) => readableLinkedDbIds.has(d.database.id));
   const linkedDbIds = dbLinkRows.map((d) => d.database.id);
   const databaseSummaries: ResponsibilityCoordinationDatabaseSummary[] = [];
 
@@ -558,11 +609,24 @@ export async function getResponsibilityCoordinationOverview(
   }
   reqWhereClauses.push(or(...reqOrClauses)!);
 
-  const reqRows = await db
+  const rawReqRows = await db
     .select()
     .from(requirements)
     .where(and(...reqWhereClauses))
     .orderBy(asc(requirements.createdAt));
+
+  const reqOwnerDbIds = rawReqRows
+    .map((r) => r.ownerDatabaseId)
+    .filter((id): id is string => Boolean(id));
+  const readableReqDbIds = await filterReadableDatabaseIdsInTx(
+    db,
+    companyId,
+    reqOwnerDbIds,
+    actor,
+  );
+  const reqRows = rawReqRows.filter(
+    (r) => !r.ownerDatabaseId || readableReqDbIds.has(r.ownerDatabaseId),
+  );
 
   const hydratedReqs = await hydrateRequirementDtosInTx(db, companyId, reqRows);
   const requirementDtos = reqRows.map((r) => hydratedReqs.get(r.id)!);
@@ -617,10 +681,15 @@ export async function getResponsibilityCoordinationOverview(
   });
 
   // Frontier: pending reviews + active/blocked tasks
-  const frontier = await inspectWorkFrontier(db, companyId, {
-    responsibilityId: responsibility.id,
-    depth: 1,
-  });
+  const frontier = await inspectWorkFrontier(
+    db,
+    companyId,
+    {
+      responsibilityId: responsibility.id,
+      depth: 1,
+    },
+    actor,
+  );
 
   return {
     responsibility: {
@@ -638,6 +707,22 @@ export async function getResponsibilityCoordinationOverview(
       standardsDocumentId: responsibility.standardsDocumentId ?? null,
       standardsRevisionNumber,
       evaluation,
+      ...(effective.manage
+        ? {
+            permissions: permRows.map((r) => ({
+              id: r.id,
+              companyId: r.companyId,
+              responsibilityId: r.responsibilityId,
+              principalType: r.principalType,
+              principalId: r.principalId,
+              canRead: r.canRead,
+              canEdit: r.canEdit,
+              canManage: r.canManage,
+              createdAt: r.createdAt.toISOString(),
+              updatedAt: r.updatedAt.toISOString(),
+            })),
+          }
+        : {}),
       effectivePermissions: effective,
     },
     routines: routineSummaries,

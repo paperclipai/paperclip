@@ -175,15 +175,25 @@ export const coordinationApi = {
     ),
 
   listRoutineEventTriggers: (routineId: string) =>
-    api.get<{ triggers: RoutineEventTriggerDto[] }>(
-      `/routines/${encodeURIComponent(routineId)}/event-triggers`,
-    ),
+    api
+      .get<{ eventTriggers?: RoutineEventTriggerDto[]; triggers?: RoutineEventTriggerDto[] }>(
+        `/routines/${encodeURIComponent(routineId)}/event-triggers`,
+      )
+      .then((res) => ({
+        triggers: res.eventTriggers ?? res.triggers ?? [],
+        eventTriggers: res.eventTriggers ?? res.triggers ?? [],
+      })),
 
   upsertRoutineEventTrigger: (routineId: string, data: UpsertRoutineEventTriggerInput) =>
-    api.post<{ trigger: RoutineEventTriggerDto }>(
-      `/routines/${encodeURIComponent(routineId)}/event-triggers`,
-      data,
-    ),
+    api
+      .post<{ eventTrigger?: RoutineEventTriggerDto; trigger?: RoutineEventTriggerDto }>(
+        `/routines/${encodeURIComponent(routineId)}/event-triggers`,
+        data,
+      )
+      .then((res) => {
+        const trigger = (res.eventTrigger ?? res.trigger)!;
+        return { trigger, eventTrigger: trigger };
+      }),
 
   deleteRoutineEventTrigger: (routineId: string, triggerId: string) =>
     api.delete<{ deleted: boolean }>(

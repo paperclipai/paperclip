@@ -41,7 +41,7 @@ import {
   RuleSegmentsLine,
   SkillNameChip,
 } from "./CoordinationShared";
-import { RequirementInspectPopover } from "./RequirementInspectPopover";
+import { RequirementInspectPopover } from "./RecordRequirementsSection";
 
 export function RoutineCoordinationDrawerContent({
   companyId,
@@ -399,6 +399,7 @@ export function DatabaseCoordinationDrawerContent({
       }),
     enabled: Boolean(companyId && databaseSummary.path && dbDetailQuery.data),
   });
+  const recordsQueryView = useQueryView(recordsQuery);
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),
@@ -565,6 +566,14 @@ export function DatabaseCoordinationDrawerContent({
           action="load database"
           onRetry={dbQueryView.retry}
           retrying={dbQueryView.isFetching}
+        />
+      ) : recordsQueryView.kind === "error" && !recordsQuery.data ? (
+        <QueryErrorState
+          size="panel"
+          error={recordsQuery.error}
+          action="load database records"
+          onRetry={recordsQueryView.retry}
+          retrying={recordsQueryView.isFetching}
         />
       ) : dbDetail && resolvedView ? (
         activeLayout === "board" && boardGroupColumn ? (

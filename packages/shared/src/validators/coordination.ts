@@ -390,8 +390,7 @@ export const putResponsibilityPermissionsSchema = z
           .strict(),
       )
       .max(200)
-      .optional()
-      .default([]),
+      .optional(),
   })
   .strict();
 

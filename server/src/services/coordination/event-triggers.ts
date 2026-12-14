@@ -23,7 +23,13 @@ import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
-import type { DbOrTx } from "../records/common.js";
+import {
+  assertDatabasePermission,
+  type DbOrTx,
+  type RecordServiceActor,
+} from "../records/common.js";
+import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { filterReadableDatabaseIdsInTx } from "./responsibility-access.js";
 import {
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
@@ -75,6 +81,7 @@ export async function listRoutineEventTriggersForRoutinesInTx(
   tx: DbOrTx,
   companyId: string,
   routineIds: readonly string[],
+  actor?: RecordServiceActor,
 ): Promise<Map<string, RoutineEventTriggerDto[]>> {
   const out = new Map<string, RoutineEventTriggerDto[]>();
   if (routineIds.length === 0) return out;
@@ -97,7 +104,17 @@ export async function listRoutineEventTriggersForRoutinesInTx(
     )
     .orderBy(asc(routineEventTriggers.createdAt));
 
+  const readableDbIds = actor
+    ? await filterReadableDatabaseIdsInTx(
+        tx,
+        companyId,
+        rows.map((r) => r.trigger.watchDatabaseId),
+        actor,
+      )
+    : null;
+
   for (const r of rows) {
+    if (readableDbIds && !readableDbIds.has(r.trigger.watchDatabaseId)) continue;
     const list = out.get(r.trigger.routineId) ?? [];
     list.push(
       mapRoutineEventTriggerRow({
@@ -116,6 +133,7 @@ export async function upsertRoutineEventTrigger(
   db: Db,
   routineId: string,
   input: UpsertRoutineEventTriggerInput,
+  actor?: RecordServiceActor,
 ): Promise<RoutineEventTriggerDto> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
@@ -126,27 +144,17 @@ export async function upsertRoutineEventTrigger(
       .limit(1);
     if (!routine) throw notFound("Routine not found");
 
-    const [watchDb] = await tx
-      .select({
-        id: recordDatabases.id,
-        name: recordDatabases.name,
-        path: recordDatabases.path,
-      })
-      .from(recordDatabases)
-      .where(
-        and(
-          eq(recordDatabases.companyId, routine.companyId),
-          eq(recordDatabases.id, input.watchDatabaseId),
-          isNull(recordDatabases.archivedAt),
-        ),
-      )
-      .limit(1);
-    if (!watchDb) throw notFound("Watched record database not found");
+    const watchDb = await resolveDatabaseOrThrow(tx, routine.companyId, input.watchDatabaseId);
+    await assertDatabasePermission(tx, watchDb, actor, "read");
 
     let reqTitle: string | null = null;
     if (input.watchRequirementId) {
       const [reqRow] = await tx
-        .select({ id: requirements.id, title: requirements.title })
+        .select({
+          id: requirements.id,
+          title: requirements.title,
+          ownerDatabaseId: requirements.ownerDatabaseId,
+        })
         .from(requirements)
         .where(
           and(
@@ -156,6 +164,12 @@ export async function upsertRoutineEventTrigger(
         )
         .limit(1);
       if (!reqRow) throw notFound("Watched requirement not found");
+      if (reqRow.ownerDatabaseId && reqRow.ownerDatabaseId !== watchDb.id) {
+        const reqDb = await resolveDatabaseOrThrow(tx, routine.companyId, reqRow.ownerDatabaseId, {
+          includeArchived: true,
+        });
+        await assertDatabasePermission(tx, reqDb, actor, "read");
+      }
       reqTitle = reqRow.title;
     }
 
@@ -222,6 +236,7 @@ export async function upsertRoutineEventTrigger(
 
 export async function deleteRoutineEventTrigger(
   db: Db,
+  companyId: string,
   routineId: string,
   triggerId: string,
 ): Promise<boolean> {
@@ -229,6 +244,7 @@ export async function deleteRoutineEventTrigger(
     .delete(routineEventTriggers)
     .where(
       and(
+        eq(routineEventTriggers.companyId, companyId),
         eq(routineEventTriggers.routineId, routineId),
         eq(routineEventTriggers.id, triggerId),
       ),
@@ -247,10 +263,24 @@ async function enqueueTriggerBufferEventInTx(params: {
   now: Date;
 }): Promise<void> {
   const { tx, companyId, trigger, recordId, eventType, payload, now } = params;
-  const flushDeadline = new Date(now.getTime() + trigger.batchWindowSeconds * 1000);
+
+  // Serialize enqueue with flush ticks on the trigger row so a concurrent flush cannot clear nextFlushAt over new rows
+  const [lockedTrigger] = await tx
+    .select({
+      id: routineEventTriggers.id,
+      nextFlushAt: routineEventTriggers.nextFlushAt,
+      batchWindowSeconds: routineEventTriggers.batchWindowSeconds,
+    })
+    .from(routineEventTriggers)
+    .where(eq(routineEventTriggers.id, trigger.id))
+    .for("update")
+    .limit(1);
+  if (!lockedTrigger) return;
+
+  const flushDeadline = new Date(now.getTime() + lockedTrigger.batchWindowSeconds * 1000);
   const nextFlushAt =
-    trigger.nextFlushAt && trigger.nextFlushAt.getTime() <= flushDeadline.getTime()
-      ? trigger.nextFlushAt
+    lockedTrigger.nextFlushAt && lockedTrigger.nextFlushAt.getTime() <= flushDeadline.getTime()
+      ? lockedTrigger.nextFlushAt
       : flushDeadline;
 
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
@@ -571,14 +601,27 @@ export function coordinationDeadlinesService(
       for (const { trigger, dbPath, dbName } of dueTriggers) {
         if (!canContinue()) break;
 
+        // 2a. Non-destructively read the batch under a FOR UPDATE lock on the trigger row.
+        // Buffer rows remain durable in Postgres until dispatchRoutineBatch succeeds!
         const claimed = await db.transaction(async (rawTx) => {
           const tx = rawTx as unknown as DbOrTx;
+          const [locked] = await tx
+            .select({ id: routineEventTriggers.id })
+            .from(routineEventTriggers)
+            .where(eq(routineEventTriggers.id, trigger.id))
+            .for("update")
+            .limit(1);
+          if (!locked) return null;
+
           const buffered = await tx
             .select()
             .from(routineTriggerEventBuffer)
             .where(eq(routineTriggerEventBuffer.triggerId, trigger.id))
-            .orderBy(asc(routineTriggerEventBuffer.bufferedAt))
-            .limit(trigger.maxBatchSize + 1);
+            .orderBy(
+              asc(routineTriggerEventBuffer.bufferedAt),
+              asc(routineTriggerEventBuffer.id),
+            )
+            .limit(trigger.maxBatchSize);
 
           if (buffered.length === 0) {
             await tx
@@ -588,45 +631,20 @@ export function coordinationDeadlinesService(
             return null;
           }
 
-          const batch = buffered.slice(0, trigger.maxBatchSize);
-          const hasMore = buffered.length > trigger.maxBatchSize;
-          const nextFlushAt = hasMore
-            ? new Date(now.getTime() + Math.max(1, trigger.batchWindowSeconds) * 1000)
-            : null;
-
-          if (nextFlushAt) {
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, trigger.companyId);
-          }
-
-          await tx
-            .delete(routineTriggerEventBuffer)
-            .where(
-              inArray(
-                routineTriggerEventBuffer.id,
-                batch.map((b) => b.id),
-              ),
-            );
-
-          await tx
-            .update(routineEventTriggers)
-            .set({
-              nextFlushAt,
-              lastFiredAt: now,
-              updatedAt: now,
-            })
-            .where(eq(routineEventTriggers.id, trigger.id));
-
-          return batch;
+          return buffered;
         });
 
         if (!claimed || claimed.length === 0) continue;
+
+        // Deterministic idempotency key derived solely from the stable claimed buffer row IDs
+        const stableIdempotencyKey = `coord-trigger:${trigger.id}:${claimed[0]!.id}:${claimed[claimed.length - 1]!.id}:${claimed.length}`;
 
         try {
           await deps.dispatchRoutineBatch({
             routineId: trigger.routineId,
             companyId: trigger.companyId,
             triggerId: trigger.id,
-            idempotencyKey: `coord-trigger:${trigger.id}:${now.getTime()}:${claimed[0]!.id}`,
+            idempotencyKey: stableIdempotencyKey,
             payload: {
               coordinationTriggerId: trigger.id,
               kind: trigger.kind,
@@ -642,11 +660,61 @@ export function coordinationDeadlinesService(
               })),
             },
           });
+
+          // 2b. Acknowledge & delete dispatched rows under FOR UPDATE lock, recomputing nextFlushAt from any newly enqueued rows
+          await db.transaction(async (rawTx) => {
+            const tx = rawTx as unknown as DbOrTx;
+            await tx
+              .select({ id: routineEventTriggers.id })
+              .from(routineEventTriggers)
+              .where(eq(routineEventTriggers.id, trigger.id))
+              .for("update")
+              .limit(1);
+
+            await tx
+              .delete(routineTriggerEventBuffer)
+              .where(
+                inArray(
+                  routineTriggerEventBuffer.id,
+                  claimed.map((b) => b.id),
+                ),
+              );
+
+            const [nextRemaining] = await tx
+              .select({ bufferedAt: routineTriggerEventBuffer.bufferedAt })
+              .from(routineTriggerEventBuffer)
+              .where(eq(routineTriggerEventBuffer.triggerId, trigger.id))
+              .orderBy(asc(routineTriggerEventBuffer.bufferedAt))
+              .limit(1);
+
+            const nextFlushAt = nextRemaining
+              ? new Date(
+                  Math.max(
+                    now.getTime() + 1_000,
+                    nextRemaining.bufferedAt.getTime() + trigger.batchWindowSeconds * 1000,
+                  ),
+                )
+              : null;
+
+            if (nextFlushAt) {
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, trigger.companyId);
+            }
+
+            await tx
+              .update(routineEventTriggers)
+              .set({
+                nextFlushAt,
+                lastFiredAt: now,
+                updatedAt: now,
+              })
+              .where(eq(routineEventTriggers.id, trigger.id));
+          });
+
           flushedTriggers += 1;
         } catch (err) {
           logger.warn(
             { err, routineId: trigger.routineId, triggerId: trigger.id },
-            "failed to dispatch batched routine event trigger",
+            "failed to dispatch batched routine event trigger; retaining buffer for retry",
           );
         }
       }

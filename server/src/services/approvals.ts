@@ -9,7 +9,10 @@ import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
-import { syncRecordReviewFromBoardApproval } from "./coordination/reviews.js";
+import {
+  assertCanResolveRecordReviewBoardApproval,
+  syncRecordReviewFromBoardApproval,
+} from "./coordination/reviews.js";
 
 import { instanceSettingsService } from "./instance-settings.js";
 
@@ -91,6 +94,13 @@ export function approvalRecords(db: Db) {
       const existing = await getExistingApproval(id);
       if (existing.status !== "pending") {
         throw unprocessable("Only pending approvals can request revision");
+      }
+      if (existing.payload?.kind === "record_requirement_review") {
+        await assertCanResolveRecordReviewBoardApproval({
+          db,
+          approvalId: id,
+          userId: decidedByUserId,
+        });
       }
 
       const now = new Date();
@@ -207,8 +217,15 @@ export function approvalService(db: Db) {
       const result = await decideHire({ approvalId: id }, status, userId, note);
       return { approval: result!.approval!, applied: result!.applied };
     }
-    const resolved = await resolveApproval(id, status, userId, note);
     if (approval.payload?.kind === "record_requirement_review") {
+      await assertCanResolveRecordReviewBoardApproval({
+        db,
+        approvalId: id,
+        userId,
+      });
+    }
+    const resolved = await resolveApproval(id, status, userId, note);
+    if (resolved.applied && approval.payload?.kind === "record_requirement_review") {
       await syncRecordReviewFromBoardApproval({
         db,
         approvalId: id,

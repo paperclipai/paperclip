@@ -11,7 +11,7 @@ import {
   Repeat,
   Users,
 } from "lucide-react";
-import type { ResponsibilityAccessMode } from "@paperclipai/shared";
+import type { RequirementDto, ResponsibilityAccessMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { coordinationApi } from "@/api/coordination";
 import { describeError } from "@/api/errors";
@@ -19,8 +19,9 @@ import { responsibilitiesApi } from "@/api/responsibilities";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryView } from "@/components/QueryView";
+import { MetricGlance } from "@/components/responsibilities/MetricGlance";
+import { ResponsibilityHealthBadge } from "@/components/responsibilities/ResponsibilityHealthBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
-import { StatusGlyph } from "@/components/StatusGlyph";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -106,6 +107,16 @@ export function ResponsibilityCoordinationView({
 
   const overview = overviewQuery.data;
   const respTitle = overview?.responsibility.title;
+  const requirementsByDatabaseId = useMemo(() => {
+    const map = new Map<string, RequirementDto[]>();
+    for (const req of overview?.requirements ?? []) {
+      if (!req.ownerDatabaseId) continue;
+      const list = map.get(req.ownerDatabaseId);
+      if (list) list.push(req);
+      else map.set(req.ownerDatabaseId, [req]);
+    }
+    return map;
+  }, [overview?.requirements]);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -154,7 +165,6 @@ export function ResponsibilityCoordinationView({
     mutationFn: (accessMode: ResponsibilityAccessMode) =>
       coordinationApi.putResponsibilityPermissions(responsibilityId, {
         accessMode,
-        permissions: [],
       }),
     onSuccess: () => {
       setAccessDialogOpen(false);
@@ -561,7 +571,7 @@ export function ResponsibilityCoordinationView({
                 {databases.length > 0 ? (
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {databases.map((db) => {
-                      const dbReqs = requirements.filter((req) => req.ownerDatabaseId === db.id);
+                      const dbReqCount = requirementsByDatabaseId.get(db.id)?.length ?? 0;
                       return (
                         <button
                           key={db.id}
@@ -585,10 +595,10 @@ export function ResponsibilityCoordinationView({
                           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                             <span className="font-mono">{db.path}</span>
                             <span>· {db.recordCount} records</span>
-                            {dbReqs.length > 0 ? (
+                            {dbReqCount > 0 ? (
                               <span>
-                                · {dbReqs.length}{" "}
-                                {dbReqs.length === 1 ? "requirement" : "requirements"}
+                                · {dbReqCount}{" "}
+                                {dbReqCount === 1 ? "requirement" : "requirements"}
                               </span>
                             ) : null}
                           </div>
@@ -632,44 +642,36 @@ export function ResponsibilityCoordinationView({
               {responsibility.evaluation ? (
                 <section
                   aria-label="Evaluation"
-                  className="flex flex-col gap-2 rounded-xl border border-border/80 bg-background p-4"
+                  className="flex flex-col gap-2.5 rounded-xl border border-border/80 bg-background p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Gauge className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
                       <h2 className="text-sm font-semibold text-foreground">Evaluation</h2>
                     </div>
-                    <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <StatusGlyph
-                        status={
-                          responsibility.evaluation.health === "on_track"
-                            ? "done"
-                            : responsibility.evaluation.health === "at_risk"
-                              ? "monitoring"
-                              : responsibility.evaluation.health === "behind"
-                                ? "blocked"
-                                : "backlog"
-                        }
-                        size="sm"
-                      />
-                      <span className="capitalize">
-                        {responsibility.evaluation.health.replace(/_/g, " ")}
-                      </span>
-                    </span>
+                    <ResponsibilityHealthBadge health={responsibility.evaluation.health} />
                   </div>
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <span className="text-sm font-medium text-foreground">
-                      {responsibility.evaluation.name}
-                    </span>
-                    <div className="flex items-baseline gap-2 font-mono text-sm">
-                      <span className="font-semibold text-foreground">
-                        {responsibility.evaluation.valueLabel}
+                  {responsibility.evaluation.metricSummary ? (
+                    <MetricGlance
+                      metric={responsibility.evaluation.metricSummary}
+                      health={responsibility.evaluation.health}
+                      now={new Date()}
+                    />
+                  ) : (
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="text-sm font-medium text-foreground">
+                        {responsibility.evaluation.name}
                       </span>
-                      <span className="text-xs text-muted-foreground">
-                        Target: {responsibility.evaluation.targetLabel}
-                      </span>
+                      <div className="flex items-baseline gap-2 font-mono text-sm">
+                        <span className="font-semibold text-foreground">
+                          {responsibility.evaluation.valueLabel}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          Target: {responsibility.evaluation.targetLabel}
+                        </span>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </section>
               ) : null}
 
@@ -764,16 +766,13 @@ export function ResponsibilityCoordinationView({
                   : undefined
               }
               backLabel={returnDatabase ? returnDatabase.name : undefined}
-              onExpandFullPage={
+              fullPageHref={
                 selectedRoutine
-                  ? () => navigate(`/routines/${encodeURIComponent(selectedRoutine.id)}`)
+                  ? `/routines/${encodeURIComponent(selectedRoutine.id)}`
                   : selectedDatabase
-                    ? () => navigate(`/records/${selectedDatabase.path}`)
+                    ? `/records/${selectedDatabase.path}`
                     : drawerTarget?.kind === "record"
-                      ? () =>
-                          navigate(
-                            `/records/item/${encodeURIComponent(drawerTarget.recordId)}`,
-                          )
+                      ? `/records/item/${encodeURIComponent(drawerTarget.recordId)}`
                       : undefined
               }
               expandLabel={
@@ -795,9 +794,7 @@ export function ResponsibilityCoordinationView({
                   companyId={companyId}
                   responsibilityId={responsibility.id}
                   databaseSummary={selectedDatabase}
-                  standingRequirements={requirements.filter(
-                    (req) => req.ownerDatabaseId === selectedDatabase.id,
-                  )}
+                  standingRequirements={requirementsByDatabaseId.get(selectedDatabase.id) ?? []}
                   onOpenRecord={(recordId) =>
                     setDrawerTarget({
                       kind: "record",

@@ -338,6 +338,17 @@ function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClau
   }
 }
 
+export const MAX_COLLECTION_EVAL_RECORDS = 5_000;
+
+export class CollectionLimitExceededError extends Error {
+  readonly limit: number;
+  constructor(limit: number) {
+    super(`Collection exceeds ${limit.toLocaleString()} active records; narrow source filters.`);
+    this.name = "CollectionLimitExceededError";
+    this.limit = limit;
+  }
+}
+
 export async function loadCollectionCanonicalViewsInTx(
   tx: DbOrTx,
   companyId: string,
@@ -358,7 +369,8 @@ export async function loadCollectionCanonicalViewsInTx(
     return Array.isArray(val) ? val : [val];
   }
 
-  // Database collection source (capped at 500 active rows per predicate evaluation)
+  // Database collection source: evaluate the complete active collection up to MAX_COLLECTION_EVAL_RECORDS
+  // and fail closed explicitly if exceeded, never returning a silently truncated subset.
   const dbRecordIds = await tx
     .select({ id: records.id })
     .from(records)
@@ -370,7 +382,11 @@ export async function loadCollectionCanonicalViewsInTx(
       ),
     )
     .orderBy(asc(records.position), asc(records.createdAt))
-    .limit(500);
+    .limit(MAX_COLLECTION_EVAL_RECORDS + 1);
+
+  if (dbRecordIds.length > MAX_COLLECTION_EVAL_RECORDS) {
+    throw new CollectionLimitExceededError(MAX_COLLECTION_EVAL_RECORDS);
+  }
 
   const batch = await loadCanonicalRecordViewsBatchInTx(
     tx,

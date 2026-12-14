@@ -24,7 +24,7 @@ import { recordRoutes } from "../routes/records.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { approvalService } from "../services/approvals.js";
 import { coordinationDeadlinesService } from "../services/coordination/index.js";
-import { callCoordinationTool } from "../services/coordination-tools.js";
+import { callCoordinationTool } from "../services/coordination/index.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import { buildRunnerApiCatalog } from "../services/native-runtime/runner-api-catalog.js";
@@ -804,5 +804,371 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("enforces database permissions, designated Inbox review authorization, routine ownership, and task-assignment permissions", async () => {
+    const app = createTestApp();
+
+    // Create a non-admin member user and an unprivileged agent acting for that member (no tasks:assign)
+    const memberUserId = `user-member-${randomUUID()}`;
+    const designatedUserId = `user-designated-${randomUUID()}`;
+    await db.insert(authUsers).values([
+      {
+        id: memberUserId,
+        name: "Regular Member",
+        email: `${memberUserId}@example.test`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: designatedUserId,
+        name: "Designated Reviewer",
+        email: `${designatedUserId}@example.test`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: memberUserId,
+        membershipRole: "member",
+        status: "active",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: designatedUserId,
+        membershipRole: "member",
+        status: "active",
+      },
+    ]);
+
+    const [unprivAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "unprivileged-worker",
+        role: "engineer",
+        adapterType: "process",
+        status: "idle",
+      })
+      .returning();
+    const unprivAgentToken = `pck_unpriv_${randomUUID()}`;
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: unprivAgent!.id,
+      name: "unpriv-key",
+      keyHash: sha256(unprivAgentToken),
+      responsibleUserId: memberUserId,
+    });
+
+    // 1. Restricted database created by ownerUserId
+    const openDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "ops/open-items", name: "Open Items", accessMode: "company_open" })
+      .expect(201);
+    const restrictedDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "ops/restricted-secrets", name: "Restricted Secrets", accessMode: "restricted" })
+      .expect(201);
+
+    const secretRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${restrictedDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "sec-1", title: "Confidential Merger Target" })
+      .expect(201);
+
+    // 2. autoAttach targeting a restricted database when ownerDatabaseId is open -> 403
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("Authorization", `Bearer ${unprivAgentToken}`)
+      .send({
+        scope: "reusable",
+        key: "cross_db_sneak",
+        title: "Cross DB Sneak",
+        kind: "existence",
+        strength: "required",
+        ownerDatabaseId: openDb.body.id,
+        predicate: { kind: "record", recordId: "self", cel: "true" },
+        autoAttach: { databaseId: restrictedDb.body.id },
+      })
+      .expect(403);
+
+    // 3. Responsibility linked to restricted database by owner: overview & frontier redact restricted database for unprivAgent
+    const resp = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Corporate Strategy" })
+      .expect(201);
+    await request(app)
+      .post(`/api/responsibilities/${resp.body.id}/databases/${restrictedDb.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(201);
+
+    // Unprivileged agent cannot link a restricted database to a responsibility
+    const resp2 = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Public Ops" })
+      .expect(201);
+    await request(app)
+      .post(`/api/responsibilities/${resp2.body.id}/databases/${restrictedDb.body.id}`)
+      .set("Authorization", `Bearer ${unprivAgentToken}`)
+      .expect(403);
+
+    const unprivOverview = await request(app)
+      .get(`/api/responsibilities/${resp.body.id}/coordination`)
+      .set("Authorization", `Bearer ${unprivAgentToken}`)
+      .expect(200);
+    expect(unprivOverview.body.databases).toHaveLength(0);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/coordination/frontier?database=ops/restricted-secrets`)
+      .set("Authorization", `Bearer ${unprivAgentToken}`)
+      .expect(403);
+
+    // 4. Routine event-trigger ownership & watched-database permission
+    const [ownerRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Owner Routine",
+        assigneeAgentId: writerAgentId,
+        status: "active",
+        priority: "medium",
+        createdByUserId: ownerUserId,
+        responsibleUserId: ownerUserId,
+      })
+      .returning();
+
+    // Unprivileged agent cannot mutate triggers on another agent's routine
+    await request(app)
+      .post(`/api/routines/${ownerRoutine!.id}/event-triggers`)
+      .set("Authorization", `Bearer ${unprivAgentToken}`)
+      .send({
+        kind: "record_event",
+        watchDatabaseId: openDb.body.id,
+        eventTypes: ["created"],
+      })
+      .expect(403);
+
+    // Even on its own routine, unprivileged agent cannot watch a restricted database
+    const [unprivRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Unpriv Routine",
+        assigneeAgentId: unprivAgent!.id,
+        status: "active",
+        priority: "medium",
+        createdByUserId: memberUserId,
+        responsibleUserId: memberUserId,
+      })
+      .returning();
+    await request(app)
+      .post(`/api/routines/${unprivRoutine!.id}/event-triggers`)
+      .set("Authorization", `Bearer ${unprivAgentToken}`)
+      .send({
+        kind: "record_event",
+        watchDatabaseId: restrictedDb.body.id,
+        eventTypes: ["created"],
+      })
+      .expect(403);
+
+    // 5. Coordinated task creation enforces tasks:assign & database permissions
+    const viewerUserId = `viewer-user-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: viewerUserId,
+      name: "Viewer User",
+      email: `${viewerUserId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: viewerUserId,
+      membershipRole: "viewer",
+      status: "active",
+    });
+
+    await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", viewerUserId)
+      .send({
+        tasks: [{ title: "Viewer task creation attempt" }],
+      })
+      .expect(403);
+
+    const [viewerBackedAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "viewer-backed-caller",
+        role: "engineer",
+        adapterType: "process",
+        status: "idle",
+      })
+      .returning();
+    const viewerBackedToken = `pck_viewer_${randomUUID()}`;
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: viewerBackedAgent!.id,
+      name: "viewer-key",
+      keyHash: sha256(viewerBackedToken),
+      responsibleUserId: viewerUserId,
+    });
+    await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("Authorization", `Bearer ${viewerBackedToken}`)
+      .send({
+        tasks: [{ title: "Unauthorized assignment", assigneeAgentId: writerAgentId }],
+      })
+      .expect(403);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", memberUserId)
+      .send({
+        tasks: [
+          {
+            title: "Sneak link to secret record",
+            records: [{ recordId: secretRec.body.record.id, relationship: "work" }],
+          },
+        ],
+      })
+      .expect(403);
+
+    // 6. Inbox approval sync enforces designated reviewerUserId before mutating approval status
+    const openRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "item-1", title: "Launch Copy" })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        key: "designated_human_signoff",
+        title: "Designated Legal Sign-off",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: openDb.body.id,
+        reviewConfig: {
+          reviewerKind: "human",
+          reviewerUserId: designatedUserId,
+          disallowSelfReview: true,
+          invalidateOnChange: { body: true, columns: [] },
+        },
+        autoAttach: { databaseId: openDb.body.id },
+      })
+      .expect(201);
+
+    const reqReviewRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${openRec.body.record.id}/reviews/request`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ requirementKeys: ["designated_human_signoff"], note: "Please review" })
+      .expect(200);
+    const approvalId = reqReviewRes.body.requirements[0].approvalId as string;
+    expect(approvalId).toBeTruthy();
+
+    // Non-designated regular member cannot approve via Inbox approvalService
+    await expect(
+      approvalService(db).approve(approvalId, memberUserId, "Sneaky approval"),
+    ).rejects.toThrow(/designated reviewer/i);
+
+    const [stillPendingApproval] = await db
+      .select({ status: approvals.status })
+      .from(approvals)
+      .where(eq(approvals.id, approvalId));
+    expect(stillPendingApproval?.status).toBe("pending");
+
+    // Designated reviewer CAN approve via Inbox approvalService
+    await approvalService(db).approve(approvalId, designatedUserId, "Legal approved");
+    const afterReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${openRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(afterReqs.body.requirements[0].outcome).toBe("met");
+
+    // 7. Lookup responsibilities for record_database & preserve permission grants on accessMode change
+    await request(app)
+      .post(`/api/responsibilities/${resp2.body.id}/databases/${openDb.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(201);
+    const dbLookup = await request(app)
+      .get(`/api/companies/${companyId}/responsibility-links/lookup?recordDatabaseId=${openDb.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(dbLookup.body.responsibilities.map((r: { id: string }) => r.id)).toContain(resp2.body.id);
+
+    await request(app)
+      .put(`/api/responsibilities/${resp2.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: memberUserId,
+            canRead: true,
+            canEdit: true,
+            canManage: false,
+          },
+        ],
+      })
+      .expect(200);
+    const preservedPerms = await request(app)
+      .put(`/api/responsibilities/${resp2.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "company_open" })
+      .expect(200);
+    expect(preservedPerms.body.permissions).toHaveLength(1);
+    expect(preservedPerms.body.permissions[0].principalId).toBe(memberUserId);
+
+    // 8. Reject post-deduplication dependency cycles across resolved issueIds
+    const rrId = afterReqs.body.requirements[0].id as string;
+    await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        tasks: [
+          {
+            key: "seed",
+            title: "Seed fulfilling task",
+            fulfillsRecordRequirementIds: [rrId],
+          },
+        ],
+      })
+      .expect(201);
+    const cycleRes = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        tasks: [
+          {
+            key: "k1",
+            title: "Dedup A",
+            fulfillsRecordRequirementIds: [rrId],
+          },
+          {
+            key: "k2",
+            title: "Dedup B",
+            fulfillsRecordRequirementIds: [rrId],
+            blockedByKeys: ["k1"],
+          },
+        ],
+      })
+      .expect(400);
+    expect(cycleRes.body.error).toMatch(/cycle/i);
   });
 });

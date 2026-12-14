@@ -15,8 +15,9 @@ import {
   upsertRoutineEventTriggerSchema,
 } from "@paperclipai/shared";
 import { z } from "zod";
-import { notFound } from "../errors.js";
+import { forbidden, notFound, unauthorized } from "../errors.js";
 import {
+  accessService,
   attachDatabaseToResponsibility,
   createCoordinatedTasks,
   decideRecordReview,
@@ -37,13 +38,15 @@ import {
   putResponsibilityStandards,
   requestRecordReview,
   resolveRecordServiceActor,
+  routineService,
   setRecordRequirements,
   updateRequirement,
   upsertRequirement,
   upsertRoutineEventTrigger,
 } from "../services/index.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
-import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { agentPersonInCompany } from "./agent-person-authz.js";
+import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 const listRequirementsQuerySchema = z.object({
   responsibilityId: z.string().uuid().optional(),
@@ -62,8 +65,61 @@ export function coordinationRoutes(
   const router = Router();
   const heartbeat = opts.heartbeat ?? heartbeatService(db);
   const issuesSvc = issueService(db);
+  const routinesSvc = routineService(db);
+  const access = accessService(db);
   const checkIssueReady = async (issueId: string) =>
     (await issuesSvc.getDependencyReadiness(issueId)).isDependencyReady;
+
+  async function assertBoardCanAssignTasks(req: Request, companyId: string) {
+    assertCompanyAccess(req, companyId);
+    if (req.actor.type !== "board") return;
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+    const allowed = await access.canUser(companyId, req.actor.userId, "tasks:assign");
+    if (!allowed) {
+      throw forbidden("Missing permission: tasks:assign");
+    }
+  }
+
+  async function agentActsForRoutinePerson(
+    req: Request,
+    routine: { companyId: string; responsibleUserId: string | null },
+  ) {
+    const person = await agentPersonInCompany(db, req, routine.companyId);
+    return person && routine.responsibleUserId === person.userId ? person.userId : null;
+  }
+
+  async function assertCanManageExistingRoutine(req: Request, routineId: string) {
+    const routine = await routinesSvc.get(routineId);
+    if (!routine || !hasCompanyAccess(req, routine.companyId)) {
+      throw notFound("Routine not found");
+    }
+    assertCompanyAccess(req, routine.companyId);
+    if (req.actor.type === "board") return routine;
+    if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    if (
+      routine.assigneeAgentId !== req.actor.agentId &&
+      !(await agentActsForRoutinePerson(req, routine))
+    ) {
+      throw forbidden(
+        "Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for",
+      );
+    }
+    return routine;
+  }
+
+  async function assertAgentCanAssign(
+    req: Request,
+    routine: { companyId: string; responsibleUserId: string | null },
+    runsIt: boolean,
+  ) {
+    if (req.actor.type !== "agent" || runsIt) return;
+    const actsFor = await agentActsForRoutinePerson(req, routine);
+    if (!actsFor || !(await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
+      throw forbidden(
+        "Agents can change routine triggers only on routines they run, unless the person they act for may assign tasks",
+      );
+    }
+  }
 
   async function logCoordActivity(
     req: Request,
@@ -96,9 +152,9 @@ export function coordinationRoutes(
     assertAuthenticated(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
     const query = listRequirementsQuerySchema.parse(req.query);
-    const items = await listRequirements(db, companyId, query);
+    const items = await listRequirements(db, companyId, query, actor);
     res.json({ requirements: items });
   });
 
@@ -122,8 +178,13 @@ export function coordinationRoutes(
     assertAuthenticated(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    await resolveRecordServiceActor(db, req, companyId);
-    const requirement = await getRequirement(db, companyId, req.params.requirementId as string);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const requirement = await getRequirement(
+      db,
+      companyId,
+      req.params.requirementId as string,
+      actor,
+    );
     res.json({ requirement });
   });
 
@@ -318,9 +379,9 @@ export function coordinationRoutes(
     assertAuthenticated(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
     const query = inspectWorkFrontierQuerySchema.parse(req.query);
-    const frontier = await inspectWorkFrontier(db, companyId, query);
+    const frontier = await inspectWorkFrontier(db, companyId, query, actor);
     res.json(frontier);
   });
 
@@ -486,22 +547,24 @@ export function coordinationRoutes(
     const routineId = req.params.routineId as string;
     const companyId = await resolveRoutineCompanyId(routineId);
     assertCompanyAccess(req, companyId);
-    await resolveRecordServiceActor(db, req, companyId);
-    const map = await listRoutineEventTriggersForRoutinesInTx(db, companyId, [routineId]);
-    res.json({ eventTriggers: map.get(routineId) ?? [] });
+    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const map = await listRoutineEventTriggersForRoutinesInTx(db, companyId, [routineId], actor);
+    const list = map.get(routineId) ?? [];
+    res.json({ eventTriggers: list, triggers: list });
   });
 
   router.post("/routines/:routineId/event-triggers", async (req, res) => {
     assertAuthenticated(req);
     const routineId = req.params.routineId as string;
-    const companyId = await resolveRoutineCompanyId(routineId);
-    assertCompanyAccess(req, companyId);
-    await resolveRecordServiceActor(db, req, companyId);
+    const routine = await assertCanManageExistingRoutine(req, routineId);
+    await assertBoardCanAssignTasks(req, routine.companyId);
+    await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    const actor = await resolveRecordServiceActor(db, req, routine.companyId);
     const body = upsertRoutineEventTriggerSchema.parse(req.body);
-    const trigger = await upsertRoutineEventTrigger(db, routineId, body);
+    const trigger = await upsertRoutineEventTrigger(db, routineId, body, actor);
     await logCoordActivity(
       req,
-      companyId,
+      routine.companyId,
       "routine.event_trigger_upserted",
       "routine",
       routineId,
@@ -511,24 +574,26 @@ export function coordinationRoutes(
         watchDatabaseId: trigger.watchDatabaseId,
       },
     );
-    res.status(201).json({ eventTrigger: trigger });
+    res.status(201).json({ eventTrigger: trigger, trigger });
   });
 
   router.delete("/routines/:routineId/event-triggers/:triggerId", async (req, res) => {
     assertAuthenticated(req);
     const routineId = req.params.routineId as string;
-    const companyId = await resolveRoutineCompanyId(routineId);
-    assertCompanyAccess(req, companyId);
-    await resolveRecordServiceActor(db, req, companyId);
+    const routine = await assertCanManageExistingRoutine(req, routineId);
+    await assertBoardCanAssignTasks(req, routine.companyId);
+    await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    await resolveRecordServiceActor(db, req, routine.companyId);
     const deleted = await deleteRoutineEventTrigger(
       db,
+      routine.companyId,
       routineId,
       req.params.triggerId as string,
     );
     if (!deleted) throw notFound("Routine event trigger not found");
     await logCoordActivity(
       req,
-      companyId,
+      routine.companyId,
       "routine.event_trigger_deleted",
       "routine",
       routineId,

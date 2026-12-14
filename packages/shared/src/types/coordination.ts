@@ -1,5 +1,6 @@
 import type { IssueStatus } from "../constants.js";
 import type { RecordFilterClause, RecordStatusGroup, RecordView } from "./records.js";
+import type { ResponsibilityMetricSummary } from "./responsibility.js";
 
 export const REQUIREMENT_KINDS = ["existence", "state", "quantity", "quality", "temporal"] as const;
 export type RequirementKind = (typeof REQUIREMENT_KINDS)[number];
@@ -361,6 +362,7 @@ export interface InspectWorkFrontierResponse {
     count: number;
     titles: string[];
   };
+  isTruncated?: boolean;
   isConverged: boolean;
 }
 
@@ -477,7 +479,9 @@ export interface ResponsibilityCoordinationOverview {
       targetLabel: string;
       health: "on_track" | "at_risk" | "behind" | "not_measured";
       updatedAt: string | null;
+      metricSummary?: ResponsibilityMetricSummary | null;
     } | null;
+    permissions?: ResponsibilityPermissionDto[];
     effectivePermissions: {
       read: boolean;
       edit: boolean;

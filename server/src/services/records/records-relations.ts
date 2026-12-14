@@ -32,6 +32,7 @@ import {
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
 import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
+import { onRecordPatchedInTx } from "../coordination/index.js";
 
 export async function validateCompanyPrincipalsInValues(params: {
   tx: DbOrTx;
@@ -640,6 +641,7 @@ export async function modifyRecordRelationsInTx(params: {
   input: ModifyRecordRelationsInput;
   action: "add" | "remove";
   actor?: RecordServiceActor;
+  newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, action, actor } = params;
   await assertDatabasePermission(tx, database, actor, "update");
@@ -721,12 +723,27 @@ export async function modifyRecordRelationsInTx(params: {
     throw new RecordGenerationConflictError(currentDetail);
   }
 
-  await reconcileDependentsForEntityInTx({
+  const patchedCoord = await onRecordPatchedInTx({
     tx,
     companyId,
-    recordId: updatedRecord.id,
-    databaseId: database.id,
+    database,
+    beforeRow: recordRow,
+    afterRow: updatedRecord,
+    activeColumns,
   });
+  const targetUuids = input.targetRecords.filter((id) => isUuid(id));
+  const targetDepRes =
+    targetUuids.length > 0
+      ? await reconcileDependentsForEntityInTx({
+          tx,
+          companyId,
+          recordIds: targetUuids,
+        })
+      : { newlySatisfiedRecordRequirementIds: [] };
+  params.newlySatisfiedIds?.push(
+    ...patchedCoord.newlySatisfiedRecordRequirementIds,
+    ...targetDepRes.newlySatisfiedRecordRequirementIds,
+  );
 
   return hydrateCompanyRecordDetailInTx({
     tx,

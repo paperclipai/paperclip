@@ -48,6 +48,7 @@ import {
 import {
   responsibilityService,
   type ResponsibilityLinkTarget,
+  type ResponsibilityLookupTarget,
   type ResponsibilityReadScope,
 } from "../services/responsibilities.js";
 import { AGENT_PERSON_RULE, agentActsForResponsibilityOwner, agentPersonInCompany } from "./agent-person-authz.js";
@@ -73,11 +74,19 @@ function linkTargetType(link: { projectId: string | null; issueId: string | null
   return link.projectId ? "project" : link.issueId ? "issue" : link.routineId ? "routine" : "skill";
 }
 
-function linkTarget(body: LinkResponsibility | ResponsibilityLinkLookupQuery): ResponsibilityLinkTarget {
+function linkTarget(body: LinkResponsibility): ResponsibilityLinkTarget {
   if (body.projectId) return { kind: "project", id: body.projectId };
   if (body.issueId) return { kind: "issue", id: body.issueId };
   if (body.skillId) return { kind: "skill", id: body.skillId };
   return { kind: "routine", id: body.routineId! };
+}
+
+function lookupTarget(query: ResponsibilityLinkLookupQuery): ResponsibilityLookupTarget {
+  if (query.recordDatabaseId) return { kind: "record_database", id: query.recordDatabaseId };
+  if (query.projectId) return { kind: "project", id: query.projectId };
+  if (query.issueId) return { kind: "issue", id: query.issueId };
+  if (query.skillId) return { kind: "skill", id: query.skillId };
+  return { kind: "routine", id: query.routineId! };
 }
 
 export function boardCanManageResponsibilityOwner(req: Request, _companyId: string, ownerUserId: string) {
@@ -665,7 +674,16 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const companyId = req.params.companyId as string;
     await assertCompanyRead(req, companyId);
     const query = responsibilityLinkLookupQuerySchema.parse(req.query);
-    const responsibilities = await svc.lookup(companyId, await dashboardOwner(db, req, companyId), linkTarget(query), await readScope(req, companyId));
+    const recordActor = query.recordDatabaseId
+      ? await resolveRecordServiceActor(db, req, companyId)
+      : undefined;
+    const responsibilities = await svc.lookup(
+      companyId,
+      await dashboardOwner(db, req, companyId),
+      lookupTarget(query),
+      await readScope(req, companyId),
+      { recordActor },
+    );
     res.json({ responsibilities });
   });
 

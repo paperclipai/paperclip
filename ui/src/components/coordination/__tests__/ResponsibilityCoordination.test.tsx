@@ -433,7 +433,7 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     expect(text).not.toContain("Sends to");
   });
 
-  it("renders the optional Evaluation section when an evaluation metric is configured", async () => {
+  it("renders the optional Evaluation section with MetricGlance when metricSummary is configured", async () => {
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableRecords: true,
       enableResponsibilities: true,
@@ -446,6 +446,20 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
           targetLabel: "≥ 40%",
           health: "at_risk",
           updatedAt: "2026-12-14T00:00:00.000Z",
+          metricSummary: {
+            kind: "percentage",
+            name: "AI Answer Share",
+            unit: "%",
+            target: 40,
+            low: null,
+            high: null,
+            current: 34,
+            direction: "at_least",
+            attainment: 0.85,
+            statusRule: "On track at 40% or more",
+            updatedAt: new Date("2026-12-14T00:00:00.000Z"),
+            stale: false,
+          },
         },
       }),
     );
@@ -456,6 +470,43 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     expect(text).toContain("Evaluation");
     expect(text).toContain("AI Answer Share");
     expect(text).toContain("34%");
-    expect(text).toContain("Target: ≥ 40%");
+    expect(text).toContain("of 40%");
+    expect(text).toContain("At risk");
+  });
+
+  it("renders realistic multi-database and multi-requirement counts accurately", async () => {
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableRecords: true,
+      enableResponsibilities: true,
+    });
+    const base = buildOverviewFixture();
+    const databases = Array.from({ length: 20 }, (_, i) => ({
+      ...base.databases[0]!,
+      id: `db-${i}`,
+      name: `Tracker ${i}`,
+      path: `ops/tracker-${i}`,
+      recordCount: (i + 1) * 5,
+    }));
+    const requirements = Array.from({ length: 100 }, (_, i) => ({
+      ...base.requirements[0]!,
+      id: `req-${i}`,
+      key: `rule_${i}`,
+      title: `Rule ${i}`,
+      ownerDatabaseId: `db-${i % 20}`,
+      ownerDatabaseName: `Tracker ${i % 20}`,
+      ownerDatabasePath: `ops/tracker-${i % 20}`,
+    }));
+    mockCoordinationApi.getResponsibilityOverview.mockResolvedValue({
+      ...base,
+      databases,
+      requirements,
+    });
+
+    await renderResponsibilityPage();
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("Tracker 0");
+    expect(text).toContain("Tracker 19");
+    expect(text).toContain("5 requirements");
   });
 });

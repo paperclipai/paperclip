@@ -723,3 +723,140 @@ export function evaluateCelAst(root: CelAstNode, baseContext: Record<string, unk
 
   return evalNode(root, normalizedBase);
 }
+
+import type { CoordinationPredicate } from "./types/coordination.js";
+
+export const MAX_COORDINATION_CEL_LENGTH = 2048;
+export const MAX_COORDINATION_CEL_AST_DEPTH = 24;
+export const MAX_COORDINATION_CEL_AST_NODES = 256;
+export const MAX_COORDINATION_PREDICATE_DEPTH = 12;
+
+export interface CelAstInspection {
+  depth: number;
+  nodeCount: number;
+  referencedRelationKeys: string[];
+  referencedPropertyKeys: string[];
+}
+
+export class CoordinationCelValidationError extends Error {
+  readonly code = "invalid_coordination_cel";
+  constructor(message: string) {
+    super(message);
+    this.name = "CoordinationCelValidationError";
+  }
+}
+
+export function inspectAndValidateCelExpression(expression: string): CelAstInspection {
+  const trimmed = expression.trim();
+  if (!trimmed) {
+    throw new CoordinationCelValidationError("CEL expression must not be empty");
+  }
+  if (trimmed.length > MAX_COORDINATION_CEL_LENGTH) {
+    throw new CoordinationCelValidationError(
+      `CEL expression exceeds maximum length of ${MAX_COORDINATION_CEL_LENGTH} characters`,
+    );
+  }
+
+  let ast: CelAstNode;
+  try {
+    ast = parseCelAst(trimmed);
+  } catch (err) {
+    const message = err instanceof CelSyntaxError ? err.message : err instanceof Error ? err.message : String(err);
+    throw new CoordinationCelValidationError(`Invalid CEL syntax: ${message}`);
+  }
+
+  let maxDepth = 0;
+  let nodeCount = 0;
+  const relationKeys = new Set<string>();
+  const propertyKeys = new Set<string>();
+
+  const walk = (current: CelAstNode, depth: number) => {
+    nodeCount += 1;
+    if (depth > maxDepth) maxDepth = depth;
+    if (depth > MAX_COORDINATION_CEL_AST_DEPTH) {
+      throw new CoordinationCelValidationError(
+        `CEL expression exceeds maximum AST depth of ${MAX_COORDINATION_CEL_AST_DEPTH}`,
+      );
+    }
+    if (nodeCount > MAX_COORDINATION_CEL_AST_NODES) {
+      throw new CoordinationCelValidationError(
+        `CEL expression exceeds maximum AST node count of ${MAX_COORDINATION_CEL_AST_NODES}`,
+      );
+    }
+
+    const chain = extractCelMemberChain(current);
+    if (chain) {
+      if (chain[0] === "rel" && chain[1]) {
+        relationKeys.add(chain[1]);
+      }
+      if ((chain[0] === "r" || chain[0] === "self" || chain[0] === "record") && chain[1] === "props" && chain[2]) {
+        propertyKeys.add(chain[2]);
+      }
+    }
+
+    for (const child of collectCelChildNodes(current)) {
+      walk(child, depth + 1);
+    }
+  };
+
+  walk(ast, 1);
+
+  return {
+    depth: maxDepth,
+    nodeCount,
+    referencedRelationKeys: Array.from(relationKeys),
+    referencedPropertyKeys: Array.from(propertyKeys),
+  };
+}
+
+export function validateCoordinationPredicate(
+  predicate: CoordinationPredicate,
+  depth = 1,
+): void {
+  if (depth > MAX_COORDINATION_PREDICATE_DEPTH) {
+    throw new CoordinationCelValidationError(
+      `Predicate combinator nesting exceeds maximum depth of ${MAX_COORDINATION_PREDICATE_DEPTH}`,
+    );
+  }
+
+  switch (predicate.kind) {
+    case "record":
+      inspectAndValidateCelExpression(predicate.cel);
+      return;
+    case "collection":
+      inspectAndValidateCelExpression(predicate.cel);
+      return;
+    case "task":
+      if (predicate.cel !== undefined) {
+        inspectAndValidateCelExpression(predicate.cel);
+      }
+      return;
+    case "requirement":
+      if (!predicate.recordRequirementId.trim()) {
+        throw new CoordinationCelValidationError("Requirement predicate requires recordRequirementId");
+      }
+      return;
+    case "time":
+      if (!predicate.notBefore && !predicate.afterRequirement) {
+        throw new CoordinationCelValidationError(
+          "Time predicate must specify notBefore or afterRequirement",
+        );
+      }
+      if (predicate.notBefore && Number.isNaN(Date.parse(predicate.notBefore))) {
+        throw new CoordinationCelValidationError(`Invalid ISO-8601 timestamp: ${predicate.notBefore}`);
+      }
+      return;
+    case "all":
+    case "any":
+      if (predicate.predicates.length === 0) {
+        throw new CoordinationCelValidationError(`'${predicate.kind}' predicate must contain at least 1 child`);
+      }
+      for (const child of predicate.predicates) {
+        validateCoordinationPredicate(child, depth + 1);
+      }
+      return;
+    case "not":
+      validateCoordinationPredicate(predicate.predicate, depth + 1);
+      return;
+  }
+}

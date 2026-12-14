@@ -1,9 +1,17 @@
 import {
   CelSyntaxError,
+  CoordinationCelValidationError,
+  MAX_COORDINATION_CEL_AST_DEPTH,
+  MAX_COORDINATION_CEL_AST_NODES,
+  MAX_COORDINATION_CEL_LENGTH,
+  MAX_COORDINATION_PREDICATE_DEPTH,
   collectCelChildNodes,
   evaluateCelAst,
   extractCelMemberChain,
+  inspectAndValidateCelExpression,
   parseCelAst,
+  validateCoordinationPredicate,
+  type CelAstInspection,
   type CelAstNode,
 } from "./coordination-cel-engine.js";
 import type {
@@ -18,140 +26,16 @@ import type {
   StructuredHumanRule,
 } from "./types/coordination.js";
 
-export const MAX_COORDINATION_CEL_LENGTH = 2048;
-export const MAX_COORDINATION_CEL_AST_DEPTH = 24;
-export const MAX_COORDINATION_CEL_AST_NODES = 256;
-export const MAX_COORDINATION_PREDICATE_DEPTH = 12;
-
-export interface CelAstInspection {
-  depth: number;
-  nodeCount: number;
-  referencedRelationKeys: string[];
-  referencedPropertyKeys: string[];
-}
-
-export class CoordinationCelValidationError extends Error {
-  readonly code = "invalid_coordination_cel";
-  constructor(message: string) {
-    super(message);
-    this.name = "CoordinationCelValidationError";
-  }
-}
-
-export function inspectAndValidateCelExpression(expression: string): CelAstInspection {
-  const trimmed = expression.trim();
-  if (!trimmed) {
-    throw new CoordinationCelValidationError("CEL expression must not be empty");
-  }
-  if (trimmed.length > MAX_COORDINATION_CEL_LENGTH) {
-    throw new CoordinationCelValidationError(
-      `CEL expression exceeds maximum length of ${MAX_COORDINATION_CEL_LENGTH} characters`,
-    );
-  }
-
-  let ast: CelAstNode;
-  try {
-    ast = parseCelAst(trimmed);
-  } catch (err) {
-    const message = err instanceof CelSyntaxError ? err.message : err instanceof Error ? err.message : String(err);
-    throw new CoordinationCelValidationError(`Invalid CEL syntax: ${message}`);
-  }
-
-  let maxDepth = 0;
-  let nodeCount = 0;
-  const relationKeys = new Set<string>();
-  const propertyKeys = new Set<string>();
-
-  const walk = (current: CelAstNode, depth: number) => {
-    nodeCount += 1;
-    if (depth > maxDepth) maxDepth = depth;
-    if (depth > MAX_COORDINATION_CEL_AST_DEPTH) {
-      throw new CoordinationCelValidationError(
-        `CEL expression exceeds maximum AST depth of ${MAX_COORDINATION_CEL_AST_DEPTH}`,
-      );
-    }
-    if (nodeCount > MAX_COORDINATION_CEL_AST_NODES) {
-      throw new CoordinationCelValidationError(
-        `CEL expression exceeds maximum AST node count of ${MAX_COORDINATION_CEL_AST_NODES}`,
-      );
-    }
-
-    const chain = extractCelMemberChain(current);
-    if (chain) {
-      if (chain[0] === "rel" && chain[1]) {
-        relationKeys.add(chain[1]);
-      }
-      if ((chain[0] === "r" || chain[0] === "self" || chain[0] === "record") && chain[1] === "props" && chain[2]) {
-        propertyKeys.add(chain[2]);
-      }
-    }
-
-    for (const child of collectCelChildNodes(current)) {
-      walk(child, depth + 1);
-    }
-  };
-
-  walk(ast, 1);
-
-  return {
-    depth: maxDepth,
-    nodeCount,
-    referencedRelationKeys: Array.from(relationKeys),
-    referencedPropertyKeys: Array.from(propertyKeys),
-  };
-}
-
-export function validateCoordinationPredicate(
-  predicate: CoordinationPredicate,
-  depth = 1,
-): void {
-  if (depth > MAX_COORDINATION_PREDICATE_DEPTH) {
-    throw new CoordinationCelValidationError(
-      `Predicate combinator nesting exceeds maximum depth of ${MAX_COORDINATION_PREDICATE_DEPTH}`,
-    );
-  }
-
-  switch (predicate.kind) {
-    case "record":
-      inspectAndValidateCelExpression(predicate.cel);
-      return;
-    case "collection":
-      inspectAndValidateCelExpression(predicate.cel);
-      return;
-    case "task":
-      if (predicate.cel !== undefined) {
-        inspectAndValidateCelExpression(predicate.cel);
-      }
-      return;
-    case "requirement":
-      if (!predicate.recordRequirementId.trim()) {
-        throw new CoordinationCelValidationError("Requirement predicate requires recordRequirementId");
-      }
-      return;
-    case "time":
-      if (!predicate.notBefore && !predicate.afterRequirement) {
-        throw new CoordinationCelValidationError(
-          "Time predicate must specify notBefore or afterRequirement",
-        );
-      }
-      if (predicate.notBefore && Number.isNaN(Date.parse(predicate.notBefore))) {
-        throw new CoordinationCelValidationError(`Invalid ISO-8601 timestamp: ${predicate.notBefore}`);
-      }
-      return;
-    case "all":
-    case "any":
-      if (predicate.predicates.length === 0) {
-        throw new CoordinationCelValidationError(`'${predicate.kind}' predicate must contain at least 1 child`);
-      }
-      for (const child of predicate.predicates) {
-        validateCoordinationPredicate(child, depth + 1);
-      }
-      return;
-    case "not":
-      validateCoordinationPredicate(predicate.predicate, depth + 1);
-      return;
-  }
-}
+export {
+  CoordinationCelValidationError,
+  MAX_COORDINATION_CEL_AST_DEPTH,
+  MAX_COORDINATION_CEL_AST_NODES,
+  MAX_COORDINATION_CEL_LENGTH,
+  MAX_COORDINATION_PREDICATE_DEPTH,
+  inspectAndValidateCelExpression,
+  validateCoordinationPredicate,
+  type CelAstInspection,
+};
 
 export function evaluateCelBoolean(expression: string, context: Record<string, unknown>): boolean {
   let ast: CelAstNode;
@@ -467,7 +351,8 @@ export async function evaluateCoordinationPredicate(
       );
       const unmet = results.filter((r) => !r.satisfied);
       let nextEvalAt: Date | null = null;
-      for (const res of unmet) {
+      const deadlineSources = unmet.length === 0 ? results : results;
+      for (const res of deadlineSources) {
         nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
       }
       if (unmet.length === 0) {
@@ -475,7 +360,7 @@ export async function evaluateCoordinationPredicate(
           satisfied: true,
           reason: "All conditions met.",
           progressLabel: results.find((r) => r.progressLabel)?.progressLabel ?? null,
-          nextEvalAt: null,
+          nextEvalAt,
         };
       }
       return {
@@ -490,18 +375,18 @@ export async function evaluateCoordinationPredicate(
       const results = await Promise.all(
         predicate.predicates.map((child) => evaluateCoordinationPredicate(child, ctx)),
       );
+      let nextEvalAt: Date | null = null;
+      for (const res of results) {
+        nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
+      }
       const metOne = results.find((r) => r.satisfied);
       if (metOne) {
         return {
           satisfied: true,
           reason: metOne.reason,
           progressLabel: metOne.progressLabel,
-          nextEvalAt: null,
+          nextEvalAt,
         };
-      }
-      let nextEvalAt: Date | null = null;
-      for (const res of results) {
-        nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
       }
       return {
         satisfied: false,
@@ -517,7 +402,7 @@ export async function evaluateCoordinationPredicate(
         satisfied: !inner.satisfied,
         reason: !inner.satisfied ? "Exclusion condition holds." : "Excluded condition is currently active.",
         progressLabel: null,
-        nextEvalAt: null,
+        nextEvalAt: inner.nextEvalAt,
       };
     }
   }
@@ -549,77 +434,283 @@ function humanizeStageValue(raw: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
+function describeFieldChain(chain: string[]): { fieldName: string; isStageField: boolean } | null {
+  if (chain.length === 0) return null;
+  if (chain[0] === "count") {
+    return { fieldName: "matching items", isStageField: false };
+  }
+  if ((chain[0] === "r" || chain[0] === "self" || chain[0]!.length <= 4) && chain[1] === "props" && chain[2]) {
+    const propKey = chain[2];
+    const isStageField = propKey === "status" || propKey === "stage" || propKey === "statusGroup";
+    return { fieldName: prettifyKeyLabel(propKey), isStageField };
+  }
+  if ((chain[0] === "r" || chain[0] === "self" || chain[0]!.length <= 4) && chain[1] === "body") {
+    return { fieldName: "page content", isStageField: false };
+  }
+  if ((chain[0] === "r" || chain[0] === "self" || chain[0]!.length <= 4) && chain[1] === "title") {
+    return { fieldName: "title", isStageField: false };
+  }
+  if (chain[0] === "rel" && chain[1]) {
+    return { fieldName: `linked ${prettifyKeyLabel(chain[1])}`, isStageField: false };
+  }
+  if (chain[0] === "rows") {
+    return { fieldName: "collection items", isStageField: false };
+  }
+  return { fieldName: prettifyKeyLabel(chain[chain.length - 1]!), isStageField: false };
+}
+
+function humanizeComparisonOp(op: string): string {
+  switch (op) {
+    case "==":
+      return "is";
+    case "!=":
+      return "is not";
+    case ">=":
+      return "is at least";
+    case ">":
+      return "is more than";
+    case "<=":
+      return "is at most";
+    case "<":
+      return "is less than";
+    default:
+      return op;
+  }
+}
+
+function humanizeAstNode(node: CelAstNode): CoordinationRuleSegment[] | null {
+  switch (node.kind) {
+    case "literal": {
+      if (node.value === true) return [{ kind: "text", text: "every record in this database" }];
+      if (node.value === false) return [{ kind: "emphasis", text: "never" }];
+      if (typeof node.value === "string") {
+        return [
+          {
+            kind: "stage",
+            label: humanizeStageValue(node.value),
+            tone: inferStageTone(node.value),
+          },
+        ];
+      }
+      return [{ kind: "emphasis", text: String(node.value) }];
+    }
+
+    case "unary": {
+      if (node.op === "!") {
+        const inner = humanizeAstNode(node.operand);
+        if (!inner) return null;
+        return [{ kind: "emphasis", text: "not" }, ...inner];
+      }
+      if (node.op === "-" && node.operand.kind === "literal" && typeof node.operand.value === "number") {
+        return [{ kind: "emphasis", text: String(-node.operand.value) }];
+      }
+      return null;
+    }
+
+    case "binary": {
+      if (node.op === "&&" || node.op === "||") {
+        const left = humanizeAstNode(node.left);
+        const right = humanizeAstNode(node.right);
+        if (!left || !right) return null;
+        return [...left, { kind: "text", text: node.op === "&&" ? "and" : "or" }, ...right];
+      }
+
+      if (node.op === "in" && node.right.kind === "list") {
+        const chain = extractCelMemberChain(node.left);
+        const desc = chain ? describeFieldChain(chain) : null;
+        if (!desc) return null;
+        const segments: CoordinationRuleSegment[] = [
+          { kind: "field", label: desc.fieldName },
+          { kind: "text", text: "is one of" },
+        ];
+        node.right.elements.forEach((el, idx) => {
+          if (idx > 0) segments.push({ kind: "text", text: "or" });
+          if (el.kind === "literal" && typeof el.value === "string") {
+            segments.push({
+              kind: "stage",
+              label: humanizeStageValue(el.value),
+              tone: inferStageTone(el.value),
+            });
+          } else if (el.kind === "literal") {
+            segments.push({ kind: "emphasis", text: String(el.value) });
+          }
+        });
+        return segments;
+      }
+
+      if (["==", "!=", ">", ">=", "<", "<="].includes(node.op)) {
+        // Count / size comparisons: count >= 3 or rows.filter(...).size() >= 2
+        if (
+          (node.left.kind === "id" && node.left.name === "count") ||
+          (node.left.kind === "rcall" && node.left.method === "size") ||
+          (node.left.kind === "call" && node.left.fn === "size")
+        ) {
+          if (node.right.kind === "literal" && typeof node.right.value === "number") {
+            const num = node.right.value;
+            const prefix =
+              node.op === "=="
+                ? `Exactly ${num}`
+                : node.op === "!="
+                  ? `Not ${num}`
+                  : node.op === ">"
+                    ? `More than ${num}`
+                    : node.op === ">="
+                      ? `At least ${num}`
+                      : node.op === "<"
+                        ? `Fewer than ${num}`
+                        : `At most ${num}`;
+            const segments: CoordinationRuleSegment[] = [
+              { kind: "emphasis", text: `${prefix} ${num === 1 ? "item" : "items"}` },
+            ];
+            const sizeTarget =
+              node.left.kind === "rcall"
+                ? node.left.target
+                : node.left.kind === "call"
+                  ? node.left.args[0]
+                  : null;
+            if (
+              sizeTarget &&
+              sizeTarget.kind === "rcall" &&
+              sizeTarget.method === "filter" &&
+              sizeTarget.args[1]
+            ) {
+              const filterSegs = humanizeAstNode(sizeTarget.args[1]);
+              if (filterSegs) {
+                segments.push({ kind: "text", text: "where" }, ...filterSegs);
+              }
+            }
+            return segments;
+          }
+        }
+
+        const leftChain = extractCelMemberChain(node.left);
+        const desc = leftChain ? describeFieldChain(leftChain) : null;
+        if (desc && node.right.kind === "literal") {
+          const val = node.right.value;
+          if (desc.isStageField && typeof val === "string" && (node.op === "==" || node.op === "!=")) {
+            return [
+              { kind: "text", text: node.op === "!=" ? "stage is not" : "stage" },
+              {
+                kind: "stage",
+                label: humanizeStageValue(val),
+                tone: inferStageTone(val),
+              },
+            ];
+          }
+          if (typeof val === "string") {
+            return [
+              { kind: "field", label: desc.fieldName },
+              { kind: "text", text: humanizeComparisonOp(node.op) },
+              {
+                kind: "stage",
+                label: humanizeStageValue(val),
+                tone: inferStageTone(val),
+              },
+            ];
+          }
+          return [
+            { kind: "field", label: desc.fieldName },
+            { kind: "text", text: humanizeComparisonOp(node.op) },
+            { kind: "emphasis", text: val === null ? "empty" : String(val) },
+          ];
+        }
+      }
+      return null;
+    }
+
+    case "call": {
+      if (node.fn === "has" && node.args[0]) {
+        const chain = extractCelMemberChain(node.args[0]);
+        const desc = chain ? describeFieldChain(chain) : null;
+        if (desc) {
+          return [
+            { kind: "field", label: desc.fieldName },
+            { kind: "text", text: "is set" },
+          ];
+        }
+      }
+      if ((node.fn === "nonEmpty" || node.fn === "isEmpty") && node.args[0]) {
+        const chain = extractCelMemberChain(node.args[0]);
+        const desc = chain ? describeFieldChain(chain) : null;
+        if (desc) {
+          return [
+            { kind: "field", label: desc.fieldName },
+            { kind: "text", text: node.fn === "nonEmpty" ? "is filled in" : "is empty" },
+          ];
+        }
+      }
+      return null;
+    }
+
+    case "rcall": {
+      if ((node.method === "nonEmpty" || node.method === "isEmpty") && node.args.length === 0) {
+        const chain = extractCelMemberChain(node.target);
+        const desc = chain ? describeFieldChain(chain) : null;
+        if (desc) {
+          return [
+            { kind: "field", label: desc.fieldName },
+            { kind: "text", text: node.method === "nonEmpty" ? "is filled in" : "is empty" },
+          ];
+        }
+      }
+      if (
+        (node.method === "all" || node.method === "exists" || node.method === "exists_one") &&
+        node.args[1]
+      ) {
+        const inner = humanizeAstNode(node.args[1]);
+        if (!inner) return null;
+        const quantifier =
+          node.method === "all"
+            ? "Every item has"
+            : node.method === "exists_one"
+              ? "Exactly one item has"
+              : "At least one item has";
+        return [{ kind: "emphasis", text: quantifier }, ...inner];
+      }
+      if ((node.method === "contains" || node.method === "startsWith" || node.method === "endsWith") && node.args[0]?.kind === "literal") {
+        const chain = extractCelMemberChain(node.target);
+        const desc = chain ? describeFieldChain(chain) : null;
+        if (desc) {
+          const verb =
+            node.method === "contains"
+              ? "contains"
+              : node.method === "startsWith"
+                ? "starts with"
+                : "ends with";
+          return [
+            { kind: "field", label: desc.fieldName },
+            { kind: "text", text: verb },
+            { kind: "emphasis", text: String(node.args[0].value) },
+          ];
+        }
+      }
+      return null;
+    }
+
+    default:
+      return null;
+  }
+}
+
 /**
- * Extracts readable stage/field comparisons from a CEL string without ever
- * leaking raw `r.props.` syntax into user-facing text.
+ * Extracts complete readable conditions from a CEL expression AST without ever
+ * leaking raw `r.props.` syntax or silently omitting `&&` / `||` / `!` clauses.
  */
 export function humanizeCelFragment(cel: string): CoordinationRuleSegment[] {
   const trimmed = cel.trim();
-  const segments: CoordinationRuleSegment[] = [];
-
-  const statusEqMatch = /\b(?:r|self|[a-z])\s*\.\s*props\s*\.\s*([a-zA-Z0-9_]+)\s*==\s*["']([^"']+)["']/.exec(
-    trimmed,
-  );
-  if (statusEqMatch) {
-    const [, propKey = "status", propVal = "done"] = statusEqMatch;
-    if (propKey === "status" || propKey === "stage" || propKey === "statusGroup") {
-      segments.push(
-        { kind: "text", text: "stage" },
-        { kind: "stage", label: humanizeStageValue(propVal), tone: inferStageTone(propVal) },
-      );
-      return segments;
-    }
-    segments.push(
-      { kind: "field", label: `${prettifyKeyLabel(propKey)} = ${humanizeStageValue(propVal)}` },
-    );
-    return segments;
-  }
-
-  const inListMatch = /\b(?:r|self|[a-z])\s*\.\s*props\s*\.\s*([a-zA-Z0-9_]+)\s+in\s+\[([^\]]+)\]/.exec(
-    trimmed,
-  );
-  if (inListMatch) {
-    const [, propKey = "status", rawList = ""] = inListMatch;
-    const labels = Array.from(rawList.matchAll(/["']([^"']+)["']/g)).map((m) =>
-      humanizeStageValue(m[1] ?? ""),
-    );
-    if (labels.length > 0) {
-      segments.push({ kind: "text", text: `${prettifyKeyLabel(propKey)} in` });
-      labels.forEach((lbl, idx) => {
-        if (idx > 0) segments.push({ kind: "text", text: "or" });
-        segments.push({ kind: "stage", label: lbl, tone: inferStageTone(lbl) });
-      });
-      return segments;
-    }
-  }
-
-  const countMatch = /\b(?:count|\.size\(\))\s*(>=|>|==)\s*(\d+)/.exec(trimmed);
-  if (countMatch) {
-    const [, op = ">=", num = "1"] = countMatch;
-    const prefix = op === "==" ? "Exactly" : op === ">" ? `More than ${num}` : `At least ${num}`;
-    segments.push({
-      kind: "emphasis",
-      text: op === ">" ? prefix : `${prefix} ${Number(num) === 1 ? "item" : "items"}`,
-    });
-    const innerStage = /\.props\.([a-zA-Z0-9_]+)\s*==\s*["']([^"']+)["']/.exec(trimmed);
-    if (innerStage) {
-      segments.push(
-        { kind: "text", text: "in stage" },
-        {
-          kind: "stage",
-          label: humanizeStageValue(innerStage[2] ?? ""),
-          tone: inferStageTone(innerStage[2] ?? ""),
-        },
-      );
-    }
-    return segments;
-  }
-
   if (trimmed === "true") {
     return [{ kind: "text", text: "Every record in this database" }];
   }
-
-  return [{ kind: "text", text: "Matches configured record readiness condition" }];
+  try {
+    const ast = parseCelAst(trimmed);
+    const rendered = humanizeAstNode(ast);
+    if (rendered && rendered.length > 0) {
+      return rendered;
+    }
+  } catch {
+    // Fall through to safe summary below
+  }
+  return [{ kind: "text", text: "Complex condition (all configured checks must pass)" }];
 }
 
 function describePredicateConditionLines(

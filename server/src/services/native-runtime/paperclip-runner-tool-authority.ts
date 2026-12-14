@@ -59,7 +59,7 @@ import { callProjectTool } from "../project-tools.js";
 import { callResponsibilityTool, isResponsibilityTool, RESPONSIBILITY_TOOL_NAMES, responsibilityToolsDisabledError } from "../responsibility-tools.js";
 import { callRoutineTool, ROUTINE_TOOL_NAMES } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
-import { callCoordinationTool, COORDINATION_TOOL_NAMES } from "../coordination-tools.js";
+import { callCoordinationTool, COORDINATION_TOOL_NAMES } from "../coordination/index.js";
 import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";

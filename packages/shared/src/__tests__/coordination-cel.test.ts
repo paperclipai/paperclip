@@ -232,6 +232,33 @@ describe("coordination CEL & predicate engine", () => {
     );
     expect(openedTimeRes.satisfied).toBe(true);
     expect(openedTimeRes.nextEvalAt).toBeNull();
+
+    // Closing time window: not(time(notBefore: T)) preserves nextEvalAt through negation and surrounding all()
+    const closingWindowPred: CoordinationPredicate = {
+      kind: "all",
+      predicates: [
+        {
+          kind: "not",
+          predicate: {
+            kind: "time",
+            notBefore: "2026-12-14T18:00:00.000Z",
+          },
+        },
+      ],
+    };
+    const beforeClose = await evaluateCoordinationPredicate(
+      closingWindowPred,
+      makeEvalContext({ now: new Date("2026-12-14T16:00:00.000Z"), subjectRecord: subject }),
+    );
+    expect(beforeClose.satisfied).toBe(true);
+    expect(beforeClose.nextEvalAt?.toISOString()).toBe("2026-12-14T18:00:00.000Z");
+
+    const afterClose = await evaluateCoordinationPredicate(
+      closingWindowPred,
+      makeEvalContext({ now: new Date("2026-12-14T18:01:00.000Z"), subjectRecord: subject }),
+    );
+    expect(afterClose.satisfied).toBe(false);
+    expect(afterClose.nextEvalAt).toBeNull();
   });
 
   it("extracts reverse-watch descriptors and humanizes rules without leaking raw CEL", () => {
@@ -302,5 +329,28 @@ describe("coordination CEL & predicate engine", () => {
       "Runs when a record in Demo Scripts enters stage Approved · batches bursts for 30s",
     );
     expect(triggerHuman.humanSummary).not.toContain("r.props");
+
+    // Compound && / || and negated ! expressions preserve every condition without truncation
+    const compound = humanizeRequirementRule({
+      kind: "state",
+      strength: "required",
+      databaseName: "Campaigns",
+      databaseSingularName: "Campaign",
+      databasePath: "campaigns",
+      blocksWhenCel: '!(r.props.status == "draft") && r.props.tier == "marquee"',
+      predicate: {
+        kind: "record",
+        recordId: "self",
+        cel: 'r.props.status == "published" && r.props.tier == "marquee"',
+      },
+      reviewConfig: null,
+    });
+    expect(compound.humanRuleSummary).toContain("Published");
+    expect(compound.humanRuleSummary).toContain("and");
+    expect(compound.humanRuleSummary).toContain("tier");
+    expect(compound.humanRuleSummary).toContain("Marquee");
+    expect(segmentsToPlainText(compound.structuredRule.gateLine)).toContain("not");
+    expect(segmentsToPlainText(compound.structuredRule.gateLine)).toContain("Draft");
+    expect(segmentsToPlainText(compound.structuredRule.gateLine)).toContain("Marquee");
   });
 });

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, notInArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import {
   coordinationDependencyEdges,
   documents,
@@ -29,8 +29,15 @@ import type {
 import { badRequest, notFound } from "../../errors.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
-import type { DbOrTx, RecordServiceActor } from "../records/common.js";
+import { assertDatabasePermission, type DbOrTx, type RecordServiceActor } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import {
+  assertCoordinatedTaskItemAuthorizedInTx,
+  assertResponsibilityCoordinationAccessInTx,
+  assertResolvedIssueGraphAcyclicInTx,
+  filterReadableDatabaseIdsInTx,
+  lockRecordRequirementsForDedupInTx,
+} from "./responsibility-access.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -39,6 +46,7 @@ export async function inspectWorkFrontier(
   db: Db,
   companyId: string,
   query: InspectWorkFrontierQueryInput,
+  actor?: RecordServiceActor,
 ): Promise<InspectWorkFrontierResponse> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
@@ -48,22 +56,18 @@ export async function inspectWorkFrontier(
 
     if (query.database) {
       const dbRow = await resolveDatabaseOrThrow(tx, companyId, query.database);
+      await assertDatabasePermission(tx, dbRow, actor, "read");
       resolvedDbId = dbRow.id;
       resolvedDbPath = dbRow.path;
     }
 
     if (query.responsibilityId) {
-      const [resp] = await tx
-        .select({ id: responsibilities.id })
-        .from(responsibilities)
-        .where(
-          and(
-            eq(responsibilities.companyId, companyId),
-            eq(responsibilities.id, query.responsibilityId),
-          ),
-        )
-        .limit(1);
-      if (!resp) throw notFound("Responsibility not found");
+      await assertResponsibilityCoordinationAccessInTx({
+        tx,
+        responsibilityId: query.responsibilityId,
+        actor,
+        action: "read",
+      });
     }
 
     if (query.recordId) {
@@ -73,12 +77,13 @@ export async function inspectWorkFrontier(
         .where(and(eq(records.companyId, companyId), eq(records.id, query.recordId)))
         .limit(1);
       if (!rec) throw notFound("Record not found");
+      const recDbRow = await resolveDatabaseOrThrow(tx, companyId, rec.databaseId, {
+        includeArchived: true,
+      });
+      await assertDatabasePermission(tx, recDbRow, actor, "read");
       if (!resolvedDbId) {
-        const dbRow = await resolveDatabaseOrThrow(tx, companyId, rec.databaseId, {
-          includeArchived: true,
-        });
-        resolvedDbId = dbRow.id;
-        resolvedDbPath = dbRow.path;
+        resolvedDbId = recDbRow.id;
+        resolvedDbPath = recDbRow.path;
       }
     }
 
@@ -127,24 +132,48 @@ export async function inspectWorkFrontier(
       }
     }
 
-    const rawPairs = await tx
-      .select({
-        rr: recordRequirements,
-        req: requirements,
-        recId: records.id,
-        recKey: records.recordKey,
-        recTitle: records.title,
-        recDocId: records.documentId,
-        dbId: recordDatabases.id,
-        dbPath: recordDatabases.path,
-      })
+    const candidateDbRows = await tx
+      .selectDistinct({ dbId: records.databaseId })
       .from(recordRequirements)
       .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
       .innerJoin(records, eq(records.id, recordRequirements.recordId))
-      .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-      .where(and(...rrClauses))
-      .orderBy(asc(recordRequirements.position), asc(recordRequirements.createdAt))
-      .limit(500);
+      .where(and(...rrClauses));
+
+    const readablePairDbIds = await filterReadableDatabaseIdsInTx(
+      tx,
+      companyId,
+      candidateDbRows.map((p) => p.dbId),
+      actor,
+    );
+
+    if (readablePairDbIds.size > 0) {
+      rrClauses.push(inArray(records.databaseId, [...readablePairDbIds]));
+    }
+
+    const fetchedPairs =
+      readablePairDbIds.size > 0
+        ? await tx
+            .select({
+              rr: recordRequirements,
+              req: requirements,
+              recId: records.id,
+              recKey: records.recordKey,
+              recTitle: records.title,
+              recDocId: records.documentId,
+              dbId: recordDatabases.id,
+              dbPath: recordDatabases.path,
+            })
+            .from(recordRequirements)
+            .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+            .innerJoin(records, eq(records.id, recordRequirements.recordId))
+            .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
+            .where(and(...rrClauses))
+            .orderBy(asc(recordRequirements.position), asc(recordRequirements.createdAt))
+            .limit(501)
+        : [];
+
+    const isTruncated = fetchedPairs.length > 500;
+    const rawPairs = isTruncated ? fetchedPairs.slice(0, 500) : fetchedPairs;
 
     // Live-refresh outcomes so dynamic predicates and stale reviews are exact
     const evaluatedRows: Array<{
@@ -436,6 +465,7 @@ export async function inspectWorkFrontier(
               issueId: recordIssueLinks.issueId,
               recordId: records.id,
               recordTitle: records.title,
+              databaseId: records.databaseId,
             })
             .from(recordIssueLinks)
             .innerJoin(records, eq(records.id, recordIssueLinks.recordId))
@@ -466,6 +496,7 @@ export async function inspectWorkFrontier(
               issueId: issueRequirementLinks.issueId,
               reqTitle: requirements.title,
               recTitle: records.title,
+              databaseId: records.databaseId,
               outcome: recordRequirements.cachedOutcome,
             })
             .from(issueRequirementLinks)
@@ -484,8 +515,19 @@ export async function inspectWorkFrontier(
             ),
         ]);
 
+        const readableTaskDbIds = await filterReadableDatabaseIdsInTx(
+          tx,
+          companyId,
+          [
+            ...linkedRecRows.map((r) => r.databaseId),
+            ...reqBlockerRows.map((r) => r.databaseId),
+          ],
+          actor,
+        );
+
         const recsByIssue = new Map<string, Array<{ id: string; title: string }>>();
         for (const r of linkedRecRows) {
+          if (!readableTaskDbIds.has(r.databaseId)) continue;
           const list = recsByIssue.get(r.issueId) ?? [];
           list.push({ id: r.recordId, title: r.recordTitle });
           recsByIssue.set(r.issueId, list);
@@ -502,7 +544,10 @@ export async function inspectWorkFrontier(
         for (const rb of reqBlockerRows) {
           if (rb.outcome === "unmet") {
             const list = waitingByIssue.get(rb.issueId) ?? [];
-            list.push(`Waiting on ${rb.reqTitle} (${rb.recTitle})`);
+            const label = readableTaskDbIds.has(rb.databaseId)
+              ? `Waiting on ${rb.reqTitle} (${rb.recTitle})`
+              : "Waiting on prerequisite requirement";
+            list.push(label);
             waitingByIssue.set(rb.issueId, list);
           }
         }
@@ -532,8 +577,24 @@ export async function inspectWorkFrontier(
       }
     }
 
-    const totalRequirements = evaluatedRows.length;
+    let totalRequirements = evaluatedRows.length;
+    if (isTruncated) {
+      const [counts] = await tx
+        .select({
+          total: sql<number>`count(*)::int`,
+          unmet: sql<number>`count(*) filter (where ${recordRequirements.cachedOutcome} = 'unmet')::int`,
+        })
+        .from(recordRequirements)
+        .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+        .innerJoin(records, eq(records.id, recordRequirements.recordId))
+        .where(and(...rrClauses));
+      totalRequirements = counts?.total ?? evaluatedRows.length;
+      unmetRequirements = counts?.unmet ?? unmetRequirements;
+      resolvedRequirements = Math.max(0, totalRequirements - unmetRequirements);
+    }
+
     const isConverged =
+      !isTruncated &&
       unmetRequirements === 0 &&
       pendingReviews.length === 0 &&
       activeWork.length === 0 &&
@@ -560,6 +621,7 @@ export async function inspectWorkFrontier(
         count: deeperHorizonTitles.length,
         titles: deeperHorizonTitles.slice(0, 12),
       },
+      isTruncated,
       isConverged,
     };
   });
@@ -623,7 +685,19 @@ export async function createCoordinatedTasks(
 
   const createdResults = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
+    const allDedupRequirementIds = input.tasks.flatMap((t) =>
+      t.dedupeOnOpenFulfillment !== false && t.fulfillsRecordRequirementIds?.length
+        ? t.fulfillsRecordRequirementIds
+        : [],
+    );
+    await lockRecordRequirementsForDedupInTx(
+      tx as unknown as DbOrTx,
+      companyId,
+      allDedupRequirementIds,
+    );
+
     const keyToIssueId = new Map<string, string>();
+    const dbCache = new Map();
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
@@ -631,52 +705,13 @@ export async function createCoordinatedTasks(
     }> = [];
 
     for (const item of input.tasks) {
-      // Validate referenced records & requirements belong to company
-      if (item.records?.length) {
-        const recIds = [...new Set(item.records.map((r) => r.recordId))];
-        const foundRecs = await tx
-          .select({ id: records.id })
-          .from(records)
-          .where(and(eq(records.companyId, companyId), inArray(records.id, recIds)));
-        if (foundRecs.length !== recIds.length) {
-          throw notFound("One or more linked records were not found in this company");
-        }
-      }
-
-      const allRrIds = [
-        ...new Set([
-          ...(item.fulfillsRecordRequirementIds ?? []),
-          ...(item.blockedByRecordRequirementIds ?? []),
-        ]),
-      ];
-      if (allRrIds.length > 0) {
-        const foundRrs = await tx
-          .select({ id: recordRequirements.id })
-          .from(recordRequirements)
-          .where(
-            and(
-              eq(recordRequirements.companyId, companyId),
-              inArray(recordRequirements.id, allRrIds),
-            ),
-          );
-        if (foundRrs.length !== allRrIds.length) {
-          throw notFound("One or more referenced record requirements were not found");
-        }
-      }
-
-      if (item.responsibilityId) {
-        const [resp] = await tx
-          .select({ id: responsibilities.id })
-          .from(responsibilities)
-          .where(
-            and(
-              eq(responsibilities.companyId, companyId),
-              eq(responsibilities.id, item.responsibilityId),
-            ),
-          )
-          .limit(1);
-        if (!resp) throw notFound("Responsibility not found");
-      }
+      const { effectiveProjectId } = await assertCoordinatedTaskItemAuthorizedInTx({
+        tx: tx as unknown as DbOrTx,
+        companyId,
+        item,
+        actor,
+        dbCache,
+      });
 
       // Lifecycle-aware open-fulfillment deduplication:
       // Reuse an existing OPEN task fulfilling the same requirement(s),
@@ -769,7 +804,7 @@ export async function createCoordinatedTasks(
           status: item.status ?? "todo",
           priority: item.priority ?? "medium",
           assigneeAgentId: item.assigneeAgentId ?? null,
-          projectId: item.projectId ?? null,
+          projectId: effectiveProjectId,
           parentId: item.parentId ?? null,
           blockedByIssueIds: item.blockedByIssueIds,
           createdByAgentId: actor?.agentId ?? null,
@@ -879,40 +914,41 @@ export async function createCoordinatedTasks(
     }
 
     // Wire cross-batch `blockedByKeys` edges now that every batch key has an issueId
-    const now = new Date();
+    const proposedEdges: Array<{ blockerId: string; blockedId: string }> = [];
     for (const entry of results) {
-      if (entry.blockedByKeys.length === 0) continue;
-      const blockerIds = [
-        ...new Set(
-          entry.blockedByKeys
-            .map((k) => keyToIssueId.get(k))
-            .filter((id): id is string => Boolean(id) && id !== entry.result.issueId),
-        ),
-      ];
-      if (blockerIds.length > 0) {
-        await tx
-          .insert(issueRelations)
-          .values(
-            blockerIds.map((blockerId) => ({
-              companyId,
-              issueId: blockerId,
-              relatedIssueId: entry.result.issueId,
-              type: "blocks" as const,
-              createdByAgentId: actor?.agentId ?? null,
-              createdByUserId: actor?.userId ?? null,
-              createdAt: now,
-              updatedAt: now,
-            })),
-          )
-          .onConflictDoNothing({
-            target: [
-              issueRelations.companyId,
-              issueRelations.issueId,
-              issueRelations.relatedIssueId,
-              issueRelations.type,
-            ],
-          });
+      for (const k of entry.blockedByKeys) {
+        const blockerId = keyToIssueId.get(k);
+        if (blockerId) {
+          proposedEdges.push({ blockerId, blockedId: entry.result.issueId });
+        }
       }
+    }
+    await assertResolvedIssueGraphAcyclicInTx(tx as unknown as DbOrTx, companyId, proposedEdges);
+
+    const now = new Date();
+    if (proposedEdges.length > 0) {
+      await tx
+        .insert(issueRelations)
+        .values(
+          proposedEdges.map((edge) => ({
+            companyId,
+            issueId: edge.blockerId,
+            relatedIssueId: edge.blockedId,
+            type: "blocks" as const,
+            createdByAgentId: actor?.agentId ?? null,
+            createdByUserId: actor?.userId ?? null,
+            createdAt: now,
+            updatedAt: now,
+          })),
+        )
+        .onConflictDoNothing({
+          target: [
+            issueRelations.companyId,
+            issueRelations.issueId,
+            issueRelations.relatedIssueId,
+            issueRelations.type,
+          ],
+        });
     }
 
     // Final readiness check inside transaction

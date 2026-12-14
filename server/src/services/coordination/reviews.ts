@@ -15,7 +15,9 @@ import type {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../../errors.js";
 import { notifyApprovalWork } from "../approval-work-notifications.js";
+import { heartbeatService } from "../heartbeat.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
+import { issueService } from "../issues.js";
 import {
   assertDatabasePermission,
   type DbOrTx,
@@ -26,6 +28,7 @@ import {
   computeWatchedColumnHashes,
   loadCanonicalRecordViewInTx,
 } from "./canonical-record.js";
+import { resolveBoardUserRecordActor } from "./responsibility-access.js";
 import {
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
@@ -277,6 +280,22 @@ export async function decideRecordReview(
     }
 
     const now = new Date();
+    // Repeating an already-approved non-stale review is idempotent and must not overwrite approvedSnapshot
+    if (
+      input.decision === "approved" &&
+      rr.reviewPhase === "approved" &&
+      !rr.cachedIsStaleReview &&
+      rr.approvedSnapshot !== null
+    ) {
+      const hydrated = await hydrateRecordRequirementDtosInTx({
+        tx,
+        companyId,
+        pairs: [{ rr, req }],
+        liveRefresh: false,
+      });
+      return hydrated[0]!;
+    }
+
     let nextReviewPhase = rr.reviewPhase;
     let nextOverride = rr.overrideOutcome;
     let nextResolutionReason = rr.resolutionReason;
@@ -413,6 +432,56 @@ export async function decideRecordReview(
   return dto;
 }
 
+export async function assertCanResolveRecordReviewBoardApproval(params: {
+  db: Db;
+  approvalId: string;
+  userId: string;
+}): Promise<void> {
+  const { db, approvalId, userId } = params;
+  const [linked] = await db
+    .select({
+      rr: recordRequirements,
+      req: requirements,
+      databaseId: records.databaseId,
+    })
+    .from(recordRequirements)
+    .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+    .innerJoin(records, eq(records.id, recordRequirements.recordId))
+    .where(eq(recordRequirements.approvalId, approvalId))
+    .limit(1);
+  if (!linked) return;
+
+  const actor = await resolveBoardUserRecordActor(db, linked.rr.companyId, userId);
+  const database = await resolveDatabaseOrThrow(db, linked.rr.companyId, linked.databaseId, {
+    includeArchived: true,
+  });
+  await assertDatabasePermission(db, database, actor, "read");
+
+  if (
+    actor.membershipRole === "viewer" &&
+    !actor.isInstanceAdmin &&
+    !actor.isLocalImplicit
+  ) {
+    throw forbidden("Company viewers cannot decide record reviews", {
+      code: "viewer_cannot_review",
+    });
+  }
+
+  const reviewConfig = linked.req.reviewConfig;
+  if (
+    reviewConfig?.reviewerUserId &&
+    actor.userId !== reviewConfig.reviewerUserId &&
+    !actor.isInstanceAdmin &&
+    !actor.isLocalImplicit &&
+    actor.membershipRole !== "owner" &&
+    actor.membershipRole !== "admin"
+  ) {
+    throw forbidden("Only the designated reviewer or a company admin can decide this review", {
+      code: "designated_reviewer_required",
+    });
+  }
+}
+
 /**
  * Keeps `record_requirements` synchronized when a board user approves, rejects,
  * or requests revision directly on the linked Inbox `approvals` row.
@@ -439,19 +508,21 @@ export async function syncRecordReviewFromBoardApproval(params: {
     .limit(1);
   if (!linked) return;
 
+  const actor = await resolveBoardUserRecordActor(db, linked.companyId, userId);
   const decision = status === "approved" ? "approved" : "changes_requested";
+  const resolvedDeps = {
+    heartbeat: deps?.heartbeat ?? heartbeatService(db),
+    checkIssueReady:
+      deps?.checkIssueReady ??
+      (async (issueId: string) =>
+        (await issueService(db).getDependencyReadiness(issueId)).isDependencyReady),
+  };
   await decideRecordReview(
     db,
     linked.companyId,
     linked.id,
     { decision, note: note ?? null },
-    {
-      actorType: "user",
-      actorId: userId,
-      userId,
-      agentId: null,
-      isInstanceAdmin: true,
-    },
-    deps,
+    actor,
+    resolvedDeps,
   );
 }

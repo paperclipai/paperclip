@@ -136,6 +136,8 @@ import {
   documents,
   issueRequirementLinks,
   recordRequirements,
+  records as companyRecords,
+  requirements as coordinationRequirements,
   fastResponseRequests,
   goals,
   heartbeatRuns,
@@ -2942,6 +2944,20 @@ export async function listIssueDependencyReadinessMap(
     .innerJoin(
       recordRequirements,
       eq(recordRequirements.id, issueRequirementLinks.recordRequirementId),
+    )
+    .innerJoin(
+      coordinationRequirements,
+      and(
+        eq(coordinationRequirements.id, recordRequirements.requirementId),
+        isNull(coordinationRequirements.archivedAt),
+      ),
+    )
+    .innerJoin(
+      companyRecords,
+      and(
+        eq(companyRecords.id, recordRequirements.recordId),
+        isNull(companyRecords.archivedAt),
+      ),
     )
     .where(
       and(

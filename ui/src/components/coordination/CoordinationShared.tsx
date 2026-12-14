@@ -40,7 +40,7 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
-import { useNavigate } from "@/lib/router";
+import { Link, useNavigate } from "@/lib/router";
 import { agentRouteRef, cn } from "@/lib/utils";
 
 /**
@@ -395,7 +395,7 @@ export function CoordinationMarkdownSection({
           void Promise.resolve(onSave(draft)).then(() => onEditingChange(false));
         }}
       />
-      <div className="flex items-center justify-end gap-1.5">
+      <div className="flex items-center justify-between gap-2">
         <Button
           type="button"
           variant="ghost"
@@ -424,30 +424,56 @@ export function CoordinationMarkdownSection({
 }
 
 const COORDINATION_DRAWER_STORAGE_KEY = "paperclip:coordination-drawer-width";
-const DEFAULT_DRAWER_WIDTH = 680;
-const MIN_DRAWER_WIDTH = 420;
-const VIEWPORT_MARGIN = 48;
+const DRAWER_DEFAULT_WIDTH_TOKEN = "--sz-record-drawer-default";
+const DRAWER_MIN_WIDTH_TOKEN = "--sz-record-drawer-min";
+const DRAWER_VIEWPORT_MARGIN_TOKEN = "--sz-record-drawer-viewport-margin";
+const DEFAULT_DRAWER_WIDTH_FALLBACK = 672;
+const MIN_DRAWER_WIDTH_FALLBACK = 400;
+const VIEWPORT_MARGIN_FALLBACK = 48;
+
+function readCssPxToken(tokenName: string, fallback: number): number {
+  if (typeof window === "undefined") return fallback;
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function getDefaultDrawerWidth(): number {
+  return readCssPxToken(DRAWER_DEFAULT_WIDTH_TOKEN, DEFAULT_DRAWER_WIDTH_FALLBACK);
+}
+
+function getMinDrawerWidth(): number {
+  return readCssPxToken(DRAWER_MIN_WIDTH_TOKEN, MIN_DRAWER_WIDTH_FALLBACK);
+}
+
+function getDrawerViewportMargin(): number {
+  return readCssPxToken(DRAWER_VIEWPORT_MARGIN_TOKEN, VIEWPORT_MARGIN_FALLBACK);
+}
 
 function readInitialDrawerWidth(): number {
-  if (typeof window === "undefined") return DEFAULT_DRAWER_WIDTH;
+  const defaultWidth = getDefaultDrawerWidth();
+  const minWidth = getMinDrawerWidth();
+  if (typeof window === "undefined") return defaultWidth;
   try {
     const raw = window.localStorage.getItem(COORDINATION_DRAWER_STORAGE_KEY);
     const parsed = raw ? Number(raw) : NaN;
-    return Number.isFinite(parsed) && parsed >= MIN_DRAWER_WIDTH ? Math.round(parsed) : DEFAULT_DRAWER_WIDTH;
+    return Number.isFinite(parsed) && parsed >= minWidth ? Math.round(parsed) : defaultWidth;
   } catch {
-    return DEFAULT_DRAWER_WIDTH;
+    return defaultWidth;
   }
 }
 
 function clampWidth(width: number, viewportWidth: number): number {
-  const max = Math.max(MIN_DRAWER_WIDTH, viewportWidth - VIEWPORT_MARGIN);
-  return Math.min(Math.max(Math.round(width), MIN_DRAWER_WIDTH), max);
+  const minWidth = getMinDrawerWidth();
+  const margin = getDrawerViewportMargin();
+  const max = Math.max(minWidth, viewportWidth - margin);
+  return Math.min(Math.max(Math.round(width), minWidth), max);
 }
 
 /**
  * Right slide-over drawer with a draggable resize handle on the left edge,
  * persistent width across drawer navigations, a single top header, optional
- * Back navigation, and a full-page expand button beside Close.
+ * Back navigation, and a full-page expand link beside Close.
  */
 export function ResizableSlideOverDrawer({
   open,
@@ -456,6 +482,7 @@ export function ResizableSlideOverDrawer({
   headerLabel,
   onBack,
   backLabel,
+  fullPageHref,
   onExpandFullPage,
   expandLabel = "Open full page",
   children,
@@ -466,6 +493,7 @@ export function ResizableSlideOverDrawer({
   headerLabel: ReactNode;
   onBack?: () => void;
   backLabel?: string;
+  fullPageHref?: string;
   onExpandFullPage?: () => void;
   expandLabel?: string;
   children: ReactNode;
@@ -476,6 +504,8 @@ export function ResizableSlideOverDrawer({
   );
   const [dragging, setDragging] = useState(false);
 
+  const minDrawerWidth = getMinDrawerWidth();
+  const viewportMargin = getDrawerViewportMargin();
   const displayedWidth = clampWidth(preferredWidth, viewportWidth);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
 
@@ -558,8 +588,8 @@ export function ResizableSlideOverDrawer({
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize drawer"
-          aria-valuemin={MIN_DRAWER_WIDTH}
-          aria-valuemax={Math.max(MIN_DRAWER_WIDTH, viewportWidth - VIEWPORT_MARGIN)}
+          aria-valuemin={minDrawerWidth}
+          aria-valuemax={Math.max(minDrawerWidth, viewportWidth - viewportMargin)}
           aria-valuenow={displayedWidth}
           tabIndex={0}
           className="pane-resize-handle group absolute inset-y-0 -left-1 z-20 hidden w-2 cursor-col-resize touch-none outline-none sm:block"
@@ -600,7 +630,18 @@ export function ResizableSlideOverDrawer({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {onExpandFullPage ? (
+            {fullPageHref ? (
+              <Button asChild variant="ghost" size="icon-xs">
+                <Link
+                  to={fullPageHref}
+                  aria-label={expandLabel}
+                  title={expandLabel}
+                  onClick={() => onOpenChange(false)}
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                </Link>
+              </Button>
+            ) : onExpandFullPage ? (
               <Button
                 type="button"
                 variant="ghost"
