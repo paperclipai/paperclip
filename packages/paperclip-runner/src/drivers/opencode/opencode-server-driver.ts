@@ -2795,6 +2795,10 @@ async function startRuntime(input: {
       small_model: input.options.model,
       share: "disabled",
       autoupdate: false,
+      // Paperclip manages workspace snapshots externally; disabling OpenCode's
+      // per-step git snapshot/diff tracking prevents full working-tree diffs on
+      // untracked directories from bloating SSE payloads and OpenCode RSS.
+      snapshot: false,
       ...(performanceDiagnostics ? { experimental: { openTelemetry: true } } : {}),
       // The configured entry is already composed exactly once into the session
       // system prompt; siblings remain available through the read-only root.
