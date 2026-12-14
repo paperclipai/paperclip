@@ -81,6 +81,11 @@ export const BUNDLED_PLUGIN_CATALOG: readonly BundledPluginCatalogEntry[] = [
     relativePath: "sandbox-providers/cloudflare",
   },
   {
+    key: "codewire",
+    pluginKey: "paperclip.codewire-sandbox-provider",
+    relativePath: "sandbox-providers/codewire",
+  },
+  {
     key: "daytona",
     pluginKey: "paperclip.daytona-sandbox-provider",
     relativePath: "sandbox-providers/daytona",

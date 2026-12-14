@@ -73,6 +73,18 @@ describe("resolveBundledPluginInstalls", () => {
     }]);
     expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("boxd");
   });
+  it("resolves the optional codewire sandbox provider without making it a self-hosted default", () => {
+    expect(resolveBundledPluginInstalls(["codewire"], {
+      catalogRoot: CATALOG_ROOT,
+      env: {},
+      enforceCatalogRoot: true,
+    })).toEqual([{
+      key: "codewire",
+      pluginKey: "paperclip.codewire-sandbox-provider",
+      localPath: path.join(CATALOG_ROOT, "sandbox-providers/codewire"),
+    }]);
+    expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("codewire");
+  });
   it("resolves known keys to paths inside the catalog root", () => {
     const resolved = resolveBundledPluginInstalls(["kubernetes", "daytona"], {
       catalogRoot: CATALOG_ROOT,
