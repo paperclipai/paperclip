@@ -491,10 +491,15 @@ beforeEach(() => {
       expect(input.classList.contains("paperclip-dictation-preview")).toBe(true);
       expect(input.style.getPropertyValue("--dictation-preview")).toBe('" login"');
       expect(editable().textContent).toBe("Fix the");
+      // Visible when the rich editor is unavailable; CSS hides it next to the inline preview.
+      const fallback = container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]');
+      expect(fallback?.textContent).toBe("login");
+      expect(fallback?.getAttribute("aria-hidden")).toBe("true");
       recognition.say("login bug", true);
       await flushAsync();
       expect(editable().textContent).toBe("Fix the login bug");
       expect(input.classList.contains("paperclip-dictation-preview")).toBe(false);
+      expect(container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]')).toBeNull();
 
       await act(async () => sendButton().click());
       expect(recognition.abort).toHaveBeenCalled();
