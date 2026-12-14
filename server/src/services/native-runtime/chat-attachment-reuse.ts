@@ -722,8 +722,13 @@ function boundRunPolicyReads(
 ): BoundRunPolicyReads {
   return {
     connectionLock: async (endpoint) => {
-      if (lockMode === "read" || !endpoint.connectionId) return;
-      const query = tx
+      // Only lock tool_connections in nonblocking mode (FOR SHARE NOWAIT).
+      // Blocking callers such as listAuthorizedChatAttachments hold FOR UPDATE
+      // on agents first, so a blocking lock on tool_connections would invert
+      // updateConnection's lock order (tool_connections -> agents FOR KEY SHARE)
+      // and risk a 40P01 deadlock.
+      if (lockMode !== "nonblocking" || !endpoint.connectionId) return;
+      await tx
         .select({ id: toolConnections.id })
         .from(toolConnections)
         .where(
@@ -731,10 +736,9 @@ function boundRunPolicyReads(
             eq(toolConnections.id, endpoint.connectionId),
             eq(toolConnections.companyId, companyId),
           ),
-        );
-      await (lockMode === "nonblocking"
-        ? query.for("share", { noWait: true }).limit(1)
-        : query.for("share").limit(1));
+        )
+        .for("share", { noWait: true })
+        .limit(1);
     },
     resource: (endpoint, resourceId) => {
       const query = tx
