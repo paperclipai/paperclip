@@ -203,6 +203,7 @@ test("every pre-app context COPY in Dockerfile is covered by isCacheableInputPat
 
   const stagesToAudit = [
     ["tailscale-client", stageBody("tailscale-client")],
+    ["gh-client", stageBody("gh-client")],
     ["runner-lockfile", stageBody("runner-lockfile")],
     ["deps", stageBody("deps")],
     ["cloud-server-deps", stageBody("cloud-server-deps")],
