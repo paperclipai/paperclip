@@ -6,8 +6,10 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  buildBoundedRecentCutoffCtes,
   canonicalIssueActivityLogFilter,
   lowercaseUuidTextCondition,
+  PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD,
   supportsPgInputIsValid,
 } from "./issue-participation-candidates.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
@@ -18,9 +20,7 @@ export type IssueUpdatedCandidate = {
   latestLogAt: Date | null;
 };
 
-const NARROW_INLINE_PROBE_LIMIT = 4000;
-const NARROW_BOUNDED_ACTIVITY_MIN_REMAINING = 300;
-const ADAPTIVE_ACTIVITY_ROW_CAP = 2500;
+const NARROW_INLINE_PROBE_LIMIT = PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD;
 
 type RankedCandidateRow = {
   id: string;
@@ -53,13 +53,17 @@ function compareDescCandidate(a: RankedCandidateRow, b: RankedCandidateRow): num
  *    matching issue in the company is already in `seed_top` — no extra comment
  *    or activity scan runs at all.
  * 3. When a narrow indexed filter (project, assignee, parent, priority bucket,
- *    etc.) matches `<= 1,500` rows, remaining rows are probed directly via
- *    per-issue backward index scans with `created_at > t_cutoff` (zero heap
- *    fetches for quiet rows), avoiding company-wide activity scans.
+ *    etc.) matches `<= 3,000` rows (`PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD`),
+ *    remaining rows use `buildBoundedRecentCutoffCtes`: if more than 300 rows
+ *    remain, bounded 2,500-row company-activity scans hash-join independently
+ *    when uncapped, falling back per source to backward index probes with
+ *    `created_at > t_cutoff` (zero heap fetches for quiet rows) when capped or
+ *    when `<= 300` rows remain.
  * 4. Otherwise `t_cutoff` is bound as a concrete `timestamptz` parameter (never
  *    an opaque CTE InitPlan whose 33% default inequality selectivity forces a
  *    full `Seq Scan` on `issue_comments`), letting PostgreSQL use
- *    `issue_comments_company_created_at_idx` and `activity_log_company_created_idx`.
+ *    `issue_comments_company_created_at_idx` and `activity_log_company_issue_created_idx`
+ *    with `lowercaseUuidTextCondition` (`pg_input_is_valid` on PostgreSQL 16+).
  * 5. Only extra candidate IDs outside `seed_top` (if any) are verified against
  *    `whereClause`.
  *
@@ -103,9 +107,6 @@ export async function selectUpdatedCandidatePage(
     latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
     latestLogAt: parseSqlTimestamp(row.latest_log_at),
   });
-
-  const usePgInputIsValid = await supportsPgInputIsValid(db);
-  const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
 
   let seedRows: RankedCandidateRow[];
 
@@ -166,123 +167,59 @@ export async function selectUpdatedCandidatePage(
               LIMIT 1
             ) ll ON TRUE
           ),
-          seed_cutoff AS MATERIALIZED (
+          cutoff AS MATERIALIZED (
             SELECT MIN(canonical_at) AS t_cutoff FROM seed_top
           ),
-          bounded_recent_comments AS MATERIALIZED (
-            SELECT
-              ${issueComments.issueId} AS id,
-              ${issueComments.createdAt} AS created_at
-            FROM ${issueComments}
-            WHERE (SELECT total_cnt FROM narrow_stats) > ${pageWindow + NARROW_BOUNDED_ACTIVITY_MIN_REMAINING}
+          remaining_eligible AS MATERIALIZED (
+            SELECT id, updated_at
+            FROM narrow_raw
+            WHERE rn > ${pageWindow}
               AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
-              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
-              AND ${issueComments.companyId} = ${companyId}
-              AND ${issueComments.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
-            ORDER BY ${issueComments.createdAt} DESC
-            LIMIT ${ADAPTIVE_ACTIVITY_ROW_CAP + 1}
+              AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
           ),
-          bounded_recent_logs AS MATERIALIZED (
-            SELECT
-              ${activityLog.entityId} AS entity_id,
-              ${activityLog.createdAt} AS created_at
-            FROM ${activityLog}
-            WHERE (SELECT total_cnt FROM narrow_stats) > ${pageWindow + NARROW_BOUNDED_ACTIVITY_MIN_REMAINING}
-              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
-              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
-              AND ${canonicalLogFilter}
-              AND ${activityLog.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
-            ORDER BY ${activityLog.createdAt} DESC
-            LIMIT ${ADAPTIVE_ACTIVITY_ROW_CAP + 1}
-          ),
-          activity_bounds AS MATERIALIZED (
-            SELECT (
-              NOT (
-                (SELECT total_cnt FROM narrow_stats) > ${pageWindow + NARROW_BOUNDED_ACTIVITY_MIN_REMAINING}
-                AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
-              )
-              OR (SELECT count(*) FROM bounded_recent_comments) > ${ADAPTIVE_ACTIVITY_ROW_CAP}
-              OR (SELECT count(*) FROM bounded_recent_logs) > ${ADAPTIVE_ACTIVITY_ROW_CAP}
-            ) AS use_inline_probe
-          ),
-          bounded_comment_issues AS MATERIALIZED (
-            SELECT
-              id,
-              MAX(created_at) AS latest_comment_at
-            FROM bounded_recent_comments
-            WHERE NOT (SELECT use_inline_probe FROM activity_bounds)
-            GROUP BY id
-          ),
-          bounded_log_issues AS MATERIALIZED (
-            SELECT
-              entity_id,
-              MAX(created_at) AS latest_log_at
-            FROM bounded_recent_logs
-            WHERE NOT (SELECT use_inline_probe FROM activity_bounds)
-            GROUP BY entity_id
-          ),
-          bounded_log_uuids AS MATERIALIZED (
-            SELECT
-              entity_id::uuid AS id,
-              latest_log_at
-            FROM bounded_log_issues
-            WHERE ${uuidCondition}
-          ),
-          bounded_joined AS (
-            SELECT
-              n.id::text AS id,
-              (EXTRACT(EPOCH FROM n.updated_at) * 1000000)::bigint AS updated_at_us,
-              rc.latest_comment_at,
-              rl.latest_log_at,
-              GREATEST(
-                n.updated_at,
-                COALESCE(rc.latest_comment_at, to_timestamp(0)),
-                COALESCE(rl.latest_log_at, to_timestamp(0))
-              ) AS canonical_at
-            FROM narrow_raw n
-            LEFT JOIN bounded_comment_issues rc ON rc.id = n.id
-            LEFT JOIN bounded_log_uuids rl ON rl.id = n.id
-            WHERE n.rn > ${pageWindow}
-              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
-              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
-              AND NOT (SELECT use_inline_probe FROM activity_bounds)
-              AND (rc.latest_comment_at IS NOT NULL OR rl.latest_log_at IS NOT NULL)
-          ),
+          ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter)},
           inline_probed AS (
             SELECT
-              n.id::text AS id,
-              (EXTRACT(EPOCH FROM n.updated_at) * 1000000)::bigint AS updated_at_us,
-              lc.latest_comment_at,
-              ll.latest_log_at,
+              e.id::text AS id,
+              (EXTRACT(EPOCH FROM e.updated_at) * 1000000)::bigint AS updated_at_us,
+              COALESCE(rc.latest_comment_at, lc.latest_comment_at) AS latest_comment_at,
+              COALESCE(rl.latest_log_at, ll.latest_log_at) AS latest_log_at,
               GREATEST(
-                n.updated_at,
-                COALESCE(lc.latest_comment_at, to_timestamp(0)),
-                COALESCE(ll.latest_log_at, to_timestamp(0))
+                e.updated_at,
+                COALESCE(rc.latest_comment_at, lc.latest_comment_at, to_timestamp(0)),
+                COALESCE(rl.latest_log_at, ll.latest_log_at, to_timestamp(0))
               ) AS canonical_at
-            FROM narrow_raw n
+            FROM remaining_eligible e
+            LEFT JOIN recent_comments_agg rc
+              ON (SELECT use_recent_comments FROM recent_cutoff_flags)
+              AND rc.issue_id = e.id
             LEFT JOIN LATERAL (
               SELECT ${issueComments.createdAt} AS latest_comment_at
               FROM ${issueComments}
-              WHERE ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = n.id
-                AND ${issueComments.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
+              WHERE NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
+                AND ${issueComments.companyId} = ${companyId}
+                AND ${issueComments.issueId} = e.id
+                AND ${issueComments.createdAt} > (SELECT t_cutoff FROM cutoff)
               ORDER BY ${issueComments.createdAt} DESC
               LIMIT 1
             ) lc ON TRUE
+            LEFT JOIN recent_logs_agg rl
+              ON (SELECT use_recent_logs FROM recent_cutoff_flags)
+              AND rl.entity_id = e.id::text
             LEFT JOIN LATERAL (
               SELECT ${activityLog.createdAt} AS latest_log_at
               FROM ${activityLog}
-              WHERE ${canonicalLogFilter}
-                AND ${activityLog.entityId} = n.id::text
-                AND ${activityLog.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
+              WHERE NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
+                AND ${canonicalLogFilter}
+                AND ${activityLog.entityId} = e.id::text
+                AND ${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)
               ORDER BY ${activityLog.createdAt} DESC
               LIMIT 1
             ) ll ON TRUE
-            WHERE n.rn > ${pageWindow}
-              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
-              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
-              AND (SELECT use_inline_probe FROM activity_bounds)
-              AND (lc.latest_comment_at IS NOT NULL OR ll.latest_log_at IS NOT NULL)
+            WHERE (
+              COALESCE(rc.latest_comment_at, lc.latest_comment_at) > (SELECT t_cutoff FROM cutoff)
+              OR COALESCE(rl.latest_log_at, ll.latest_log_at) > (SELECT t_cutoff FROM cutoff)
+            )
           )
         SELECT
           (SELECT total_cnt FROM narrow_stats) AS total_cnt,
@@ -294,8 +231,6 @@ export async function selectUpdatedCandidatePage(
           r.latest_log_at
         FROM (
           SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM seed_top
-          UNION ALL
-          SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM bounded_joined
           UNION ALL
           SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM inline_probed
         ) r
@@ -382,6 +317,8 @@ export async function selectUpdatedCandidatePage(
   }
   const tCutoffIso = minSeed.canonicalAtIso;
   const seedIds = seedRows.map((row) => row.id);
+  const usePgInputIsValid = await supportsPgInputIsValid(db);
+  const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
 
   const extraMatched = toArray<CandidateRowRaw>(
     await db.execute(sql`

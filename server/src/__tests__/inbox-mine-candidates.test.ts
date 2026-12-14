@@ -487,7 +487,10 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         if (prop === "execute") {
           return async (...args: Parameters<typeof target.execute>) => {
             const res = await target.execute(...args);
-            bucketExecCalls += 1;
+            const rows = Array.isArray(res) ? res : Array.from(res as Iterable<unknown>);
+            if (rows.some((row) => (row as { id?: string } | null)?.id === critFresh)) {
+              bucketExecCalls += 1;
+            }
             // After the critical bucket's atomic query finishes, move `critFresh` into `high`.
             if (!downgraded && bucketExecCalls === 1) {
               downgraded = true;
@@ -2034,7 +2037,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     );
   });
 
-  it("handles priority buckets between 1500 and 4000 rows in a single adaptive query with exact parity and indexed generic plans", async () => {
+  it("handles priority buckets between 1500 and 3000 rows in a single adaptive query with exact parity and indexed generic plans", async () => {
     const companyId = randomUUID();
     const userId = `adaptive-${randomUUID()}`;
     await ctx.db.insert(companies).values({
@@ -2167,15 +2170,17 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(JSON.parse(JSON.stringify(capped.result))).toEqual(JSON.parse(JSON.stringify(fullActiveAfterNoise.slice(0, 100))));
       expect(capped.queries.some((q) => q.query.includes("recent_log_issues AS MATERIALIZED"))).toBe(false);
 
-      const narrowQuery = capped.queries.find((q) => q.query.includes("bounded_recent_comments AS MATERIALIZED"));
+      const narrowQuery = capped.queries.find(
+        (q) => q.query.includes("recent_company_comments AS MATERIALIZED") && q.params.includes("high"),
+      );
       expect(narrowQuery).toBeDefined();
       const nodes = await explainGenericPlan(planDb, narrowQuery!);
       expect(
-        nodes.some((n) => n.index === "issue_comments_company_created_at_idx"),
+        nodes.some((n) => n.index === "issue_comments_company_created_at_idx" && (n.loops ?? 0) > 0),
         `nodes: ${JSON.stringify(nodes)}`,
       ).toBe(true);
       expect(
-        nodes.some((n) => n.index === "activity_log_company_issue_created_idx"),
+        nodes.some((n) => n.index === "activity_log_company_issue_created_idx" && (n.loops ?? 0) > 0),
         `nodes: ${JSON.stringify(nodes)}`,
       ).toBe(true);
       expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_comments")).toBe(false);
