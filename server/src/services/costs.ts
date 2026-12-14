@@ -456,36 +456,74 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
 
-      const rows = await db
+      const byRun = db
         .select({
           agentId: costEvents.agentId,
+          heartbeatRunId: costEvents.heartbeatRunId,
+          eventCount: sql<number>`count(*)`.as("event_count"),
+          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')`.as("estimated_event_count"),
+          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')`.as("unpriced_event_count"),
+          costCentsNumeric: sql<string>`sum(${costEvents.costCents})`.as("cost_cents_numeric"),
+          inputTokens: sql<number>`sum(${ordinaryInputTokens})`.as("input_tokens"),
+          cachedInputTokens: sql<number>`sum(${costEvents.cachedInputTokens})`.as("cached_input_tokens"),
+          outputTokens: sql<number>`sum(${costEvents.outputTokens})`.as("output_tokens"),
+          hasApiRun: sql<boolean>`bool_or(${costEvents.billingType} = 'metered_api')`.as("has_api_run"),
+          hasSubscriptionRun: sql<boolean>`bool_or(${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("has_subscription_run"),
+          subscriptionCachedInputTokens: sql<number>`sum(${costEvents.cachedInputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("subscription_cached_input_tokens"),
+          subscriptionInputTokens: sql<number>`sum(${ordinaryInputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("subscription_input_tokens"),
+          subscriptionOutputTokens: sql<number>`sum(${costEvents.outputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("subscription_output_tokens"),
+        })
+        .from(costEvents)
+        .where(and(...conditions))
+        .groupBy(costEvents.agentId, costEvents.heartbeatRunId)
+        .as("by_run");
+
+      const agg = db
+        .select({
+          agentId: byRun.agentId,
+          eventCount: sql<number>`sum(${byRun.eventCount})::int`.as("event_count"),
+          estimatedEventCount: sql<number>`sum(${byRun.estimatedEventCount})::int`.as("estimated_event_count"),
+          unpricedEventCount: sql<number>`sum(${byRun.unpricedEventCount})::int`.as("unpriced_event_count"),
+          costCentsNumeric: sql<string>`coalesce(sum(${byRun.costCentsNumeric}), 0)`.as("cost_cents_numeric"),
+          inputTokens: sql<number>`coalesce(sum(${byRun.inputTokens}), 0)::double precision`.as("input_tokens"),
+          cachedInputTokens: sql<number>`coalesce(sum(${byRun.cachedInputTokens}), 0)::double precision`.as("cached_input_tokens"),
+          outputTokens: sql<number>`coalesce(sum(${byRun.outputTokens}), 0)::double precision`.as("output_tokens"),
+          apiRunCount: sql<number>`count(*) filter (where ${byRun.heartbeatRunId} is not null and ${byRun.hasApiRun})::int`.as("api_run_count"),
+          subscriptionRunCount: sql<number>`count(*) filter (where ${byRun.heartbeatRunId} is not null and ${byRun.hasSubscriptionRun})::int`.as("subscription_run_count"),
+          subscriptionCachedInputTokens: sql<number>`coalesce(sum(${byRun.subscriptionCachedInputTokens}), 0)::double precision`.as("subscription_cached_input_tokens"),
+          subscriptionInputTokens: sql<number>`coalesce(sum(${byRun.subscriptionInputTokens}), 0)::double precision`.as("subscription_input_tokens"),
+          subscriptionOutputTokens: sql<number>`coalesce(sum(${byRun.subscriptionOutputTokens}), 0)::double precision`.as("subscription_output_tokens"),
+        })
+        .from(byRun)
+        .groupBy(byRun.agentId)
+        .as("agg");
+
+      const costCentsExpr = sql<number>`${agg.costCentsNumeric}::double precision`;
+
+      const rows = await db
+        .select({
+          agentId: agg.agentId,
           agentName: agents.name,
           agentAppearance: agents.appearance,
           agentStatus: agents.status,
-          eventCount: sql<number>`count(*)::int`,
-          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`,
-          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
-          costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-          inputTokens: sumAsNumber(ordinaryInputTokens),
-          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
-          outputTokens: sumAsNumber(costEvents.outputTokens),
-          apiRunCount:
-            sql<number>`count(distinct case when ${costEvents.billingType} = ${METERED_BILLING_TYPE} then ${costEvents.heartbeatRunId} end)::int`,
-          subscriptionRunCount:
-            sql<number>`count(distinct case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${costEvents.heartbeatRunId} end)::int`,
-          subscriptionCachedInputTokens:
-            sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${costEvents.cachedInputTokens} else 0 end), 0)::double precision`,
-          subscriptionInputTokens:
-            sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${ordinaryInputTokens} else 0 end), 0)::double precision`,
-          subscriptionOutputTokens:
-            sql<number>`coalesce(sum(case when ${costEvents.billingType} in (${sql.join(SUBSCRIPTION_BILLING_TYPES.map((value) => sql`${value}`), sql`, `)}) then ${costEvents.outputTokens} else 0 end), 0)::double precision`,
+          eventCount: agg.eventCount,
+          estimatedEventCount: agg.estimatedEventCount,
+          unpricedEventCount: agg.unpricedEventCount,
+          costCents: costCentsExpr,
+          costCentsExact: sql<string>`${agg.costCentsNumeric}::text`,
+          inputTokens: agg.inputTokens,
+          cachedInputTokens: agg.cachedInputTokens,
+          outputTokens: agg.outputTokens,
+          apiRunCount: agg.apiRunCount,
+          subscriptionRunCount: agg.subscriptionRunCount,
+          subscriptionCachedInputTokens: agg.subscriptionCachedInputTokens,
+          subscriptionInputTokens: agg.subscriptionInputTokens,
+          subscriptionOutputTokens: agg.subscriptionOutputTokens,
         })
-        .from(costEvents)
-        .leftJoin(agents, eq(costEvents.agentId, agents.id))
-        .where(and(...conditions))
-        .groupBy(costEvents.agentId, agents.name, agents.appearance, agents.status)
-        .orderBy(desc(sumAsNumber(costEvents.costCents)));
+        .from(agg)
+        .leftJoin(agents, eq(agg.agentId, agents.id))
+        .orderBy(desc(costCentsExpr));
+
       return rows.map(row => {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
         return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined };
@@ -625,41 +663,54 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
 
-      // single query: group by agent + provider + model.
-      // the (companyId, agentId, occurredAt) composite index covers this well.
-      // order by provider + model for stable db-level ordering; cost-desc sort
-      // within each agent's sub-rows is done client-side in the ui memo.
-      const rows = await db
+      const agg = db
         .select({
           agentId: costEvents.agentId,
-          agentName: agents.name,
-          agentAppearance: agents.appearance,
           provider: costEvents.provider,
           biller: costEvents.biller,
           billingType: costEvents.billingType,
           model: costEvents.model,
-          eventCount: sql<number>`count(*)::int`,
-          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`,
-          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
-          costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-          inputTokens: sumAsNumber(ordinaryInputTokens),
-          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
-          outputTokens: sumAsNumber(costEvents.outputTokens),
+          eventCount: sql<number>`count(*)::int`.as("event_count"),
+          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`.as("estimated_event_count"),
+          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`.as("unpriced_event_count"),
+          costCentsNumeric: sql<string>`coalesce(sum(${costEvents.costCents}), 0)`.as("cost_cents_numeric"),
+          inputTokens: sumAsNumber(ordinaryInputTokens).as("input_tokens"),
+          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens).as("cached_input_tokens"),
+          outputTokens: sumAsNumber(costEvents.outputTokens).as("output_tokens"),
         })
         .from(costEvents)
-        .leftJoin(agents, eq(costEvents.agentId, agents.id))
         .where(and(...conditions))
         .groupBy(
           costEvents.agentId,
-          agents.name,
-          agents.appearance,
           costEvents.provider,
           costEvents.biller,
           costEvents.billingType,
           costEvents.model,
         )
-        .orderBy(costEvents.provider, costEvents.biller, costEvents.billingType, costEvents.model);
+        .as("agg");
+
+      const rows = await db
+        .select({
+          agentId: agg.agentId,
+          agentName: agents.name,
+          agentAppearance: agents.appearance,
+          provider: agg.provider,
+          biller: agg.biller,
+          billingType: agg.billingType,
+          model: agg.model,
+          eventCount: agg.eventCount,
+          estimatedEventCount: agg.estimatedEventCount,
+          unpricedEventCount: agg.unpricedEventCount,
+          costCents: sql<number>`${agg.costCentsNumeric}::double precision`,
+          costCentsExact: sql<string>`${agg.costCentsNumeric}::text`,
+          inputTokens: agg.inputTokens,
+          cachedInputTokens: agg.cachedInputTokens,
+          outputTokens: agg.outputTokens,
+        })
+        .from(agg)
+        .leftJoin(agents, eq(agg.agentId, agents.id))
+        .orderBy(agg.provider, agg.biller, agg.billingType, agg.model);
+
       return rows.map(row => {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
         return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined };
