@@ -170,6 +170,19 @@ export function compactToolDescription(
   return `${trimmed}...`;
 }
 
+function isArraySchemaType(type: Json): boolean {
+  return type === "array" || (Array.isArray(type) && type.includes("array"));
+}
+
+function isEmptyOrNonObjectSchema(value: Json): boolean {
+  return (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value as Record<string, Json>).length === 0
+  );
+}
+
 /**
  * Compact a JSON Schema for MCP clients with a tight total tool-declaration
  * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
@@ -177,7 +190,10 @@ export function compactToolDescription(
  * Drops metadata/format/pattern/range keywords from schema nodes while
  * preserving all property names (including keys named `description` or
  * `title`), nullable types, literal `enum`/`const` values, and `required`
- * lists. Calls are still validated against the original full schema.
+ * lists. Also ensures every array schema carries a non-empty object `items`
+ * schema (defaulting to `{ type: "object" }`) so Gemini's `GenerateContentRequest`
+ * validator does not reject untyped array parameters with `400 INVALID_ARGUMENT`.
+ * Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
@@ -202,6 +218,9 @@ export function compactToolInputSchema(schema: Json): Json {
     } else {
       result[key] = compactToolInputSchema(value);
     }
+  }
+  if (isArraySchemaType(result.type) && isEmptyOrNonObjectSchema(result.items)) {
+    result.items = { type: "object" };
   }
   return result;
 }

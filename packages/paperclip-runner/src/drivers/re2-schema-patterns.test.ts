@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
-import { compactToolDescription, re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
+import { compactToolDescription, compactToolInputSchema, re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
 import { startRunnerToolBridge, type RunnerToolBridge } from "./runner-tool-bridge.js";
 
 const bridges: RunnerToolBridge[] = [];
@@ -503,4 +503,104 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
   expect(canonicalNames.has("paperclip_block")).toBe(true);
   expect(canonicalNames.has("search_assigned_tools")).toBe(true);
   expect(canonicalNames.has("call_assigned_tool")).toBe(true);
+});
+
+it("adds Gemini-compatible items to array schemas lacking a non-empty object items schema while preserving original call validation", async () => {
+  const rawSchema = {
+    type: "object",
+    properties: {
+      blocks: { type: "array" },
+      ops: { type: "array" },
+      nullableList: { type: ["array", "null"] },
+      emptyItems: { type: "array", items: {} },
+      metadataOnlyItems: { type: "array", items: { description: "Any value" } },
+      booleanItems: { type: "array", items: true },
+      tupleItems: { type: "array", items: [{ type: "string" }, { type: "number" }] },
+      nestedArray: { type: "array", items: { type: "array" } },
+      typedStrings: { type: "array", items: { type: "string", description: "Tag" } },
+      enumStrings: { type: "array", items: { type: "string", enum: ["a", "b"] } },
+      items: { type: "array" },
+      literalEnum: { enum: [{ type: "array" }] },
+      literalConst: { const: { type: "array" } },
+    },
+    additionalProperties: false,
+  };
+
+  const compacted = compactToolInputSchema(rawSchema) as { properties: Record<string, unknown> };
+  expect(compacted.properties.blocks).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.ops).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.nullableList).toEqual({ type: ["array", "null"], items: { type: "object" } });
+  expect(compacted.properties.emptyItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.metadataOnlyItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.booleanItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.tupleItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.nestedArray).toEqual({
+    type: "array",
+    items: { type: "array", items: { type: "object" } },
+  });
+  expect(compacted.properties.typedStrings).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.enumStrings).toEqual({ type: "array", items: { enum: ["a", "b"] } });
+  expect(compacted.properties.items).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.literalEnum).toEqual({ enum: [{ type: "array" }] });
+  expect(compacted.properties.literalConst).toEqual({ const: { type: "array" } });
+  // Original schema is never mutated.
+  expect(rawSchema.properties.blocks).toEqual({ type: "array" });
+
+  // Bridge serves normalized schemas to Antigravity while still validating tools/call with the original schema.
+  const calls: unknown[] = [];
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: [{
+      name: "app_mcp_app_gallery_21st_create_fixture",
+      description: "Create a 21st Dev component.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          blocks: { type: "array" },
+          ops: { type: "array" },
+        },
+        additionalProperties: false,
+      },
+    }],
+    handler: async call => {
+      calls.push(call.arguments);
+      return { ok: true };
+    },
+  });
+  bridges.push(bridge);
+
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+  const served = listed.find(tool => tool.name === "app_mcp_app_gallery_21st_create_fixture")!;
+  expect((served.inputSchema.properties as Record<string, unknown>).blocks).toEqual({
+    type: "array",
+    items: { type: "object" },
+  });
+  expect((served.inputSchema.properties as Record<string, unknown>).ops).toEqual({
+    type: "array",
+    items: { type: "object" },
+  });
+
+  // Primitive array items remain valid under the original schema on tools/call.
+  const accepted = await rpc(bridge, {
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "app_mcp_app_gallery_21st_create_fixture",
+      arguments: { blocks: ["hero", { id: 1 }], ops: ["insert"] },
+    },
+  });
+  expect(accepted.result.isError).not.toBe(true);
+  expect(calls).toEqual([{ blocks: ["hero", { id: 1 }], ops: ["insert"] }]);
+
+  const rejected = await rpc(bridge, {
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "app_mcp_app_gallery_21st_create_fixture",
+      arguments: { blocks: "not-an-array" },
+    },
+  });
+  expect(rejected.result.isError).toBe(true);
 });
