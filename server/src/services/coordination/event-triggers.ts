@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import {
   companies,
@@ -29,6 +30,7 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
 import { filterReadableDatabaseIdsInTx } from "./responsibility-access.js";
 import {
   reconcileDependentsForEntityInTx,
@@ -146,6 +148,12 @@ export async function upsertRoutineEventTrigger(
 
     const watchDb = await resolveDatabaseOrThrow(tx, routine.companyId, input.watchDatabaseId);
     await assertDatabasePermission(tx, watchDb, actor, "read");
+    await validateCelPropertyKeysForDatabaseInTx({
+      tx,
+      companyId: routine.companyId,
+      databaseId: watchDb.id,
+      expressions: [input.filterCel, input.enteredCel],
+    });
 
     let reqTitle: string | null = null;
     if (input.watchRequirementId) {
@@ -285,6 +293,8 @@ async function enqueueTriggerBufferEventInTx(params: {
 
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
 
+  const initialPayload: Record<string, unknown> = { ...payload, _seq: 1 };
+  const rawPayloadJson = JSON.stringify(payload);
   await tx
     .insert(routineTriggerEventBuffer)
     .values({
@@ -292,15 +302,15 @@ async function enqueueTriggerBufferEventInTx(params: {
       triggerId: trigger.id,
       recordId,
       eventType,
-      payload,
+      payload: initialPayload,
       bufferedAt: now,
     })
     .onConflictDoUpdate({
       target: [routineTriggerEventBuffer.triggerId, routineTriggerEventBuffer.recordId],
       set: {
         eventType,
-        payload,
-        bufferedAt: sql`GREATEST(${now.toISOString()}::timestamptz, ${routineTriggerEventBuffer.bufferedAt} + interval '1 microsecond')`,
+        payload: sql`${rawPayloadJson}::jsonb || jsonb_build_object('_seq', COALESCE((${routineTriggerEventBuffer.payload}->>'_seq')::int, 1) + 1)`,
+        bufferedAt: sql`GREATEST(${now.toISOString()}::timestamptz, ${routineTriggerEventBuffer.bufferedAt} + interval '1 millisecond')`,
       },
     });
 
@@ -647,8 +657,17 @@ export function coordinationDeadlinesService(
 
         if (!claimed || claimed.length === 0) continue;
 
-        // Deterministic idempotency key derived from the claimed row IDs and exact bufferedAt versions
-        const stableIdempotencyKey = `coord-trigger:${trigger.id}:${claimed[0]!.id}:${claimed[0]!.bufferedAt.getTime()}:${claimed[claimed.length - 1]!.id}:${claimed[claimed.length - 1]!.bufferedAt.getTime()}:${claimed.length}`;
+        const readBufferSeq = (p: Record<string, unknown> | null | undefined): number => {
+          const raw = p?._seq;
+          return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 ? raw : 1;
+        };
+
+        // Deterministic idempotency key derived from every claimed row ID and exact integer _seq version
+        const batchVersionDigest = createHash("sha256")
+          .update(claimed.map((r) => `${r.id}:${readBufferSeq(r.payload)}`).join(","))
+          .digest("hex")
+          .slice(0, 32);
+        const stableIdempotencyKey = `coord-trigger:${trigger.id}:${batchVersionDigest}`;
 
         try {
           await deps.dispatchRoutineBatch({
@@ -663,16 +682,19 @@ export function coordinationDeadlinesService(
               databaseName: dbName,
               databasePath: dbPath,
               eventCount: claimed.length,
-              events: claimed.map((e) => ({
-                recordId: e.recordId,
-                eventType: e.eventType,
-                bufferedAt: e.bufferedAt.toISOString(),
-                ...e.payload,
-              })),
+              events: claimed.map((e) => {
+                const { _seq: _ignoredSeq, ...cleanPayload } = e.payload;
+                return {
+                  recordId: e.recordId,
+                  eventType: e.eventType,
+                  bufferedAt: e.bufferedAt.toISOString(),
+                  ...cleanPayload,
+                };
+              }),
             },
           });
 
-          // 2b. Acknowledge & delete ONLY the exact dispatched versions (`id` + `bufferedAt`) under FOR UPDATE lock
+          // 2b. Acknowledge & delete ONLY the exact dispatched integer _seq versions under FOR UPDATE lock
           // so any concurrent update to an in-flight record's buffer row survives for the next flush.
           await db.transaction(async (rawTx) => {
             const tx = rawTx as unknown as DbOrTx;
@@ -684,12 +706,13 @@ export function coordinationDeadlinesService(
               .limit(1);
 
             for (const row of claimed) {
+              const seq = readBufferSeq(row.payload);
               await tx
                 .delete(routineTriggerEventBuffer)
                 .where(
                   and(
                     eq(routineTriggerEventBuffer.id, row.id),
-                    eq(routineTriggerEventBuffer.bufferedAt, row.bufferedAt),
+                    sql`COALESCE((${routineTriggerEventBuffer.payload}->>'_seq')::int, 1) = ${seq}`,
                   ),
                 );
             }

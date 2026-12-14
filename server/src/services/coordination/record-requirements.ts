@@ -610,13 +610,56 @@ export async function listRequirements(
     .where(and(...clauses))
     .orderBy(asc(requirements.createdAt));
 
-  const ownerDbIds = rawRows
-    .map((r) => r.ownerDatabaseId)
-    .filter((id): id is string => Boolean(id));
-  const readableDbIds = await filterReadableDatabaseIdsInTx(db, companyId, ownerDbIds, actor);
-  const rows = rawRows.filter(
-    (r) => !r.ownerDatabaseId || readableDbIds.has(r.ownerDatabaseId),
-  );
+  const localRecIds = [
+    ...new Set(rawRows.map((r) => r.localRecordId).filter((id): id is string => Boolean(id))),
+  ];
+  const localRecRows =
+    localRecIds.length > 0
+      ? await db
+          .select({ id: records.id, databaseId: records.databaseId })
+          .from(records)
+          .where(and(eq(records.companyId, companyId), inArray(records.id, localRecIds)))
+      : [];
+  const localRecDbById = new Map(localRecRows.map((r) => [r.id, r.databaseId]));
+
+  const candidateDbIds = [
+    ...new Set([
+      ...rawRows.map((r) => r.ownerDatabaseId).filter((id): id is string => Boolean(id)),
+      ...localRecRows.map((r) => r.databaseId),
+    ]),
+  ];
+  const readableDbIds = await filterReadableDatabaseIdsInTx(db, companyId, candidateDbIds, actor);
+
+  const distinctRespIds = [
+    ...new Set(
+      rawRows.map((r) => r.ownerResponsibilityId).filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  const readableRespIds = new Set<string>();
+  for (const respId of distinctRespIds) {
+    try {
+      await assertResponsibilityCoordinationAccessInTx({
+        tx: db,
+        responsibilityId: respId,
+        companyId,
+        actor,
+        action: "read",
+      });
+      readableRespIds.add(respId);
+    } catch {
+      // Unreadable or cross-company responsibility — omit from unfiltered list.
+    }
+  }
+
+  const rows = rawRows.filter((r) => {
+    if (r.ownerDatabaseId && !readableDbIds.has(r.ownerDatabaseId)) return false;
+    if (r.ownerResponsibilityId && !readableRespIds.has(r.ownerResponsibilityId)) return false;
+    if (r.localRecordId) {
+      const recDbId = localRecDbById.get(r.localRecordId);
+      if (!recDbId || !readableDbIds.has(recDbId)) return false;
+    }
+    return true;
+  });
 
   const hydrated = await hydrateRequirementDtosInTx(db, companyId, rows);
   return rows.map((r) => hydrated.get(r.id)!);

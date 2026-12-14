@@ -64,11 +64,9 @@ describe("coordination CEL & predicate engine", () => {
     expect(inspected.depth).toBeLessThanOrEqual(24);
     expect(inspected.nodeCount).toBeLessThanOrEqual(256);
 
-    expect(
-      evaluateCelBoolean('r.title.matches("^GitHub.*Bots$")', {
-        r: makeRecord(),
-      }),
-    ).toBe(true);
+    expect(() =>
+      inspectAndValidateCelExpression('r.title.matches("^(a|aa)+$")'),
+    ).toThrow(CoordinationCelValidationError);
     expect(() => inspectAndValidateCelExpression("unknownFn(r.title)")).toThrow(
       CoordinationCelValidationError,
     );

@@ -709,14 +709,6 @@ export function evaluateCelAst(root: CelAstNode, baseContext: Record<string, unk
             return typeof target === "string" && target.startsWith(String(evaluatedArgs[0] ?? ""));
           case "endsWith":
             return typeof target === "string" && target.endsWith(String(evaluatedArgs[0] ?? ""));
-          case "matches": {
-            if (typeof target !== "string" || typeof evaluatedArgs[0] !== "string") return false;
-            const pattern = evaluatedArgs[0];
-            if (pattern.length > 256) {
-              throw new CelSyntaxError("CEL matches() regex exceeds 256 characters");
-            }
-            return new RegExp(pattern).test(target);
-          }
           case "lowerAscii":
           case "toLowerCase":
             return typeof target === "string" ? target.toLowerCase() : "";
@@ -768,6 +760,8 @@ const SUPPORTED_CEL_GLOBAL_FNS = new Set([
 
 const SUPPORTED_CEL_COMPREHENSIONS = new Set(["all", "exists", "exists_one", "filter", "map"]);
 
+// Regex matching (matches()) is intentionally omitted so evaluation stays strictly
+// linear-time and non-backtracking on the single-threaded Node event loop.
 const SUPPORTED_CEL_RECEIVER_METHODS = new Set([
   "all",
   "exists",
@@ -780,31 +774,12 @@ const SUPPORTED_CEL_RECEIVER_METHODS = new Set([
   "contains",
   "startsWith",
   "endsWith",
-  "matches",
   "lowerAscii",
   "toLowerCase",
   "trim",
 ]);
 
 const NON_BOOLEAN_BINARY_OPS = new Set(["+", "-", "*", "/", "%"]);
-
-function validateSafeRegexLiteral(pattern: string): void {
-  if (pattern.length > 256) {
-    throw new CoordinationCelValidationError("CEL matches() regex exceeds 256 characters");
-  }
-  if (/(\([^)]*[+*][^)]*\))[+*?]/.test(pattern)) {
-    throw new CoordinationCelValidationError(
-      "CEL matches() regex contains nested quantifiers; simplify the pattern",
-    );
-  }
-  try {
-    new RegExp(pattern);
-  } catch (err) {
-    throw new CoordinationCelValidationError(
-      `Invalid CEL matches() regex: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
 
 export function inspectAndValidateCelExpression(expression: string): CelAstInspection {
   const trimmed = expression.trim();
@@ -869,17 +844,6 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
         throw new CoordinationCelValidationError(
           `${current.method}() expects (identifier, predicate)`,
         );
-      }
-      if (current.method === "matches") {
-        if (current.args.length !== 1) {
-          throw new CoordinationCelValidationError("matches() expects 1 regex string argument");
-        }
-        if (
-          current.args[0]?.kind === "literal" &&
-          typeof current.args[0].value === "string"
-        ) {
-          validateSafeRegexLiteral(current.args[0].value);
-        }
       }
     }
 

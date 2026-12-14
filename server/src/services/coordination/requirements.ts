@@ -22,11 +22,9 @@ import {
   type CanonicalRecordView,
   type DatabaseRequirementRuleDto,
   type IssueStatus,
-  type PutDatabaseRequirementRulesInput,
   type RecordRequirementDto,
   type RecordRequirementLinkedTaskSummary,
   type RequirementDto,
-  type SetRecordRequirementsInput,
   type UpdateRequirementInput,
   type UpsertRequirementInput,
 } from "@paperclipai/shared";
@@ -38,57 +36,23 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
-import { loadCanonicalRecordViewInTx, loadCanonicalRecordViewsBatchInTx } from "./canonical-record.js";
+import {
+  assertAgentCannotWeakenProtectedRequirement,
+  defaultRequirementScopeFinalized,
+  loadCanonicalRecordViewInTx,
+  loadCanonicalRecordViewsBatchInTx,
+  validateRequirementPropertyKeysInTx,
+} from "./canonical-record.js";
 import { flushCoordinationUnblocksAfterRecordTx } from "./index.js";
 import { assertResponsibilityCoordinationAccessInTx } from "./responsibility-access.js";
-
-export function defaultRequirementScopeFinalized(
-  req: Pick<RequirementRow, "predicate">,
-): boolean {
-  return !(req.predicate?.kind === "collection" && req.predicate.requireScopeFinalized === true);
-}
-
-export function assertAgentCannotWeakenProtectedRequirement(
-  existing: RequirementRow,
-  patch: {
-    kind?: string;
-    strength?: string;
-    blocksWhenCel?: string | null;
-    predicate?: unknown;
-    reviewConfig?: unknown;
-    archived?: boolean;
-  },
-  actor?: RecordServiceActor,
-): void {
-  if (actor?.actorType !== "agent") return;
-  const isProtected =
-    existing.strength === "required" || existing.reviewConfig?.reviewerKind === "human";
-  if (!isProtected) return;
-
-  const weakens =
-    patch.archived === true ||
-    (patch.kind !== undefined && patch.kind !== existing.kind) ||
-    (patch.strength !== undefined && patch.strength !== existing.strength) ||
-    (patch.blocksWhenCel !== undefined &&
-      (patch.blocksWhenCel ?? null) !== (existing.blocksWhenCel ?? null)) ||
-    (patch.predicate !== undefined &&
-      JSON.stringify(patch.predicate ?? null) !== JSON.stringify(existing.predicate ?? null)) ||
-    (patch.reviewConfig !== undefined &&
-      JSON.stringify(patch.reviewConfig ?? null) !== JSON.stringify(existing.reviewConfig ?? null));
-
-  if (weakens) {
-    throw forbidden(
-      "Only a human user can archive, weaken, or alter the enforced gate or reviewer of an existing required or human-reviewed requirement",
-      { code: "human_gate_invariant" },
-    );
-  }
-}
 import {
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
   syncRecordRequirementDependencyEdgesInTx,
   wakeTasksUnblockedByRequirements,
 } from "./evaluation.js";
+
+export { assertAgentCannotWeakenProtectedRequirement, defaultRequirementScopeFinalized };
 
 export async function hydrateRequirementDtosInTx(
   tx: DbOrTx,
@@ -549,6 +513,7 @@ export async function upsertRequirement(
       if (!revAgent) throw notFound("Reviewer agent not found in this company");
     }
 
+    let localRecDbId: string | null = null;
     if (input.localRecordId) {
       const [rec] = await tx
         .select({ id: records.id, databaseId: records.databaseId })
@@ -560,7 +525,17 @@ export async function upsertRequirement(
         includeArchived: true,
       });
       await assertDatabasePermission(tx, recDb, actor, "update");
+      localRecDbId = recDb.id;
     }
+
+    await validateRequirementPropertyKeysInTx({
+      tx,
+      companyId,
+      subjectDatabaseIds: [ownerDatabaseId, input.autoAttach?.databaseId ?? null, localRecDbId],
+      blocksWhenCel: input.blocksWhenCel ?? null,
+      appliesWhenCel: input.autoAttach?.appliesWhenCel ?? null,
+      predicate: input.predicate ?? null,
+    });
 
     let existing: RequirementRow | undefined;
     if (input.requirementId) {
@@ -898,6 +873,13 @@ export async function updateRequirement(
     }
 
     assertAgentCannotWeakenProtectedRequirement(existing, input, actor);
+    await validateRequirementPropertyKeysInTx({
+      tx,
+      companyId,
+      subjectDatabaseIds: [existing.ownerDatabaseId, ...ruleDbs.map((r) => r.databaseId)],
+      blocksWhenCel: input.blocksWhenCel !== undefined ? input.blocksWhenCel : existing.blocksWhenCel,
+      predicate: input.predicate !== undefined ? input.predicate : existing.predicate,
+    });
 
     const now = new Date();
     const nextArchivedAt =

@@ -8,15 +8,19 @@ import {
   records,
   type CompanyRecordRow,
   type RecordColumnRow,
+  type RequirementRow,
 } from "@paperclipai/db";
-import type {
-  ApprovedRequirementSnapshot,
-  CanonicalRecordView,
-  CoordinationCollectionSource,
-  RecordFilterClause,
-  RequirementReviewConfig,
+import {
+  inspectAndValidateCelExpression,
+  type ApprovedRequirementSnapshot,
+  type CanonicalRecordView,
+  type CoordinationCollectionSource,
+  type CoordinationPredicate,
+  type RecordFilterClause,
+  type RequirementReviewConfig,
 } from "@paperclipai/shared";
-import type { DbOrTx } from "../records/common.js";
+import { badRequest, forbidden } from "../../errors.js";
+import type { DbOrTx, RecordServiceActor } from "../records/common.js";
 
 export function normalizeValuesToCanonicalProps(
   rawValues: Readonly<Record<string, unknown>> | null | undefined,
@@ -439,4 +443,139 @@ export function isApprovedSnapshotStale(params: {
     }
   }
   return false;
+}
+
+export async function validateCelPropertyKeysForDatabaseInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  databaseId: string;
+  expressions: readonly (string | null | undefined)[];
+}): Promise<void> {
+  const propKeys = new Set<string>();
+  for (const expr of params.expressions) {
+    if (!expr || !expr.trim()) continue;
+    for (const k of inspectAndValidateCelExpression(expr).referencedPropertyKeys) {
+      propKeys.add(k);
+    }
+  }
+  if (propKeys.size === 0) return;
+
+  const cols = await params.tx
+    .select({ key: recordColumns.key, kind: recordColumns.kind })
+    .from(recordColumns)
+    .where(
+      and(
+        eq(recordColumns.companyId, params.companyId),
+        eq(recordColumns.databaseId, params.databaseId),
+        isNull(recordColumns.archivedAt),
+      ),
+    );
+  const allowed = new Set<string>();
+  for (const col of cols) {
+    if (col.kind === "relation") continue;
+    allowed.add(col.key);
+    if (col.kind === "status") {
+      allowed.add(`${col.key}Group`);
+      allowed.add("statusGroup");
+    }
+  }
+  for (const key of propKeys) {
+    if (!allowed.has(key)) {
+      throw badRequest(`Unknown record property '${key}' on target database`, {
+        code: "unknown_cel_property_key",
+        propertyKey: key,
+      });
+    }
+  }
+}
+
+function collectSelfRecordCelExpressions(
+  predicate: CoordinationPredicate | null | undefined,
+  out: string[],
+): void {
+  if (!predicate) return;
+  switch (predicate.kind) {
+    case "record":
+      if (predicate.recordId === "self") out.push(predicate.cel);
+      break;
+    case "all":
+    case "any":
+      for (const child of predicate.predicates) collectSelfRecordCelExpressions(child, out);
+      break;
+    case "not":
+      collectSelfRecordCelExpressions(predicate.predicate, out);
+      break;
+    default:
+      break;
+  }
+}
+
+export async function validateRequirementPropertyKeysInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  subjectDatabaseIds: readonly (string | null | undefined)[];
+  blocksWhenCel?: string | null;
+  appliesWhenCel?: string | null;
+  predicate?: CoordinationPredicate | null;
+}): Promise<void> {
+  const selfPredExprs: string[] = [];
+  collectSelfRecordCelExpressions(params.predicate, selfPredExprs);
+  const exprs: (string | null | undefined)[] = [
+    params.blocksWhenCel,
+    params.appliesWhenCel,
+    ...selfPredExprs,
+  ];
+  const uniqueDbIds = [
+    ...new Set(params.subjectDatabaseIds.filter((id): id is string => Boolean(id))),
+  ];
+  for (const databaseId of uniqueDbIds) {
+    await validateCelPropertyKeysForDatabaseInTx({
+      tx: params.tx,
+      companyId: params.companyId,
+      databaseId,
+      expressions: exprs,
+    });
+  }
+}
+
+export function defaultRequirementScopeFinalized(
+  req: Pick<RequirementRow, "predicate">,
+): boolean {
+  return !(req.predicate?.kind === "collection" && req.predicate.requireScopeFinalized === true);
+}
+
+export function assertAgentCannotWeakenProtectedRequirement(
+  existing: RequirementRow,
+  patch: {
+    kind?: string;
+    strength?: string;
+    blocksWhenCel?: string | null;
+    predicate?: unknown;
+    reviewConfig?: unknown;
+    archived?: boolean;
+  },
+  actor?: RecordServiceActor,
+): void {
+  if (actor?.actorType !== "agent") return;
+  const isProtected =
+    existing.strength === "required" || existing.reviewConfig?.reviewerKind === "human";
+  if (!isProtected) return;
+
+  const weakens =
+    patch.archived === true ||
+    (patch.kind !== undefined && patch.kind !== existing.kind) ||
+    (patch.strength !== undefined && patch.strength !== existing.strength) ||
+    (patch.blocksWhenCel !== undefined &&
+      (patch.blocksWhenCel ?? null) !== (existing.blocksWhenCel ?? null)) ||
+    (patch.predicate !== undefined &&
+      JSON.stringify(patch.predicate ?? null) !== JSON.stringify(existing.predicate ?? null)) ||
+    (patch.reviewConfig !== undefined &&
+      JSON.stringify(patch.reviewConfig ?? null) !== JSON.stringify(existing.reviewConfig ?? null));
+
+  if (weakens) {
+    throw forbidden(
+      "Only a human user can archive, weaken, or alter the enforced gate or reviewer of an existing required or human-reviewed requirement",
+      { code: "human_gate_invariant" },
+    );
+  }
 }

@@ -288,17 +288,14 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       },
     });
   } catch (err) {
-    if (err instanceof CollectionLimitExceededError) {
-      return {
-        outcome: "unmet",
-        effectiveReviewPhase,
-        isStaleReview,
-        reason: err.message,
-        progressLabel: null,
-        nextEvalAt: null,
-      };
-    }
-    throw err;
+    return {
+      outcome: "unmet",
+      effectiveReviewPhase,
+      isStaleReview,
+      reason: err instanceof Error ? err.message : "Predicate evaluation failed.",
+      progressLabel: null,
+      nextEvalAt: null,
+    };
   }
 
   return {
@@ -478,7 +475,6 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
     if (req.strength === "optional") continue;
 
     let blocksAfter = false;
-    let blocksBefore = false;
     try {
       blocksAfter = evaluateCelBoolean(req.blocksWhenCel, {
         r: afterView,
@@ -486,21 +482,25 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
         rel: afterRelations,
         now: nowIso,
       });
-      if (!blocksAfter) continue;
-
-      blocksBefore = beforeView
-        ? evaluateCelBoolean(req.blocksWhenCel, {
-            r: beforeView,
-            self: beforeView,
-            rel: afterRelations,
-            now: nowIso,
-          })
-        : false;
     } catch {
-      // Fail closed on initial entry if blocksWhenCel errors at runtime,
-      // while avoiding a 500 crash on subsequent edits to existing records.
+      // Fail closed whenever evaluating the target state's gate expression errors while unmet.
       blocksAfter = true;
-      blocksBefore = Boolean(beforeView);
+    }
+    if (!blocksAfter) continue;
+
+    let blocksBefore = false;
+    if (beforeView) {
+      try {
+        blocksBefore = evaluateCelBoolean(req.blocksWhenCel, {
+          r: beforeView,
+          self: beforeView,
+          rel: afterRelations,
+          now: nowIso,
+        });
+      } catch {
+        // Never infer that the old state already satisfied the gate when evaluating the old state throws.
+        blocksBefore = false;
+      }
     }
 
     // Rising-edge gate check: block entering the gated stage while unmet.

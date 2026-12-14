@@ -321,7 +321,7 @@ export const inspectWorkFrontierQuerySchema = z
     depth: z
       .union([
         z.literal("all"),
-        z.coerce.number().int().min(0).max(25),
+        z.coerce.number().int().min(1).max(25),
       ])
       .optional()
       .default(1),

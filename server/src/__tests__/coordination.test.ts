@@ -754,11 +754,30 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       })
       .expect(201);
 
-    // Transition script to 'approved' -> satisfies rrA, unblocks T2, AND buffers the rising-edge event trigger!
+    // Create a second trigger for updated events to verify rapid same-record updates (_seq >= 2) clear cleanly
+    await request(app)
+      .post(`/api/routines/${routineRow!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "record_event",
+        label: "On script edits",
+        watchDatabaseId: scriptsDbId,
+        eventTypes: ["updated"],
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+
+    // Transition script to 'approved' -> satisfies rrA, unblocks T2, AND buffers both triggers;
+    // then immediately edit title so the record_updated buffer row advances _seq in place before flush!
     await request(app)
       .patch(`/api/companies/${companyId}/records/${scriptId}`)
       .set("Authorization", `Bearer ${writerAgentToken}`)
       .send({ properties: { status: "approved" } })
+      .expect(200);
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${scriptId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ title: "GitHub Review Bots Demo Script v2" })
       .expect(200);
 
     const readinessAfter = await issueService(db).getDependencyReadiness(t2Id);
@@ -766,9 +785,12 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
 
     expect(await deadlines.nextDeadlineAt()).not.toBeNull();
     const tickRes = await deadlines.tickDeadlines(new Date(Date.now() + 1000));
-    expect(tickRes.flushedTriggers).toBe(1);
-    expect(dispatchedBatches).toHaveLength(1);
+    expect(tickRes.flushedTriggers).toBe(2);
+    expect(dispatchedBatches).toHaveLength(2);
     expect(dispatchedBatches[0]?.routineId).toBe(routineRow!.id);
+    expect(
+      (dispatchedBatches[1]?.payload as { events: Array<Record<string, unknown>> }).events[0]?._seq,
+    ).toBeUndefined();
     expect(await deadlines.nextDeadlineAt()).toBeNull();
 
     // Verify Runner API catalog dedicated tool mappings + Native Runner callCoordinationTool loopback
@@ -1194,5 +1216,100 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .expect(200);
     expect(waiveFrontier.body.pendingReviews).toHaveLength(0);
     expect(waiveFrontier.body.isConverged).toBe(true);
+
+    // 10. Unfiltered GET /requirements enforces restricted responsibility read checks & rejects unknown column keys
+    const restrictedOnlyResp = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Confidential Exec Reviews" })
+      .expect(201);
+    await request(app)
+      .put(`/api/responsibilities/${restrictedOnlyResp.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "restricted", permissions: [] })
+      .expect(200);
+    const secretReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "exec_secret_review",
+        title: "Confidential Board Signoff",
+        kind: "quality",
+        ownerResponsibilityId: restrictedOnlyResp.body.id,
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+      })
+      .expect(201);
+    const unfilteredForNonMember = await request(app)
+      .get(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", designatedUserId)
+      .expect(200);
+    expect(
+      (unfilteredForNonMember.body.requirements as Array<{ id: string }>).some(
+        (r) => r.id === secretReq.body.requirement.id,
+      ),
+    ).toBe(false);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "typo_col_req",
+        title: "Typo Column Requirement",
+        kind: "state",
+        ownerDatabaseId: openDb.body.id,
+        blocksWhenCel: "r.props.typo_status_col == 'live'",
+        predicate: { kind: "record", recordId: "self", cel: "r.hasBody" },
+      })
+      .expect(400);
+
+    // 11. Gate expression errors on old state (e.g. division by zero) never infer blocksBefore = true
+    const ratioDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/ratio-gate",
+        name: "Ratio Gate",
+        columns: [
+          { key: "current", name: "Current", kind: "number" },
+          { key: "target", name: "Target", kind: "number" },
+        ],
+      })
+      .expect(201);
+    const preZeroRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${ratioDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "r-pre-zero", title: "Pre-existing Zero Target", properties: { current: 0, target: 0 } })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "ratio_gate_review",
+        title: "Ratio Gate Review",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: ratioDb.body.id,
+        blocksWhenCel: "r.props.current / r.props.target >= 1",
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+        autoAttach: { databaseId: ratioDb.body.id },
+      })
+      .expect(201);
+    // Old state throws (0/0), new state satisfies gate (10/10 >= 1) while review is unmet -> must block with 409!
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${preZeroRec.body.record.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ properties: { current: 10, target: 10 } })
+      .expect(409);
+    const ratioRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${ratioDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "r-zero", title: "Zero Target", properties: { current: 0, target: 10 } })
+      .expect(201);
+    // Set target to 0 with current 0 -> expression throws on afterView, so fail-closed gate rejects with 409!
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${ratioRec.body.record.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ properties: { current: 0, target: 0 } })
+      .expect(409);
   });
 });
