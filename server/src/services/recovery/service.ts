@@ -27,7 +27,10 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
+import {
+  onboardingFirstTaskAwaitingUserSql,
+  voiceConversationAwaitingCallerSql,
+} from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
@@ -2464,6 +2467,15 @@ export function recoveryService(
     if (issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND) return false;
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
       ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
+    return result?.awaiting === true;
+  }
+
+  async function isVoiceConversationAwaitingCaller(
+    issue: RecoveryIssue,
+  ) {
+    if (issue.originKind !== "chat_channel") return false;
+    const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
+      ${voiceConversationAwaitingCallerSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
   }
 
@@ -5922,6 +5934,11 @@ export function recoveryService(
           // as stranded).
           if (await isOnboardingFirstTaskAwaitingUser(issue)) {
             result.onboardingFirstTaskExempted += 1;
+            continue;
+          }
+
+          if (await isVoiceConversationAwaitingCaller(issue)) {
+            result.skipped += 1;
             continue;
           }
 

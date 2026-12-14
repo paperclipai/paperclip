@@ -9,3 +9,22 @@ export function onboardingFirstTaskAwaitingUserSql(companyId: SQLWrapper, issueI
     AND NOT EXISTS (SELECT 1 FROM issue_thread_interactions t
       WHERE t.company_id = ${companyId} AND t.issue_id = ${issueId} AND t.resolved_by_user_id IS NOT NULL)`;
 }
+
+/**
+ * A fresh voice conversation issue (`origin_kind = 'chat_channel'` with a
+ * `chat_voice_sessions` row) is created when a call connects, before the caller
+ * speaks and `submit_request` records their first user comment and `chat:speko`
+ * wakeup. Until a user-authored comment exists, liveness recovery must leave it
+ * idle so it does not prematurely start an empty `issue_assigned` run that
+ * steals the conversation and drops `chat:speko` publication origin.
+ */
+export function voiceConversationAwaitingCallerSql(companyId: SQLWrapper, issueId: SQLWrapper, originKind: SQLWrapper) {
+  return sql`${originKind} = 'chat_channel'
+    AND EXISTS (SELECT 1 FROM chat_voice_sessions v
+      WHERE v.company_id = ${companyId} AND v.issue_id = ${issueId})
+    AND NOT EXISTS (SELECT 1 FROM issue_comments c
+      WHERE c.company_id = ${companyId} AND c.issue_id = ${issueId}
+        AND (c.author_type = 'user' OR (c.author_type IS NULL AND c.author_user_id IS NOT NULL)))
+    AND NOT EXISTS (SELECT 1 FROM issue_thread_interactions t
+      WHERE t.company_id = ${companyId} AND t.issue_id = ${issueId} AND t.resolved_by_user_id IS NOT NULL)`;
+}
