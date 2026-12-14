@@ -2239,8 +2239,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (!operation || operation.status !== "succeeded" || !operation.finishedAt) return null;
     const inspection = parseObject(parseObject(operation.metadata?.pluginWorkspace).inspection);
     const headSha = readNullableString(inspection.headSha);
-    if (!headSha || !/^[a-f0-9]{40}$/i.test(headSha) || !workspace.branchName || inspection.branchName !== workspace.branchName) return null;
-    return { operationId: operation.id, headSha: headSha.toLowerCase(), destinationRef,
+    const inspectedBranchName = readNullableString(inspection.branchName);
+    const pinnedBranch = workspace.metadata?.workspaceProviderBranchMode === "existing";
+    if (
+      !headSha
+      || !/^[a-f0-9]{40}$/i.test(headSha)
+      || !workspace.branchName
+      || !inspectedBranchName
+      || (pinnedBranch && inspectedBranchName !== workspace.branchName)
+    ) return null;
+    return { operationId: operation.id, headSha: headSha.toLowerCase(), branchName: inspectedBranchName, destinationRef,
       projectSource: { projectId: binding.projectId, workspaceId: binding.projectWorkspaceId } };
   }
 
@@ -2276,11 +2284,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (deliveryProof) {
       mergedPullRequest = deliveryProof.evidence.kind === "merged_pr" && deliveryProof.headSha === workspaceHeadSha;
     } else if (sourceIssueTerminal) {
+      const expectedHeadRef = workspace.providerType === "plugin" && workspace.metadata?.workspaceProviderBranchMode !== "existing"
+        ? (git?.branchName ?? workspace.branchName)
+        : workspace.branchName;
       for (const reference of await listDeliveryPullRequestReferences(workspace)) {
         const details = await cachedDeliveryPullRequestDetails(workspace, reference);
         if (
           details.state === "merged"
-          && details.headRef === workspace.branchName
+          && details.headRef === expectedHeadRef
           && details.headSha === workspaceHeadSha
           && workspaceHeadSha !== null
         ) {
@@ -4275,7 +4286,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           delete metadata[TERMINAL_WORKSPACE_RETRY_KEY];
           workspace = { ...workspace, metadata };
         }
-        if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== workspace.branchName
+        if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== deliveryCandidate.branchName
           || (await workspaceDeliveryCandidate(workspace))?.operationId !== deliveryCandidate.operationId)) {
           result.skippedUndelivered += 1;
           continue;
