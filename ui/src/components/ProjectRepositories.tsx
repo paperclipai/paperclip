@@ -22,10 +22,12 @@ export function ProjectRepositories({ project }: { project: Project }) {
   const savedDefaultId = project.workspaces.find((workspace) => workspace.isPrimary)?.metadata?.githubRepositoryId;
   const [defaultDraft, setDefaultDraft] = useState<string | null>(null);
   const current = draft ?? saved;
-  const chosenDefaultId = defaultDraft && current.some((repo) => repo.id === defaultDraft) ? defaultDraft : undefined;
-  // Removing the default repo falls back to the first remaining one, matching the server's reassignment.
-  const shownDefaultId = chosenDefaultId
-    ?? (typeof savedDefaultId === "string" && current.some((repo) => repo.id === savedDefaultId) ? savedDefaultId : current[0]?.id);
+  const pickedDefaultId = defaultDraft && current.some((repo) => repo.id === defaultDraft) ? defaultDraft : undefined;
+  // The saved default is a GitHub repo this draft removes: name its replacement explicitly so the badge is what gets saved.
+  const removedSavedDefault = typeof savedDefaultId === "string" && saved.some((repo) => repo.id === savedDefaultId) && !current.some((repo) => repo.id === savedDefaultId);
+  const chosenDefaultId = pickedDefaultId ?? (removedSavedDefault ? current[0]?.id : undefined);
+  // When the primary is a legacy or local workspace outside this list, no repo is badged and every repo can be promoted.
+  const shownDefaultId = chosenDefaultId ?? (typeof savedDefaultId === "string" && current.some((repo) => repo.id === savedDefaultId) ? savedDefaultId : undefined);
   const dirty = draft !== null || (chosenDefaultId !== undefined && chosenDefaultId !== savedDefaultId);
   const [gitGrantId, setGitGrantId] = useState("");
   const hasPrivateRepo = (draft ?? saved).some(repo => repo.private);
@@ -58,10 +60,10 @@ export function ProjectRepositories({ project }: { project: Project }) {
   return <section aria-label="Repositories" className="flex min-w-0 flex-col gap-4 py-4">
     <ProjectRepositoryInput companyId={project.companyId} selected={current} onChange={(repos) => { setDraft(repos); setGitGrantId(""); save.reset(); }}
       defaultId={shownDefaultId} onDefaultChange={(id) => { setDefaultDraft(id); save.reset(); }} onConnect={() => setConnecting(true)} disabled={save.isPending} />
-    {draft && needsBackgroundAccess && (authorizationView.kind === "loading" || authorizationView.kind === "reconnecting") && <QueryPlaceholder size="inline" label="Checking GitHub access" />}
-    {draft && needsBackgroundAccess && authorizationView.kind === "error" && <QueryErrorState size="inline" error={authorizationView.error} action="check GitHub access" onRetry={authorizationView.retry} retrying={authorizationView.isFetching} />}
-    {draft && needsGitConsent && <ProjectGitConnectionChoice companyId={project.companyId} value={gitGrantId} onChange={setGitGrantId} onConnect={() => setConnecting(true)}
-      repositoryIds={draft.filter(repo => repo.private).map(repo => repo.id)} disabled={save.isPending} />}
+    {dirty && needsBackgroundAccess && (authorizationView.kind === "loading" || authorizationView.kind === "reconnecting") && <QueryPlaceholder size="inline" label="Checking GitHub access" />}
+    {dirty && needsBackgroundAccess && authorizationView.kind === "error" && <QueryErrorState size="inline" error={authorizationView.error} action="check GitHub access" onRetry={authorizationView.retry} retrying={authorizationView.isFetching} />}
+    {dirty && needsGitConsent && <ProjectGitConnectionChoice companyId={project.companyId} value={gitGrantId} onChange={setGitGrantId} onConnect={() => setConnecting(true)}
+      repositoryIds={current.filter(repo => repo.private).map(repo => repo.id)} disabled={save.isPending} />}
     {project.workspaces.filter((workspace) => workspace.repoUrl && !workspace.metadata?.githubRepositoryId).map((workspace) => <LegacyProjectRepository key={workspace.id} workspace={workspace} projectRef={project.urlKey} />)}
     <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
       {save.status === "error" && <p role="alert" className="mr-auto text-sm text-destructive">{describeError(save.error).body}</p>}
