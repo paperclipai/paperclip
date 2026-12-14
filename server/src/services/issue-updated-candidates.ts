@@ -857,9 +857,7 @@ export async function selectPriorityCandidatePage(
 
   const seenIds = new Set(seedRows.map((row) => row.id));
   const candidatesToVerify = extraCandidateRows
-    .filter(
-      (row) => !seenIds.has(row.id) && (commentsComplete && logsComplete ? row.canonicalAtUs > tCutoffRow.canonicalAtUs : row.canonicalAtUs > watermarkUs),
-    )
+    .filter((row) => !seenIds.has(row.id) && row.canonicalAtUs > tCutoffRow.canonicalAtUs)
     .sort(compareDescCandidate);
 
   if (candidatesToVerify.length > 0) {

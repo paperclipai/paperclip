@@ -311,4 +311,93 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
     expect(paged.map((r) => r.id)).toEqual(oracle.map((r) => r.id));
     expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(oracle)));
   });
+
+  it("preserves complete-source candidates below the capped source watermark when only one source exceeds the cap", async () => {
+    const companyId = randomUUID();
+    const userId = `prio-one-cap-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "One Source Capped Co",
+      issuePrefix: "ONEC",
+    });
+
+    const atHour = (hour: number, minute = 0) => new Date(Date.UTC(2026, 9, 1, hour, minute));
+    const [issueA, issueB, lowNoise] = await ctx.db.insert(issues).values([
+      {
+        companyId,
+        title: "High A",
+        status: "todo",
+        priority: "high",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(10),
+      },
+      {
+        companyId,
+        title: "High B boosted by comment",
+        status: "todo",
+        priority: "high",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(9),
+      },
+      {
+        companyId,
+        title: "Low noise",
+        status: "todo",
+        priority: "low",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(8),
+      },
+    ]).returning();
+
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: issueB!.id,
+      authorUserId: userId,
+      body: "recent high comment",
+      createdAt: atHour(11),
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO activity_log (
+        id, company_id, actor_type, actor_id, action, entity_type, entity_id, created_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'user',
+        ${userId},
+        'issue.updated',
+        'issue',
+        ${lowNoise!.id},
+        TIMESTAMP WITH TIME ZONE '2026-10-01T12:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 550) AS g
+    `);
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board",
+      source: "cloud_tenant",
+      userId,
+      authorizingUserId: userId,
+      isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+    const filters: IssueFilters = {
+      readCondition,
+      listProjection: "index",
+      includeRoutineExecutions: true,
+    };
+
+    const oracle = await svc.list(companyId, filters);
+    const paged = await svc.list(companyId, { ...filters, limit: 1, offset: 0 });
+    expect(paged.map((r) => r.id)).toEqual([issueB!.id]);
+    expect(paged.map((r) => r.id)).toEqual(oracle.slice(0, 1).map((r) => r.id));
+    expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(oracle.slice(0, 1))));
+    expect(issueA!.id).not.toBe(paged[0]!.id);
+  });
 });
