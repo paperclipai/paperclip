@@ -94,7 +94,13 @@ it("checks that the managed plugin runtime loader resolves from the production i
   const server = JSON.parse(readFileSync(path.join(repoRoot, "server/package.json"), "utf8"));
   expect(server.dependencies?.tsx, "server must declare tsx as a runtime dependency").toBeTruthy();
 
+  // `pnpm paperclipai` runs the CLI source through tsx too; the CLI keeps tsx
+  // as a devDependency, so the script must use the server's runtime copy.
+  const root = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  expect(root.scripts.paperclipai).toMatch(/^node server\/node_modules\/tsx\/dist\/cli\.mjs /);
+
   const production = stageBody("production");
+  expect(production).toContain("scripts.paperclipai");
   const check = instructions(production, "RUN").find((line) => line.includes("resolveBundledPluginRuntimeLoader"));
   expect(check, "the production stage must resolve the managed plugin loader").toBeTruthy();
   const app = production.indexOf("--from=build /app /app");

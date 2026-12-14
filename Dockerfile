@@ -458,6 +458,9 @@ COPY --chown=node:node --from=runner-artifacts /runner-package/node_modules/.cac
 # (server/src/services/bundled-plugin-runtime.ts). Fail the build if the
 # production-only install no longer provides it.
 RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
+# `pnpm paperclipai ...` (for example `auth bootstrap-ceo` in doc/DOCKER.md)
+# runs the CLI source through that same tsx; run the script once here.
+RUN cd /app && sh -c "$(node -p 'require("/app/package.json").scripts.paperclipai') --version"
 # A link to a package the production install left out breaks module
 # resolution and Cloud package qualification (cloudBundledPackageDigest).
 RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
