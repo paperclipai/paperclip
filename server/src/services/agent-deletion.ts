@@ -136,6 +136,13 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   const agentStatusDecisions = sql`select ${statusDecisions.id} from ${statusDecisions} where ${statusDecisions.companyId} = ${companyId} and ${statusDecisions.runId} in (${agentRuns})`;
   await tx.delete(statusDecisionEffects).where(and(eq(statusDecisionEffects.companyId, companyId), sql`${statusDecisionEffects.decisionId} in (${agentStatusDecisions})`));
   await tx.delete(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId), sql`${nativeRunFinalizations.runId} in (${agentRuns})`));
+  await tx
+    .update(statusDecisions)
+    .set({ supersedesDecisionId: null })
+    .where(and(
+      eq(statusDecisions.companyId, companyId),
+      sql`${statusDecisions.supersedesDecisionId} in (${agentStatusDecisions})`,
+    ));
   await tx.delete(statusDecisions).where(and(eq(statusDecisions.companyId, companyId), sql`${statusDecisions.runId} in (${agentRuns})`));
   await tx.delete(workAssessments).where(and(eq(workAssessments.companyId, companyId), sql`${workAssessments.runId} in (${agentRuns})`));
   await tx.delete(nativeRunResults).where(and(eq(nativeRunResults.companyId, companyId), sql`${nativeRunResults.runId} in (${agentRuns})`));

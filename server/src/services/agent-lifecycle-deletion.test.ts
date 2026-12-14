@@ -322,4 +322,146 @@ describe("agent purge dependency cleanup", () => {
     expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, result!.id))).toEqual([]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id))).toEqual([]);
   });
+
+  it("clears cross-agent supersedesDecisionId references when purging an agent", async () => {
+    const companyId = randomUUID();
+    const agentAId = randomUUID();
+    const agentBId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Supersede chain", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      {
+        id: agentAId,
+        companyId,
+        name: "Original worker",
+        status: "terminated",
+        lifecycleState: "terminated",
+      },
+      {
+        id: agentBId,
+        companyId,
+        name: "Follow-up worker",
+        status: "idle",
+        lifecycleState: "ready",
+      },
+    ]);
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Superseding decision task",
+      assigneeAgentId: agentBId,
+    }).returning();
+    const [contract] = await db.insert(completionContracts).values({
+      companyId,
+      issueId: issue!.id,
+      revision: 1,
+      schemaVersion: "v1",
+      policyVersion: "v1",
+      risk: "low",
+      completionAuthority: "agent",
+      incompleteCriteriaPolicy: "block",
+      contractJson: {},
+      canonicalSha256: "contract-sha-supersede",
+      createdByActorType: "user",
+      createdByActorId: "user-1",
+    }).returning();
+    const [runA] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agentAId,
+      issueId: issue!.id,
+      nativeIssueId: issue!.id,
+      completionContractId: contract!.id,
+      status: "failed",
+    }).returning();
+    const [resultA] = await db.insert(nativeRunResults).values({
+      companyId,
+      issueId: issue!.id,
+      runId: runA!.id,
+      completionContractId: contract!.id,
+      serverFingerprint: "fp-a",
+      schemaStatus: "valid",
+      resultJson: {},
+      canonicalSha256: "res-sha-a",
+    }).returning();
+    const [assessmentA] = await db.insert(workAssessments).values({
+      companyId,
+      issueId: issue!.id,
+      runId: runA!.id,
+      contractId: contract!.id,
+      resultId: resultA!.id,
+      triggerKind: "run_completed",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: 1,
+      policyVersion: "v1",
+      assessmentJson: {},
+      inputDigest: "assess-digest-a",
+    }).returning();
+    const [decisionA] = await db.insert(statusDecisions).values({
+      companyId,
+      issueId: issue!.id,
+      runId: runA!.id,
+      assessmentId: assessmentA!.id,
+      decisionVersion: 1,
+      policyVersion: "v1",
+      fromStatus: "in_progress",
+      toStatus: "blocked",
+      reasonCode: "blocked",
+      decisionJson: {},
+      decisionDigest: "dec-digest-a",
+    }).returning();
+    const [runB] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agentBId,
+      issueId: issue!.id,
+      nativeIssueId: issue!.id,
+      completionContractId: contract!.id,
+      status: "succeeded",
+    }).returning();
+    const [resultB] = await db.insert(nativeRunResults).values({
+      companyId,
+      issueId: issue!.id,
+      runId: runB!.id,
+      completionContractId: contract!.id,
+      serverFingerprint: "fp-b",
+      schemaStatus: "valid",
+      resultJson: {},
+      canonicalSha256: "res-sha-b",
+    }).returning();
+    const [assessmentB] = await db.insert(workAssessments).values({
+      companyId,
+      issueId: issue!.id,
+      runId: runB!.id,
+      contractId: contract!.id,
+      resultId: resultB!.id,
+      triggerKind: "run_completed",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "blocked",
+      priorStatusVersion: 2,
+      policyVersion: "v1",
+      assessmentJson: {},
+      inputDigest: "assess-digest-b",
+    }).returning();
+    const [decisionB] = await db.insert(statusDecisions).values({
+      companyId,
+      issueId: issue!.id,
+      runId: runB!.id,
+      assessmentId: assessmentB!.id,
+      decisionVersion: 2,
+      policyVersion: "v1",
+      fromStatus: "blocked",
+      toStatus: "done",
+      reasonCode: "completed",
+      decisionJson: {},
+      decisionDigest: "dec-digest-b",
+      supersedesDecisionId: decisionA!.id,
+    }).returning();
+
+    const deleted = await createAgentLifecycle(db).purgeAgent(agentAId);
+    expect(deleted).toMatchObject({ id: agentAId });
+    expect(await db.select().from(agents).where(eq(agents.id, agentAId))).toEqual([]);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.id, decisionA!.id))).toEqual([]);
+    expect(await db.select().from(agents).where(eq(agents.id, agentBId))).toHaveLength(1);
+    const [remainingDecisionB] = await db.select().from(statusDecisions).where(eq(statusDecisions.id, decisionB!.id));
+    expect(remainingDecisionB).toBeDefined();
+    expect(remainingDecisionB!.supersedesDecisionId).toBeNull();
+  });
 });
