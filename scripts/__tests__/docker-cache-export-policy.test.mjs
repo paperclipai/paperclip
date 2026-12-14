@@ -205,6 +205,7 @@ test("every pre-app context COPY in Dockerfile is covered by isCacheableInputPat
     ["tailscale-client", stageBody("tailscale-client")],
     ["runner-lockfile", stageBody("runner-lockfile")],
     ["deps", stageBody("deps")],
+    ["prod-deps", stageBody("prod-deps")],
     ["cloud-server-deps", stageBody("cloud-server-deps")],
     ["production (pre-app)", preAppProduction],
   ];
