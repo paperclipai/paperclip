@@ -235,6 +235,7 @@ import {
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
+  type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
@@ -2671,8 +2672,9 @@ export function recoveryService(
       | "createdAt"
     >>,
     now = new Date(),
+    options?: BuildRunOutputSilencesOptions,
   ): Promise<RunOutputSilenceSummary[]> {
-    return watchdog.buildRunOutputSilences(runs, now);
+    return watchdog.buildRunOutputSilences(runs, now, options);
   }
 
   async function appendRecoveryRunEvent(
