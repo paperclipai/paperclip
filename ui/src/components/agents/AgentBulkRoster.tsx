@@ -19,6 +19,7 @@ import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
 import { Identity } from "@/components/Identity";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AgentStatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -118,6 +119,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     queryFn: () => accessApi.listUserDirectory(companyId),
     enabled: showCreatedBy,
   });
+  const userDirectoryView = useQueryView(userDirectory);
+  const userDirectoryFailed = showCreatedBy && userDirectoryView.kind === "error" && userDirectory.data === undefined;
   const userProfiles = useMemo(
     () => buildCompanyUserProfileMap(userDirectory.data?.users),
     [userDirectory.data?.users],
@@ -172,13 +175,14 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     </div>, document.body)}
     {opening && <p role="status" className="text-sm text-muted-foreground">Loading current agent settings…</p>}
     {openError && <p role="alert" className="text-sm text-destructive">{openError}</p>}
-    {showCreatedBy && userDirectory.isError && (
-      <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-        <span>Could not load creator details for the agents list.</span>
-        <Button type="button" size="xs" variant="outline" onClick={() => void userDirectory.refetch()}>
-          Retry
-        </Button>
-      </div>
+    {userDirectoryFailed && (
+      <QueryErrorState
+        size="inline"
+        error={userDirectoryView.error}
+        action="load creator details"
+        onRetry={userDirectoryView.retry}
+        retrying={userDirectoryView.isFetching}
+      />
     )}
     {notice && <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4" aria-hidden />{notice}</p>}
     <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full text-left text-sm">
@@ -221,7 +225,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
                 size="sm"
                 className={creator.isFormerMember ? "max-w-44 text-muted-foreground" : "max-w-44"}
               />
-            ) : userDirectory.isError && agent.createdByUserId ? (
+            ) : userDirectoryFailed && agent.createdByUserId ? (
               <span className="text-muted-foreground">Could not load</span>
             ) : (
               <span className="text-muted-foreground">—</span>

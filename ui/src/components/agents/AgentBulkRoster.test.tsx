@@ -259,7 +259,7 @@ describe("AgentBulkRoster column picker and Created by column", () => {
     await renderRoster(agents);
 
     const alert = container.querySelector("[role='alert']");
-    expect(alert?.textContent).toContain("Could not load creator details");
+    expect(alert?.textContent).toContain("Directory offline");
     const rows = [...container.querySelectorAll("tbody tr")];
     expect(rows[0].textContent).toContain("Could not load");
     expect(rows[1].textContent).toContain("—");
