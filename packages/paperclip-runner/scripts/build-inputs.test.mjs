@@ -22,6 +22,7 @@ import {
   expectedBuildOutputs,
   readBuildInputsStamp,
   recordRunnerBuild,
+  stagedBuildOutputName,
 } from "./build-inputs.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -142,6 +143,24 @@ test("the output manifest lists every file under dist with its size, and nothing
       { path: "dist/testing.js", size: 11 },
     ]);
     assert.equal(outputs.length, OUTPUT_FILE_COUNT);
+  });
+});
+
+test("a file another build is still staging under dist is neither an output nor needed for a current build", async () => {
+  await withRepo(async ({ repoRoot, packageRoot }) => {
+    const before = collectBuildOutputFiles(packageRoot);
+    const staged = path.join(packageRoot, "dist", "cli", stagedBuildOutputName("provision-pi.cjs"));
+    await writeFile(staged, "partial\n");
+    await writeFile(path.join(packageRoot, "dist", "cli", "notes.tmp"), "kept\n");
+    assert.deepEqual(
+      collectBuildOutputFiles(packageRoot).map(({ path: relative }) => relative),
+      [...before.map(({ path: relative }) => relative), "dist/cli/notes.tmp"].sort(),
+    );
+    const recorded = recordCurrentBuild({ repoRoot, packageRoot, platform: "linux", arch: "x64" });
+    assert.equal(recorded.recorded, true);
+    assert.equal(recorded.outputs.some(({ path: relative }) => relative.endsWith(path.basename(staged))), false);
+    await rm(staged);
+    assert.equal(assessRunnerBuild({ repoRoot, packageRoot, platform: "linux", arch: "x64" }).current, true);
   });
 });
 

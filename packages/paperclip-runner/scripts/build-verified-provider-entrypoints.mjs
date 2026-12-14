@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
 import { chmod, copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { build } from "esbuild";
+
+import { stagedBuildOutputName } from "./build-inputs.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -86,13 +87,9 @@ function assertSelfContainedBundle(entrypoint, result) {
   }
 }
 
-// Several builds can share one dist tree (parallel test workers each run this
-// script). Every output is staged under a unique name beside its destination and
-// renamed into place, so a concurrent build or reader sees the old file or the
-// new one, never a missing or partly written file.
 async function replaceFile(destination, stage) {
   await mkdir(dirname(destination), { recursive: true });
-  const staged = join(dirname(destination), `.${basename(destination)}.${randomUUID()}.tmp`);
+  const staged = join(dirname(destination), stagedBuildOutputName(basename(destination)));
   try {
     const value = await stage(staged);
     await renameIntoPlace(staged, destination);
@@ -103,8 +100,6 @@ async function replaceFile(destination, stage) {
   }
 }
 
-// Windows refuses a rename while another build is replacing the same file, so
-// retry briefly there. POSIX rename replaces the destination atomically.
 async function renameIntoPlace(staged, destination) {
   for (let attempt = 1; ; attempt += 1) {
     try {
