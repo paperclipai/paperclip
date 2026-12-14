@@ -736,3 +736,41 @@ export async function wakeTasksUnblockedByRequirements(params: {
 
   return wokenIds;
 }
+
+export async function refreshActiveAttachedRecordRequirementsInTx(
+  tx: DbOrTx,
+  companyId: string,
+  requirement: RequirementRow,
+  now: Date,
+): Promise<string[]> {
+  const newlySatisfied: string[] = [];
+  const attachedRows = await tx
+    .select()
+    .from(recordRequirements)
+    .where(
+      and(
+        eq(recordRequirements.companyId, companyId),
+        eq(recordRequirements.requirementId, requirement.id),
+      ),
+    );
+  for (const rr of attachedRows) {
+    await syncRecordRequirementDependencyEdgesInTx({
+      tx,
+      companyId,
+      recordRequirementId: rr.id,
+      subjectRecordId: rr.recordId,
+      requirement,
+    });
+    const refreshed = await refreshRecordRequirementCacheInTx({
+      tx,
+      companyId,
+      recordRequirement: rr,
+      requirement,
+      now,
+    });
+    if (refreshed.previousOutcome === "unmet" && refreshed.evaluated.outcome !== "unmet") {
+      newlySatisfied.push(rr.id);
+    }
+  }
+  return newlySatisfied;
+}

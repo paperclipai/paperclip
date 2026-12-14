@@ -363,6 +363,10 @@ export interface InspectWorkFrontierResponse {
     titles: string[];
   };
   isTruncated?: boolean;
+  /**
+   * Terminal workflow completion indicator: true when all scoped requirements
+   * are resolved and no pending reviews or open/blocked tasks remain in scope.
+   */
   isConverged: boolean;
 }
 

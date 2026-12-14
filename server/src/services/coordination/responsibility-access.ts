@@ -185,6 +185,64 @@ export async function assertResponsibilityCoordinationAccessInTx(params: {
   return { responsibility: resp, effective, permRows };
 }
 
+export async function filterReadableResponsibilityIdsInTx(
+  tx: DbOrTx,
+  companyId: string,
+  responsibilityIds: readonly string[],
+  actor?: RecordServiceActor,
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(responsibilityIds.filter(Boolean))];
+  const readable = new Set<string>();
+  if (uniqueIds.length === 0) return readable;
+
+  const respRows = await tx
+    .select({
+      id: responsibilities.id,
+      ownerUserId: responsibilities.ownerUserId,
+      accessMode: responsibilities.accessMode,
+    })
+    .from(responsibilities)
+    .where(
+      and(
+        eq(responsibilities.companyId, companyId),
+        inArray(responsibilities.id, uniqueIds),
+      ),
+    );
+  if (respRows.length === 0) return readable;
+
+  const permRows = await tx
+    .select()
+    .from(responsibilityPermissions)
+    .where(
+      and(
+        eq(responsibilityPermissions.companyId, companyId),
+        inArray(
+          responsibilityPermissions.responsibilityId,
+          respRows.map((r) => r.id),
+        ),
+      ),
+    );
+  const permsByRespId = new Map<string, ResponsibilityPermissionRow[]>();
+  for (const row of permRows) {
+    const list = permsByRespId.get(row.responsibilityId) ?? [];
+    list.push(row);
+    permsByRespId.set(row.responsibilityId, list);
+  }
+
+  for (const resp of respRows) {
+    const effective = evaluateResponsibilityEffectivePermissions({
+      actor,
+      responsibility: {
+        ownerUserId: resp.ownerUserId,
+        accessMode: (resp.accessMode ?? "company_open") as ResponsibilityAccessMode,
+      },
+      permissionRows: permsByRespId.get(resp.id) ?? [],
+    });
+    if (effective.read) readable.add(resp.id);
+  }
+  return readable;
+}
+
 export async function putResponsibilityStandards(
   db: Db,
   responsibilityId: string,

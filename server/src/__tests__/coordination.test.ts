@@ -13,6 +13,7 @@ import {
   companyMemberships,
   createDb,
   issues,
+  requirements,
   routines,
   type Db,
 } from "@paperclipai/db";
@@ -1311,5 +1312,47 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .set("x-test-user-id", ownerUserId)
       .send({ properties: { current: 0, target: 0 } })
       .expect(409);
+
+    // 12. Cross-database autoAttach validates appliesWhenCel against attachDb, and broken rules remain archivable
+    const crossAttachReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "cross_db_attach_review",
+        title: "Cross-DB High Target Signoff",
+        kind: "quality",
+        ownerDatabaseId: openDb.body.id,
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+        autoAttach: {
+          databaseId: ratioDb.body.id,
+          appliesWhenCel: "r.props.target >= 5",
+        },
+      })
+      .expect(201);
+    // Simulate a requirement whose referenced column was later removed, then verify metadata edit and archive succeed
+    const [rawBrokenReq] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "reusable",
+        ownerDatabaseId: ratioDb.body.id,
+        key: "legacy_removed_col_req",
+        title: "Legacy Column Rule",
+        kind: "state",
+        strength: "expected",
+        blocksWhenCel: "r.props.archived_legacy_column == 'done'",
+        predicate: { kind: "record", recordId: "self", cel: "r.hasBody" },
+      })
+      .returning();
+    await request(app)
+      .patch(`/api/companies/${companyId}/requirements/${rawBrokenReq!.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Legacy Column Rule (Deprecated)" })
+      .expect(200);
+    await request(app)
+      .delete(`/api/companies/${companyId}/requirements/${rawBrokenReq!.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(crossAttachReq.body.requirement.id).toBeTruthy();
   });
 });

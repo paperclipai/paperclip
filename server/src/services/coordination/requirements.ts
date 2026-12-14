@@ -41,12 +41,14 @@ import {
   defaultRequirementScopeFinalized,
   loadCanonicalRecordViewInTx,
   loadCanonicalRecordViewsBatchInTx,
+  validateCelPropertyKeysForDatabaseInTx,
   validateRequirementPropertyKeysInTx,
 } from "./canonical-record.js";
 import { flushCoordinationUnblocksAfterRecordTx } from "./index.js";
 import { assertResponsibilityCoordinationAccessInTx } from "./responsibility-access.js";
 import {
   reconcileDependentsForEntityInTx,
+  refreshActiveAttachedRecordRequirementsInTx,
   refreshRecordRequirementCacheInTx,
   syncRecordRequirementDependencyEdgesInTx,
   wakeTasksUnblockedByRequirements,
@@ -528,12 +530,24 @@ export async function upsertRequirement(
       localRecDbId = recDb.id;
     }
 
+    const attachDbIdForValidation = input.autoAttach
+      ? (input.autoAttach.databaseId ?? ownerDatabaseId)
+      : null;
+    if (input.autoAttach?.appliesWhenCel && attachDbIdForValidation) {
+      await validateCelPropertyKeysForDatabaseInTx({
+        tx,
+        companyId,
+        databaseId: attachDbIdForValidation,
+        expressions: [input.autoAttach.appliesWhenCel],
+      });
+    }
+    const requirementSubjectDbId =
+      localRecDbId ?? input.autoAttach?.databaseId ?? ownerDatabaseId;
     await validateRequirementPropertyKeysInTx({
       tx,
       companyId,
-      subjectDatabaseIds: [ownerDatabaseId, input.autoAttach?.databaseId ?? null, localRecDbId],
+      subjectDatabaseIds: [requirementSubjectDbId],
       blocksWhenCel: input.blocksWhenCel ?? null,
-      appliesWhenCel: input.autoAttach?.appliesWhenCel ?? null,
       predicate: input.predicate ?? null,
     });
 
@@ -665,33 +679,7 @@ export async function upsertRequirement(
         .where(eq(requirements.id, existing.id))
         .returning();
       saved = updated!;
-
-      // Refresh dependency edges & cached outcomes on existing attached record_requirements
-      const attachedRows = await tx
-        .select()
-        .from(recordRequirements)
-        .where(
-          and(
-            eq(recordRequirements.companyId, companyId),
-            eq(recordRequirements.requirementId, saved.id),
-          ),
-        );
-      for (const rr of attachedRows) {
-        await syncRecordRequirementDependencyEdgesInTx({
-          tx,
-          companyId,
-          recordRequirementId: rr.id,
-          subjectRecordId: rr.recordId,
-          requirement: saved,
-        });
-        await refreshRecordRequirementCacheInTx({
-          tx,
-          companyId,
-          recordRequirement: rr,
-          requirement: saved,
-          now,
-        });
-      }
+      await refreshActiveAttachedRecordRequirementsInTx(tx, companyId, saved, now);
     } else {
       const [inserted] = await tx
         .insert(requirements)
@@ -842,6 +830,7 @@ export async function updateRequirement(
         .limit(1);
       if (!revAgent) throw notFound("Reviewer agent not found in this company");
     }
+    let localRecDbId: string | null = null;
     if (existing.localRecordId) {
       const [localRec] = await tx
         .select({ databaseId: records.databaseId })
@@ -853,6 +842,7 @@ export async function updateRequirement(
           includeArchived: true,
         });
         await assertDatabasePermission(tx, recDb, actor, "update");
+        localRecDbId = recDb.id;
       }
     }
     const ruleDbs = await tx
@@ -873,13 +863,35 @@ export async function updateRequirement(
     }
 
     assertAgentCannotWeakenProtectedRequirement(existing, input, actor);
-    await validateRequirementPropertyKeysInTx({
-      tx,
-      companyId,
-      subjectDatabaseIds: [existing.ownerDatabaseId, ...ruleDbs.map((r) => r.databaseId)],
-      blocksWhenCel: input.blocksWhenCel !== undefined ? input.blocksWhenCel : existing.blocksWhenCel,
-      predicate: input.predicate !== undefined ? input.predicate : existing.predicate,
-    });
+    if (input.archived !== true) {
+      const unarchiving = existing.archivedAt !== null && input.archived === false;
+      const blocksToCheck =
+        input.blocksWhenCel !== undefined
+          ? input.blocksWhenCel
+          : unarchiving
+            ? existing.blocksWhenCel
+            : null;
+      const predicateToCheck =
+        input.predicate !== undefined
+          ? input.predicate
+          : unarchiving
+            ? existing.predicate
+            : null;
+      if (blocksToCheck !== null || predicateToCheck !== null) {
+        const subjectDatabaseIds = localRecDbId
+          ? [localRecDbId]
+          : ruleDbs.length > 0
+            ? ruleDbs.map((r) => r.databaseId)
+            : [existing.ownerDatabaseId];
+        await validateRequirementPropertyKeysInTx({
+          tx,
+          companyId,
+          subjectDatabaseIds,
+          blocksWhenCel: blocksToCheck,
+          predicate: predicateToCheck,
+        });
+      }
+    }
 
     const now = new Date();
     const nextArchivedAt =
@@ -905,21 +917,18 @@ export async function updateRequirement(
       .where(eq(requirements.id, existing.id))
       .returning();
 
-    const attachedRows = await tx
-      .select()
-      .from(recordRequirements)
-      .where(
-        and(
-          eq(recordRequirements.companyId, companyId),
-          eq(recordRequirements.requirementId, updated!.id),
-        ),
-      );
-
     if (newlyArchived) {
+      const attachedRows = await tx
+        .select()
+        .from(recordRequirements)
+        .where(
+          and(
+            eq(recordRequirements.companyId, companyId),
+            eq(recordRequirements.requirementId, updated!.id),
+          ),
+        );
       for (const rr of attachedRows) {
-        if (rr.cachedOutcome === "unmet") {
-          unblockedByArchive.push(rr.id);
-        }
+        if (rr.cachedOutcome === "unmet") unblockedByArchive.push(rr.id);
         if (rr.nextEvalAt !== null) {
           await tx
             .update(recordRequirements)
@@ -928,25 +937,9 @@ export async function updateRequirement(
         }
       }
     } else if (nextArchivedAt === null) {
-      for (const rr of attachedRows) {
-        await syncRecordRequirementDependencyEdgesInTx({
-          tx,
-          companyId,
-          recordRequirementId: rr.id,
-          subjectRecordId: rr.recordId,
-          requirement: updated!,
-        });
-        const refreshed = await refreshRecordRequirementCacheInTx({
-          tx,
-          companyId,
-          recordRequirement: rr,
-          requirement: updated!,
-          now,
-        });
-        if (refreshed.previousOutcome === "unmet" && refreshed.evaluated.outcome !== "unmet") {
-          unblockedByArchive.push(rr.id);
-        }
-      }
+      unblockedByArchive.push(
+        ...(await refreshActiveAttachedRecordRequirementsInTx(tx, companyId, updated!, now)),
+      );
     }
 
     const hydrated = await hydrateRequirementDtosInTx(tx, companyId, [updated!]);

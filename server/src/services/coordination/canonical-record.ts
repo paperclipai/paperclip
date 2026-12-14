@@ -515,16 +515,11 @@ export async function validateRequirementPropertyKeysInTx(params: {
   companyId: string;
   subjectDatabaseIds: readonly (string | null | undefined)[];
   blocksWhenCel?: string | null;
-  appliesWhenCel?: string | null;
   predicate?: CoordinationPredicate | null;
 }): Promise<void> {
   const selfPredExprs: string[] = [];
   collectSelfRecordCelExpressions(params.predicate, selfPredExprs);
-  const exprs: (string | null | undefined)[] = [
-    params.blocksWhenCel,
-    params.appliesWhenCel,
-    ...selfPredExprs,
-  ];
+  const exprs: (string | null | undefined)[] = [params.blocksWhenCel, ...selfPredExprs];
   const uniqueDbIds = [
     ...new Set(params.subjectDatabaseIds.filter((id): id is string => Boolean(id))),
   ];

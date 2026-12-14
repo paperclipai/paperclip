@@ -26,6 +26,7 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
 import {
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
@@ -41,6 +42,7 @@ import {
 import {
   assertResponsibilityCoordinationAccessInTx,
   filterReadableDatabaseIdsInTx,
+  filterReadableResponsibilityIdsInTx,
 } from "./responsibility-access.js";
 
 export async function listRecordRequirements(
@@ -497,6 +499,13 @@ export async function putDatabaseRequirementRules(
         }
       }
 
+      await validateCelPropertyKeysForDatabaseInTx({
+        tx,
+        companyId,
+        databaseId: database.id,
+        expressions: input.rules.map((r) => r.appliesWhenCel),
+      });
+
       const now = new Date();
       await tx.insert(databaseRequirementRules).values(
         input.rules.map((rule, idx) => ({
@@ -635,21 +644,12 @@ export async function listRequirements(
       rawRows.map((r) => r.ownerResponsibilityId).filter((id): id is string => Boolean(id)),
     ),
   ];
-  const readableRespIds = new Set<string>();
-  for (const respId of distinctRespIds) {
-    try {
-      await assertResponsibilityCoordinationAccessInTx({
-        tx: db,
-        responsibilityId: respId,
-        companyId,
-        actor,
-        action: "read",
-      });
-      readableRespIds.add(respId);
-    } catch {
-      // Unreadable or cross-company responsibility — omit from unfiltered list.
-    }
-  }
+  const readableRespIds = await filterReadableResponsibilityIdsInTx(
+    db,
+    companyId,
+    distinctRespIds,
+    actor,
+  );
 
   const rows = rawRows.filter((r) => {
     if (r.ownerDatabaseId && !readableDbIds.has(r.ownerDatabaseId)) return false;

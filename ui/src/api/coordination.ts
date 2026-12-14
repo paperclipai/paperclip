@@ -41,16 +41,7 @@ export interface PutResponsibilityPermissionsInput {
 export interface ListRequirementsFilters {
   responsibilityId?: string;
   databaseId?: string;
-  scope?: "reusable" | "record_local";
   includeArchived?: boolean;
-}
-
-export interface ResponsibilityStandardsResponse {
-  responsibilityId: string;
-  documentId: string | null;
-  markdown: string;
-  latestRevisionNumber: number | null;
-  updatedAt: string | null;
 }
 
 export interface ResponsibilityPermissionsResponse {
@@ -70,20 +61,10 @@ export const coordinationApi = {
       `/responsibilities/${encodeURIComponent(responsibilityId)}/coordination`,
     ),
 
-  getResponsibilityStandards: (responsibilityId: string) =>
-    api.get<ResponsibilityStandardsResponse>(
-      `/responsibilities/${encodeURIComponent(responsibilityId)}/standards`,
-    ),
-
   putResponsibilityStandards: (responsibilityId: string, data: PutResponsibilityStandardsInput) =>
     api.put<{ documentId: string; revisionId: string; revisionNumber: number; markdown: string }>(
       `/responsibilities/${encodeURIComponent(responsibilityId)}/standards`,
       data,
-    ),
-
-  getResponsibilityPermissions: (responsibilityId: string) =>
-    api.get<ResponsibilityPermissionsResponse>(
-      `/responsibilities/${encodeURIComponent(responsibilityId)}/permissions`,
     ),
 
   putResponsibilityPermissions: (responsibilityId: string, data: PutResponsibilityPermissionsInput) =>
@@ -107,7 +88,6 @@ export const coordinationApi = {
     const params = new URLSearchParams();
     if (filters?.responsibilityId) params.set("responsibilityId", filters.responsibilityId);
     if (filters?.databaseId) params.set("databaseId", filters.databaseId);
-    if (filters?.scope) params.set("scope", filters.scope);
     if (filters?.includeArchived) params.set("includeArchived", "true");
     const qs = params.toString();
     return api.get<{ requirements: RequirementDto[] }>(
