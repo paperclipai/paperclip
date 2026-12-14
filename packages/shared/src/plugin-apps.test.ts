@@ -122,6 +122,20 @@ describe("plugin connector settings schemas", () => {
     }, required: ["region"], additionalProperties: false })] }).success).toBe(true);
   });
 
+  it("accepts OAuth with the customer's own client when the endpoints are fixed or required settings", () => {
+    const endpoints = { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
+      required: ["authorizationUrl", "tokenUrl"], additionalProperties: false };
+    const parse = (overrides: Record<string, unknown>) => pluginManifestV1Schema.safeParse({ ...manifest, apps: [{ ...structuredClone(circleback),
+      methods: [{ ...method(endpoints), auth: "oauth", ...overrides }] }] }).success;
+    expect(parse({})).toBe(true);
+    expect(parse({ settingsSchema: undefined, defaults: { authorizationEndpoint: "https://login.example/authorize", tokenEndpoint: "https://login.example/token" } })).toBe(true);
+    // No endpoints anywhere, optional endpoints, a Paperclip-owned client, or a built-in's strategy.
+    expect(parse({ settingsSchema: undefined })).toBe(false);
+    expect(parse({ settingsSchema: { ...endpoints, required: ["authorizationUrl"] } })).toBe(false);
+    expect(parse({ ownershipModes: ["platform_shared"] })).toBe(false);
+    expect(parse({ oauthStrategy: "paperclip_cloud_connector" })).toBe(false);
+  });
+
   it.each([
     { type: "object", properties: { nested: { type: "object", properties: {} } } },
     { type: "object", properties: { linked: { $ref: "#/definitions/x" } } },

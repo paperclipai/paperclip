@@ -3297,6 +3297,8 @@ function StandardConnectionSetupFlow({
           onConfigChange={setConfigValues}
           pluginSettings={pluginSettings}
           onPluginSettingsChange={setPluginSettings}
+          connectionName={galleryName === entry?.name ? "" : galleryName}
+          onConnectionNameChange={setGalleryName}
           googleSheetsLinks={googleSheetsLinks}
           googleSheetsError={googleSheetsError}
           onGoogleSheetsLinksChange={(next) => {
@@ -3999,6 +4001,8 @@ function KeyStep({
   onConfigChange,
   pluginSettings = {},
   onPluginSettingsChange,
+  connectionName,
+  onConnectionNameChange,
   googleSheetsLinks,
   googleSheetsError,
   onGoogleSheetsLinksChange,
@@ -4039,6 +4043,9 @@ function KeyStep({
   /** Settings of a plugin-served connector, rendered from its `settingsSchema`. */
   pluginSettings?: Record<string, unknown>;
   onPluginSettingsChange?: (next: Record<string, unknown>) => void;
+  /** The name of a plugin-served connection, which can have several accounts. */
+  connectionName?: string;
+  onConnectionNameChange?: (next: string) => void;
   googleSheetsLinks: string;
   googleSheetsError: string | null;
   onGoogleSheetsLinksChange: (next: string) => void;
@@ -4437,6 +4444,23 @@ function KeyStep({
                 </Button>
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {method?.transport === "plugin" && onConnectionNameChange ? (
+          <div>
+            <label className="text-sm font-medium text-foreground" htmlFor="plugin-connection-name">
+              Display name
+            </label>
+            <Input
+              id="plugin-connection-name"
+              value={connectionName ?? ""}
+              onChange={(event) => onConnectionNameChange(event.target.value)}
+              placeholder="Name for this connection"
+              autoComplete="off"
+              className="mt-2 h-10"
+              disabled={submitting}
+            />
           </div>
         ) : null}
 

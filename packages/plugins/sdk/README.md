@@ -140,7 +140,8 @@ A connector behaves like a built-in one: enabling the plugin only adds it to
 the Connectors catalog, and agents get its tools only from a connection
 installed for them or for the whole company. The host validates settings
 against `settingsSchema`, resolves the connection's credential (`api_key`
-methods) for each call only, and passes the run context from the gateway
+methods, or the access token of an `oauth` method that the host signed in and
+keeps fresh) for each call only, and passes the run context from the gateway
 session; tool arguments cannot change it. Every static tool needs a
 registered handler before `setup` returns, or the worker fails to start.
 
