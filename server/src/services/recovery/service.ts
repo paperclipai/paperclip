@@ -3783,19 +3783,30 @@ export function recoveryService(
       .then((rows) => rows[0] ?? null);
   }
 
-  function isReconcilableActiveRecoveryRow(
+  type ActiveRecoveryRowDisposition =
+    | { kind: "skip" }
+    | { kind: "ignore" }
+    | { kind: "terminal" }
+    | {
+        kind: "reconcile";
+        wakePolicy: Record<string, unknown>;
+        wakePolicyType: string | null;
+      };
+
+  function classifyActiveRecoveryRow(
     action: typeof issueRecoveryActions.$inferSelect,
     issueStatus: string,
-  ) {
-    if (action.cause === OWNER_UNPROVABLE_CAUSE) return false;
-    if (issueStatus === "done" || issueStatus === "cancelled") return false;
-    const wakePolicyType = readNonEmptyString(parseObject(action.wakePolicy).type);
+  ): ActiveRecoveryRowDisposition {
+    if (action.cause === OWNER_UNPROVABLE_CAUSE) return { kind: "skip" };
+    if (issueStatus === "done" || issueStatus === "cancelled") return { kind: "terminal" };
+    const wakePolicy = parseObject(action.wakePolicy);
+    const wakePolicyType = readNonEmptyString(wakePolicy.type);
     if (
       wakePolicyType !== "bounded_recovery_owner" &&
       wakePolicyType !== "bounded_owner_disposition_repair" &&
       action.ownerType !== "board"
     ) {
-      return false;
+      return { kind: "ignore" };
     }
     if (
       requiresExecutionReconciliation(action.cause) ||
@@ -3803,9 +3814,9 @@ export function recoveryService(
       action.cause === "native_workspace_finalization_owner_unverified" ||
       action.cause === "native_workspace_sync_out_unsafe_archive"
     ) {
-      return false;
+      return { kind: "skip" };
     }
-    return true;
+    return { kind: "reconcile", wakePolicy, wakePolicyType };
   }
 
   async function reconcileActiveRecoveryActions(opts?: { companyId?: string }) {
@@ -3835,10 +3846,14 @@ export function recoveryService(
       .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
 
+    const classifiedRows = rows.map((row) => ({
+      ...row,
+      disposition: classifyActiveRecoveryRow(row.action, row.issue.status),
+    }));
     const readinessByActionId = await readActiveRecoveryReadinessBatch(
       db,
-      rows
-        .filter(({ action, issue }) => isReconcilableActiveRecoveryRow(action, issue.status))
+      classifiedRows
+        .filter((row) => row.disposition.kind === "reconcile")
         .map(({ action, issue }) => ({
           actionId: action.id,
           companyId: action.companyId,
@@ -3854,9 +3869,7 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
-    for (const { action, issue } of rows) {
-      // Only the board's stop confirmation, or the resource's own release, settles this request:
-      // the reserved resource stays reserved however the task ends.
+    for (const { action, issue, disposition } of classifiedRows) {
       if (action.cause === OWNER_UNPROVABLE_CAUSE) {
         result.skipped += 1;
         continue;
@@ -3865,7 +3878,7 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      if (issue.status === "done" || issue.status === "cancelled") {
+      if (disposition.kind === "terminal") {
         const systemRecoveryState = readNonEmptyString(
           parseObject(parseObject(action.evidence).systemRecovery).state,
         );
@@ -3888,37 +3901,19 @@ export function recoveryService(
         }
         continue;
       }
-
-      const wakePolicy = parseObject(action.wakePolicy);
-      const wakePolicyType = readNonEmptyString(wakePolicy.type);
-      if (
-        wakePolicyType !== "bounded_recovery_owner" &&
-        wakePolicyType !== "bounded_owner_disposition_repair" &&
-        action.ownerType !== "board"
-      ) {
+      if (disposition.kind === "ignore") {
         continue;
       }
-
-      // A queued comment or healthy child cannot establish what the stopped
-      // provider already did. Only execution reconciliation can clear this hold.
-      if (requiresExecutionReconciliation(action.cause)
-        || isNativeWorkspaceExportRepairCause(action.cause)
-        || action.cause === "native_workspace_finalization_owner_unverified"
-        || action.cause === "native_workspace_sync_out_unsafe_archive") {
-        // A queued wake or healthy child does not export this accepted result.
-        // Only its native finalizer or an explicit board disposition can settle it.
+      if (disposition.kind === "skip") {
         result.skipped += 1;
         continue;
       }
 
-      const readiness = readinessByActionId.get(action.id) ?? {
-        actionId: action.id,
-        hasBlocker: false,
-        hasPendingInteraction: false,
-        hasPendingApproval: false,
-        hasOpenChild: false,
-        hasNewSourcePath: false,
-      };
+      const { wakePolicy, wakePolicyType } = disposition;
+      const readiness = readinessByActionId.get(action.id);
+      if (!readiness) {
+        throw new Error(`recovery: missing batched readiness state for action ${action.id}`);
+      }
       const sourceState = resolveDispositionRepairDurableWaitingState(issue, readiness);
       const healthyChildren = readiness.hasOpenChild
         ? await healthyOpenChildIssues(issue)

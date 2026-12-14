@@ -15,6 +15,17 @@ import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
+const ACTIVE_WAKEUP_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
+
+function sqlStringLiterals(values: readonly string[]) {
+  return sql.join(
+    values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)),
+    sql`, `,
+  );
+}
+
+const ACTIVE_RUN_STATUSES_SQL = sqlStringLiterals(ACTIVE_RUN_STATUSES);
+const ACTIVE_WAKEUP_STATUSES_SQL = sqlStringLiterals(ACTIVE_WAKEUP_STATUSES);
 
 export const DISPOSITION_REPAIR_MAX_ATTEMPTS = 5;
 export const DISPOSITION_REPAIR_BASE_DELAYS_MS = [0, 60_000, 120_000, 240_000, 480_000] as const;
@@ -155,7 +166,7 @@ export async function readActiveRecoveryReadinessBatch(
       coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') as recovery_action_id
     from ${agentWakeupRequests}
     where ${agentWakeupRequests.companyId} in (select distinct company_id from targets)
-      and ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')
+      and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
       and (${agentWakeupRequests.payload} ->> 'issueId') is null
       and (${agentWakeupRequests.payload} ->> 'taskId') is not null
   )
@@ -197,14 +208,14 @@ export async function readActiveRecoveryReadinessBatch(
       exists (
         select 1 from ${heartbeatRuns}
         where ${heartbeatRuns.companyId} = target.company_id
-          and ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+          and ${heartbeatRuns.status} in (${ACTIVE_RUN_STATUSES_SQL})
           and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = target.issue_id::text
           and coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> target.action_id::text
       )
       or exists (
         select 1 from ${agentWakeupRequests}
         where ${agentWakeupRequests.companyId} = target.company_id
-          and ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')
+          and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
           and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
           and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
       )
@@ -221,35 +232,6 @@ export async function readActiveRecoveryReadinessBatch(
     byActionId.set(row.actionId, row);
   }
   return byActionId;
-}
-
-/** Current wait facts for recovery resolution, without collecting retry fingerprints. */
-export async function readDispositionRepairDurableWaitingState(
-  db: Db,
-  input: { issue: DispositionRepairIssue },
-): Promise<Pick<DispositionRepairSourceState, "hasDurableWaitingPath" | "durablePathReason">> {
-  const issue = input.issue;
-  const [facts] = await db.execute<DurableWaitingFacts>(sql`select
-    exists (select 1 from ${issueRelations}
-      inner join ${issues} on ${issues.companyId} = ${issueRelations.companyId}
-        and ${issues.id} = ${issueRelations.issueId}
-      where ${issueRelations.companyId} = ${issue.companyId}
-        and ${issueRelations.relatedIssueId} = ${issue.id}
-        and ${issueRelations.type} = 'blocks'
-        and ${issues.status} not in ('done', 'cancelled')
-        and ${issues.hiddenAt} is null) as "hasBlocker",
-    exists (select 1 from ${issueThreadInteractions}
-      where ${issueThreadInteractions.companyId} = ${issue.companyId}
-        and ${issueThreadInteractions.issueId} = ${issue.id}
-        and ${issueThreadInteractions.status} = 'pending') as "hasPendingInteraction",
-    exists (select 1 from ${issueApprovals}
-      inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
-        and ${issueApprovals.companyId} = ${approvals.companyId}
-      where ${issueApprovals.companyId} = ${issue.companyId}
-        and ${approvals.companyId} = ${issue.companyId}
-        and ${issueApprovals.issueId} = ${issue.id}
-        and ${approvals.status} in ('pending', 'revision_requested')) as "hasPendingApproval"`);
-  return resolveDispositionRepairDurableWaitingState(issue, facts!);
 }
 
 export async function collectDispositionRepairSourceState(
