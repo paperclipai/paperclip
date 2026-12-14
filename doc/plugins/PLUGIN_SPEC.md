@@ -409,13 +409,13 @@ export interface PaperclipPluginManifestV1 {
       exportName: string;
       /** For detailTab: which entity types this tab appears on */
       entityTypes?: Array<"project" | "issue" | "agent" | "goal" | "run">;
-      /** Optional agent detail tab offered beside a task for manual selection.
-       * Declared board GET route scoped to agent :entityId controls readiness for automatic opening.
-       */
       /** Agent-only detail tab: require this plugin environment driver key. */
       agentEnvironmentDriver?: string;
+      /** Offer an agent or issue-only detail tab beside a task. */
       taskSidePanel?: {
         availabilityPath: string;
+        /** Optional launcher label for an issue-only tab. */
+        launcherLabel?: string;
         closePath?: string;
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };

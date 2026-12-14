@@ -570,8 +570,22 @@ describe("plugin task side-panel declarations", () => {
   it.each(["https://example.test/:entityId", "//example/:entityId", "/../:entityId", "/agents/:entityId?redirect=elsewhere", "/agents/:agentId/view"])("rejects unsafe or unsupported path %s", availabilityPath => {
     expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, taskSidePanel: { availabilityPath } }).success).toBe(false);
   });
-  it("rejects non-agent and non-detail contributions", () => {
-    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, entityTypes: ["issue"] }).success).toBe(false);
+  it("requires a Board GET scoped to the issue for a manual issue tab", () => {
+    const taskSlot = { ...slot, entityTypes: ["issue"], taskSidePanel: {
+      availabilityPath: "/issues/:entityId/view", launcherLabel: "Open view",
+    } };
+    const taskRoute = { ...route, path: taskSlot.taskSidePanel.availabilityPath,
+      companyResolution: { from: "issue", param: "entityId" } };
+    const taskManifest = { ...manifest, ui: { slots: [taskSlot] }, apiRoutes: [taskRoute] };
+    expect(pluginManifestV1Schema.parse(taskManifest).ui?.slots?.[0]?.taskSidePanel).toEqual(taskSlot.taskSidePanel);
+    expect(pluginManifestV1Schema.safeParse({ ...taskManifest, apiRoutes: [{ ...taskRoute, companyResolution: route.companyResolution }] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...taskManifest, apiRoutes: [{ ...taskRoute, auth: "agent" }] }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...taskSlot, taskSidePanel: { ...taskSlot.taskSidePanel,
+      activation: { namespace: "example", activityKey: "open" },
+    } }).success).toBe(false);
+  });
+  it("rejects unrelated entities and non-detail contributions", () => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, entityTypes: ["project"] }).success).toBe(false);
     expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, type: "page" }).success).toBe(false);
   });
   it.each([[], [{ ...route, method: "POST" }], [{ ...route, auth: "agent" }], [{ ...route, companyResolution: { from: "query", key: "companyId" } }]].map(apiRoutes => ({ apiRoutes })))("requires a declared board GET route scoped to the supplied agent", ({ apiRoutes }) => {

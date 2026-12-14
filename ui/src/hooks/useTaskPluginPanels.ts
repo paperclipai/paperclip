@@ -13,6 +13,7 @@ import { usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 
 export interface TaskPluginPanel {
+  entityType?: "issue";
   entityId: string;
   runId?: string;
   autoOpen: boolean;

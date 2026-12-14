@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
-import { PanelProvider } from "../context/PanelContext";
+import { PanelProvider, usePanel } from "../context/PanelContext";
 import { ThemeProvider } from "../context/ThemeContext";
 import { ToastProvider, useToastState } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
@@ -109,6 +109,8 @@ const testState = vi.hoisted(() => ({
   chatBinding: null as Record<string, unknown> | null,
   onPostComment: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
   onPatchIssue: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
+  classicTaskInterface: false,
+  pluginSlots: [] as unknown[],
 }));
 
 const stableMocks = vi.hoisted(() => {
@@ -129,7 +131,7 @@ const stableMocks = vi.hoisted(() => {
       selectedCompany,
       companies,
     },
-    pluginSlots: { slots: [] },
+    pluginSlots: { get slots() { return testState.pluginSlots; } },
     pluginLaunchers: { launchers: [] },
   };
 });
@@ -203,7 +205,7 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
 }));
 
 vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
+  useClassicTaskInterfaceEnabled: () => ({ enabled: testState.classicTaskInterface, loaded: true }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -369,6 +371,8 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     testState.onPostComment = null;
     testState.isMobile = true;
     testState.onPatchIssue = null;
+    testState.classicTaskInterface = false;
+    testState.pluginSlots = [];
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
       globalThis.ResizeObserver = class ResizeObserver {
@@ -403,6 +407,11 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     }
   }
 
+  function DesktopPanelHost() {
+    const { panelContent } = usePanel();
+    return <div data-testid="desktop-panel-host">{panelContent}</div>;
+  }
+
   function Harness({ children, initialEntry }: { children: ReactNode; initialEntry: string }) {
     return (
       <QueryClientProvider client={client}>
@@ -413,6 +422,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
                 <BreadcrumbProvider>
                   <MemoryRouter initialEntries={[initialEntry]}>
                     {children}
+                    <DesktopPanelHost />
                   </MemoryRouter>
                 </BreadcrumbProvider>
               </PanelProvider>
@@ -515,6 +525,37 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     expect(patchCall).toBeDefined();
     expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({ status: "done" });
+  });
+
+  it("mounts the task side panel once on Classic mobile when an issue view opts into it", async () => {
+    testState.classicTaskInterface = true;
+    testState.pluginSlots = [{
+      type: "detailTab", id: "screen", displayName: "Issue view", exportName: "View",
+      entityTypes: ["issue"], pluginId: "issue-view", pluginKey: "example.issue-view",
+      pluginDisplayName: "Issue view", pluginVersion: "1.0.0",
+      taskSidePanel: { availabilityPath: "/issues/:entityId/view" },
+    }];
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+    expect(document.querySelectorAll('[data-testid="task-side-panel-sentinel"]')).toHaveLength(0);
+
+    const mobilePropsBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Properties"], button[title="Properties"]');
+    expect(mobilePropsBtn).not.toBeNull();
+    await act(async () => {
+      mobilePropsBtn!.click();
+    });
+    await flush();
+    const panels = document.querySelectorAll('[data-testid="task-side-panel-sentinel"]');
+    expect(panels).toHaveLength(1);
+    expect(panels[0]!.closest('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
   });
 
   it("returns to the inbox without a toast after archiving from task detail", async () => {

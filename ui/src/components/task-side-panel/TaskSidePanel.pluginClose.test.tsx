@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
 import { api } from "@/api/client";
-import type { TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
+import { taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { taskPanelPluginTab, writeTaskSidePanelState } from "@/lib/task-side-panel-state";
 import type { ResolvedPluginSlot } from "@/plugins/slots";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -13,7 +13,13 @@ import { TaskSidePanel } from "./TaskSidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }), useNavigate: () => vi.fn() }));
-vi.mock("@/plugins/slots", () => ({ PluginSlotMount: ({ slot }: { slot: ResolvedPluginSlot }) => <div data-testid="plugin-view">{slot.displayName}</div> }));
+let slots: ResolvedPluginSlot[] = [];
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({ slots, isLoading: false }),
+  PluginSlotMount: ({ slot, context }: { slot: ResolvedPluginSlot; context: { entityType: string } }) =>
+    <div data-testid="plugin-view" data-entity={context.entityType}>{slot.displayName}</div>,
+}));
+vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div /> }));
 vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }) }));
@@ -48,6 +54,7 @@ async function click(label: string) {
 }
 
 beforeEach(() => {
+  slots = [];
   window.localStorage.clear();
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   Element.prototype.scrollTo = () => undefined;
@@ -118,4 +125,103 @@ it("omits the run for an idle task and closes the tab even when the request fail
   expect(post).toHaveBeenCalledExactlyOnceWith("/plugins/live-view/api/agents/agent/view/close?issueId=task", {});
   expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it("only offers an available issue view and mounts it when selected", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view", launcherLabel: "Open issue view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  const get = vi.mocked(api.get).mockImplementation(async path =>
+    String(path).endsWith("/issues/task/view") ? { available: true } : []);
+  await render([]);
+  await vi.waitFor(() => expect(get).toHaveBeenCalledWith("/plugins/live-view/api/issues/task/view", expect.anything()));
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+  await click("Open a new tab");
+  await vi.waitFor(() => {
+    const entry = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes("Open issue view"));
+    expect(entry).toBeDefined();
+  });
+  const entry = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes("Open issue view"))!;
+  await act(async () => entry.click());
+  expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("keeps an open issue view when an availability refresh fails and closes it only when the plugin says it is gone", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  const issueView: TaskPluginPanel = { slot: taskSlot, entityId: issue.id, entityType: "issue", autoOpen: false };
+  seed([issueView], taskPluginPanelId(issueView));
+  let answer: () => Promise<unknown> = async () => ({ available: true });
+  const get = vi.mocked(api.get).mockImplementation(async path =>
+    String(path).endsWith("/issues/task/view") ? answer() : []);
+  await render([]);
+  await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue"));
+
+  answer = async () => { throw new Error("offline"); };
+  await act(async () => client.refetchQueries({ queryKey: ["task-plugin-availability"] }));
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+  expect(get.mock.calls.filter(([path]) => String(path).endsWith("/issues/task/view"))).toHaveLength(2);
+  expect(client.getQueryCache().findAll({ queryKey: ["task-plugin-availability"] }).map(query => query.state.status)).toEqual(["error"]);
+  expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+
+  answer = async () => ({ available: false });
+  await act(async () => client.refetchQueries({ queryKey: ["task-plugin-availability"] }));
+  await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")).toBeNull());
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("shows a failed first availability check as a retryable launcher entry", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view", launcherLabel: "Open issue view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  let answer: () => Promise<unknown> = async () => { throw new Error("offline"); };
+  vi.mocked(api.get).mockImplementation(async path => String(path).endsWith("/issues/task/view") ? answer() : []);
+  const option = (text: string) =>
+    [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes(text));
+  await render([]);
+  await click("Open a new tab");
+  await vi.waitFor(() => expect(option("Select to retry")?.textContent).toContain("Open issue view"));
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+
+  answer = async () => ({ available: true });
+  await act(async () => option("Select to retry")!.click());
+  expect(option("Select to retry")).toBeUndefined();
+  await click("Open a new tab");
+  await vi.waitFor(() => {
+    expect(option("Open issue view")).toBeDefined();
+    expect(option("Select to retry")).toBeUndefined();
+  });
+  await act(async () => option("Open issue view")!.click());
+  expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+});
+
+it("keeps a restored issue view tab when its first availability check fails and mounts it after a retry", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  const issueView: TaskPluginPanel = { slot: taskSlot, entityId: issue.id, entityType: "issue", autoOpen: false };
+  seed([issueView], taskPluginPanelId(issueView));
+  let answer: () => Promise<unknown> = async () => { throw new Error("offline"); };
+  vi.mocked(api.get).mockImplementation(async path => String(path).endsWith("/issues/task/view") ? answer() : []);
+  const retry = () => [...container.querySelectorAll<HTMLButtonElement>('[role="alert"] button')].find(el => el.textContent?.includes("Retry"));
+  await render([]);
+  await vi.waitFor(() => expect(retry()).toBeDefined());
+  expect(button("Close Live view")).toBeDefined();
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+
+  answer = async () => ({ available: true });
+  await act(async () => retry()!.click());
+  await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue"));
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(post).not.toHaveBeenCalled();
 });
