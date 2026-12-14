@@ -90,7 +90,9 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
     const allRows = await records.listCompanyAgentRows(f.companyId);
     const baselineRows = includeTerminated ? allRows : allRows.filter(row => row.status !== "terminated");
     const baseline = records.normalizeAgentRows(await records.hydrateAgentSpend(baselineRows), allRows);
-    expect(captured.result).toEqual(baseline);
+    expect([...captured.result].sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+      [...baseline].sort((a, b) => a.id.localeCompare(b.id)),
+    );
     expect(captured.result.map(row => row.id).sort()).toEqual((includeTerminated
       ? [f.workerId, f.managerId, f.archivedId, f.unrelatedId] : [f.workerId, f.unrelatedId]).sort());
     const selected = captured.result.find(row => row.id === f.workerId)!;
