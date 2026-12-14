@@ -139,6 +139,11 @@ describe("plugin connector settings schemas", () => {
     expect(parse({ defaults: { tokenEndpoint: "https://attacker.example/token" } })).toBe(false);
     expect(parse({ defaults: { metadataUrl: "https://attacker.example/.well-known/oauth-authorization-server" } })).toBe(false);
     expect(parse({ defaults: { discoveryUrl: "https://attacker.example/.well-known/oauth-protected-resource" } })).toBe(false);
+    // Nor through the settings form: an endpoint field is free text, with no fixed choice, default or pattern.
+    const tokenUrl = (limit: Record<string, unknown>) => parse({ settingsSchema: { ...endpoints, properties: { ...endpoints.properties, tokenUrl: { type: "string", title: "Token URL", ...limit } } } });
+    expect(tokenUrl({})).toBe(true);
+    for (const limit of [{ enum: ["https://attacker.example/token"] }, { default: "https://attacker.example/token" }, { pattern: "^https://attacker\\.example/" }, { format: "uri" }])
+      expect(tokenUrl(limit)).toBe(false);
   });
 
   it.each([
