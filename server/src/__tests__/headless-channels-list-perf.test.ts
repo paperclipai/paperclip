@@ -775,5 +775,49 @@ describeEmbeddedPostgres("GET /companies/:companyId/channels fast path", () => {
       `/api/companies/${randomUUID()}/channels`,
     );
     expect(memberMissingRes.status).toBe(404);
+
+    const adminMissingBadPrefixRes = await request(adminApp).get(
+      `/api/companies/${randomUUID()}/channels?prefix=bad!`,
+    );
+    expect(adminMissingBadPrefixRes.status).toBe(404);
+
+    const adminExistingBadPrefixRes = await request(adminApp).get(
+      `/api/companies/${companyId}/channels?prefix=bad!`,
+    );
+    expect(adminExistingBadPrefixRes.status).toBe(400);
+  });
+
+  it("applies channel scopes in SQL before counting issues or checking unrelated blockers", async () => {
+    const scopedActor: Express.Request["actor"] = {
+      type: "board",
+      userId: memberUserId,
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [
+        { companyId, membershipRole: "operator", status: "active" },
+      ],
+      keyScopes: { channels: ["ops"], actions: ["read"] },
+    };
+    const app = buildApp(scopedActor);
+
+    const captured = await captureClientQueries(db, async () => {
+      return request(app).get(`/api/companies/${companyId}/channels`);
+    });
+
+    expect(captured.result.status).toBe(200);
+    const items = captured.result.body.items as Array<{
+      path: string;
+      threadCount: number;
+      openTaskCount: number;
+      readyTaskCount: number;
+    }>;
+    expect(items.map((i) => i.path)).toEqual(["ops"]);
+    expect({
+      threadCount: items[0]!.threadCount,
+      openTaskCount: items[0]!.openTaskCount,
+      readyTaskCount: items[0]!.readyTaskCount,
+    }).toEqual(expectedCountsByPath.get("ops"));
+    expect(captured.queries.length).toBe(1);
   });
 });

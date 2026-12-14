@@ -99,7 +99,7 @@ import {
   resolveProjectReference,
   serializeCommentView,
   touchChannelsLastActivity,
-  type HeadlessActorContext,
+  tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -210,79 +210,6 @@ function isRestrictedBoardKeyRequest(req: Request): boolean {
   );
 }
 
-function tryResolveFastBoardReadActor(
-  req: Request,
-  companyId: string,
-  deploymentMode?: DeploymentMode,
-): HeadlessActorContext | null {
-  if (!req.actor || req.actor.type === "none") {
-    return null;
-  }
-  if (req.actor.type !== "board" || req.actor.source === "board_key") {
-    return null;
-  }
-  if (req.header("x-paperclip-actor-profile")?.trim()) {
-    return null;
-  }
-  if (req.actor.keyLockedProfile?.trim()) {
-    return null;
-  }
-  if (req.header("x-paperclip-actor-scopes")?.trim()) {
-    return null;
-  }
-
-  const isLocalImplicit = req.actor.source === "local_implicit";
-  if (
-    !isLocalImplicit &&
-    !req.actor.isInstanceAdmin &&
-    !(req.actor.companyIds ?? []).includes(companyId)
-  ) {
-    return null;
-  }
-  if (
-    !isLocalImplicit &&
-    !req.actor.isInstanceAdmin &&
-    Array.isArray(req.actor.memberships)
-  ) {
-    const membership = req.actor.memberships.find(
-      (item) => item.companyId === companyId,
-    );
-    if (!membership || membership.status !== "active") {
-      return null;
-    }
-  }
-
-  const resolvedMode: DeploymentMode =
-    deploymentMode ??
-    (isLocalImplicit ? "local_trusted" : "authenticated");
-  const ctx: HeadlessActorContext = {
-    companyId,
-    companyName: "",
-    companyPrefix: "",
-    agentIdentityPolicy:
-      resolvedMode === "local_trusted"
-        ? "open_local_profiles"
-        : "strict_agent_keys",
-    principalType: isLocalImplicit ? "local_trusted" : "user",
-    userId: req.actor.userId ?? null,
-    agentId: null,
-    agentName: null,
-    agentRole: null,
-    actorProfile: null,
-    scopes: req.actor.keyScopes ?? null,
-    isInstanceAdmin: Boolean(req.actor.isInstanceAdmin),
-    responsibleUserId: req.actor.userId ?? null,
-  };
-
-  try {
-    enforceHeadlessScopes(ctx, { action: "read" });
-  } catch {
-    return null;
-  }
-
-  return ctx;
-}
-
 export function headlessChannelsSchemasRoutes(
   db: Db,
   opts?: {
@@ -300,11 +227,10 @@ export function headlessChannelsSchemasRoutes(
       const companyId = req.params.companyId as string;
       const prefix =
         typeof req.query.prefix === "string" ? req.query.prefix : undefined;
-      const fastActor = tryResolveFastBoardReadActor(
-        req,
-        companyId,
+      const fastActor = tryResolveFastBoardReadActor(req, companyId, {
         deploymentMode,
-      );
+        requiredAction: "read",
+      });
       if (fastActor) {
         const items = await listChannels(db, companyId, fastActor, prefix, {
           verifyCompanyExists: true,
