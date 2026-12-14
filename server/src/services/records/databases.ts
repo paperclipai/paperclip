@@ -7,13 +7,10 @@ import {
   recordViews,
   type Db,
   type RecordColumnRow,
-  type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
-  type RecordViewRow,
 } from "@paperclipai/db";
 import {
   computeRecordNaturalKeyHash,
-  deriveRecordDatabaseFolders,
   deriveRecordDatabaseJsonSchema,
   findRecordDatabasePathCollision,
   matchesRecordDatabasePrefix,
@@ -21,12 +18,8 @@ import {
   type CreateRecordColumnInput,
   type CreateRecordDatabaseInput,
   type GetRecordDatabaseQueryInput,
-  type ListRecordDatabasesQueryInput,
-  type ListRecordDatabasesResponse,
   type RecordColumn,
-  type RecordDatabase,
   type RecordDatabaseDetail,
-  type RecordPermissionAction,
   type RenameRecordDatabaseFolderInput,
   type RenameRecordDatabaseFolderResponse,
   type UpdateRecordColumnInput,
@@ -52,6 +45,10 @@ import {
   insertColumnInTx,
   updateColumnInTx,
 } from "./columns.js";
+
+import { hydrateDatabaseSummariesInTx, listDatabases } from "./databases-list.js";
+
+export { listDatabases };
 
 export async function resolveDatabaseOrThrow(
   tx: DbOrTx,
@@ -203,251 +200,6 @@ export async function buildDatabaseDetailInTx(
     permissions: permRows.map(mapPermissionRow),
     effectivePermissions,
   };
-}
-
-async function assembleDatabaseSummariesInTx(
-  tx: DbOrTx,
-  companyId: string,
-  dbRows: readonly RecordDatabaseRow[],
-  activeColRows: readonly RecordColumnRow[],
-  viewRows: readonly RecordViewRow[],
-  countRows: ReadonlyArray<{ databaseId: string; cnt: number }>,
-  opts?: {
-    effectivePermsByDbId?: ReadonlyMap<string, Record<RecordPermissionAction, boolean>>;
-    preloadedTargetDbById?: ReadonlyMap<string, { path: string; name: string }>;
-    preloadedColumnKeyById?: ReadonlyMap<string, string>;
-  },
-): Promise<RecordDatabase[]> {
-  if (dbRows.length === 0) return [];
-
-  const enrichedCols = await enrichColumnRows(tx, companyId, activeColRows, {
-    targetDbById: opts?.preloadedTargetDbById,
-    columnKeyById: opts?.preloadedColumnKeyById,
-  });
-
-  const colsByDb = new Map<string, RecordColumn[]>();
-  for (const col of enrichedCols) {
-    const list = colsByDb.get(col.databaseId) ?? [];
-    list.push(col);
-    colsByDb.set(col.databaseId, list);
-  }
-
-  const viewsByDb = new Map<string, RecordViewRow[]>();
-  for (const v of viewRows) {
-    const list = viewsByDb.get(v.databaseId) ?? [];
-    list.push(v);
-    viewsByDb.set(v.databaseId, list);
-  }
-
-  const countsByDb = new Map<string, number>();
-  for (const row of countRows) {
-    countsByDb.set(row.databaseId, row.cnt);
-  }
-
-  return dbRows.map((dbRow) => {
-    const cols = colsByDb.get(dbRow.id) ?? [];
-    const views = (viewsByDb.get(dbRow.id) ?? []).map((row) => mapViewRow(row, cols));
-    const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
-    const recordCount = countsByDb.get(dbRow.id) ?? 0;
-
-    return mapDatabaseRow(dbRow, {
-      columns: cols,
-      views,
-      defaultViewId,
-      recordCount,
-      columnCount: cols.length,
-      effectivePermissions: opts?.effectivePermsByDbId?.get(dbRow.id),
-    });
-  });
-}
-
-async function hydrateDatabaseSummariesInTx(
-  tx: DbOrTx,
-  companyId: string,
-  dbRows: readonly RecordDatabaseRow[],
-  effectivePermsByDbId?: ReadonlyMap<string, Record<RecordPermissionAction, boolean>>,
-  preloadedTargetDbById?: ReadonlyMap<string, { path: string; name: string }>,
-): Promise<RecordDatabase[]> {
-  if (dbRows.length === 0) return [];
-  const dbIds = dbRows.map((d) => d.id);
-
-  const [activeColRows, viewRows, countRows] = await Promise.all([
-    tx
-      .select()
-      .from(recordColumns)
-      .where(
-        and(
-          eq(recordColumns.companyId, companyId),
-          inArray(recordColumns.databaseId, dbIds),
-          isNull(recordColumns.archivedAt),
-        ),
-      )
-      .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt)),
-    tx
-      .select()
-      .from(recordViews)
-      .where(
-        and(
-          eq(recordViews.companyId, companyId),
-          inArray(recordViews.databaseId, dbIds),
-        ),
-      )
-      .orderBy(asc(recordViews.position), asc(recordViews.createdAt)),
-    tx
-      .select({
-        databaseId: records.databaseId,
-        cnt: sql<number>`count(*)::int`,
-      })
-      .from(records)
-      .where(
-        and(
-          eq(records.companyId, companyId),
-          inArray(records.databaseId, dbIds),
-          isNull(records.archivedAt),
-        ),
-      )
-      .groupBy(records.databaseId),
-  ]);
-
-  return assembleDatabaseSummariesInTx(tx, companyId, dbRows, activeColRows, viewRows, countRows, {
-    effectivePermsByDbId,
-    preloadedTargetDbById,
-  });
-}
-
-export async function listDatabases(
-  db: Db,
-  companyId: string,
-  query: ListRecordDatabasesQueryInput,
-  actor?: RecordServiceActor,
-): Promise<ListRecordDatabasesResponse> {
-  const conditions = [
-    eq(recordDatabases.companyId, companyId),
-    ...(query.includeArchived ? [] : [isNull(recordDatabases.archivedAt)]),
-  ];
-
-  const searchTerm = query.search?.trim().toLowerCase();
-  const hasFilter = Boolean(query.prefix || searchTerm);
-
-  const databasesQuery = db
-    .select()
-    .from(recordDatabases)
-    .where(and(...conditions))
-    .orderBy(asc(recordDatabases.path));
-
-  const permissionsQuery = actor
-    ? db
-        .select()
-        .from(recordDatabasePermissions)
-        .where(eq(recordDatabasePermissions.companyId, companyId))
-    : Promise.resolve<RecordDatabasePermissionRow[]>([]);
-
-  let allRows: RecordDatabaseRow[];
-  let permRows: RecordDatabasePermissionRow[];
-  let preloadedActiveColRows: RecordColumnRow[] | null = null;
-  let preloadedViewRows: RecordViewRow[] | null = null;
-  let preloadedCountRows: Array<{ databaseId: string; cnt: number }> | null = null;
-
-  if (hasFilter) {
-    [allRows, permRows] = await Promise.all([databasesQuery, permissionsQuery]);
-  } else {
-    [allRows, permRows, preloadedActiveColRows, preloadedViewRows, preloadedCountRows] =
-      await Promise.all([
-        databasesQuery,
-        permissionsQuery,
-        db
-          .select()
-          .from(recordColumns)
-          .where(and(eq(recordColumns.companyId, companyId), isNull(recordColumns.archivedAt)))
-          .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt)),
-        db
-          .select()
-          .from(recordViews)
-          .where(eq(recordViews.companyId, companyId))
-          .orderBy(asc(recordViews.position), asc(recordViews.createdAt)),
-        db
-          .select({
-            databaseId: records.databaseId,
-            cnt: sql<number>`count(*)::int`,
-          })
-          .from(records)
-          .where(and(eq(records.companyId, companyId), isNull(records.archivedAt)))
-          .groupBy(records.databaseId),
-      ]);
-  }
-
-  const permByDbId = new Map<string, RecordDatabasePermissionRow[]>();
-  for (const p of permRows) {
-    const list = permByDbId.get(p.databaseId) ?? [];
-    list.push(p);
-    permByDbId.set(p.databaseId, list);
-  }
-
-  const effectivePermsByDbId = new Map<string, Record<RecordPermissionAction, boolean>>();
-  const readableRows = actor
-    ? allRows.filter((dbRow) => {
-        const eff = evaluateEffectivePermissions(
-          actor,
-          dbRow,
-          permByDbId.get(dbRow.id) ?? [],
-        );
-        effectivePermsByDbId.set(dbRow.id, eff);
-        return eff.read;
-      })
-    : allRows;
-
-  const prefixFilteredRows = query.prefix
-    ? readableRows.filter((dbRow) => matchesRecordDatabasePrefix(dbRow.path, query.prefix!))
-    : readableRows;
-
-  const filteredRows = searchTerm
-    ? prefixFilteredRows.filter((dbRow) => {
-        const haystacks = [dbRow.path, dbRow.name, dbRow.singularName, dbRow.description];
-        return haystacks.some((val) => typeof val === "string" && val.toLowerCase().includes(searchTerm));
-      })
-    : prefixFilteredRows;
-
-  const preloadedTargetDbById = new Map<string, { path: string; name: string }>();
-  for (const dbRow of allRows) {
-    preloadedTargetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
-  }
-
-  let databases: RecordDatabase[];
-  if (filteredRows.length === 0) {
-    databases = [];
-  } else if (preloadedActiveColRows && preloadedViewRows && preloadedCountRows) {
-    const filteredDbIdSet = new Set(filteredRows.map((d) => d.id));
-    const filteredColRows = preloadedActiveColRows.filter((c) => filteredDbIdSet.has(c.databaseId));
-    const filteredViewRows = preloadedViewRows.filter((v) => filteredDbIdSet.has(v.databaseId));
-    const preloadedColumnKeyById = new Map<string, string>();
-    for (const c of preloadedActiveColRows) {
-      preloadedColumnKeyById.set(c.id, c.key);
-    }
-    databases = await assembleDatabaseSummariesInTx(
-      db,
-      companyId,
-      filteredRows,
-      filteredColRows,
-      filteredViewRows,
-      preloadedCountRows,
-      {
-        effectivePermsByDbId: actor ? effectivePermsByDbId : undefined,
-        preloadedTargetDbById,
-        preloadedColumnKeyById,
-      },
-    );
-  } else {
-    databases = await hydrateDatabaseSummariesInTx(
-      db,
-      companyId,
-      filteredRows,
-      actor ? effectivePermsByDbId : undefined,
-      preloadedTargetDbById,
-    );
-  }
-  const folders = deriveRecordDatabaseFolders(databases);
-
-  return { databases, folders };
 }
 
 export async function getDatabase(
