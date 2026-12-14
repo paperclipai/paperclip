@@ -91,6 +91,27 @@ function readCommentText(value: unknown) {
   return value.trim().length > 0 ? value : null;
 }
 
+export function boundPersistedHeartbeatRunResultJson(
+  resultJson: Record<string, unknown> | null | undefined,
+  maxOutputChars = HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS,
+): Record<string, unknown> | null {
+  if (!resultJson || typeof resultJson !== "object" || Array.isArray(resultJson)) {
+    return null;
+  }
+  const stdoutTooLong =
+    typeof resultJson.stdout === "string" && resultJson.stdout.length > maxOutputChars;
+  const stderrTooLong =
+    typeof resultJson.stderr === "string" && resultJson.stderr.length > maxOutputChars;
+  if (!stdoutTooLong && !stderrTooLong) {
+    return resultJson;
+  }
+  return {
+    ...resultJson,
+    ...(stdoutTooLong ? { stdout: (resultJson.stdout as string).slice(0, maxOutputChars) } : {}),
+    ...(stderrTooLong ? { stderr: (resultJson.stderr as string).slice(0, maxOutputChars) } : {}),
+  };
+}
+
 export function mergeHeartbeatRunResultJson(
   resultJson: Record<string, unknown> | null | undefined,
   summary: string | null | undefined,

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  boundPersistedHeartbeatRunResultJson,
+  HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS,
   summarizeHeartbeatRunResultJson,
   summarizeRunErrorForModel,
   buildHeartbeatRunIssueComment,
@@ -14,6 +16,29 @@ import {
   resolveHeartbeatRunResponse,
   selectHeartbeatRunFinalAgentMessage,
 } from "../services/heartbeat-run-summary.js";
+
+describe("boundPersistedHeartbeatRunResultJson", () => {
+  it("keeps small stdout and stderr intact while bounding oversized outputs to the safe cap", () => {
+    const small = { summary: "ok", stdout: "short", stderr: "warn", costUsd: 0.12 };
+    expect(boundPersistedHeartbeatRunResultJson(small)).toBe(small);
+
+    const hugeStdout = "a".repeat(HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS + 5_000);
+    const hugeStderr = "e".repeat(HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS + 500);
+    const bounded = boundPersistedHeartbeatRunResultJson({
+      summary: "done",
+      stdout: hugeStdout,
+      stderr: hugeStderr,
+      finalResponse: { disposition: "final", text: "Preserved full response" },
+    });
+    expect(bounded).toMatchObject({
+      summary: "done",
+      finalResponse: { disposition: "final", text: "Preserved full response" },
+    });
+    expect((bounded?.stdout as string).length).toBe(HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS);
+    expect((bounded?.stderr as string).length).toBe(HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS);
+    expect(boundPersistedHeartbeatRunResultJson(null)).toBeNull();
+  });
+});
 
 describe("model-facing run errors", () => {
   it("excludes provider instructions from the session-handoff fallback", () => {
