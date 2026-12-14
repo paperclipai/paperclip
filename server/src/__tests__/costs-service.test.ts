@@ -3,7 +3,7 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   createDb,
   companies,
@@ -481,6 +481,315 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const [usage] = await costs.byAgent(companyId);
     expect(usage).toMatchObject({ agentId, costCents: 0, inputTokens: 2_732_577,
       cachedInputTokens: 2_632_998, outputTokens: 32_644 });
+  });
+
+  it("computes company cost summary in a single SQL statement with exact counts, rounding, date bounds, and 404 handling", async () => {
+    const companyId = randomUUID();
+    const emptyCompanyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+
+    await db.insert(companies).values([
+      {
+        id: companyId,
+        name: "Summary Co",
+        issuePrefix: `S${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        budgetMonthlyCents: 300,
+        requireBoardApprovalForNewAgents: false,
+      },
+      {
+        id: emptyCompanyId,
+        name: "Empty Co",
+        issuePrefix: `E${emptyCompanyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        budgetMonthlyCents: 0,
+        requireBoardApprovalForNewAgents: false,
+      },
+      {
+        id: otherCompanyId,
+        name: "Other Co",
+        issuePrefix: `O${otherCompanyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        budgetMonthlyCents: 500,
+        requireBoardApprovalForNewAgents: false,
+      },
+    ]);
+    await db.insert(agents).values([
+      {
+        id: agentId,
+        companyId,
+        name: "Summary Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: otherAgentId,
+        companyId: otherCompanyId,
+        name: "Other Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    const inWindow = new Date("2026-06-15T12:00:00.000Z");
+    const outOfWindow = new Date("2026-05-15T12:00:00.000Z");
+
+    await db.insert(costEvents).values([
+      {
+        companyId,
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        costCents: 100,
+        occurredAt: inWindow,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "estimated",
+        model: "gpt-5",
+        costCents: 0.3333333,
+        occurredAt: inWindow,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "unknown",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        costCents: 0,
+        occurredAt: inWindow,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "openai",
+        biller: "chatgpt",
+        billingType: "subscription_included",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        costCents: 0,
+        occurredAt: inWindow,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        costCents: 50,
+        occurredAt: outOfWindow,
+      },
+      {
+        companyId: otherCompanyId,
+        agentId: otherAgentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        costCents: 999,
+        occurredAt: inWindow,
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        costAccountingPending: true,
+        createdAt: outOfWindow,
+        finishedAt: inWindow,
+      },
+      {
+        companyId,
+        agentId,
+        status: "failed",
+        costAccountingPending: true,
+        createdAt: inWindow,
+        finishedAt: null,
+      },
+      {
+        companyId,
+        agentId,
+        status: "running",
+        costAccountingPending: true,
+        createdAt: inWindow,
+        finishedAt: null,
+      },
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        costAccountingPending: false,
+        createdAt: inWindow,
+        finishedAt: inWindow,
+      },
+      {
+        companyId,
+        agentId,
+        status: "failed",
+        costAccountingPending: true,
+        createdAt: outOfWindow,
+        finishedAt: outOfWindow,
+      },
+      {
+        companyId: otherCompanyId,
+        agentId: otherAgentId,
+        status: "failed",
+        costAccountingPending: true,
+        createdAt: inWindow,
+        finishedAt: inWindow,
+      },
+    ]);
+
+    let executeCalls = 0;
+    let transactionCalls = 0;
+    const countedDb = new Proxy(db, {
+      get(target, key) {
+        if (key === "execute") {
+          return (...args: Parameters<typeof db.execute>) => {
+            executeCalls += 1;
+            return target.execute(...args);
+          };
+        }
+        if (key === "transaction") {
+          return (...args: Parameters<typeof db.transaction>) => {
+            transactionCalls += 1;
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const windowed = await costService(countedDb).summary(companyId, {
+      from: new Date("2026-06-01T00:00:00.000Z"),
+      to: new Date("2026-06-30T23:59:59.999Z"),
+    });
+    expect(executeCalls).toBe(1);
+    expect(transactionCalls).toBe(0);
+    expect(windowed).toEqual({
+      companyId,
+      eventCount: 4,
+      unpricedEventCount: 1,
+      unknownBillingEventCount: 1,
+      estimatedEventCount: 1,
+      pendingRunCount: 2,
+      pricingComplete: false,
+      spendCents: 100.3333333,
+      spendCentsExact: "100.3333333",
+      budgetCents: 300,
+      utilizationPercent: 33.44,
+    });
+
+    const allTime = await costs.summary(companyId, { allTime: true });
+    expect(allTime).toEqual({
+      companyId,
+      eventCount: 5,
+      unpricedEventCount: 1,
+      unknownBillingEventCount: 1,
+      estimatedEventCount: 1,
+      pendingRunCount: 3,
+      pricingComplete: false,
+      spendCents: 150.3333333,
+      spendCentsExact: "150.3333333",
+      budgetCents: 300,
+      utilizationPercent: 50.11,
+    });
+
+    const empty = await costs.summary(emptyCompanyId, { allTime: true });
+    expect(empty).toEqual({
+      companyId: emptyCompanyId,
+      eventCount: 0,
+      unpricedEventCount: 0,
+      unknownBillingEventCount: 0,
+      estimatedEventCount: 0,
+      pendingRunCount: 0,
+      pricingComplete: true,
+      spendCents: 0,
+      spendCentsExact: "0.0000000",
+      budgetCents: 0,
+      utilizationPercent: 0,
+    });
+
+    await expect(costs.summary(randomUUID(), { allTime: true })).rejects.toThrow("Company not found");
+  });
+
+  it("uses heartbeat_runs_cost_data_quality_idx for summary pendingRunCount behind thousands of settled runs", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Index Co",
+      issuePrefix: `I${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+      budgetMonthlyCents: 1000,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Index Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, status, created_at, finished_at, cost_accounting_pending)
+      select ${companyId}::uuid, ${agentId}::uuid, 'succeeded',
+        ${now.toISOString()}::timestamptz - n * interval '1 second',
+        ${now.toISOString()}::timestamptz - n * interval '1 second',
+        (n = 1)
+      from generate_series(1, 5000) n
+    `);
+    await db.execute(sql`analyze heartbeat_runs`);
+
+    const plans: string[] = [];
+    const explainingDb = new Proxy(db, {
+      get(target, key) {
+        if (key === "execute") {
+          return async (query: Parameters<typeof db.execute>[0]) => {
+            plans.push(JSON.stringify(await target.execute(sql`explain (analyze, buffers, format json) ${query}`)));
+            return target.execute(query);
+          };
+        }
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const summary = await costService(explainingDb).summary(companyId, {
+      from: new Date("2026-06-01T00:00:00.000Z"),
+      to: now,
+    });
+    expect(summary.pendingRunCount).toBe(1);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toContain("heartbeat_runs_cost_data_quality_idx");
+    expect(plans[0]).not.toContain("\"Rows Removed by Filter\":4999");
   });
 
   it("marks metered usage with no known price as unpriced in the agent, model and project reports", async () => {
