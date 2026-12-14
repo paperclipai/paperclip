@@ -18,23 +18,21 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import {
   nativeResponsePresentationCandidates,
   nativeResponsePresentationPendingQuery,
   readNativeResponsePresentationCandidates,
 } from "./native-response-presentation-query.js";
 
-const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RESPONSE_PRESENTATION_QUERY_TEST_DATABASE_URL");
-const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
+const support = await getEmbeddedPostgresTestSupport();
 
 describe.skipIf(!support.supported)("native response presentation query optimization", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: Db;
 
   beforeAll(async () => {
-    if (!external) database = await startEmbeddedPostgresTestDatabase("resp-pres-query-");
-    db = createDb(external ?? database!.connectionString);
+    database = await startEmbeddedPostgresTestDatabase("resp-pres-query-");
+    db = createDb(database.connectionString);
   }, 60_000);
 
   afterAll(async () => {
@@ -503,5 +501,146 @@ describe.skipIf(!support.supported)("native response presentation query optimiza
     const pendingPlan = await explainPlan(`SELECT EXISTS (${pendingSql.sql}) AS blocked`, pendingSql.params);
     expect(pendingPlan).toContain("heartbeat_runs_native_succeeded_unpresented_idx");
     expect(pendingPlan).not.toMatch(/Seq Scan on heartbeat_runs\s+\(/);
+  }, 60_000);
+
+  it("paginates cleanly across more than 100 interleaved succeeded, failed, and timed_out candidates", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Page Co", issuePrefix: `P${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Page Agent", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Page Issue", status: "in_progress", assigneeAgentId: agentId });
+    const [contract] = await db.insert(completionContracts).values({
+      companyId,
+      issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "test", objective: "Page", criteria: [] },
+      canonicalSha256: `sha-page-${companyId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    }).returning();
+
+    const total = 115;
+    const expectedIds = Array.from({ length: total }, () => randomUUID()).sort();
+    const hrBatch: Array<typeof heartbeatRuns.$inferInsert> = [];
+    const resBatch: Array<typeof nativeRunResults.$inferInsert> = [];
+    const assBatch: Array<typeof workAssessments.$inferInsert> = [];
+    const decBatch: Array<typeof statusDecisions.$inferInsert> = [];
+    const finBatch: Array<typeof nativeRunFinalizations.$inferInsert> = [];
+
+    for (let i = 0; i < total; i++) {
+      const runId = expectedIds[i];
+      const resultId = randomUUID();
+      const assessmentId = randomUUID();
+      const decisionId = randomUUID();
+      const mod = i % 3;
+      const status = mod === 0 ? "succeeded" : mod === 1 ? "failed" : "timed_out";
+      const isYield = status !== "succeeded";
+      hrBatch.push({
+        id: runId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        nativeSessionId: randomUUID(),
+        completionContractId: contract.id,
+        completionContractSha256: `sha-p-${i}`,
+        status,
+        runtimeMode: "native",
+        finishedAt: new Date(Date.UTC(2025, 1, 1, 0, 1, i)),
+        createdAt: new Date(Date.UTC(2025, 1, 1, 0, 0, i)),
+        resultJson: {},
+        contextSnapshot: { issueId },
+      });
+      resBatch.push({
+        id: resultId,
+        companyId,
+        issueId,
+        runId,
+        turnId: "turn-1",
+        completionContractId: contract.id,
+        serverFingerprint: `fp-p-${i}`,
+        schemaStatus: "accepted",
+        canonicalSha256: `rsha-p-${i}`,
+        resultJson: isYield
+          ? {
+              result: {
+                schema: "paperclip.run_result.v1",
+                reportedWorkDisposition: "yielded",
+                summary: "Waiting",
+                attentionRequests: [],
+                continuation: { kind: "response_wake", idempotencyKey: `rw-p-${i}`, summary: "Wake" },
+              },
+              terminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
+            }
+          : {
+              result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done" },
+              terminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "done" },
+            },
+      });
+      assBatch.push({
+        id: assessmentId,
+        companyId,
+        issueId,
+        runId,
+        resultId,
+        contractId: contract.id,
+        triggerKind: "run_result",
+        triggerActorCompanyId: companyId,
+        priorIssueStatus: "in_progress",
+        priorStatusVersion: 0,
+        policyVersion: "v1",
+        assessmentJson: {},
+        inputDigest: `id-p-${i}`,
+      });
+      decBatch.push({
+        id: decisionId,
+        companyId,
+        issueId,
+        runId,
+        assessmentId,
+        decisionVersion: i + 1,
+        policyVersion: "v1",
+        fromStatus: "in_progress",
+        toStatus: "done",
+        reasonCode: "completed",
+        decisionJson: {},
+        decisionDigest: `dd-p-${i}`,
+        applicationState: "applied",
+      });
+      finBatch.push({
+        runId,
+        companyId,
+        issueId,
+        phase: "committed",
+        resultId,
+        assessmentId,
+        decisionId,
+      });
+    }
+
+    await db.insert(heartbeatRuns).values(hrBatch);
+    await db.insert(nativeRunResults).values(resBatch);
+    await db.insert(workAssessments).values(assBatch);
+    await db.insert(statusDecisions).values(decBatch);
+    await db.insert(nativeRunFinalizations).values(finBatch);
+
+    const collected: string[] = [];
+    const pageSizes: number[] = [];
+    let after: string | undefined;
+    for (;;) {
+      const page = await readNativeResponsePresentationCandidates(db, { companyId }, after);
+      pageSizes.push(page.length);
+      for (const row of page) collected.push(row.id);
+      if (page.length < 100) break;
+      after = page[page.length - 1].id;
+    }
+
+    expect(pageSizes).toEqual([100, 15]);
+    expect(collected).toEqual(expectedIds);
   }, 60_000);
 });
