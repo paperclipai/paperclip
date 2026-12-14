@@ -1,5 +1,6 @@
+import { publishBackupArchive } from "./backup-persistence.js";
 import { connectPostgres } from "./postgres-connection.js";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, linkSync, readdirSync, rmSync, statSync, unlinkSync, openSync, fsyncSync, closeSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -605,7 +606,6 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     signal.throwIfAborted();
   };
   let staging: string | undefined;
-  let published: string | undefined;
   try {
     checkDeadline();
     mkdirSync(opts.backupDir, { recursive: true });
@@ -616,22 +616,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     checkDeadline();
     await opts.verifyBeforePrune?.(stagedFile, signal);
     checkDeadline();
-    // Persist the bytes before exposing the final name. linkSync fails on an
-    // existing target instead of replacing any historical recovery point.
-    const fd = openSync(stagedFile, "r");
-    try { fsyncSync(fd); } finally { closeSync(fd); }
-    checkDeadline();
-    linkSync(stagedFile, backupFile);
-    published = backupFile;
-    const directory = openSync(opts.backupDir, "r");
-    try { fsyncSync(directory); } finally { closeSync(directory); }
-    checkDeadline();
+    publishBackupArchive(stagedFile, backupFile, opts.backupDir, checkDeadline);
     // Publication is complete. A later retention failure must not erase it.
-    published = undefined;
     const prunedCount = opts.preserveExisting ? 0 : pruneOldBackups(opts.backupDir, opts.retention, prefix);
     return { backupFile, sizeBytes, prunedCount };
   } catch (error) {
-    if (published) unlinkSync(published);
     throw signal.aborted ? new Error(String(signal.reason?.message ?? signal.reason), { cause: error }) : error;
   } finally {
     clearTimeout(timer);
