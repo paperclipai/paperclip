@@ -753,5 +753,21 @@ function signWebhook(
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
     expect(runsBeforeSpeech).toHaveLength(0);
+
+    // 3. Guest-intake voice tasks (whose spoken request lands as a system comment)
+    //    must NOT be exempted from recovery.
+    await db
+      .update(chatVoiceSessions)
+      .set({ callerAuthority: "guest_intake" })
+      .where(eq(chatVoiceSessions.id, session!.id));
+    const sweepForGuest = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(sweepForGuest.issueIds).toContain(session!.issueId);
+    const guestRuns = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+    for (const run of guestRuns) {
+      await heartbeat.cancelRun(run.id).catch(() => {});
+    }
   });
 });
