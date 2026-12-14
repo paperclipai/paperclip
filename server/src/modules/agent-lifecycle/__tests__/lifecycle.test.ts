@@ -1374,6 +1374,24 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.restored"))))
       .toEqual([expect.objectContaining({ actorType: "user", actorId: "board" })]);
   });
+
+  it("rejects restoring a terminated agent when another active agent owns its shortname", async () => {
+    const original = await hire("terminated");
+    await db.update(agents).set({ name: "Worker" }).where(eq(agents.id, original.id));
+    const replacement = await hire("ready");
+    await db.update(agents).set({ name: "Worker" }).where(eq(agents.id, replacement.id));
+    function app(actor: Express.Request["actor"]) {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = actor; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler); return app;
+    }
+    const board: Express.Request["actor"] = { type: "board", source: "session", userId: "board", companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+    const collision = await request(app(board)).post(`/api/agents/${original.id}/restore`).send({});
+    expect(collision.status).toBe(409);
+    expect(collision.body.error).toContain("shortname 'worker'");
+    expect((await current(original.id)).lifecycleState).toBe("terminated");
+  });
 });
 
 describe("lifecycle transition rules", () => {

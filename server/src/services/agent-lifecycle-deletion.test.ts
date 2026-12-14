@@ -11,6 +11,7 @@ import {
   companySkills,
   companySkillTestRuns,
   companySkillVersions,
+  completionContracts,
   createDb,
   decisionBundles,
   decisions,
@@ -19,8 +20,15 @@ import {
   issues,
   issueThreadInteractions,
   issueWatchdogs,
+  nativeRunFinalizations,
+  nativeRunResults,
   projects,
   routines,
+  statusDecisionEffects,
+  statusDecisions,
+  toolApplications,
+  toolConnections,
+  workAssessments,
 } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -178,9 +186,26 @@ describe("agent purge dependency cleanup", () => {
       status: "terminated",
       lifecycleState: "terminated",
     });
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    await db.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      name: "Chat app",
+      type: "rest_api",
+    });
+    await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      name: "Chat connection",
+      uid: `chat-${agentId.slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+    });
     await db.insert(chatEndpoints).values({
       companyId,
-      connectionId: randomUUID(),
+      connectionId,
       provider: "slack",
       publicId: `pub-${agentId.slice(0, 8)}`,
       assignedAgentId: agentId,
@@ -190,5 +215,111 @@ describe("agent purge dependency cleanup", () => {
       status: 409,
       details: { code: "agent_chat_endpoints_assigned" },
     });
+  });
+
+  it("cleans up native run results, work assessments, status decisions, effects, and finalizations on purge", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Native chain", issuePrefix: `N${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Native worker",
+      status: "terminated",
+      lifecycleState: "terminated",
+    });
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Native task",
+      assigneeAgentId: agentId,
+    }).returning();
+    const [contract] = await db.insert(completionContracts).values({
+      companyId,
+      issueId: issue!.id,
+      revision: 1,
+      schemaVersion: "v1",
+      policyVersion: "v1",
+      risk: "low",
+      completionAuthority: "agent",
+      incompleteCriteriaPolicy: "block",
+      contractJson: {},
+      canonicalSha256: "contract-sha",
+      createdByActorType: "user",
+      createdByActorId: "user-1",
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      issueId: issue!.id,
+      nativeIssueId: issue!.id,
+      completionContractId: contract!.id,
+      status: "failed",
+    }).returning();
+    const [result] = await db.insert(nativeRunResults).values({
+      companyId,
+      issueId: issue!.id,
+      runId: run!.id,
+      completionContractId: contract!.id,
+      serverFingerprint: "fp-1",
+      schemaStatus: "valid",
+      resultJson: {},
+      canonicalSha256: "res-sha",
+    }).returning();
+    const [assessment] = await db.insert(workAssessments).values({
+      companyId,
+      issueId: issue!.id,
+      runId: run!.id,
+      contractId: contract!.id,
+      resultId: result!.id,
+      triggerKind: "run_completed",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: 1,
+      policyVersion: "v1",
+      assessmentJson: {},
+      inputDigest: "assess-digest",
+    }).returning();
+    const [decision] = await db.insert(statusDecisions).values({
+      companyId,
+      issueId: issue!.id,
+      runId: run!.id,
+      assessmentId: assessment!.id,
+      decisionVersion: 1,
+      policyVersion: "v1",
+      fromStatus: "in_progress",
+      toStatus: "done",
+      reasonCode: "completed",
+      decisionJson: {},
+      decisionDigest: "dec-digest",
+    }).returning();
+    await db.insert(statusDecisionEffects).values({
+      companyId,
+      issueId: issue!.id,
+      decisionId: decision!.id,
+      ordinal: 1,
+      effectKind: "comment",
+      targetType: "issue",
+      idempotencyKey: `eff-${decision!.id}`,
+      payload: {},
+    });
+    await db.insert(nativeRunFinalizations).values({
+      companyId,
+      issueId: issue!.id,
+      runId: run!.id,
+      phase: "completed",
+      resultId: result!.id,
+      assessmentId: assessment!.id,
+      decisionId: decision!.id,
+    });
+
+    const deleted = await createAgentLifecycle(db).purgeAgent(agentId);
+    expect(deleted).toMatchObject({ id: agentId });
+    expect(await db.select().from(agents).where(eq(agents.id, agentId))).toEqual([]);
+    expect(await db.select().from(statusDecisionEffects).where(eq(statusDecisionEffects.decisionId, decision!.id))).toEqual([]);
+    expect(await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run!.id))).toEqual([]);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.id, decision!.id))).toEqual([]);
+    expect(await db.select().from(workAssessments).where(eq(workAssessments.id, assessment!.id))).toEqual([]);
+    expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, result!.id))).toEqual([]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id))).toEqual([]);
   });
 });

@@ -456,7 +456,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
       <div className={effectiveView === "org" ? "agents-org-toolbar" : undefined}>
         <AgentsToolbar orgActions={visibleOrg.length ? chartActions : undefined} orgControlsRef={setOrgControlsContainer} query={query} onQueryChange={setQuery} view={effectiveView} onViewChange={setView}
           hideViewToggle={forceListView} onNewAgent={openNewAgent}
-          filters={<AgentRosterFilters {...rosterFilters} count={filtered.length} compact showTerminated={showTerminated} onShowTerminatedChange={setShowTerminated} />} />
+          filters={<AgentRosterFilters {...rosterFilters} count={filtered.length} compact showTerminated={effectiveView === "list" ? showTerminated : false} onShowTerminatedChange={effectiveView === "list" ? setShowTerminated : undefined} />} />
       </div>
 
       <div className={cn("min-h-0 space-y-4", effectiveView === "org" && "agents-org-content flex flex-1 flex-col")}>

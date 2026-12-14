@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, budgetPolicies, type Db } from "@paperclipai/db";
-import type { AgentLifecycleOperation } from "@paperclipai/shared";
+import { normalizeAgentUrlKey, type AgentLifecycleOperation } from "@paperclipai/shared";
 import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
+import { hasAgentShortnameCollision } from "../../../lib/agent-records.js";
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
 
@@ -162,6 +163,16 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     holds = await resolvePolicyHolds(tx, effects, agent, holds);
   }
   if (command === "restore" && agent.lifecycleState === "terminated") {
+    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, agent.companyId)).for("update");
+    const companyAgents = await tx.select({
+      id: agents.id,
+      name: agents.name,
+      status: agents.status,
+    }).from(agents).where(eq(agents.companyId, agent.companyId));
+    if (hasAgentShortnameCollision(agent.name, companyAgents, { excludeAgentId: agent.id })) {
+      const shortname = normalizeAgentUrlKey(agent.name) ?? agent.name;
+      throw new AgentLifecycleConflict(`Cannot restore '${agent.name}' because another active agent already uses shortname '${shortname}'. Rename the other agent first.`);
+    }
     holds = await resolvePolicyHolds(tx, effects, agent, []);
   }
   if (command === "pause") holds = [...new Set([...holds, reason])];

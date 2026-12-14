@@ -190,7 +190,7 @@ vi.mock("../components/task-side-panel", async (importOriginal) => {
 vi.mock("../components/MarkdownEditor", async () => {
   const React = await import("react");
   const MarkdownEditor = React.forwardRef(function MockMarkdownEditor(
-    props: { value?: string; onChange?: (value: string) => void; readOnly?: boolean },
+    props: { value?: string; onChange?: (value: string) => void; readOnly?: boolean; placeholder?: string },
     ref: React.ForwardedRef<{ focus: () => void }>,
   ) {
     const inputRef = React.useRef<HTMLTextAreaElement>(null);
@@ -200,6 +200,7 @@ vi.mock("../components/MarkdownEditor", async () => {
         ref={inputRef}
         data-testid="mock-markdown-editor"
         value={props.value ?? ""}
+        placeholder={props.placeholder}
         readOnly={props.readOnly}
         onChange={(event) => props.onChange?.(event.target.value)}
       />
@@ -565,5 +566,50 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(testState.cancelledRunIds).toEqual(["run-draft-booting-1"]);
     expect(requestedUrls.some((url) => url.includes(`/api/issues/${CHAT_ISSUE.id}/live-runs`))).toBe(true);
     expect(requestedUrls.some((url) => url.includes("/api/issues/chat:"))).toBe(false);
+  });
+
+  it("shows the terminated restore warning when a conversation is opened via task URL", async () => {
+    const terminatedAgent: Agent = {
+      ...AGENT,
+      id: "agent-terminated-1",
+      name: "Terminated Worker",
+      urlKey: "terminated-worker",
+      status: "terminated",
+      lifecycleState: "terminated",
+    };
+    const terminatedIssue: Issue = {
+      ...CHAT_ISSUE,
+      id: "issue-terminated-1",
+      identifier: "PAP-99",
+      conversationAgentId: terminatedAgent.id,
+      assigneeAgentId: terminatedAgent.id,
+    };
+    testState.issue = terminatedIssue;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/api/agents/${terminatedAgent.id}`)) {
+        return new Response(JSON.stringify(terminatedAgent), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry={`/PAP/issues/${terminatedIssue.id}`}>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<TaskDetailSurface />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await vi.waitFor(() => {
+      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]');
+      expect(editor?.readOnly).toBe(true);
+      expect(editor?.placeholder).toBe("This agent is terminated. Restore it to continue the conversation.");
+    });
   });
 });

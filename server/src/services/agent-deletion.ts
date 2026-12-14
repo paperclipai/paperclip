@@ -15,7 +15,7 @@ import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeup
   decisionArchiveNotificationOutbox, decisionBundles, decisionQueueItems, decisionQueues, decisionRetention,
   decisions, decisionTriage, decisionTriageEvents, financeEvents, goals, heartbeatRunEvents, heartbeatRuns,
   issueExecutionDecisions, issues, issueComments, issueThreadInteractions, issueWatchdogs, joinRequests,
-  nativeRunFinalizations, nativeRunResults, principalPermissionGrants, projects, routines, workAssessments, type Db } from "@paperclipai/db";
+  nativeRunFinalizations, nativeRunResults, principalPermissionGrants, projects, routines, statusDecisionEffects, statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { deleteAgentAdmissionHistory } from "../modules/execution-admission/index.js";
@@ -133,9 +133,12 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
       code: "agent_execution_admission_pending",
     });
   }
+  const agentStatusDecisions = sql`select ${statusDecisions.id} from ${statusDecisions} where ${statusDecisions.companyId} = ${companyId} and ${statusDecisions.runId} in (${agentRuns})`;
+  await tx.delete(statusDecisionEffects).where(and(eq(statusDecisionEffects.companyId, companyId), sql`${statusDecisionEffects.decisionId} in (${agentStatusDecisions})`));
   await tx.delete(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId), sql`${nativeRunFinalizations.runId} in (${agentRuns})`));
-  await tx.delete(nativeRunResults).where(and(eq(nativeRunResults.companyId, companyId), sql`${nativeRunResults.runId} in (${agentRuns})`));
+  await tx.delete(statusDecisions).where(and(eq(statusDecisions.companyId, companyId), sql`${statusDecisions.runId} in (${agentRuns})`));
   await tx.delete(workAssessments).where(and(eq(workAssessments.companyId, companyId), sql`${workAssessments.runId} in (${agentRuns})`));
+  await tx.delete(nativeRunResults).where(and(eq(nativeRunResults.companyId, companyId), sql`${nativeRunResults.runId} in (${agentRuns})`));
   await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.agentId, id));
   await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, id));
   await tx.delete(agentApiKeys).where(eq(agentApiKeys.agentId, id));

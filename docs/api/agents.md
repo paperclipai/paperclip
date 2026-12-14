@@ -8,12 +8,12 @@ Manage AI agents (employees) within a company.
 ## List Agents
 
 ```
-GET /api/companies/{companyId}/agents
+GET /api/companies/{companyId}/agents?includeTerminated=false
 ```
 
-Returns all agents in the company.
+Returns agents in the company. By default (`includeTerminated=false` or omitted), `terminated` agents are excluded. Pass `includeTerminated=true` to include terminated agents.
 
-This route does not accept query filters. Unsupported query parameters return `400`.
+Any other `includeTerminated` value or any unsupported query parameter returns `400`.
 
 ## Get Agent
 
@@ -153,7 +153,31 @@ Only agents currently in `error` can be cleared.
 POST /api/agents/{agentId}/terminate
 ```
 
-Permanently deactivates the agent. **Irreversible.**
+Board only. Deactivates the agent, revokes its API keys, cancels active or queued runs, and hides it from default agent lists. Run history and configuration are preserved, and the agent can be reactivated later with `POST /api/agents/{agentId}/restore`. If the agent is `pending_approval`, this rejects the hire instead.
+
+## Restore Agent
+
+```
+POST /api/agents/{agentId}/restore
+```
+
+Board only. Moves a `terminated` agent back to `preparing` so its environment and configuration are re-verified before resuming work, while re-evaluating company and budget policy holds and logging an `agent.restored` activity entry.
+
+- Returns `403` for non-board actors.
+- Returns `409` if the agent has an invalid reporting chain (`invalid_org_chain`), if another active agent in the company already uses its shortname (`urlKey`), or if the agent is not in a restorable lifecycle state (such as `rejected` or `paused`).
+
+## Delete Agent
+
+```
+DELETE /api/agents/{agentId}
+```
+
+Board only. Permanently deletes a `terminated` or `rejected` agent and cleans up or detaches its operational dependencies in a transaction, logging an `agent.deleted` activity entry and returning `{ "ok": true }`.
+
+- Returns `409` (`built_in_agent_undeletable`) for built-in agents.
+- Returns `409` if termination or rejection is not complete.
+- Returns `409` (`agent_cost_history_retained`) if `cost_events` or `finance_events` reference the agent or its runs; keep the agent terminated instead.
+- Returns `409` if active `budget_reservations` (`agent_decision_accounting_pending`, `agent_prompt_injection_accounting_pending`, `agent_fast_response_accounting_pending`), unsettled `execution_admissions` (`agent_execution_admission_pending`), or assigned `chat_endpoints` (`agent_chat_endpoints_assigned`) exist.
 
 ## Create API Key
 
