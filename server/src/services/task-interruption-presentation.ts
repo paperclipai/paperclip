@@ -130,6 +130,7 @@ type ProjectionState = {
   action?: Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">;
   wait?: ProjectionWait;
   retryWait?: ProjectionWait;
+  hasSavedQueuedInput?: boolean;
   /** The pending queued message this run was interrupted for, if any. */
   interruptWait?: ProjectionWait;
   agent?: Pick<typeof agents.$inferSelect, "status" | "pauseReason">;
@@ -302,7 +303,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const base: TaskInterruptionPresentation = { intentId: wait?.id ?? null, responsibility: "system",
     state: "resolved", nextRetryAt: null, canRetry: false, userAction: null,
     sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status,
-    ...(run.hasSavedInput || wait?.hasSavedInput || retryWait?.hasSavedInput ? { hasSavedInput: true } : {}) };
+    ...(run.hasSavedInput || wait?.hasSavedInput || retryWait?.hasSavedInput || input.hasSavedQueuedInput
+      ? { hasSavedInput: true } : {}) };
   if (["done", "cancelled"].includes(issue.status)) return base;
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
@@ -881,6 +883,7 @@ export async function taskInterruptionPresentations(
   const activeCurrentWaits = currentWaits.filter(wait => !terminalIssueIds.has(wait.issueId));
   const currentWaitIssueIds = new Set(activeCurrentWaits.map(wait => wait.issueId));
   const queuedCommentIssueIds = new Set(activeCurrentWaits.filter(wait => wait.queuedComment).map(wait => wait.issueId));
+  const savedQueuedInputIssueIds = new Set(activeCurrentWaits.filter(wait => !wait.sourceRunId && wait.hasSavedInput).map(wait => wait.issueId));
   const decisionWaits = activeCurrentWaits.filter(wait => wait.executionWaitReason === "decision_pending");
   const retryWaitMap = byIssue(activeCurrentWaits.filter(wait => wait.sourceRunId));
   const retryIssueIds = [...retryWaitMap.keys()];
@@ -1065,6 +1068,7 @@ export async function taskInterruptionPresentations(
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
     const projectionInput: ProjectionState = { ...facts,
+      hasSavedQueuedInput: savedQueuedInputIssueIds.has(issue.id),
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),

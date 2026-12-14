@@ -108,15 +108,18 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
 
     const [timerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, timer.id));
     const [personRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, person.id));
-    for (const [task, run] of [[timer, timerRun!], [person, personRun!]] as const)
+    const [queuedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, queued.id));
+    for (const [task, run] of [[timer, timerRun!], [person, personRun!], [queued, queuedRun!]] as const)
       await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "task_retry",
         status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(Date.now() - 20_000),
         payload: { issueId: task.id, taskRetry: { sourceRunId: run.id }, executionWait: { reason: "remote_cleanup" } } });
-    const waiting = await taskInterruptionPresentations(db, companyId, [timer, person]);
+    const waiting = await taskInterruptionPresentations(db, companyId, [timer, person, queued]);
     expect(waiting.get(timer.id)?.retryWait).toEqual({ reason: "remote_cleanup",
       message: "Retry is waiting for the previous environment to stop." });
     expect(waiting.get(person.id)?.retryWait).toEqual({ reason: "remote_cleanup",
       message: "Retry is waiting for the previous environment to stop. Your message is saved." });
+    expect(waiting.get(queued.id)).toMatchObject({ hasSavedInput: true, retryWait: { reason: "remote_cleanup",
+      message: "Retry is waiting for the previous environment to stop. Your message is saved." } });
   });
 
   it("keeps the saved-message sentence for an overdue automatic retry that carries a person's message", async () => {
