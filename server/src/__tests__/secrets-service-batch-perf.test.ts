@@ -2,16 +2,19 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
 import {
   agents,
   companies,
+  companySecretBindings,
+  companySecrets,
   createDb,
   secretAccessEvents,
 } from "@paperclipai/db";
 import type { AgentEnvConfig } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
 import { secretService } from "../services/secrets.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -435,5 +438,141 @@ describeEmbeddedPostgres("secrets service batching and query reduction", () => {
     );
     expect(ownerScoped.result.config.env).toEqual(expectedEnv);
     expect(ownerScoped.counts.companySecretBindingsSelects).toBe(0);
+  });
+
+  it("handles uppercase UUID secret references across batched lookup paths", async () => {
+    const { svc, company, agent, userId, companySecretIds, expectedEnv } = await createFixture(2, 0);
+    const upperId0 = companySecretIds[0]!.toUpperCase();
+    const upperId1 = companySecretIds[1]!.toUpperCase();
+    const upperEnv: AgentEnvConfig = {
+      COMP_SECRET_0: { type: "secret_ref", secretId: upperId0, version: "latest" },
+      COMP_SECRET_1: { type: "secret_ref", secretId: upperId1, version: "latest" },
+    };
+
+    const resolvedEnv = await svc.resolveEnvBindings(company.id, upperEnv, {
+      consumerType: "agent",
+      consumerId: agent.id,
+      actorType: "agent",
+      actorId: agent.id,
+      responsibleUserId: userId,
+    });
+    expect(resolvedEnv.env).toEqual(expectedEnv);
+
+    const resolvedConfig = await svc.resolveAdapterConfigForRuntime(
+      company.id,
+      { env: upperEnv },
+      {
+        consumerType: "agent",
+        consumerId: agent.id,
+        actorType: "agent",
+        actorId: agent.id,
+        responsibleUserId: userId,
+      },
+      { adapterType: "claude_local" },
+    );
+    expect(resolvedConfig.config.env).toEqual(expectedEnv);
+
+    const missing = await svc.collectMissingRuntimeBindings(company.id, upperEnv, {
+      consumerType: "agent",
+      consumerId: agent.id,
+      responsibleUserId: userId,
+    });
+    expect(missing).toEqual([]);
+
+    const identities = await svc.resolveSecretVersionIdentities(company.id, [
+      { secretId: upperId0, version: "latest" },
+      { secretId: upperId1, version: "latest" },
+    ]);
+    expect(identities).toEqual([
+      { ok: true, version: 1, identityEpoch: 0 },
+      { ok: true, version: 1, identityEpoch: 0 },
+    ]);
+  });
+
+  it("rechecks bindings after a remote provider wait and preserves surviving access events on concurrent deletion", async () => {
+    const { svc, company, agent, userId, companySecretIds } = await createFixture(2, 0);
+    const linkSpy = vi.spyOn(awsSecretsManagerProvider, "linkExternalSecret").mockResolvedValueOnce({
+      material: { secretId: "arn:aws:secretsmanager:us-east-1:123456789012:secret:test" },
+      valueSha256: "sha256-remote",
+      fingerprintSha256: "sha256-remote",
+      externalRef: "arn:aws:secretsmanager:us-east-1:123456789012:secret:test",
+      providerVersionRef: "AWSCURRENT",
+    });
+    let remoteSecret: Awaited<ReturnType<typeof svc.create>>;
+    try {
+      remoteSecret = await svc.create(company.id, {
+        name: "Remote AWS Secret",
+        key: "remote_aws_secret",
+        provider: "aws_secrets_manager",
+        managedMode: "external_reference",
+        externalRef: "arn:aws:secretsmanager:us-east-1:123456789012:secret:test",
+      }, { userId });
+    } finally {
+      linkSpy.mockRestore();
+    }
+
+    const envConfig: AgentEnvConfig = {
+      REMOTE_FIRST: { type: "secret_ref", secretId: remoteSecret.id, version: "latest" },
+      LOCAL_SECOND: { type: "secret_ref", secretId: companySecretIds[0]!, version: "latest" },
+    };
+    await svc.syncEnvBindingsForTarget(company.id, {
+      targetType: "agent",
+      targetId: agent.id,
+    }, envConfig);
+
+    const resolveSpy = vi.spyOn(awsSecretsManagerProvider, "resolveVersion").mockImplementationOnce(async () => {
+      await db.delete(companySecretBindings).where(and(
+        eq(companySecretBindings.companyId, company.id),
+        eq(companySecretBindings.secretId, companySecretIds[0]!),
+        eq(companySecretBindings.targetType, "agent"),
+        eq(companySecretBindings.targetId, agent.id),
+      ));
+      return "remote-secret-value";
+    });
+
+    try {
+      await expect(
+        svc.resolveEnvBindings(company.id, envConfig, {
+          consumerType: "agent",
+          consumerId: agent.id,
+          actorType: "agent",
+          actorId: agent.id,
+          responsibleUserId: userId,
+        }),
+      ).rejects.toThrow("Secret is not bound");
+    } finally {
+      resolveSpy.mockRestore();
+    }
+
+    const envForDeleteRecovery: AgentEnvConfig = {
+      LOCAL_FIRST: { type: "secret_ref", secretId: companySecretIds[1]!, version: "latest" },
+      REMOTE_SECOND: { type: "secret_ref", secretId: remoteSecret.id, version: "latest" },
+    };
+    await svc.syncEnvBindingsForTarget(company.id, {
+      targetType: "agent",
+      targetId: agent.id,
+    }, envForDeleteRecovery);
+    await db.delete(secretAccessEvents).where(eq(secretAccessEvents.companyId, company.id));
+
+    const deleteSpy = vi.spyOn(awsSecretsManagerProvider, "resolveVersion").mockImplementationOnce(async () => {
+      await db.delete(companySecrets).where(eq(companySecrets.id, companySecretIds[1]!));
+      return "remote-secret-value-2";
+    });
+
+    try {
+      const result = await svc.resolveEnvBindings(company.id, envForDeleteRecovery, {
+        consumerType: "agent",
+        consumerId: agent.id,
+        actorType: "agent",
+        actorId: agent.id,
+        responsibleUserId: userId,
+      });
+      expect(result.env.REMOTE_SECOND).toBe("remote-secret-value-2");
+    } finally {
+      deleteSpy.mockRestore();
+    }
+
+    const recordedEvents = await db.select().from(secretAccessEvents).where(eq(secretAccessEvents.companyId, company.id));
+    expect(recordedEvents.some((row) => row.secretId === remoteSecret.id && row.outcome === "success")).toBe(true);
   });
 });

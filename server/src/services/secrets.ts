@@ -1358,9 +1358,20 @@ export function secretService(db: Db | DbTransaction) {
     };
   }
 
+  function normalizeUuidKey(id: string): string {
+    return id.toLowerCase();
+  }
+
   async function flushAccessEventBatch(batch: SecretAccessEventInsert[]) {
     if (batch.length === 0) return;
-    await db.insert(secretAccessEvents).values(batch).catch(() => undefined);
+    try {
+      await db.insert(secretAccessEvents).values(batch);
+    } catch {
+      if (batch.length === 1) return;
+      await Promise.all(
+        batch.map((row) => db.insert(secretAccessEvents).values(row).catch(() => undefined)),
+      );
+    }
   }
 
   async function recordAccessEvent(
@@ -1398,10 +1409,10 @@ export function secretService(db: Db | DbTransaction) {
       .from(companySecrets)
       .where(inArray(companySecrets.id, uniqueIds));
     const rows = await (lock ? query.orderBy(companySecrets.id).for(lock) : query);
-    const byId = new Map(rows.map((row) => [row.id, row]));
+    const byId = new Map(rows.map((row) => [normalizeUuidKey(row.id), row]));
     const secrets = [];
     for (const secretId of secretIds) {
-      const secret = byId.get(secretId) ?? null;
+      const secret = byId.get(normalizeUuidKey(secretId)) ?? null;
       if (!secret) throw notFound("Secret not found");
       if (secret.status === "deleted") throw notFound("Secret not found");
       if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
@@ -1645,8 +1656,10 @@ export function secretService(db: Db | DbTransaction) {
     let joinedVersion: typeof companySecretVersions.$inferSelect | null = null;
     let joinedVersionLoaded = false;
     if (preloaded?.secretLoaded) {
-      secret = preloaded.secret && preloaded.secret.id === secretId ? preloaded.secret : null;
-    } else if (preloaded?.secret && preloaded.secret.id === secretId) {
+      secret = preloaded.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)
+        ? preloaded.secret
+        : null;
+    } else if (preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)) {
       secret = preloaded.secret;
     } else {
       const loaded = await getSecretWithVersion(secretId, version);
@@ -2226,11 +2239,11 @@ export function secretService(db: Db | DbTransaction) {
       .select()
       .from(companySecrets)
       .where(inArray(companySecrets.id, uniqueIds));
-    const secretsById = new Map(secretRows.map((row) => [row.id, row]));
+    const secretsById = new Map(secretRows.map((row) => [normalizeUuidKey(row.id), row]));
 
     const versionPairs: Array<{ secretId: string; version: number }> = [];
     for (const item of items) {
-      const secret = secretsById.get(item.secretId);
+      const secret = secretsById.get(normalizeUuidKey(item.secretId));
       if (!secret || secret.companyId !== companyId || secret.status !== "active") continue;
       const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
       versionPairs.push({ secretId: secret.id, version: resolvedVersion });
@@ -2246,11 +2259,11 @@ export function secretService(db: Db | DbTransaction) {
             inArray(companySecretVersions.version, versionNumbers),
           ))
       : [];
-    const versionsByKey = new Map(versionRows.map((row) => [`${row.secretId}:${row.version}`, row]));
+    const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
 
     return items.map((item) => {
       try {
-        const secret = secretsById.get(item.secretId) ?? null;
+        const secret = secretsById.get(normalizeUuidKey(item.secretId)) ?? null;
         if (!secret) throw notFound("Secret not found");
         if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
         const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
@@ -2260,7 +2273,7 @@ export function secretService(db: Db | DbTransaction) {
         if (secret.status !== "active") {
           throw unprocessable("Secret is not active", { code: "secret_inactive" });
         }
-        const versionRow = versionsByKey.get(`${secret.id}:${resolvedVersion}`) ?? null;
+        const versionRow = versionsByKey.get(`${normalizeUuidKey(secret.id)}:${resolvedVersion}`) ?? null;
         if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
         if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
           throw unprocessable("Secret version is not active", { code: "version_inactive" });
@@ -4188,7 +4201,12 @@ export function secretService(db: Db | DbTransaction) {
     loadBindings: boolean;
     loadDeclarations: boolean;
   }) {
-    const validSecretIds = [...new Set(input.secretRefs.map((ref) => ref.secretId).filter((id) => isUuidLike(id)))];
+    const validSecretIds = [...new Set(
+      input.secretRefs
+        .map((ref) => ref.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
     const secretConfigPaths = [...new Set(input.secretRefs.map((ref) => ref.configPath))];
     const uniqueDefKeys = [...new Set(input.userSecretRefs.map((ref) => ref.definitionKey))];
     const userConfigPaths = [...new Set(input.userSecretRefs.map((ref) => ref.configPath))];
@@ -4221,8 +4239,8 @@ export function secretService(db: Db | DbTransaction) {
         : Promise.resolve([]),
     ]);
 
-    const secretsById = new Map(secretRows.map((row) => [row.id, row]));
-    const bindingsByKey = new Map(bindingRows.map((row) => [`${row.secretId}\0${row.configPath}`, row]));
+    const secretsById = new Map(secretRows.map((row) => [normalizeUuidKey(row.id), row]));
+    const bindingsByKey = new Map(bindingRows.map((row) => [`${normalizeUuidKey(row.secretId)}\0${row.configPath}`, row]));
     const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
 
     const activeDefIds = definitionRows
@@ -4260,17 +4278,17 @@ export function secretService(db: Db | DbTransaction) {
       : [[], []];
 
     const declarationsByKey = new Map(
-      declarationRows.map((row) => [`${row.userSecretDefinitionId}\0${row.configPath}`, row]),
+      declarationRows.map((row) => [`${normalizeUuidKey(row.userSecretDefinitionId)}\0${row.configPath}`, row]),
     );
     const userSecretsByDefId = new Map(
       userSecretRows
-        .filter((row): row is typeof row & { userSecretDefinitionId: string } => Boolean(row.userSecretDefinitionId))
-        .map((row) => [row.userSecretDefinitionId, row]),
+        .filter((row) => typeof row.userSecretDefinitionId === "string")
+        .map((row) => [normalizeUuidKey(row.userSecretDefinitionId!), row]),
     );
 
     const versionPairs: Array<{ secretId: string; version: number }> = [];
     for (const ref of input.secretRefs) {
-      const secret = secretsById.get(ref.secretId);
+      const secret = secretsById.get(normalizeUuidKey(ref.secretId));
       if (!secret) continue;
       const resolvedVersion = ref.version === "latest" ? secret.latestVersion : ref.version;
       versionPairs.push({ secretId: secret.id, version: resolvedVersion });
@@ -4278,7 +4296,7 @@ export function secretService(db: Db | DbTransaction) {
     for (const ref of input.userSecretRefs) {
       const def = defsByKey.get(ref.definitionKey);
       if (!def) continue;
-      const secret = userSecretsByDefId.get(def.id);
+      const secret = userSecretsByDefId.get(normalizeUuidKey(def.id));
       if (!secret) continue;
       const resolvedVersion = ref.version === "latest" ? secret.latestVersion : ref.version;
       versionPairs.push({ secretId: secret.id, version: resolvedVersion });
@@ -4295,7 +4313,7 @@ export function secretService(db: Db | DbTransaction) {
             inArray(companySecretVersions.version, versionNumbers),
           ))
       : [];
-    const versionsByKey = new Map(versionRows.map((row) => [`${row.secretId}:${row.version}`, row]));
+    const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
 
     return {
       secretsById,
@@ -4319,7 +4337,12 @@ export function secretService(db: Db | DbTransaction) {
   ): Promise<MissingRuntimeBinding[]> {
     if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
 
-    const uniqueSecretIds = [...new Set(secretRefs.map((entry) => entry.secretId).filter((id) => isUuidLike(id)))];
+    const uniqueSecretIds = [...new Set(
+      secretRefs
+        .map((entry) => entry.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
     const uniqueSecretPaths = [...new Set(secretRefs.map((entry) => entry.configPath))];
     const uniqueDefKeys = [...new Set(userSecretRefs.map((entry) => entry.binding.key))];
     const uniqueUserPaths = [...new Set(userSecretRefs.map((entry) => entry.configPath))];
@@ -4349,11 +4372,16 @@ export function secretService(db: Db | DbTransaction) {
         : Promise.resolve([]),
     ]);
 
-    const bindingKeys = new Set(bindingRows.map((row) => `${row.secretId}\0${row.configPath}`));
+    const bindingKeys = new Set(bindingRows.map((row) => `${normalizeUuidKey(row.secretId)}\0${row.configPath}`));
     const missingEntries = secretRefs.filter(
-      (entry) => !bindingKeys.has(`${entry.secretId}\0${entry.configPath}`),
+      (entry) => !bindingKeys.has(`${normalizeUuidKey(entry.secretId)}\0${entry.configPath}`),
     );
-    const missingSecretIds = [...new Set(missingEntries.map((entry) => entry.secretId).filter((id) => isUuidLike(id)))];
+    const missingSecretIds = [...new Set(
+      missingEntries
+        .map((entry) => entry.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
 
     const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
     const activeDefIds = definitionRows
@@ -4391,7 +4419,7 @@ export function secretService(db: Db | DbTransaction) {
         : Promise.resolve([]),
     ]);
 
-    const secretsById = new Map(missingSecretRows.map((row) => [row.id, row]));
+    const secretsById = new Map(missingSecretRows.map((row) => [normalizeUuidKey(row.id), row]));
     const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
       consumerType: context.consumerType,
       consumerId: context.consumerId,
@@ -4399,16 +4427,16 @@ export function secretService(db: Db | DbTransaction) {
       envKey: entry.key,
       bindingType: "secret_ref",
       secretId: entry.secretId,
-      secretName: secretsById.get(entry.secretId)?.name ?? null,
+      secretName: secretsById.get(normalizeUuidKey(entry.secretId))?.name ?? null,
     }));
 
     const declarationsByKey = new Map(
-      declarationRows.map((row) => [`${row.userSecretDefinitionId}\0${row.configPath}`, row]),
+      declarationRows.map((row) => [`${normalizeUuidKey(row.userSecretDefinitionId)}\0${row.configPath}`, row]),
     );
     const userSecretsByDefId = new Map(
       userSecretRows
-        .filter((row): row is typeof row & { userSecretDefinitionId: string } => Boolean(row.userSecretDefinitionId))
-        .map((row) => [row.userSecretDefinitionId, row]),
+        .filter((row) => typeof row.userSecretDefinitionId === "string")
+        .map((row) => [normalizeUuidKey(row.userSecretDefinitionId!), row]),
     );
 
     const missingUserSecretBindings: MissingRuntimeBinding[] = [];
@@ -4437,7 +4465,7 @@ export function secretService(db: Db | DbTransaction) {
         continue;
       }
 
-      const declaration = declarationsByKey.get(`${definition.id}\0${entry.configPath}`) ?? null;
+      const declaration = declarationsByKey.get(`${normalizeUuidKey(definition.id)}\0${entry.configPath}`) ?? null;
       if (!declaration) {
         missingUserSecretBindings.push({
           consumerType: context.consumerType,
@@ -4474,7 +4502,7 @@ export function secretService(db: Db | DbTransaction) {
         continue;
       }
 
-      const secret = userSecretsByDefId.get(definition.id) ?? null;
+      const secret = userSecretsByDefId.get(normalizeUuidKey(definition.id)) ?? null;
       if (!secret || secret.status !== "active") {
         missingUserSecretBindings.push({
           consumerType: context.consumerType,
@@ -5854,13 +5882,18 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: string | null;
       }> = [];
       const readDb = options?.db ?? db;
-      const uniqueRefSecretIds = [...new Set(refs.map((ref) => ref.secretId).filter((id) => isUuidLike(id)))];
+      const uniqueRefSecretIds = [...new Set(
+        refs
+          .map((ref) => ref.secretId)
+          .filter((id) => isUuidLike(id))
+          .map((id) => normalizeUuidKey(id)),
+      )];
       const loadedSecrets = uniqueRefSecretIds.length > 0
         ? await readDb.select().from(companySecrets).where(inArray(companySecrets.id, uniqueRefSecretIds))
         : [];
-      const loadedSecretsById = new Map(loadedSecrets.map((row) => [row.id, row]));
+      const loadedSecretsById = new Map(loadedSecrets.map((row) => [normalizeUuidKey(row.id), row]));
       for (const ref of refs) {
-        const secret = loadedSecretsById.get(ref.secretId) ?? null;
+        const secret = loadedSecretsById.get(normalizeUuidKey(ref.secretId)) ?? null;
         if (!secret || secret.status === "deleted") {
           throw unprocessable(
             `Secret referenced at ${ref.configPath} was not found`,
@@ -6208,6 +6241,7 @@ export function secretService(db: Db | DbTransaction) {
         : null;
 
       const accessEventBatch: SecretAccessEventInsert[] = [];
+      let remoteWaitOccurred = false;
       try {
         for (const [key, rawBinding] of entries) {
           if (looksLikeCredentialToken(key)) {
@@ -6229,12 +6263,14 @@ export function secretService(db: Db | DbTransaction) {
             resolved[key] = binding.value;
           } else if (binding.type === "secret_ref") {
             const configPath = `env.${key}`;
-            const preloadedSecret = preloaded?.secretsById.get(binding.secretId) ?? null;
+            const normalizedSecretId = normalizeUuidKey(binding.secretId);
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
             const resolvedVersion = preloadedSecret
               ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
               : null;
             const preloadedVersion = preloadedSecret && resolvedVersion !== null
-              ? (preloaded?.versionsByKey.get(`${preloadedSecret.id}:${resolvedVersion}`) ?? null)
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
               : null;
             const secretResolution = await resolveSecretValueInternal(
               companyId,
@@ -6247,36 +6283,43 @@ export function secretService(db: Db | DbTransaction) {
                   }
                 : undefined,
               false,
-              preloaded
+              activePreloaded
                 ? {
                     secret: preloadedSecret,
                     secretLoaded: true,
                     version: preloadedVersion,
                     versionLoaded: Boolean(preloadedSecret),
-                    binding: context ? (preloaded.bindingsByKey.get(`${binding.secretId}\0${configPath}`) ?? null) : null,
+                    binding: context
+                      ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${configPath}`) ?? null)
+                      : null,
                     bindingLoaded: Boolean(context),
                     accessEventBatch,
                   }
                 : { accessEventBatch },
             );
+            if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+              remoteWaitOccurred = true;
+            }
             resolved[key] = secretResolution.value;
             manifest.push(secretResolution.manifestEntry);
             secretKeys.add(key);
           } else {
             const configPath = `env.${key}`;
-            const preloadedDef = preloaded?.defsByKey.get(binding.key) ?? null;
-            const preloadedDecl = preloadedDef && context
-              ? (preloaded?.declarationsByKey.get(`${preloadedDef.id}\0${configPath}`) ?? null)
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+            const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+            const preloadedDecl = preloadedDefKey && context
+              ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${configPath}`) ?? null)
               : null;
-            const preloadedSecret = preloadedDef
-              ? (preloaded?.userSecretsByDefId.get(preloadedDef.id) ?? null)
+            const preloadedSecret = preloadedDefKey
+              ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
               : null;
             const requestedVersion = binding.version ?? "latest";
             const resolvedVersion = preloadedSecret
               ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
               : null;
             const preloadedVersion = preloadedSecret && resolvedVersion !== null
-              ? (preloaded?.versionsByKey.get(`${preloadedSecret.id}:${resolvedVersion}`) ?? null)
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
               : null;
             const secretResolution = await resolveUserSecretValueInternal(
               companyId,
@@ -6293,7 +6336,7 @@ export function secretService(db: Db | DbTransaction) {
                     responsibleUserId: context.responsibleUserId ?? null,
                   }
                 : undefined,
-              preloaded
+              activePreloaded
                 ? {
                     definition: preloadedDef,
                     definitionLoaded: true,
@@ -6308,6 +6351,9 @@ export function secretService(db: Db | DbTransaction) {
                 : { accessEventBatch },
             );
             if (secretResolution) {
+              if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                remoteWaitOccurred = true;
+              }
               resolved[key] = secretResolution.value;
               manifest.push(secretResolution.manifestEntry);
               secretKeys.add(key);
@@ -6429,6 +6475,7 @@ export function secretService(db: Db | DbTransaction) {
         : null;
 
       const accessEventBatch: SecretAccessEventInsert[] = [];
+      let remoteWaitOccurred = false;
       try {
         if (hasEnv) {
           if (!envRecord) {
@@ -6455,12 +6502,14 @@ export function secretService(db: Db | DbTransaction) {
                 env[key] = binding.value;
               } else if (binding.type === "secret_ref") {
                 const configPath = `env.${key}`;
-                const preloadedSecret = preloaded?.secretsById.get(binding.secretId) ?? null;
+                const normalizedSecretId = normalizeUuidKey(binding.secretId);
+                const activePreloaded = remoteWaitOccurred ? null : preloaded;
+                const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
                 const resolvedVersion = preloadedSecret
                   ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
                   : null;
                 const preloadedVersion = preloadedSecret && resolvedVersion !== null
-                  ? (preloaded?.versionsByKey.get(`${preloadedSecret.id}:${resolvedVersion}`) ?? null)
+                  ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
                   : null;
                 const secretResolution = await resolveSecretValueInternal(
                   companyId,
@@ -6477,39 +6526,44 @@ export function secretService(db: Db | DbTransaction) {
                         }
                     : undefined,
                   false,
-                  preloaded
+                  activePreloaded
                     ? {
                         secret: preloadedSecret,
                         secretLoaded: true,
                         version: preloadedVersion,
                         versionLoaded: Boolean(preloadedSecret),
                         binding: context && !ownerScoped
-                          ? (preloaded.bindingsByKey.get(`${binding.secretId}\0${configPath}`) ?? null)
+                          ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${configPath}`) ?? null)
                           : null,
                         bindingLoaded: Boolean(context && !ownerScoped),
                         accessEventBatch,
                       }
                     : { accessEventBatch },
                 );
+                if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                  remoteWaitOccurred = true;
+                }
                 env[key] = secretResolution.value;
                 manifest.push(secretResolution.manifestEntry);
                 secretKeys.add(key);
               } else {
                 if (opts?.skipUserSecrets) continue;
                 const configPath = `env.${key}`;
-                const preloadedDef = preloaded?.defsByKey.get(binding.key) ?? null;
-                const preloadedDecl = preloadedDef && context && !ownerScoped
-                  ? (preloaded?.declarationsByKey.get(`${preloadedDef.id}\0${configPath}`) ?? null)
+                const activePreloaded = remoteWaitOccurred ? null : preloaded;
+                const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+                const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+                const preloadedDecl = preloadedDefKey && context && !ownerScoped
+                  ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${configPath}`) ?? null)
                   : null;
-                const preloadedSecret = preloadedDef
-                  ? (preloaded?.userSecretsByDefId.get(preloadedDef.id) ?? null)
+                const preloadedSecret = preloadedDefKey
+                  ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
                   : null;
                 const requestedVersion = binding.version ?? "latest";
                 const resolvedVersion = preloadedSecret
                   ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
                   : null;
                 const preloadedVersion = preloadedSecret && resolvedVersion !== null
-                  ? (preloaded?.versionsByKey.get(`${preloadedSecret.id}:${resolvedVersion}`) ?? null)
+                  ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
                   : null;
                 const secretResolution = await resolveUserSecretValueInternal(
                   companyId,
@@ -6531,7 +6585,7 @@ export function secretService(db: Db | DbTransaction) {
                           responsibleUserId: context.responsibleUserId ?? null,
                         }
                     : undefined,
-                  preloaded
+                  activePreloaded
                     ? {
                         definition: preloadedDef,
                         definitionLoaded: true,
@@ -6546,6 +6600,9 @@ export function secretService(db: Db | DbTransaction) {
                     : { accessEventBatch },
                 );
                 if (secretResolution) {
+                  if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                    remoteWaitOccurred = true;
+                  }
                   env[key] = secretResolution.value;
                   manifest.push(secretResolution.manifestEntry);
                   secretKeys.add(key);
@@ -6565,19 +6622,21 @@ export function secretService(db: Db | DbTransaction) {
               delete resolved[key];
               continue;
             }
-            const preloadedDef = preloaded?.defsByKey.get(binding.key) ?? null;
-            const preloadedDecl = preloadedDef && context && !ownerScoped
-              ? (preloaded?.declarationsByKey.get(`${preloadedDef.id}\0${key}`) ?? null)
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+            const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+            const preloadedDecl = preloadedDefKey && context && !ownerScoped
+              ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${key}`) ?? null)
               : null;
-            const preloadedSecret = preloadedDef
-              ? (preloaded?.userSecretsByDefId.get(preloadedDef.id) ?? null)
+            const preloadedSecret = preloadedDefKey
+              ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
               : null;
             const requestedVersion = binding.version ?? "latest";
             const resolvedVersion = preloadedSecret
               ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
               : null;
             const preloadedVersion = preloadedSecret && resolvedVersion !== null
-              ? (preloaded?.versionsByKey.get(`${preloadedSecret.id}:${resolvedVersion}`) ?? null)
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
               : null;
             const secretResolution = await resolveUserSecretValueInternal(
               companyId,
@@ -6599,7 +6658,7 @@ export function secretService(db: Db | DbTransaction) {
                       responsibleUserId: context.responsibleUserId ?? null,
                     }
                 : undefined,
-              preloaded
+              activePreloaded
                 ? {
                     definition: preloadedDef,
                     definitionLoaded: true,
@@ -6614,18 +6673,23 @@ export function secretService(db: Db | DbTransaction) {
                 : { accessEventBatch },
             );
             if (secretResolution) {
+              if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                remoteWaitOccurred = true;
+              }
               resolved[key] = secretResolution.value;
               manifest.push(secretResolution.manifestEntry);
               secretKeys.add(key);
             }
             continue;
           }
-          const preloadedSecret = preloaded?.secretsById.get(binding.secretId) ?? null;
+          const normalizedSecretId = normalizeUuidKey(binding.secretId);
+          const activePreloaded = remoteWaitOccurred ? null : preloaded;
+          const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
           const resolvedVersion = preloadedSecret
             ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
             : null;
           const preloadedVersion = preloadedSecret && resolvedVersion !== null
-            ? (preloaded?.versionsByKey.get(`${preloadedSecret.id}:${resolvedVersion}`) ?? null)
+            ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
             : null;
           const secretResolution = await resolveSecretValueInternal(
             companyId,
@@ -6642,20 +6706,23 @@ export function secretService(db: Db | DbTransaction) {
                   }
               : undefined,
             false,
-            preloaded
+            activePreloaded
               ? {
                   secret: preloadedSecret,
                   secretLoaded: true,
                   version: preloadedVersion,
                   versionLoaded: Boolean(preloadedSecret),
                   binding: context && !ownerScoped
-                    ? (preloaded.bindingsByKey.get(`${binding.secretId}\0${key}`) ?? null)
+                    ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${key}`) ?? null)
                     : null,
                   bindingLoaded: Boolean(context && !ownerScoped),
                   accessEventBatch,
                 }
               : { accessEventBatch },
           );
+          if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+            remoteWaitOccurred = true;
+          }
           resolved[key] = secretResolution.value;
           manifest.push(secretResolution.manifestEntry);
           secretKeys.add(key);
