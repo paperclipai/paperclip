@@ -37,6 +37,7 @@ export interface WorkTimelineSpan {
   retryOfRunId?: string | null;
   continuationAttempt?: number;
   invocationSource?: string | null;
+  usageKnown?: boolean;
   usage?: {
     inputTokens: number;
     cachedInputTokens: number;

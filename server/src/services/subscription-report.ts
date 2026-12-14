@@ -5,14 +5,16 @@ import { withAccountingReadSnapshot } from "./accounting-transaction.js";
 import { ordinaryInputTokens } from "./costs.js";
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
 import { canEditSubscription, canonicalSubscriptionId, type SubscriptionActor } from "./subscriptions.js";
+import { usageKnown } from "./token-usage-provenance.js";
 
 export function emptySubscriptionUsage(): SubscriptionUsage {
-  return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costCents: "0.0000000", eventCount: 0, estimatedEventCount: 0, unpricedEventCount: 0 };
+  return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, usageKnown: true, costCents: "0.0000000", eventCount: 0, estimatedEventCount: 0, unpricedEventCount: 0 };
 }
 
 function addUsage(target: SubscriptionUsage, source: SubscriptionUsage) {
   target.costCents = addCents(target.costCents, source.costCents);
   for (const key of ["inputTokens", "cachedInputTokens", "outputTokens", "eventCount", "estimatedEventCount", "unpricedEventCount"] as const) target[key] += Number(source[key]);
+  target.usageKnown = target.usageKnown !== false && source.usageKnown !== false;
 }
 
 function priceDto(price: typeof aiSubscriptionPrices.$inferSelect): SubscriptionPrice {
@@ -61,6 +63,7 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
         inputTokens: sql<number>`coalesce(sum(${ordinaryInputTokens}), 0)::double precision`,
         cachedInputTokens: sql<number>`coalesce(sum(${costEvents.cachedInputTokens}), 0)::double precision`,
         outputTokens: sql<number>`coalesce(sum(${costEvents.outputTokens}), 0)::double precision`,
+        usageKnown,
         costCents: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
         eventCount: sql<number>`count(*)::int`,
         estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`,

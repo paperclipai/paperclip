@@ -78,6 +78,7 @@ export interface IssueCostSummary {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   /** number of distinct heartbeat runs aggregated across the issue tree */
   runCount: number;
   /** sum of wall-clock duration of each run in the tree (ms);
@@ -99,6 +100,7 @@ export interface CostByUser {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   /** Distinct recorded runs with cost events in the selected period. */
   runCount: number;
 }
@@ -126,6 +128,7 @@ export interface CostByAgent {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   apiRunCount: number;
   subscriptionRunCount: number;
   subscriptionCachedInputTokens: number;
@@ -146,6 +149,7 @@ export interface CostByProviderModel {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   apiRunCount: number;
   subscriptionRunCount: number;
   subscriptionCachedInputTokens: number;
@@ -163,6 +167,7 @@ export interface CostByBiller {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
   apiRunCount: number;
   subscriptionRunCount: number;
   subscriptionCachedInputTokens: number;
@@ -192,6 +197,7 @@ export interface CostByAgentModel {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
 }
 
 /** spend per provider for a fixed rolling time window */
@@ -207,6 +213,7 @@ export interface CostWindowSpendRow {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
 }
 
 /** cost attributed to a project via heartbeat run → activity log → issue → project chain */
@@ -223,4 +230,5 @@ export interface CostByProject {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  usageKnown?: boolean;
 }

@@ -21,7 +21,10 @@ import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, bu
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { costService } from "../costs.js";
 import * as usageReceipts from "../usage-receipts.js";
+import { tokenAccountingProvenance } from "../token-usage-provenance.js";
+import { NATIVE_LOST_TURN_USAGE_EVIDENCE } from "../native-runtime/native-usage-accounting.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
@@ -447,6 +450,53 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, f.run.id));
     return { issue, native, binding, execution };
   }
+
+  it("keeps an unverified pi_local receipt unknown through completion and reporting", async () => {
+    const f = await fixture();
+    f.agent.adapterType = "pi_local";
+    await db.update(agents).set({ adapterType: f.agent.adapterType }).where(eq(agents.id, f.agent.id));
+    f.input.sessionCodec = getAdapterSessionCodec(f.agent.adapterType);
+    const directory = await mkdtemp(join(tmpdir(), "adapter-receipt-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const recorder = await usageReceipts.createRunUsageRecorder(db, {
+      companyId: f.run.companyId, runId: f.run.id, adapterType: f.agent.adapterType,
+    }, directory);
+    const captured = await recorder.complete(f.input.adapterResult);
+    f.input.adapterResult = { ...f.input.adapterResult, ...captured, usageComplete: captured.complete };
+    await f.completion.completeRun(f.input);
+
+    expect((await read(f.run.id)).usageJson).toMatchObject({
+      accountingReceiptId: expect.any(String), accountingReceiptReady: true,
+      usageSource: "per_run", usageCompleteness: "unverified",
+    });
+    expect(await costService(db).byAgent(f.run.companyId)).toMatchObject([
+      { agentId: f.agent.id, inputTokens: 20, cachedInputTokens: 5, outputTokens: 8, usageKnown: false },
+    ]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it.each([
+    ["a complete receipt", undefined, true],
+    ["a receipt with a turn lost on restore", NATIVE_LOST_TURN_USAGE_EVIDENCE, false],
+  ] as const)("marks native per-run usage from %s through run completion", async (_name, lostEvidence, known) => {
+    const f = await fixture({ runtimeMode: "native" });
+    const sourceId = randomUUID();
+    await db.update(heartbeatRuns).set({ usageJson: { accountingReceiptOwner: "native_producer", accountingReceiptSourceId: sourceId,
+      accountingReceiptSequence: 0, accountingReceiptReady: false } }).where(eq(heartbeatRuns.id, f.run.id));
+    await usageReceipts.persistUsageReceipt(db, { schema: "paperclip/accounting-receipt/v1", id: randomUUID(),
+      companyId: f.run.companyId, runId: f.run.id, sourceId, sequence: 1, receivedAt: new Date().toISOString(), adapterType: "paperclip_runner",
+      receipt: { usage: { inputTokens: 20, cachedInputTokens: 5, outputTokens: 8 }, usageBasis: "per_run", complete: true,
+        provider: "acpx", biller: "acpx", billingType: "api", model: "test-model", costUsd: 0.01,
+        ...(lostEvidence ? { pricingProvenance: { source: "provider_reported", version: "accounting-receipt/v1", evidence: lostEvidence } } : {}) } });
+
+    await f.completion.completeRun(f.input);
+
+    const usage = (await read(f.run.id)).usageJson;
+    expect(usage).toMatchObject({ accountingReceiptReady: true, usageSource: "per_run", accountingVersion: "adapter-reported/v1" });
+    expect(tokenAccountingProvenance(usage) !== undefined).toBe(known);
+    const events = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, f.run.id));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.pricingProvenance?.tokenAccounting !== undefined).toBe(known);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("persists usage, accounting, final logs, presentation and the next task session", async () => {
     const f = await fixture();

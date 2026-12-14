@@ -411,7 +411,7 @@ describe("durable subscription reporting", () => {
     const report = await subscriptionCostReport(db, c, owner, { allTime: true });
     expect(report.activeCount).toBe(1);
     expect(report.monthlyTotals[0].amountCents).toBe("20000.0000000");
-    expect(report.accounts[0].usage).toMatchObject({ eventCount: 2, inputTokens: 200, cachedInputTokens: 80, outputTokens: 20, costCents: "200.0000000" });
+    expect(report.accounts[0].usage).toMatchObject({ eventCount: 2, inputTokens: 200, cachedInputTokens: 80, outputTokens: 20, costCents: "200.0000000", usageKnown: false });
     expect(report.accounts[0].agents).toHaveLength(2);
     await expect(service.merge(c, b, a, 1, 2, owner)).rejects.toMatchObject({ status: 409 });
     const different = await service.register(await connection(c));
@@ -430,6 +430,7 @@ describe("durable subscription reporting", () => {
     expect(report.unknown.costCents).toBe("1089.0000000");
     expect(report.unknown.eventCount).toBe(3);
     expect(report.unknown.inputTokens + report.unknown.cachedInputTokens + report.unknown.outputTokens).toBe(450);
+    expect([report.api, report.subscription, report.unknown].map(usage => usage.usageKnown)).toEqual([false, false, false]);
     expect(report.unattributedSubscription.eventCount).toBe(1);
     expect(report.accounts[0].usage.eventCount).toBe(2);
     expect(report.monthlyTotals[0].amountCents).toBe("2000.0000000");

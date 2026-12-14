@@ -1,3 +1,4 @@
+import { adapterTokenAccounting } from "../adapter-token-certification.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -677,6 +678,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             rawCachedInputTokens: rawUsage.cachedInputTokens,
             rawOutputTokens: rawUsage.outputTokens,
           }
+        : {}),
+      ...(!sessionUsageResolution.derivedFromSessionTotals && adapterResult.usageBasis === "per_run"
+        ? adapterTokenAccounting(agent.adapterType, adapterResult.usageBasis, adapterResult.usageComplete !== false)
         : {}),
       ...(sessionUsageResolution.derivedFromSessionTotals
         ? { usageSource: "session_delta" }

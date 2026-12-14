@@ -14,6 +14,7 @@ import {
   issueThreadInteractions,
 } from "@paperclipai/db";
 import { executionIssueCondition } from "./issue-visibility.js";
+import { tokenAccountingProvenance } from "./token-usage-provenance.js";
 
 // DTO types are shared with the UI via @paperclipai/shared so both sides consume
 // one contract. Re-exported here for back-compat with existing server imports.
@@ -704,6 +705,7 @@ export function workTimelineService(db: Db) {
         continuationAttempt: row.continuationAttempt,
         invocationSource: row.invocationSource ?? null,
         usage: normalizeRunUsage(row.usageJson),
+        usageKnown: tokenAccountingProvenance(row.usageJson) !== undefined,
       });
     }
 
