@@ -5036,6 +5036,13 @@ export async function runChildProcess(
         const childEnv = { ...mergedEnv, ...target.env };
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
+          if (
+            typeof value === "string" &&
+            value.trim() === "" &&
+            /^(?:OPENAI|ANTHROPIC|XAI|GOOGLE_GEMINI|ANTHROPIC_BEDROCK)_BASE_URL$|^PAPERCLIP_(?:AI_PROVIDER|OPENROUTER_PROXY)_URL$/i.test(key)
+          ) {
+            delete childEnv[key];
+          }
         }
         const child = spawn(target.command, target.args, {
           cwd: target.cwd ?? opts.cwd,

@@ -107,6 +107,7 @@ import {
   persistHeartbeatRunProcessMetadata,
   retryTransientRunWrite,
 } from "./heartbeat/run-lifecycle.js";
+import { resolveGlobalMaxConcurrentRuns } from "./heartbeat/run-slot-admission.js";
 export {
   redactDetectedSuccessfulRunProgressSummaryForBoard,
   redactSuccessfulRunHandoffEvidence,
@@ -1571,6 +1572,7 @@ export function heartbeatService(
     finalizeAgentStatus,
     timerClaimWasFirstHeartbeat,
     startNextQueuedRunForAgent,
+    resumeQueuedRunsAfterDrain,
     setRunStatus,
   });
 
@@ -4514,6 +4516,11 @@ export function heartbeatService(
             });
         }
         await startNextQueuedRunForAgent(run.agentId);
+        if (resolveGlobalMaxConcurrentRuns() !== null) {
+          await resumeQueuedRunsAfterDrain({ companyId: run.companyId }).catch(err => {
+            logger.warn({ err, runId: run.id }, "failed to promote globally queued runs after execution cleanup");
+          });
+        }
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await notifyOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(err => {
             logger.warn({ err, runId: run.id }, "failed to wake the task's next owner after execution cleanup");

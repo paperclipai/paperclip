@@ -5,7 +5,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/adapter-utils/openrouter-attribution";
-import { applyOpenCodeProviderEnvAliases, prepareOpenCodeRuntimeConfig } from "./runtime-config.js";
+import {
+  applyOpenCodeProviderEnvAliases,
+  prepareOpenCodeRuntimeConfig,
+  stripBlankOpenCodeProviderEnvKeys,
+} from "./runtime-config.js";
 
 const cleanupPaths = new Set<string>();
 
@@ -567,5 +571,30 @@ describe("prepareOpenCodeRuntimeConfig", () => {
       GEMINI_API_KEY: "",
       GOOGLE_GENERATIVE_AI_API_KEY: "",
     });
+  });
+
+  it("strips blank provider base URLs after shadowing inherited host overrides without blocking valid URLs", () => {
+    const inheritedHostEnv = {
+      OPENAI_BASE_URL: "https://stale-host-override.example/v1",
+      ANTHROPIC_BASE_URL: "https://stale-anthropic.example/v1",
+    };
+    const managedIsolationEnv = {
+      OPENAI_BASE_URL: "",
+      ANTHROPIC_BASE_URL: "   ",
+      XAI_BASE_URL: "https://api.x.ai/v1",
+      OPENCODE_CONFIG: "",
+      OPENAI_API_KEY: "sk-test",
+    };
+
+    const stripped = stripBlankOpenCodeProviderEnvKeys({
+      ...inheritedHostEnv,
+      ...managedIsolationEnv,
+    });
+
+    expect("OPENAI_BASE_URL" in stripped).toBe(false);
+    expect("ANTHROPIC_BASE_URL" in stripped).toBe(false);
+    expect("OPENCODE_CONFIG" in stripped).toBe(false);
+    expect(stripped.XAI_BASE_URL).toBe("https://api.x.ai/v1");
+    expect(stripped.OPENAI_API_KEY).toBe("sk-test");
   });
 });

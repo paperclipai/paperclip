@@ -63,7 +63,7 @@ import {
 } from "./models.js";
 import { removeMaintainerOnlySkillSymlinks } from "@paperclipai/adapter-utils/server-utils";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
-import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
+import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes, stripBlankOpenCodeProviderEnvKeys } from "./runtime-config.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { resolveOpenCodeSkillsHome } from "./skills.js";
 
@@ -340,9 +340,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const localRuntimeConfigHome =
     preparedRuntimeConfig.notes.length > 0 ? preparedRuntimeConfig.env.XDG_CONFIG_HOME : "";
   try {
-    const runtimeEnv = Object.fromEntries(
-      Object.entries(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env })).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string",
+    const runtimeEnv = stripBlankOpenCodeProviderEnvKeys(
+      Object.fromEntries(
+        Object.entries(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env })).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
       ),
     );
     const adapterExecutionTimeout = resolveAdapterExecutionTargetTimeout(
@@ -502,9 +504,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (paperclipBridge) {
           Object.assign(preparedRuntimeConfig.env, paperclipBridge.env);
           loggedEnv = buildInvocationEnvForLogs(preparedRuntimeConfig.env, {
-            runtimeEnv: Object.fromEntries(
-              Object.entries(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env })).filter(
-                (entry): entry is [string, string] => typeof entry[1] === "string",
+            runtimeEnv: stripBlankOpenCodeProviderEnvKeys(
+              Object.fromEntries(
+                Object.entries(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env })).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === "string",
+                ),
               ),
             ),
             includeRuntimeKeys: ["HOME"],
@@ -683,7 +687,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ...(runtimeExecutionTarget?.kind === "remote" && runtimeExecutionTarget.transport === "sandbox"
             && runtimeExecutionTarget.providerKey === "daytona" ? { useSession: true } : {}),
           cwd,
-          env: preparedRuntimeConfig.env,
+          env: executionTargetIsRemote
+            ? stripBlankOpenCodeProviderEnvKeys(preparedRuntimeConfig.env)
+            : stripBlankOpenCodeProviderEnvKeys(
+                Object.fromEntries(
+                  Object.entries(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env })).filter(
+                    (entry): entry is [string, string] => typeof entry[1] === "string",
+                  ),
+                ),
+              ),
           stdin: prompt,
           timeoutSec,
           graceSec,

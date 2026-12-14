@@ -67,6 +67,13 @@ export function buildCodexExecArgs(
     args.push("-c", 'service_tier="fast"', "-c", "features.fast_mode=true");
   }
   if (extraArgs.length > 0) args.push(...extraArgs);
+  if (
+    !bypass &&
+    process.env.PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND?.trim().toLowerCase() === "landlock" &&
+    !extraArgs.some((arg) => /use_legacy_landlock/.test(arg))
+  ) {
+    args.push("-c", "features.use_legacy_landlock=true");
+  }
   if (!bypass && options.networkAccess === false) {
     args.push("-c", "sandbox_workspace_write.network_access=false");
   }

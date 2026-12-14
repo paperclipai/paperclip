@@ -12,6 +12,7 @@ import {
   CODEX_PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS,
   CODEX_UPDATE_PLAN_TOOL_CONFIG,
   codexExecutableReadOnlyRoots,
+  codexLinuxSandboxBackend,
   codexNetworkReadOnlyRoots,
   createIsolatedCodexAppServerArgs,
   createSecuredCodexThreadParams,
@@ -633,4 +634,19 @@ it("keeps certificate-trust names in the shell allowlist before sandbox injectio
   expect(allowlist).toEqual(expect.arrayContaining([...CERTIFICATE_ENVIRONMENT_KEYS]));
   expect(args).toContain('shell_environment_policy.inherit="all"');
   expect(args).toContain("shell_environment_policy.ignore_default_excludes=true");
+});
+
+it("defaults Linux sandbox backend to bwrap and supports opt-in landlock without disabling sandbox", () => {
+  expect(codexLinuxSandboxBackend({})).toBe("bwrap");
+  expect(codexLinuxSandboxBackend({ PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND: "landlock" })).toBe("landlock");
+
+  const args = createIsolatedCodexAppServerArgs({
+    PATH: "/safe/bin",
+    PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND: "landlock",
+  });
+  expect(args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+  const flagIndex = args.indexOf("features.use_legacy_landlock=true");
+  expect(flagIndex).toBeGreaterThan(0);
+  expect(args[flagIndex - 1]).toBe("-c");
+  expect(args.at(-1)).toBe("app-server");
 });

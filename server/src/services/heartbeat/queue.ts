@@ -201,7 +201,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree, resolveGlobalMaxConcurrentRuns } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -653,6 +653,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           eq(heartbeatRuns.status, "running"),
         ),
       );
+    return Number(count ?? 0);
+  }
+
+  async function countGlobalRunningRuns() {
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.status, "running"));
     return Number(count ?? 0);
   }
 
@@ -2637,7 +2645,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      let availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      const globalLimit = resolveGlobalMaxConcurrentRuns();
+      if (globalLimit !== null && availableSlots > 0) {
+        const globalRunningCount = await countGlobalRunningRuns();
+        availableSlots = Math.min(availableSlots, Math.max(0, globalLimit - globalRunningCount));
+      }
       if (availableSlots <= 0) return [];
 
       const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);

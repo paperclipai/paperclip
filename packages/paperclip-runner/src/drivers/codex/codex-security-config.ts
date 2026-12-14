@@ -158,6 +158,12 @@ export function codexNetworkAccess(source: NodeJS.ProcessEnv = process.env): boo
   return source.PAPERCLIP_RUNNER_NETWORK_ACCESS === "enabled";
 }
 
+export function codexLinuxSandboxBackend(source: NodeJS.ProcessEnv = process.env): "bwrap" | "landlock" {
+  return source.PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND?.trim().toLowerCase() === "landlock"
+    ? "landlock"
+    : "bwrap";
+}
+
 function gitFilesystemRoots(source: NodeJS.ProcessEnv): { read: string[]; write: string[] } {
   const read: string[] = [];
   const write: string[] = [];
@@ -389,7 +395,9 @@ export function createIsolatedCodexAppServerArgs(
     CODEX_UPDATE_PLAN_TOOL_CONFIG,
     ...(externalRunnerSandbox
       ? ["--dangerously-bypass-approvals-and-sandbox"]
-      : []),
+      : codexLinuxSandboxBackend(source) === "landlock"
+        ? ["-c", "features.use_legacy_landlock=true"]
+        : []),
     ...(disableWebSearch ? ["-c", 'web_search="disabled"'] : []),
     "app-server",
   ];
