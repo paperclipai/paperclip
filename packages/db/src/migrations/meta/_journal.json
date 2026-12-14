@@ -3753,6 +3753,13 @@
       "when": 1797263067593,
       "tag": "0537_lumpy_warhawk",
       "breakpoints": true
+    },
+    {
+      "idx": 538,
+      "version": "7",
+      "when": 1797266129047,
+      "tag": "0538_yielding_havok",
+      "breakpoints": true
     }
   ]
 }
