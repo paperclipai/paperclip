@@ -1,5 +1,5 @@
 {
-  "id": "f686418b-62c5-45c9-9a65-4b1f093284f3",
+  "id": "f684d277-b9eb-4a6c-af47-646e5212817c",
   "prevId": "fee85b5c-c2c9-4dfb-a6fc-5e7aaf2159ec",
   "version": "7",
   "dialect": "postgresql",
@@ -31130,6 +31130,76 @@
           ],
           "isUnique": false,
           "where": "(\"environment_leases\".\"metadata\"->'nativeHarnessBackup'->>'sessionScopeSha256') is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_legacy_shutdown_pending_idx": {
+          "name": "environment_leases_legacy_shutdown_pending_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"metadata\"->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_live_status_id_idx": {
+          "name": "environment_leases_live_status_id_idx",
+          "columns": [
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"status\" not in ('released', 'expired', 'failed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_retained_orphan_candidate_idx": {
+          "name": "environment_leases_retained_orphan_candidate_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"cleanup_status\" = 'success'\n        and \"environment_leases\".\"heartbeat_run_id\" is not null\n        and \"environment_leases\".\"provider\" is not null\n        and \"environment_leases\".\"provider_lease_id\" is not null\n        and ((\"environment_leases\".\"status\" = 'released' and \"environment_leases\".\"lease_policy\" = 'ephemeral'\n          and \"environment_leases\".\"metadata\" ? 'orphanedRunLeaseRecovery'\n          and \"environment_leases\".\"metadata\" ? 'sandboxStopAndRetainReceipt')\n        or (\"environment_leases\".\"lease_policy\" = 'reuse_by_environment' and \"environment_leases\".\"status\" in ('released', 'failed')\n          and \"environment_leases\".\"metadata\"#>>'{remoteExecutionTermination,state}' = 'stopped')\n        or (\"environment_leases\".\"status\" = 'retained' and \"environment_leases\".\"lease_policy\" = 'reuse_by_environment'\n          and \"environment_leases\".\"execution_workspace_id\" is not null))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_orphan_login_idx": {
+          "name": "environment_leases_orphan_login_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"environment_leases\".\"status\" = 'active' or \"environment_leases\".\"cleanup_status\" = 'failed')\n        and \"environment_leases\".\"environment_id\" is not null\n        and \"environment_leases\".\"provider_lease_id\" is not null\n        and jsonb_typeof(\"environment_leases\".\"metadata\"->'adapterLoginSessionId') = 'string'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -67210,109 +67280,6 @@
             "id"
           ],
           "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.tool_invocation_result_artifacts": {
-      "name": "tool_invocation_result_artifacts",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "invocation_id": {
-          "name": "invocation_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "content": {
-          "name": "content",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "tool_invocation_result_artifacts_invocation_uq": {
-          "name": "tool_invocation_result_artifacts_invocation_uq",
-          "columns": [
-            {
-              "expression": "invocation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tool_invocation_result_artifacts_company_idx": {
-          "name": "tool_invocation_result_artifacts_company_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "tool_invocation_result_artifacts_company_id_companies_id_fk": {
-          "name": "tool_invocation_result_artifacts_company_id_companies_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk": {
-          "name": "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "tool_invocations",
-          "columnsFrom": [
-            "invocation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

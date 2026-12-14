@@ -229,6 +229,7 @@ import { managedAgentProfileRoutes } from "./routes/managed-agent-profiles.js";
 import { remoteAgentProfileRoutes } from "./routes/remote-agent-profiles.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
+import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
 import { applyUiBranding } from "./ui-branding.js";
@@ -1408,6 +1409,7 @@ export async function createApp(
     staticUi.use(vite.middlewares);
   }
 
+  app.use(photonLinkPreviewRoutes(db, liveAuthPublicBaseUrl));
   app.use(staticUi);
   app.use(errorHandler);
 
