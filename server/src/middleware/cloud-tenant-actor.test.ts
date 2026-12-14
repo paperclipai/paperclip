@@ -408,6 +408,21 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
     } finally { clock.mockRestore(); }
   });
 
+  it("marks a Paperclip staff support session only when Cloud says so", async () => {
+    const { db } = createFakeDb();
+    const owner = await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
+    expect(owner!.supportSession).toBeUndefined();
+    const support = await resolveCloudTenantActor(db, fakeReq({ ...VALID_HEADERS, "x-paperclip-cloud-support-session": "1" }));
+    expect(support!.supportSession).toBe(true);
+    expect(support!.source).toBe("cloud_tenant");
+    const other = await resolveCloudTenantActor(db, fakeReq({ ...VALID_HEADERS, "x-paperclip-cloud-support-session": "true" }));
+    expect(other!.supportSession).toBeUndefined();
+    const untrusted = await resolveCloudTenantActor(db, fakeReq({
+      ...VALID_HEADERS, "x-paperclip-cloud-tenant-token": "wrong-token", "x-paperclip-cloud-support-session": "1",
+    }));
+    expect(untrusted).toBeNull();
+  });
+
   it("returns null when the server token is unset", async () => {
     delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
     const { db } = createFakeDb();

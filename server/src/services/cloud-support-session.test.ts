@@ -1,0 +1,73 @@
+import { describe, expect, it, vi } from "vitest";
+
+const runsThatUsedGoogleWorkspace = vi.hoisted(() => vi.fn(async () => new Set<string>()));
+vi.mock("./tool-access/connections/google-content-retention.js", () => ({ runsThatUsedGoogleWorkspace }));
+
+import {
+  assertSupportSessionMayMintCredentials,
+  assertSupportSessionMayReadRun,
+  assertSupportSessionMayUseConnections,
+  isCloudSupportSession,
+  SUPPORT_SESSION_GOOGLE_DATA_CODE,
+  withoutGoogleRowsForSupportSession,
+} from "./cloud-support-session.js";
+import type { Db } from "@paperclipai/db";
+
+const support = { type: "board", source: "cloud_tenant", supportSession: true };
+const owner = { type: "board", source: "cloud_tenant" };
+
+/** A select chain that answers with the given Google connection ids. */
+function fakeDb(googleIds: string[]) {
+  const select = vi.fn(() => ({ from: () => ({ where: async () => googleIds.map((id) => ({ id })) }) }));
+  return { db: { select } as unknown as Pick<Db, "select">, select };
+}
+
+describe("cloud support session", () => {
+  it("is only a cloud tenant board actor that Cloud marked", () => {
+    expect(isCloudSupportSession(support)).toBe(true);
+    expect(isCloudSupportSession(owner)).toBe(false);
+    expect(isCloudSupportSession({ ...support, source: "session" })).toBe(false);
+    expect(isCloudSupportSession({ ...support, type: "agent" })).toBe(false);
+    expect(isCloudSupportSession(undefined)).toBe(false);
+  });
+
+  it("refuses Google Workspace apps and connections, and nothing else", async () => {
+    const { db, select } = fakeDb(["google-connection"]);
+    await expect(assertSupportSessionMayUseConnections(db, support, "company", [{ provider: "gmail" }]))
+      .rejects.toMatchObject({ status: 403, details: { code: SUPPORT_SESSION_GOOGLE_DATA_CODE } });
+    await expect(assertSupportSessionMayUseConnections(db, support, "company", [{ connectionId: "google-connection" }]))
+      .rejects.toMatchObject({ status: 403 });
+    await expect(assertSupportSessionMayUseConnections(fakeDb([]).db, support, "company", [{ connectionId: "github-connection", provider: "github" }]))
+      .resolves.toBeUndefined();
+    select.mockClear();
+    await expect(assertSupportSessionMayUseConnections(db, owner, "company", [{ connectionId: "google-connection", provider: "gmail" }]))
+      .resolves.toBeUndefined();
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("drops Google rows from lists for a support session only", async () => {
+    const rows = [{ connectionId: "google-connection" }, { connectionId: "github-connection" }, { connectionId: null }];
+    const { db } = fakeDb(["google-connection"]);
+    expect(await withoutGoogleRowsForSupportSession(db, support, "company", rows, (row) => row.connectionId))
+      .toEqual([{ connectionId: "github-connection" }, { connectionId: null }]);
+    expect(await withoutGoogleRowsForSupportSession(db, owner, "company", rows, (row) => row.connectionId)).toBe(rows);
+  });
+
+  it("refuses the content of a run that used Google Workspace", async () => {
+    const { db } = fakeDb([]);
+    runsThatUsedGoogleWorkspace.mockResolvedValueOnce(new Set(["run-google"]));
+    await expect(assertSupportSessionMayReadRun(db, support, { id: "run-google", companyId: "company" }))
+      .rejects.toMatchObject({ status: 403, details: { code: SUPPORT_SESSION_GOOGLE_DATA_CODE } });
+    runsThatUsedGoogleWorkspace.mockResolvedValueOnce(new Set());
+    await expect(assertSupportSessionMayReadRun(db, support, { id: "run-plain", companyId: "company" })).resolves.toBeUndefined();
+    runsThatUsedGoogleWorkspace.mockClear();
+    await expect(assertSupportSessionMayReadRun(db, owner, { id: "run-google", companyId: "company" })).resolves.toBeUndefined();
+    expect(runsThatUsedGoogleWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("refuses credential minting to a support session only", () => {
+    expect(() => assertSupportSessionMayMintCredentials(support))
+      .toThrow(expect.objectContaining({ status: 403, details: { code: "support_session_credentials_restricted" } }));
+    expect(() => assertSupportSessionMayMintCredentials(owner)).not.toThrow();
+  });
+});

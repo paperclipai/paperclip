@@ -1,4 +1,6 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
+import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -854,6 +856,14 @@ export function agentRoutes(
     if (await actorCanReadRun(req, run)) return true;
     res.status(404).json({ error: notFoundMessage });
     return false;
+  }
+
+  /**
+   * A Paperclip support session reads no transcript, log, events or trace of
+   * a run that used the workspace owner's Google Workspace connections.
+   */
+  async function assertRunContentReadAllowed(req: Request, runId: string, run: { companyId: string }) {
+    await assertSupportSessionMayReadRun(db, req.actor, { id: runId, companyId: run.companyId });
   }
 
   // The company-scoped adapter login-session service. It runs the device-login
@@ -6375,6 +6385,7 @@ export function agentRoutes(
 
   router.post("/agents/:id/keys", validate(createAgentKeySchema), async (req, res) => {
     assertBoard(req);
+    assertSupportSessionMayMintCredentials(req.actor);
     assertBoardKeyCanManageAgentKeys(req);
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
@@ -7407,7 +7418,13 @@ export function agentRoutes(
       verifiedCompanyScopeReadId: companyId,
     });
     const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
-    const payload = runs.map((run, index) => (readDecisions[index] ? run : redactHeartbeatRunListRow(run)));
+    // A Paperclip support session gets the unreadable shape for runs that
+    // used the owner's Google Workspace connections.
+    const googleRuns = isCloudSupportSession(req.actor)
+      ? await runsThatUsedGoogleWorkspace(db, companyId, runs.map((run) => run.id))
+      : null;
+    const payload = runs.map((run, index) =>
+      (readDecisions[index] && !googleRuns?.has(run.id) ? run : redactHeartbeatRunListRow(run)));
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     res.json(
       preloadedRegistries
@@ -7502,6 +7519,7 @@ export function agentRoutes(
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run))) return;
+    await assertRunContentReadAllowed(req, runId, run);
     const retryExhaustedReason = await heartbeat.getRetryExhaustedReason(runId);
     const decoratedRun = heartbeat.decorateActiveRunStatus(run);
     res.json(await runRedactions.redactForRun(
@@ -7808,6 +7826,7 @@ export function agentRoutes(
       "Heartbeat run not found",
     );
     if (!run) return;
+    await assertRunContentReadAllowed(req, runId, run);
     const inspection = await providerTraces.inspect(run.id, run.companyId);
     await logActivity(db, {
       companyId: run.companyId,
@@ -7837,6 +7856,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunContentReadAllowed(req, runId, run);
 
       const trace = await providerTraces.getByRun(run.id, run.companyId);
       let unavailable: WorkspaceDiffReprojectionSkipReason | null = null;
@@ -7903,6 +7923,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunContentReadAllowed(req, runId, run);
       const frame = await providerTraces.revealFrame(
         run.id,
         run.companyId,
@@ -7939,6 +7960,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      await assertRunContentReadAllowed(req, runId, run);
       const download = await providerTraces.download(run.id, run.companyId);
       if (!download) throw notFound("Provider trace not found");
       await logActivity(db, {
@@ -7994,6 +8016,7 @@ export function agentRoutes(
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run))) return;
+    await assertRunContentReadAllowed(req, runId, run);
 
     if (req.query.view === "plugin-panels") {
       const options = await getCurrentUserRedactionOptions();
@@ -8025,6 +8048,7 @@ export function agentRoutes(
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run))) return;
+    await assertRunContentReadAllowed(req, runId, run);
 
     const offset = Number(req.query.offset ?? 0);
     const limitBytes = readRunLogLimitBytes(req.query.limitBytes);
