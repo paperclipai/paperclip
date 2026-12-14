@@ -22,6 +22,7 @@ import {
   issues,
   issueWorkProducts,
   runIdentityContexts,
+  toolConnections,
 } from "@paperclipai/db";
 
 import {
@@ -143,7 +144,7 @@ export type ExternalChatResponseWaitAuthorization =
 type AuthorizationLockMode = "blocking" | "nonblocking" | "read";
 
 type AuthorizationEndpoint = Pick<typeof chatEndpoints.$inferSelect,
-  "id" | "companyId" | "provider" | "providerAccountId" | "status" | "setup"
+  "id" | "companyId" | "connectionId" | "provider" | "providerAccountId" | "status" | "setup"
   | "allowDirectMessages" | "allowGroupChats" | "allowUnlinkedPeople" | "sponsorUserId"
 >;
 type AuthorizationConversation = Pick<typeof chatConversations.$inferSelect,
@@ -567,6 +568,7 @@ const boundRunLinkFields = {
   endpoint: {
     id: chatEndpoints.id,
     companyId: chatEndpoints.companyId,
+    connectionId: chatEndpoints.connectionId,
     provider: chatEndpoints.provider,
     providerAccountId: chatEndpoints.providerAccountId,
     status: chatEndpoints.status,
@@ -708,6 +710,7 @@ async function boundRunAuthorizationRequest(
 }
 
 type BoundRunPolicyReads = {
+  connectionLock?: (endpoint: AuthorizationEndpoint) => Promise<void>;
   resource: (endpoint: AuthorizationEndpoint, resourceId: string) => Promise<AuthorizationResource | null>;
   principal: (endpoint: AuthorizationEndpoint, principalId: string) => Promise<boolean>;
 };
@@ -718,6 +721,25 @@ function boundRunPolicyReads(
   lockMode: AuthorizationLockMode,
 ): BoundRunPolicyReads {
   return {
+    connectionLock: async (endpoint) => {
+      // Only lock tool_connections in nonblocking mode (FOR SHARE NOWAIT).
+      // Blocking callers such as listAuthorizedChatAttachments hold FOR UPDATE
+      // on agents first, so a blocking lock on tool_connections would invert
+      // updateConnection's lock order (tool_connections -> agents FOR KEY SHARE)
+      // and risk a 40P01 deadlock.
+      if (lockMode !== "nonblocking" || !endpoint.connectionId) return;
+      await tx
+        .select({ id: toolConnections.id })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.id, endpoint.connectionId),
+            eq(toolConnections.companyId, companyId),
+          ),
+        )
+        .for("share", { noWait: true })
+        .limit(1);
+    },
     resource: (endpoint, resourceId) => {
       const query = tx
         .select({
@@ -789,6 +811,7 @@ async function authorizeBoundRunLinks(
     throw new Error("paperclip_runner_chat_attachment_binding_denied");
   }
   const { conversation, endpoint, principalIds } = structure;
+  await reads.connectionLock?.(endpoint);
   const resource = conversation.resourceId
     ? await reads.resource(endpoint, conversation.resourceId)
     : null;

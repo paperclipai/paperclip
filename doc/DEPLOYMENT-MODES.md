@@ -78,6 +78,32 @@ Paperclip now treats **bind** as a separate concern from auth:
 
 ## 3. Security Policy
 
+### Board UI Content-Security-Policy
+
+In every mode, the server sends a `Content-Security-Policy` header with the
+board UI's HTML (`server/src/ui-content-security-policy.ts`). Scripts must be
+same-origin files or the page's own inline scripts (by hash); plugin UI modules
+load from `blob:` URLs. `<style>` elements need the per-response nonce, which
+the page publishes in `<meta property="csp-nonce">`. The framing, `base-uri`,
+`object-src` and `form-action` directives are locked down. Images may come from
+any https origin. Network access is limited to the same origin, `wss:` for the
+voice media transport, the public npm registry (adapter versions), and the browser error-reporting endpoint from
+`SENTRY_DSN_FRONTEND`/`SENTRY_DSN`.
+
+Untrusted HTML (HTML previews, MCP app views, announcement animations) renders
+in a sandboxed frame loaded from `/_paperclip/sandboxed-frame`. The frame gets
+that document's own policy as a header, so it does not inherit the board's
+policy.
+
+Operators can change the policy with two variables:
+
+- `PAPERCLIP_UI_CSP_EXTRA_SOURCES` adds sources in policy syntax, for example
+  `connect-src https://api.example.com; img-src https://cdn.example.com`. You
+  can extend `connect-src`, `font-src`, `form-action`, `frame-src`, `img-src`,
+  `media-src`, `script-src`, `style-src` and `worker-src`. Any other directive,
+  any malformed source and any `'unsafe-*'` keyword is ignored with a warning.
+- `PAPERCLIP_UI_CSP_MODE` is `enforce` (the default), `report-only`, or `off`.
+
 ## `local_trusted`
 
 - loopback-only host binding

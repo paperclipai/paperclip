@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import {
   AUTONOMOUS_COMPANY_POST_RECORD_ID,
+  GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID,
   installRecordsStorybookFixtures,
   RecordsStorybookHost,
   type RecordsFixtureSeedOptions,
@@ -65,6 +66,35 @@ export const SlideOverDetailDrawerOverTable: Story = {
     });
     await expect(d.getByRole("link", { name: /Open full page/i })).toBeInTheDocument();
     await expect(d.getAllByText("PAP-142").length).toBeGreaterThan(0);
+  },
+};
+
+export const CampaignDrawerWithRelationTables: Story = {
+  parameters: {
+    initialEntries: [
+      `/PAP/records/marketing/campaigns?record=${GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID}`,
+    ],
+    recordsFixture: {
+      seedMarketingCampaign: true,
+    } satisfies RecordsFixtureSeedOptions,
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText("Record Databases Launch");
+
+    const drawer = await within(document.body).findByRole("dialog");
+    const d = within(drawer);
+    await d.findByRole("button", {
+      name: "Google Antigravity in Paperclip",
+    });
+    await d.findByRole("heading", { name: "Waves" });
+    await d.findByRole("heading", { name: "Assets" });
+    await d.findByRole("heading", { name: "Deliverables" });
+    await d.findByRole("heading", { name: "Publications" });
+    await d.findByText("Google Antigravity — Wave 1: Launch Day");
+    await d.findByText("Google Antigravity Announcement Card (16:9 + 1:1)");
+    await d.findByText("Google Antigravity Harness Setup & Reference");
+    await d.findByText("X (@paperclip) — Google Antigravity Launch Thread (D+0)");
   },
 };
 

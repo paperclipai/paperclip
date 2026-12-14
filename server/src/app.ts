@@ -229,6 +229,8 @@ import { managedAgentProfileRoutes } from "./routes/managed-agent-profiles.js";
 import { remoteAgentProfileRoutes } from "./routes/remote-agent-profiles.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
+import { applyUiContentSecurityPolicy } from "./ui-content-security-policy.js";
+import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
@@ -1273,10 +1275,11 @@ export async function createApp(
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
       staticUi.get(["/", "/index.html"], (req, res) => {
+        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
         res
           .type("html")
           .set("Cache-Control", "no-cache")
-          .send(readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
+          .send(html);
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1304,11 +1307,12 @@ export async function createApp(
           res.status(404).end();
           return;
         }
+        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
         res
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
+          .end(html);
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1400,7 +1404,10 @@ export async function createApp(
         return;
       }
       try {
-        const html = await renderViteHtml.render(req.originalUrl);
+        const html = applyUiContentSecurityPolicy(res, await renderViteHtml.render(req.originalUrl), {
+          // The dev client's HMR socket listens on its own port.
+          devConnectSources: [`ws://*:${hmrPort}`],
+        });
         res.status(200).set({ "Content-Type": "text/html" }).end(html);
       } catch (err) {
         next(err);
@@ -1410,6 +1417,7 @@ export async function createApp(
   }
 
   app.use(photonLinkPreviewRoutes(db, liveAuthPublicBaseUrl));
+  if (opts.uiMode !== "none") app.use(sandboxedFrameRoutes());
   app.use(staticUi);
   app.use(errorHandler);
 
