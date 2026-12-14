@@ -709,6 +709,14 @@ export function evaluateCelAst(root: CelAstNode, baseContext: Record<string, unk
             return typeof target === "string" && target.startsWith(String(evaluatedArgs[0] ?? ""));
           case "endsWith":
             return typeof target === "string" && target.endsWith(String(evaluatedArgs[0] ?? ""));
+          case "matches": {
+            if (typeof target !== "string" || typeof evaluatedArgs[0] !== "string") return false;
+            const pattern = evaluatedArgs[0];
+            if (pattern.length > 256) {
+              throw new CelSyntaxError("CEL matches() regex exceeds 256 characters");
+            }
+            return new RegExp(pattern).test(target);
+          }
           case "lowerAscii":
           case "toLowerCase":
             return typeof target === "string" ? target.toLowerCase() : "";
@@ -746,6 +754,58 @@ export class CoordinationCelValidationError extends Error {
   }
 }
 
+const SUPPORTED_CEL_GLOBAL_FNS = new Set([
+  "size",
+  "count",
+  "has",
+  "nonEmpty",
+  "isEmpty",
+  "int",
+  "double",
+  "string",
+  "bool",
+]);
+
+const SUPPORTED_CEL_COMPREHENSIONS = new Set(["all", "exists", "exists_one", "filter", "map"]);
+
+const SUPPORTED_CEL_RECEIVER_METHODS = new Set([
+  "all",
+  "exists",
+  "exists_one",
+  "filter",
+  "map",
+  "size",
+  "isEmpty",
+  "nonEmpty",
+  "contains",
+  "startsWith",
+  "endsWith",
+  "matches",
+  "lowerAscii",
+  "toLowerCase",
+  "trim",
+]);
+
+const NON_BOOLEAN_BINARY_OPS = new Set(["+", "-", "*", "/", "%"]);
+
+function validateSafeRegexLiteral(pattern: string): void {
+  if (pattern.length > 256) {
+    throw new CoordinationCelValidationError("CEL matches() regex exceeds 256 characters");
+  }
+  if (/(\([^)]*[+*][^)]*\))[+*?]/.test(pattern)) {
+    throw new CoordinationCelValidationError(
+      "CEL matches() regex contains nested quantifiers; simplify the pattern",
+    );
+  }
+  try {
+    new RegExp(pattern);
+  } catch (err) {
+    throw new CoordinationCelValidationError(
+      `Invalid CEL matches() regex: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 export function inspectAndValidateCelExpression(expression: string): CelAstInspection {
   const trimmed = expression.trim();
   if (!trimmed) {
@@ -765,6 +825,15 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
     throw new CoordinationCelValidationError(`Invalid CEL syntax: ${message}`);
   }
 
+  if (
+    (ast.kind === "literal" && typeof ast.value !== "boolean") ||
+    ast.kind === "list" ||
+    ast.kind === "map" ||
+    (ast.kind === "binary" && NON_BOOLEAN_BINARY_OPS.has(ast.op))
+  ) {
+    throw new CoordinationCelValidationError("CEL expression must evaluate to a boolean");
+  }
+
   let maxDepth = 0;
   let nodeCount = 0;
   const relationKeys = new Set<string>();
@@ -782,6 +851,36 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
       throw new CoordinationCelValidationError(
         `CEL expression exceeds maximum AST node count of ${MAX_COORDINATION_CEL_AST_NODES}`,
       );
+    }
+
+    if (current.kind === "call" && !SUPPORTED_CEL_GLOBAL_FNS.has(current.fn)) {
+      throw new CoordinationCelValidationError(`Unknown CEL function '${current.fn}'`);
+    }
+    if (current.kind === "rcall") {
+      if (!SUPPORTED_CEL_RECEIVER_METHODS.has(current.method)) {
+        throw new CoordinationCelValidationError(
+          `Unknown CEL receiver method '${current.method}'`,
+        );
+      }
+      if (
+        SUPPORTED_CEL_COMPREHENSIONS.has(current.method) &&
+        (current.args.length !== 2 || current.args[0]?.kind !== "id")
+      ) {
+        throw new CoordinationCelValidationError(
+          `${current.method}() expects (identifier, predicate)`,
+        );
+      }
+      if (current.method === "matches") {
+        if (current.args.length !== 1) {
+          throw new CoordinationCelValidationError("matches() expects 1 regex string argument");
+        }
+        if (
+          current.args[0]?.kind === "literal" &&
+          typeof current.args[0].value === "string"
+        ) {
+          validateSafeRegexLiteral(current.args[0].value);
+        }
+      }
     }
 
     const chain = extractCelMemberChain(current);

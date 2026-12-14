@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNotNull, isNull, lte } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import {
   companies,
   recordDatabases,
@@ -300,7 +300,7 @@ async function enqueueTriggerBufferEventInTx(params: {
       set: {
         eventType,
         payload,
-        bufferedAt: now,
+        bufferedAt: sql`GREATEST(${now.toISOString()}::timestamptz, ${routineTriggerEventBuffer.bufferedAt} + interval '1 microsecond')`,
       },
     });
 
@@ -345,29 +345,40 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
     if (!(trigger.eventTypes ?? []).includes(eventType)) continue;
 
     if (trigger.filterCel) {
-      const ok = evaluateCelBoolean(trigger.filterCel, {
-        r: afterView,
-        self: afterView,
-        now: nowIso,
-      });
+      let ok = false;
+      try {
+        ok = evaluateCelBoolean(trigger.filterCel, {
+          r: afterView,
+          self: afterView,
+          now: nowIso,
+        });
+      } catch {
+        ok = false;
+      }
       if (!ok) continue;
     }
 
     if (trigger.enteredCel) {
-      const afterMatches = evaluateCelBoolean(trigger.enteredCel, {
-        r: afterView,
-        self: afterView,
-        now: nowIso,
-      });
-      if (!afterMatches) continue;
+      let afterMatches = false;
+      let beforeMatches = false;
+      try {
+        afterMatches = evaluateCelBoolean(trigger.enteredCel, {
+          r: afterView,
+          self: afterView,
+          now: nowIso,
+        });
+        if (!afterMatches) continue;
 
-      const beforeMatches = beforeView
-        ? evaluateCelBoolean(trigger.enteredCel, {
-            r: beforeView,
-            self: beforeView,
-            now: nowIso,
-          })
-        : false;
+        beforeMatches = beforeView
+          ? evaluateCelBoolean(trigger.enteredCel, {
+              r: beforeView,
+              self: beforeView,
+              now: nowIso,
+            })
+          : false;
+      } catch {
+        continue;
+      }
       if (beforeMatches) continue;
     }
 
@@ -636,8 +647,8 @@ export function coordinationDeadlinesService(
 
         if (!claimed || claimed.length === 0) continue;
 
-        // Deterministic idempotency key derived solely from the stable claimed buffer row IDs
-        const stableIdempotencyKey = `coord-trigger:${trigger.id}:${claimed[0]!.id}:${claimed[claimed.length - 1]!.id}:${claimed.length}`;
+        // Deterministic idempotency key derived from the claimed row IDs and exact bufferedAt versions
+        const stableIdempotencyKey = `coord-trigger:${trigger.id}:${claimed[0]!.id}:${claimed[0]!.bufferedAt.getTime()}:${claimed[claimed.length - 1]!.id}:${claimed[claimed.length - 1]!.bufferedAt.getTime()}:${claimed.length}`;
 
         try {
           await deps.dispatchRoutineBatch({
@@ -661,7 +672,8 @@ export function coordinationDeadlinesService(
             },
           });
 
-          // 2b. Acknowledge & delete dispatched rows under FOR UPDATE lock, recomputing nextFlushAt from any newly enqueued rows
+          // 2b. Acknowledge & delete ONLY the exact dispatched versions (`id` + `bufferedAt`) under FOR UPDATE lock
+          // so any concurrent update to an in-flight record's buffer row survives for the next flush.
           await db.transaction(async (rawTx) => {
             const tx = rawTx as unknown as DbOrTx;
             await tx
@@ -671,14 +683,16 @@ export function coordinationDeadlinesService(
               .for("update")
               .limit(1);
 
-            await tx
-              .delete(routineTriggerEventBuffer)
-              .where(
-                inArray(
-                  routineTriggerEventBuffer.id,
-                  claimed.map((b) => b.id),
-                ),
-              );
+            for (const row of claimed) {
+              await tx
+                .delete(routineTriggerEventBuffer)
+                .where(
+                  and(
+                    eq(routineTriggerEventBuffer.id, row.id),
+                    eq(routineTriggerEventBuffer.bufferedAt, row.bufferedAt),
+                  ),
+                );
+            }
 
             const [nextRemaining] = await tx
               .select({ bufferedAt: routineTriggerEventBuffer.bufferedAt })

@@ -140,14 +140,19 @@ export function evaluateResponsibilityEffectivePermissions(params: {
 export async function assertResponsibilityCoordinationAccessInTx(params: {
   tx: DbOrTx;
   responsibilityId: string;
+  companyId?: string;
   actor?: RecordServiceActor;
   action: "read" | "edit" | "manage";
 }) {
-  const { tx, responsibilityId, actor, action } = params;
+  const { tx, responsibilityId, companyId, actor, action } = params;
   const [resp] = await tx
     .select()
     .from(responsibilities)
-    .where(eq(responsibilities.id, responsibilityId))
+    .where(
+      companyId
+        ? and(eq(responsibilities.id, responsibilityId), eq(responsibilities.companyId, companyId))
+        : eq(responsibilities.id, responsibilityId),
+    )
     .limit(1);
   if (!resp) throw notFound("Responsibility not found");
 
@@ -716,6 +721,7 @@ export async function assertCoordinatedTaskItemAuthorizedInTx(params: {
     await assertResponsibilityCoordinationAccessInTx({
       tx,
       responsibilityId: item.responsibilityId,
+      companyId,
       actor,
       action: "edit",
     });

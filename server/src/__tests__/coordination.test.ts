@@ -24,7 +24,7 @@ import { recordRoutes } from "../routes/records.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { approvalService } from "../services/approvals.js";
 import { coordinationDeadlinesService } from "../services/coordination/index.js";
-import { callCoordinationTool } from "../services/coordination/index.js";
+import { callCoordinationTool } from "../services/routine-tools.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import { buildRunnerApiCatalog } from "../services/native-runtime/runner-api-catalog.js";
@@ -1170,5 +1170,29 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       })
       .expect(400);
     expect(cycleRes.body.error).toMatch(/cycle/i);
+
+    // 9. Waiving a pending review removes it from pendingReviews so frontier does not stay stuck
+    const waiverRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "item-waive", title: "Optional Waiver Item" })
+      .expect(201);
+    const waiveReqRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${waiverRec.body.record.id}/reviews/request`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ requirementKeys: ["designated_human_signoff"], note: "Request before waiver" })
+      .expect(200);
+    const waiveRrId = waiveReqRes.body.requirements[0].id as string;
+    await request(app)
+      .post(`/api/companies/${companyId}/record-requirements/${waiveRrId}/review-decision`)
+      .set("x-test-user-id", designatedUserId)
+      .send({ decision: "waived", note: "Waived for hotfix" })
+      .expect(200);
+    const waiveFrontier = await request(app)
+      .get(`/api/companies/${companyId}/coordination/frontier?recordId=${waiverRec.body.record.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(waiveFrontier.body.pendingReviews).toHaveLength(0);
+    expect(waiveFrontier.body.isConverged).toBe(true);
   });
 });

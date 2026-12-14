@@ -19,7 +19,7 @@ import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
 import { loadDashboardConversationGuidance } from "../responsibility-dashboard-guidance.js";
 import { loadStatusRefreshReminder, loadStatusUpdateGuidance } from "../responsibility-status-guidance.js";
-import { loadResponsibilityStandardsForIssueInTx } from "../coordination/responsibility-overview.js";
+import { loadResponsibilityStandardsForIssueInTx } from "../coordination/responsibility-access.js";
 import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";

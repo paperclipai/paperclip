@@ -15,7 +15,6 @@ import type {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../../errors.js";
 import { notifyApprovalWork } from "../approval-work-notifications.js";
-import { heartbeatService } from "../heartbeat.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
 import {
@@ -320,6 +319,7 @@ export async function decideRecordReview(
       nextApprovedSnapshot = null;
       reviewEventType = "changes_requested";
     } else {
+      nextReviewPhase = rr.reviewPhase === "pending_review" ? "not_requested" : rr.reviewPhase;
       nextOverride = "waived";
       nextResolutionReason = input.note ?? "Waived";
       reviewEventType = "waived";
@@ -511,7 +511,8 @@ export async function syncRecordReviewFromBoardApproval(params: {
   const actor = await resolveBoardUserRecordActor(db, linked.companyId, userId);
   const decision = status === "approved" ? "approved" : "changes_requested";
   const resolvedDeps = {
-    heartbeat: deps?.heartbeat ?? heartbeatService(db),
+    heartbeat:
+      deps?.heartbeat ?? (await import("../heartbeat.js")).heartbeatService(db),
     checkIssueReady:
       deps?.checkIssueReady ??
       (async (issueId: string) =>

@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   authUsers,
@@ -355,34 +355,43 @@ export async function attachAutoRulesToExistingDatabaseRecordsInTx(params: {
   databaseId: string;
 }): Promise<void> {
   const { tx, companyId, databaseId } = params;
-  const activeRecords = await tx
-    .select({ id: records.id })
-    .from(records)
-    .where(
-      and(
-        eq(records.companyId, companyId),
-        eq(records.databaseId, databaseId),
-        isNull(records.archivedAt),
-      ),
-    )
-    .limit(500);
-  if (activeRecords.length === 0) return;
+  let cursorId: string | null = null;
+  const PAGE_SIZE = 500;
+  while (true) {
+    const clauses = [
+      eq(records.companyId, companyId),
+      eq(records.databaseId, databaseId),
+      isNull(records.archivedAt),
+    ];
+    if (cursorId) {
+      clauses.push(gt(records.id, cursorId));
+    }
+    const batch = await tx
+      .select({ id: records.id })
+      .from(records)
+      .where(and(...clauses))
+      .orderBy(asc(records.id))
+      .limit(PAGE_SIZE);
+    if (batch.length === 0) break;
 
-  const views = await loadCanonicalRecordViewsBatchInTx(
-    tx,
-    companyId,
-    activeRecords.map((r) => r.id),
-  );
-  for (const rec of activeRecords) {
-    const loaded = views.get(rec.id);
-    if (!loaded) continue;
-    await applyDatabaseAutoAttachRulesInTx({
+    const views = await loadCanonicalRecordViewsBatchInTx(
       tx,
       companyId,
-      databaseId,
-      recordId: rec.id,
-      canonicalView: loaded.view,
-    });
+      batch.map((r) => r.id),
+    );
+    for (const rec of batch) {
+      const loaded = views.get(rec.id);
+      if (!loaded) continue;
+      await applyDatabaseAutoAttachRulesInTx({
+        tx,
+        companyId,
+        databaseId,
+        recordId: rec.id,
+        canonicalView: loaded.view,
+      });
+    }
+    if (batch.length < PAGE_SIZE) break;
+    cursorId = batch[batch.length - 1]!.id;
   }
 }
 
@@ -426,14 +435,20 @@ export async function applyDatabaseAutoAttachRulesInTx(params: {
   const nowIso = now.toISOString();
 
   for (const { rule, req } of rules) {
-    const applies =
-      rule.appliesWhenCel.trim() === "true"
-        ? true
-        : evaluateCelBoolean(rule.appliesWhenCel, {
-            r: subjectView,
-            self: subjectView,
-            now: nowIso,
-          });
+    let applies = false;
+    if (rule.appliesWhenCel.trim() === "true") {
+      applies = true;
+    } else {
+      try {
+        applies = evaluateCelBoolean(rule.appliesWhenCel, {
+          r: subjectView,
+          self: subjectView,
+          now: nowIso,
+        });
+      } catch {
+        applies = false;
+      }
+    }
     if (!applies) continue;
 
     const [inserted] = await tx
@@ -503,9 +518,35 @@ export async function upsertRequirement(
       await assertResponsibilityCoordinationAccessInTx({
         tx,
         responsibilityId: input.ownerResponsibilityId,
+        companyId,
         actor,
         action: "edit",
       });
+    }
+    if (
+      input.autoAttach?.responsibilityId &&
+      input.autoAttach.responsibilityId !== input.ownerResponsibilityId
+    ) {
+      await assertResponsibilityCoordinationAccessInTx({
+        tx,
+        responsibilityId: input.autoAttach.responsibilityId,
+        companyId,
+        actor,
+        action: "edit",
+      });
+    }
+    if (input.reviewConfig?.reviewerAgentId) {
+      const [revAgent] = await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.companyId, companyId),
+            eq(agents.id, input.reviewConfig.reviewerAgentId),
+          ),
+        )
+        .limit(1);
+      if (!revAgent) throw notFound("Reviewer agent not found in this company");
     }
 
     if (input.localRecordId) {
@@ -579,6 +620,7 @@ export async function upsertRequirement(
         await assertResponsibilityCoordinationAccessInTx({
           tx,
           responsibilityId: existing.ownerResponsibilityId,
+          companyId,
           actor,
           action: "edit",
         });
@@ -807,9 +849,23 @@ export async function updateRequirement(
       await assertResponsibilityCoordinationAccessInTx({
         tx,
         responsibilityId: existing.ownerResponsibilityId,
+        companyId,
         actor,
         action: "edit",
       });
+    }
+    if (input.reviewConfig?.reviewerAgentId) {
+      const [revAgent] = await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.companyId, companyId),
+            eq(agents.id, input.reviewConfig.reviewerAgentId),
+          ),
+        )
+        .limit(1);
+      if (!revAgent) throw notFound("Reviewer agent not found in this company");
     }
     if (existing.localRecordId) {
       const [localRec] = await tx

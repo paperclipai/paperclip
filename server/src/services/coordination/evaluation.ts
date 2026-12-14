@@ -449,6 +449,16 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   for (const { rr, req } of attached) {
     if (req.archivedAt !== null) continue;
 
+    // Database-wide collection predicates without a self-blocking gate are already
+    // reconciled once via coordination_dependency_edges in reconcileDependentsForEntityInTx;
+    // skip scanning the entire database twice on a single-record patch.
+    const isDatabaseWideCollection =
+      beforeView !== null &&
+      !req.blocksWhenCel &&
+      req.predicate?.kind === "collection" &&
+      req.predicate.source.kind === "database";
+    if (isDatabaseWideCollection) continue;
+
     const { previousOutcome, evaluated } = await refreshRecordRequirementCacheInTx({
       tx,
       companyId,
@@ -467,22 +477,31 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
     if (!req.blocksWhenCel) continue;
     if (req.strength === "optional") continue;
 
-    const blocksAfter = evaluateCelBoolean(req.blocksWhenCel, {
-      r: afterView,
-      self: afterView,
-      rel: afterRelations,
-      now: nowIso,
-    });
-    if (!blocksAfter) continue;
+    let blocksAfter = false;
+    let blocksBefore = false;
+    try {
+      blocksAfter = evaluateCelBoolean(req.blocksWhenCel, {
+        r: afterView,
+        self: afterView,
+        rel: afterRelations,
+        now: nowIso,
+      });
+      if (!blocksAfter) continue;
 
-    const blocksBefore = beforeView
-      ? evaluateCelBoolean(req.blocksWhenCel, {
-          r: beforeView,
-          self: beforeView,
-          rel: afterRelations,
-          now: nowIso,
-        })
-      : false;
+      blocksBefore = beforeView
+        ? evaluateCelBoolean(req.blocksWhenCel, {
+            r: beforeView,
+            self: beforeView,
+            rel: afterRelations,
+            now: nowIso,
+          })
+        : false;
+    } catch {
+      // Fail closed on initial entry if blocksWhenCel errors at runtime,
+      // while avoiding a 500 crash on subsequent edits to existing records.
+      blocksAfter = true;
+      blocksBefore = Boolean(beforeView);
+    }
 
     // Rising-edge gate check: block entering the gated stage while unmet.
     // Editing a record already inside a stage (e.g. revising markdown after a review went stale) stays permitted.

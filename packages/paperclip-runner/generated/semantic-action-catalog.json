@@ -2473,7 +2473,8 @@
             "project",
             "task",
             "routine",
-            "skill"
+            "skill",
+            "record_database"
           ],
           "type": "string"
         }

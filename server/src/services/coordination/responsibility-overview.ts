@@ -25,20 +25,29 @@ import {
   type Db,
   type ResponsibilityPermissionRow,
 } from "@paperclipai/db";
-import type {
-  CoordinationRuleSegment,
-  IssueStatus,
-  RecordStatusGroup,
-  RecordStatusOption,
-  ResponsibilityAccessMode,
-  ResponsibilityCoordinationDatabaseRowPreview,
-  ResponsibilityCoordinationDatabaseSummary,
-  ResponsibilityCoordinationOverview,
-  ResponsibilityCoordinationRoutineSummary,
-  ResponsibilityCoordinationSkillSummary,
-  ResponsibilityMetricDirection,
-  ResponsibilityPermissionDto,
-  ResponsibilityPermissionPrincipalType,
+import {
+  RESPONSIBILITY_METRIC_STALE_DAYS,
+  formatResponsibilityMetricValue,
+  resolveResponsibilityMetricKind,
+  responsibilityAttainment,
+  responsibilityHealthFromAttainment,
+  responsibilityKindHasTarget,
+  responsibilityStatusRule,
+  type CoordinationRuleSegment,
+  type IssueStatus,
+  type RecordStatusGroup,
+  type RecordStatusOption,
+  type ResponsibilityAccessMode,
+  type ResponsibilityBarMetric,
+  type ResponsibilityCoordinationDatabaseRowPreview,
+  type ResponsibilityCoordinationDatabaseSummary,
+  type ResponsibilityCoordinationOverview,
+  type ResponsibilityCoordinationRoutineSummary,
+  type ResponsibilityCoordinationSkillSummary,
+  type ResponsibilityMetricDirection,
+  type ResponsibilityMetricSummary,
+  type ResponsibilityPermissionDto,
+  type ResponsibilityPermissionPrincipalType,
 } from "@paperclipai/shared";
 import { forbidden, notFound } from "../../errors.js";
 import {
@@ -47,7 +56,6 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
-import { buildMetricSummary, formatMetricValue, healthFromAttainment } from "../responsibilities.js";
 import { listRoutineEventTriggersForRoutinesInTx } from "./event-triggers.js";
 import { inspectWorkFrontier } from "./frontier.js";
 import { hydrateRequirementDtosInTx } from "./requirements.js";
@@ -73,6 +81,49 @@ export {
   putResponsibilityPermissions,
   putResponsibilityStandards,
 };
+
+const DAY_MS = 86_400_000;
+
+function buildMetricSummary(input: {
+  kind?: string | null;
+  name: string | null;
+  unit: string | null;
+  target: number | null;
+  low?: number | null;
+  high?: number | null;
+  current: number | null;
+  direction: ResponsibilityMetricDirection | null;
+  updatedAt: Date | null;
+}, now: Date = new Date()): ResponsibilityMetricSummary | null {
+  const name = input.name?.trim();
+  if (!name) return null;
+  const kind = resolveResponsibilityMetricKind(input.kind, input.unit);
+  const usesTarget = responsibilityKindHasTarget(kind);
+  const metric: ResponsibilityBarMetric = {
+    kind,
+    name,
+    unit: kind === "percentage" ? "%" : kind === "yes_no" ? null : input.unit?.trim() || null,
+    direction: usesTarget ? input.direction ?? "at_least" : null,
+    target: usesTarget ? input.target : null,
+    low: kind === "range" ? input.low ?? null : null,
+    high: kind === "range" ? input.high ?? null : null,
+  };
+  const updatedAt = input.updatedAt ? new Date(input.updatedAt) : null;
+  return {
+    ...metric,
+    current: input.current,
+    attainment: responsibilityAttainment(metric, input.current),
+    statusRule: responsibilityStatusRule(metric),
+    updatedAt,
+    stale:
+      input.current !== null &&
+      updatedAt !== null &&
+      now.getTime() - updatedAt.getTime() > RESPONSIBILITY_METRIC_STALE_DAYS * DAY_MS,
+  };
+}
+
+const formatMetricValue = formatResponsibilityMetricValue;
+const healthFromAttainment = responsibilityHealthFromAttainment;
 
 export async function getResponsibilityCoordinationOverview(
   db: Db,

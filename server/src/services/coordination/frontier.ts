@@ -65,6 +65,7 @@ export async function inspectWorkFrontier(
       await assertResponsibilityCoordinationAccessInTx({
         tx,
         responsibilityId: query.responsibilityId,
+        companyId,
         actor,
         action: "read",
       });
@@ -335,7 +336,11 @@ export async function inspectWorkFrontier(
             : (rr.reviewPhase ?? "not_requested")
           : (rr.reviewPhase ?? null);
 
-      if (rr.reviewPhase === "pending_review") {
+      if (
+        rr.reviewPhase === "pending_review" &&
+        rr.cachedOutcome === "unmet" &&
+        !rr.overrideOutcome
+      ) {
         pendingReviews.push({
           recordRequirementId: rr.id,
           requirementId: req.id,

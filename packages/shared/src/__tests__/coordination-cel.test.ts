@@ -63,6 +63,21 @@ describe("coordination CEL & predicate engine", () => {
     expect(inspected.referencedPropertyKeys).toEqual(["status"]);
     expect(inspected.depth).toBeLessThanOrEqual(24);
     expect(inspected.nodeCount).toBeLessThanOrEqual(256);
+
+    expect(
+      evaluateCelBoolean('r.title.matches("^GitHub.*Bots$")', {
+        r: makeRecord(),
+      }),
+    ).toBe(true);
+    expect(() => inspectAndValidateCelExpression("unknownFn(r.title)")).toThrow(
+      CoordinationCelValidationError,
+    );
+    expect(() => inspectAndValidateCelExpression("r.title.unknownMethod()")).toThrow(
+      CoordinationCelValidationError,
+    );
+    expect(() => inspectAndValidateCelExpression("1 + 2")).toThrow(
+      CoordinationCelValidationError,
+    );
   });
 
   it("rejects empty, malformed, deeply nested, or non-boolean CEL expressions", () => {

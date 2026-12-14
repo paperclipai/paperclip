@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import {
   databaseRequirementRules,
   recordRequirements,
@@ -18,7 +18,7 @@ import {
   type RequirementDto,
   type SetRecordRequirementsInput,
 } from "@paperclipai/shared";
-import { forbidden, notFound } from "../../errors.js";
+import { badRequest, forbidden, notFound } from "../../errors.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import {
   assertDatabasePermission,
@@ -130,7 +130,7 @@ export async function setRecordRequirements(
           .limit(1);
         reqRow = byId;
       } else if (item.requirementKey) {
-        const [byKey] = await tx
+        const candidates = await tx
           .select()
           .from(requirements)
           .where(
@@ -138,10 +138,31 @@ export async function setRecordRequirements(
               eq(requirements.companyId, companyId),
               eq(requirements.key, item.requirementKey),
               isNull(requirements.archivedAt),
+              or(
+                eq(requirements.scope, "reusable"),
+                and(
+                  eq(requirements.scope, "record_local"),
+                  eq(requirements.localRecordId, recordId),
+                ),
+              ),
             ),
-          )
-          .limit(1);
-        reqRow = byKey;
+          );
+        if (candidates.length > 1) {
+          throw badRequest(
+            `Requirement key '${item.requirementKey}' is ambiguous across reusable and record-local scopes; pass requirementId instead`,
+            { code: "ambiguous_requirement_key" },
+          );
+        }
+        reqRow = candidates[0];
+      }
+
+      if (
+        reqRow &&
+        reqRow.scope === "record_local" &&
+        reqRow.localRecordId &&
+        reqRow.localRecordId !== recordId
+      ) {
+        throw forbidden("Cannot attach another record's record_local requirement");
       }
 
       if (!reqRow) {
@@ -358,7 +379,13 @@ export async function listDatabaseRequirementRules(
     })
     .from(databaseRequirementRules)
     .innerJoin(requirements, eq(requirements.id, databaseRequirementRules.requirementId))
-    .leftJoin(responsibilities, eq(responsibilities.id, databaseRequirementRules.responsibilityId))
+    .leftJoin(
+      responsibilities,
+      and(
+        eq(responsibilities.id, databaseRequirementRules.responsibilityId),
+        eq(responsibilities.companyId, companyId),
+      ),
+    )
     .where(
       and(
         eq(databaseRequirementRules.companyId, companyId),
@@ -457,6 +484,19 @@ export async function putDatabaseRequirementRules(
         throw notFound("One or more referenced requirements were not found in this company");
       }
 
+      const respIds = [
+        ...new Set(input.rules.map((r) => r.responsibilityId).filter((v): v is string => Boolean(v))),
+      ];
+      if (respIds.length > 0) {
+        const foundResps = await tx
+          .select({ id: responsibilities.id })
+          .from(responsibilities)
+          .where(and(eq(responsibilities.companyId, companyId), inArray(responsibilities.id, respIds)));
+        if (foundResps.length !== respIds.length) {
+          throw notFound("One or more referenced responsibilities were not found in this company");
+        }
+      }
+
       const now = new Date();
       await tx.insert(databaseRequirementRules).values(
         input.rules.map((rule, idx) => ({
@@ -505,6 +545,7 @@ export async function getRequirement(
     await assertResponsibilityCoordinationAccessInTx({
       tx: db,
       responsibilityId: row.ownerResponsibilityId,
+      companyId,
       actor,
       action: "read",
     });
@@ -546,6 +587,7 @@ export async function listRequirements(
     await assertResponsibilityCoordinationAccessInTx({
       tx: db,
       responsibilityId: filters.responsibilityId,
+      companyId,
       actor,
       action: "read",
     });
