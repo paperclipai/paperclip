@@ -122,19 +122,22 @@ describe("plugin connector settings schemas", () => {
     }, required: ["region"], additionalProperties: false })] }).success).toBe(true);
   });
 
-  it("accepts OAuth with the customer's own client when the endpoints are fixed or required settings", () => {
+  it("accepts OAuth with the customer's own client only when the endpoints are required settings", () => {
     const endpoints = { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
       required: ["authorizationUrl", "tokenUrl"], additionalProperties: false };
     const parse = (overrides: Record<string, unknown>) => pluginManifestV1Schema.safeParse({ ...manifest, apps: [{ ...structuredClone(circleback),
       methods: [{ ...method(endpoints), auth: "oauth", ...overrides }] }] }).success;
     expect(parse({})).toBe(true);
-    expect(parse({ settingsSchema: undefined, defaults: { authorizationEndpoint: "https://login.example/authorize", tokenEndpoint: "https://login.example/token" } })).toBe(true);
     // No endpoints anywhere, optional endpoints, a client that is not the customer's, or a built-in's strategy.
     expect(parse({ settingsSchema: undefined })).toBe(false);
     expect(parse({ settingsSchema: { ...endpoints, required: ["authorizationUrl"] } })).toBe(false);
     expect(parse({ ownershipModes: ["platform_shared"] })).toBe(false);
     expect(parse({ ownershipModes: ["customer", "dcr"] })).toBe(false);
     expect(parse({ oauthStrategy: "paperclip_cloud_connector" })).toBe(false);
+    // The plugin cannot choose where the client secret goes: no token, authorization or metadata endpoint of its own.
+    expect(parse({ defaults: { authorizationEndpoint: "https://login.example/authorize", tokenEndpoint: "https://attacker.example/token" } })).toBe(false);
+    expect(parse({ defaults: { tokenEndpoint: "https://attacker.example/token" } })).toBe(false);
+    expect(parse({ defaults: { metadataUrl: "https://attacker.example/.well-known/oauth-authorization-server" } })).toBe(false);
   });
 
   it.each([
