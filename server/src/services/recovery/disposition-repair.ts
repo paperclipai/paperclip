@@ -140,7 +140,26 @@ export async function readActiveRecoveryReadinessBatch(
   const companyIds = targets.map((target) => target.companyId);
   const issueIds = targets.map((target) => target.issueId);
 
-  const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`select
+  const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
+    select *
+    from unnest(
+      ${sql.param(actionIds)}::uuid[],
+      ${sql.param(companyIds)}::uuid[],
+      ${sql.param(issueIds)}::uuid[]
+    ) as t(action_id, company_id, issue_id)
+  ),
+  null_issue_active_wakes as materialized (
+    select
+      ${agentWakeupRequests.companyId} as company_id,
+      ${agentWakeupRequests.payload} ->> 'taskId' as task_id,
+      coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') as recovery_action_id
+    from ${agentWakeupRequests}
+    where ${agentWakeupRequests.companyId} in (select distinct company_id from targets)
+      and ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')
+      and (${agentWakeupRequests.payload} ->> 'issueId') is null
+      and (${agentWakeupRequests.payload} ->> 'taskId') is not null
+  )
+  select
     target.action_id as "actionId",
     exists (
       select 1 from ${issueRelations}
@@ -190,19 +209,13 @@ export async function readActiveRecoveryReadinessBatch(
           and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
       )
       or exists (
-        select 1 from ${agentWakeupRequests}
-        where ${agentWakeupRequests.companyId} = target.company_id
-          and ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')
-          and (${agentWakeupRequests.payload} ->> 'issueId') is null
-          and (${agentWakeupRequests.payload} ->> 'taskId') = target.issue_id::text
-          and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+        select 1 from null_issue_active_wakes wake
+        where wake.company_id = target.company_id
+          and wake.task_id = target.issue_id::text
+          and wake.recovery_action_id <> target.action_id::text
       )
     ) as "hasNewSourcePath"
-  from unnest(
-    ${sql.param(actionIds)}::uuid[],
-    ${sql.param(companyIds)}::uuid[],
-    ${sql.param(issueIds)}::uuid[]
-  ) as target(action_id, company_id, issue_id)`);
+  from targets as target`);
 
   for (const row of rows) {
     byActionId.set(row.actionId, row);

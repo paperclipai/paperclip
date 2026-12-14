@@ -106,7 +106,7 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
     });
     db.$client.options.onnotice = () => {};
     db.$client.options.debug = (_connection, query, parameters) => {
-      if (capture && /^\s*select\b/i.test(query)) {
+      if (capture && /^\s*(select|with)\b/i.test(query)) {
         capturedQueries.push({ query, parameters: [...parameters] });
       }
     };
@@ -203,10 +203,14 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
       });
     }
 
+    const nullIssueActiveWakeCount = 100;
     await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, payload)
       select ${companyId}::uuid, ${agentId}::uuid, 'on_demand',
-        case when n <= 150 then 'queued' else 'completed' end,
-        jsonb_build_object('issueId', ${noiseIssueId}::text)
+        case when n <= 250 then 'queued' else 'completed' end,
+        case when n <= ${nullIssueActiveWakeCount}
+          then jsonb_build_object('taskId', ${noiseIssueId}::text)
+          else jsonb_build_object('issueId', ${noiseIssueId}::text)
+        end
       from generate_series(1, 5000) n`);
     await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, issue_id, status, context_snapshot)
       select ${companyId}::uuid, ${agentId}::uuid, ${noiseIssueId}::uuid,
@@ -281,9 +285,10 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
     );
 
     expect(readinessQueries.length).toBe(1);
-    expect(totalWakeupRowsExamined).toBeLessThanOrEqual(actionCount);
+    expect(totalWakeupRowsExamined).toBeLessThanOrEqual(nullIssueActiveWakeCount);
     expect(totalRunRowsExamined).toBeLessThanOrEqual(actionCount);
     expect(wakeupIndexes.has("agent_wakeup_requests_company_active_issue_idx")).toBe(true);
+    expect(wakeupIndexes.has("agent_wakeup_requests_company_active_null_issue_idx")).toBe(true);
     expect(runIndexes.has("heartbeat_runs_company_live_ctx_issue_idx")).toBe(true);
   }, 60_000);
 
