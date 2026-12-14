@@ -7,6 +7,7 @@ import {
   getAppStoreDefinition,
 } from "@paperclipai/shared";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
+import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate } from "@/lib/router";
 
@@ -67,14 +68,7 @@ function SelfHostedGoogleStory({
     });
 
     // Isolate each Storybook story from any handoff cached in sessionStorage or React Query by a previous story.
-    try {
-      for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
-        const key = window.sessionStorage.key(i);
-        if (key?.includes("agent-setup-handoff")) window.sessionStorage.removeItem(key);
-      }
-    } catch {
-      // Ignore storage access errors in restricted frames.
-    }
+    clearAgentSetupHandoffs();
     queryClient.removeQueries({ queryKey: ["agent-setup-progress-handoff"] });
     queryClient.removeQueries({ queryKey: ["agent-setup-progress"] });
 
