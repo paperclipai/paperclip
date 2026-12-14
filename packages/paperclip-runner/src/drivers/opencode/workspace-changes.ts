@@ -1,6 +1,9 @@
-import path from "node:path";
-
 import { canonicalOpenCodeDisplayToolName } from "../../provider-events.js";
+import {
+  boundedPatch,
+  countPatchLines,
+  relativeWorkspacePath,
+} from "../../tool-file-changes.js";
 
 export type OpenCodeWorkspaceFileOperation =
   | "create"
@@ -21,8 +24,8 @@ export interface OpenCodeWorkspaceFileChange {
 }
 
 const MAX_WORKSPACE_FILES = 2_000;
-const MAX_WORKSPACE_FILE_DIFF_CHARS = 262_144;
-const DIFF_TRUNCATION_SUFFIX = "\n… diff truncated by runner …\n";
+const MAX_WORKSPACE_FILE_DIFF_BYTES = 262_144;
+export const MAX_WORKSPACE_TURN_DIFF_CHARS = 262_144;
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -40,65 +43,13 @@ function nonNegativeIntegerOrNull(value: unknown): number | null {
     : null;
 }
 
-function boundDiff(value: unknown): { diff: string | null; diffTruncated?: boolean } {
+function boundFileDiff(value: unknown): { diff: string | null; diffTruncated?: boolean } {
   if (typeof value !== "string" || !value) return { diff: null };
-  if (value.length <= MAX_WORKSPACE_FILE_DIFF_CHARS) return { diff: value };
-  const maxPrefix = MAX_WORKSPACE_FILE_DIFF_CHARS - DIFF_TRUNCATION_SUFFIX.length;
-  const prefix = value.slice(0, maxPrefix);
-  const cut = prefix.lastIndexOf("\n");
-  const trimmed = cut > 0 ? prefix.slice(0, cut) : prefix;
+  const bounded = boundedPatch(value, MAX_WORKSPACE_FILE_DIFF_BYTES);
   return {
-    diff: `${trimmed}${DIFF_TRUNCATION_SUFFIX}`,
-    diffTruncated: true,
+    diff: bounded.diff,
+    ...(bounded.truncated ? { diffTruncated: true } : {}),
   };
-}
-
-export function normalizeOpenCodeWorkspaceRelativePath(
-  value: unknown,
-  workingRoots: readonly string[],
-): string | null {
-  if (typeof value !== "string" || !value.trim()) return null;
-  let candidate = value.trim().replace(/^file:\/\//, "").replaceAll("\\", "/");
-  if (/^[A-Za-z]:\//.test(candidate) || candidate.startsWith("/")) {
-    const absolute = path.posix.normalize(candidate);
-    const relativePath = workingRoots
-      .map((root) => path.posix.relative(root.replaceAll("\\", "/").replace(/\/+$/, ""), absolute))
-      .find(
-        (rel) =>
-          rel &&
-          rel !== "." &&
-          rel !== ".." &&
-          !rel.startsWith("../") &&
-          !path.posix.isAbsolute(rel),
-      );
-    if (!relativePath) return null;
-    candidate = relativePath;
-  }
-  candidate = path.posix.normalize(candidate);
-  if (
-    !candidate ||
-    candidate === "." ||
-    candidate.length > 1_024 ||
-    candidate.startsWith("/") ||
-    candidate.split("/").includes("..")
-  ) {
-    return null;
-  }
-  return candidate;
-}
-
-function countDiffLines(diff: string): { additions: number; deletions: number } {
-  let additions = 0;
-  let deletions = 0;
-  let inHunk = false;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) inHunk = false;
-    else if (line.startsWith("@@")) inHunk = true;
-    else if (!inHunk && (line.startsWith("+++ ") || line.startsWith("--- "))) continue;
-    else if (line.startsWith("+")) additions += 1;
-    else if (line.startsWith("-")) deletions += 1;
-  }
-  return { additions, deletions };
 }
 
 function patchFilesFromPart(
@@ -109,7 +60,7 @@ function patchFilesFromPart(
   return paths
     .slice(0, MAX_WORKSPACE_FILES)
     .flatMap((value): OpenCodeWorkspaceFileChange[] => {
-      const normalized = normalizeOpenCodeWorkspaceRelativePath(value, workingRoots);
+      const normalized = relativeWorkspacePath(value, workingRoots);
       if (!normalized) return [];
       return [
         {
@@ -134,19 +85,19 @@ function fileChangeFromDiffEntry(
   rawDeletions: unknown,
   workingRoots: readonly string[],
 ): OpenCodeWorkspaceFileChange | null {
-  const normalizedPath = normalizeOpenCodeWorkspaceRelativePath(rawPath, workingRoots);
+  const normalizedPath = relativeWorkspacePath(rawPath, workingRoots);
   if (!normalizedPath) return null;
   const previousPath =
     operation === "rename"
-      ? normalizeOpenCodeWorkspaceRelativePath(previousRawPath, workingRoots)
+      ? relativeWorkspacePath(previousRawPath, workingRoots)
       : null;
   const effectiveOperation: OpenCodeWorkspaceFileOperation =
     operation === "rename" && previousPath === null ? "modify" : operation;
-  const bounded = boundDiff(rawDiff);
+  const bounded = boundFileDiff(rawDiff);
   let additions = nonNegativeIntegerOrNull(rawAdditions);
   let deletions = nonNegativeIntegerOrNull(rawDeletions);
   if ((additions === null || deletions === null) && typeof rawDiff === "string" && rawDiff) {
-    const counted = countDiffLines(rawDiff);
+    const counted = countPatchLines(rawDiff);
     if (additions === null) additions = counted.additions;
     if (deletions === null) deletions = counted.deletions;
   }
@@ -228,11 +179,13 @@ export function openCodeWorkspaceFilesFromPart(
           operation === "rename"
             ? (entry.movePath ?? entry.relativePath ?? entry.filePath)
             : (entry.relativePath ?? entry.filePath);
+        const rawPatch =
+          typeof entry.patch === "string" ? entry.patch : entry.diff;
         const change = fileChangeFromDiffEntry(
           targetPath,
           operation,
           entry.filePath,
-          entry.diff,
+          rawPatch,
           entry.additions,
           entry.deletions,
           workingRoots,
@@ -242,6 +195,73 @@ export function openCodeWorkspaceFilesFromPart(
   }
 
   return [];
+}
+
+function mergeFileChange(
+  existing: OpenCodeWorkspaceFileChange,
+  incoming: OpenCodeWorkspaceFileChange,
+): OpenCodeWorkspaceFileChange {
+  const preservedOperation: OpenCodeWorkspaceFileOperation =
+    existing.operation === "create" && incoming.operation === "modify"
+      ? "create"
+      : incoming.operation;
+  const additions =
+    existing.additions !== null && incoming.additions !== null
+      ? existing.additions + incoming.additions
+      : null;
+  const deletions =
+    existing.deletions !== null && incoming.deletions !== null
+      ? existing.deletions + incoming.deletions
+      : null;
+
+  if (
+    existing.diff !== null &&
+    incoming.diff !== null &&
+    !existing.diffTruncated &&
+    !incoming.diffTruncated
+  ) {
+    const combined = boundFileDiff(
+      `${existing.diff.trimEnd()}\n${incoming.diff}`,
+    );
+    return {
+      ...incoming,
+      operation: preservedOperation,
+      additions,
+      deletions,
+      diff: combined.diff,
+      ...(combined.diffTruncated ? { diffTruncated: true } : {}),
+    };
+  }
+
+  return {
+    ...incoming,
+    operation: preservedOperation,
+    additions,
+    deletions,
+    diff: null,
+    ...(existing.diff !== null || incoming.diff !== null || existing.diffTruncated || incoming.diffTruncated
+      ? { diffTruncated: true }
+      : {}),
+  };
+}
+
+function applyTurnDiffBudget(
+  files: readonly OpenCodeWorkspaceFileChange[],
+): OpenCodeWorkspaceFileChange[] {
+  let remainingChars = MAX_WORKSPACE_TURN_DIFF_CHARS;
+  return files.map((file) => {
+    if (file.diff === null) return file;
+    if (file.diff.length <= remainingChars) {
+      remainingChars -= file.diff.length;
+      return file;
+    }
+    remainingChars = 0;
+    return {
+      ...file,
+      diff: null,
+      diffTruncated: true,
+    };
+  });
 }
 
 export function mergeOpenCodeWorkspaceChange(
@@ -264,30 +284,11 @@ export function mergeOpenCodeWorkspaceChange(
       mergedByPath.set(file.path, file);
       continue;
     }
-    const preservedOperation =
-      existing.operation === "create" && file.operation === "modify"
-        ? "create"
-        : file.operation;
-    const additions =
-      existing.additions !== null && file.additions !== null
-        ? existing.additions + file.additions
-        : file.additions ?? existing.additions;
-    const deletions =
-      existing.deletions !== null && file.deletions !== null
-        ? existing.deletions + file.deletions
-        : file.deletions ?? existing.deletions;
-    mergedByPath.set(file.path, {
-      ...file,
-      operation: preservedOperation,
-      additions,
-      deletions,
-      diff: file.diff ?? existing.diff,
-      ...(file.diffTruncated || (!file.diff && existing.diffTruncated)
-        ? { diffTruncated: true }
-        : {}),
-    });
+    mergedByPath.set(file.path, mergeFileChange(existing, file));
   }
-  const files = [...mergedByPath.values()].slice(0, MAX_WORKSPACE_FILES);
+  const files = applyTurnDiffBudget(
+    [...mergedByPath.values()].slice(0, MAX_WORKSPACE_FILES),
+  );
   if (files.length === 0) return null;
   const hasUnknownStats = files.some(
     (file) => file.additions === null || file.deletions === null,

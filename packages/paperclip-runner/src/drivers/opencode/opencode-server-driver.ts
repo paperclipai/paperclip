@@ -552,6 +552,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #normalizedSessionId: string;
   readonly #providerSessionId: string;
   readonly #workingDirectory: string;
+  readonly #workingRoots: readonly string[];
   readonly #harnessStateDirectory: string | undefined;
   readonly #runnerInstanceId: string;
   readonly #model: string;
@@ -672,6 +673,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#normalizedSessionId = input.normalizedSessionId;
     this.#providerSessionId = input.providerSessionId;
     this.#workingDirectory = input.workingDirectory;
+    this.#workingRoots = workspaceRootsFor(input.workingDirectory);
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#runnerInstanceId = input.runnerInstanceId;
     this.#model = input.model;
@@ -2281,7 +2283,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       text(record(part.state).status).toLowerCase() === "completed";
     const workspaceKey = `${turnId}:${partId}`;
     if (partType === "patch" || (isCompletedToolPart && !this.#recordedWorkspaceToolParts.has(workspaceKey))) {
-      const files = openCodeWorkspaceFilesFromPart(part, workspaceRootsFor(this.#workingDirectory));
+      const files = openCodeWorkspaceFilesFromPart(part, this.#workingRoots);
       const payload = mergeOpenCodeWorkspaceChange(
         this.#workspaceChangesByTurn.get(turnId),
         turnId,
@@ -2607,6 +2609,13 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(eventType)) {
       this.#clearEmptyResponseAckTimer();
+      if (refs.turnId) {
+        this.#workspaceChangesByTurn.delete(refs.turnId);
+        const turnPrefix = `${refs.turnId}:`;
+        for (const key of this.#recordedWorkspaceToolParts) {
+          if (key.startsWith(turnPrefix)) this.#recordedWorkspaceToolParts.delete(key);
+        }
+      }
       const performance = this.#runtime.performanceDiagnostics?.take(this.#performanceBoundaryMs);
       this.#performanceBoundaryMs = this.#now().getTime();
       if (performance) this.#emit("harness.diagnostic", performance, refs);

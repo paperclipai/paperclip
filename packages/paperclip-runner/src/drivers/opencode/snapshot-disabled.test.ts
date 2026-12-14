@@ -1,11 +1,15 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { PersistedHarnessSession } from "../../contracts/harness-driver.js";
 import { validatePrpEvent, type PrpEvent } from "../../protocol/replay-contract.js";
+import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
 import { OpenCodeServerDriver, resolvePinnedOpenCodeCommand } from "./opencode-server-driver.js";
 
 const TURN_TERMINAL_EVENT_TYPES = new Set([
@@ -135,14 +139,148 @@ async function startMockOpenRouterServer(script: MockChatStep[]): Promise<{
   };
 }
 
-function initGitWorkspace(workspace: string): Promise<void> {
+async function initGitWorkspace(workspace: string): Promise<void> {
   execFileSync("git", ["init"], { cwd: workspace, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workspace, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: workspace, stdio: "ignore" });
-  return writeFile(join(workspace, "tracked.txt"), "baseline\n", "utf8").then(() => {
-    execFileSync("git", ["add", "tracked.txt"], { cwd: workspace, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "initial"], { cwd: workspace, stdio: "ignore" });
+  await writeFile(join(workspace, "tracked.txt"), "baseline\n", "utf8");
+  execFileSync("git", ["add", "tracked.txt"], { cwd: workspace, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: workspace, stdio: "ignore" });
+}
+
+async function createLegacySnapshotEnabledSession(input: {
+  root: string;
+  workspace: string;
+  harnessStateDirectory: string;
+  normalizedSessionId: string;
+  proxyUrl: string;
+}): Promise<PersistedHarnessSession> {
+  const sessionStateRoot = join(
+    input.harnessStateDirectory,
+    "opencode",
+    harnessStateSessionDirectoryName(input.normalizedSessionId),
+  );
+  const dataHome = join(sessionStateRoot, "data");
+  const configHome = join(input.root, "legacy-config");
+  const cacheHome = join(input.root, "legacy-cache");
+  const isolatedHome = join(input.root, "legacy-home");
+  await Promise.all([
+    mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 }),
+    mkdir(dataHome, { recursive: true, mode: 0o700 }),
+    mkdir(cacheHome, { recursive: true, mode: 0o700 }),
+    mkdir(isolatedHome, { recursive: true, mode: 0o700 }),
+  ]);
+  await writeFile(join(sessionStateRoot, "workspace"), `${input.workspace}\n`, { mode: 0o600 });
+  await writeFile(
+    join(configHome, "opencode", "opencode.json"),
+    JSON.stringify({
+      $schema: "https://opencode.ai/config.json",
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      small_model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      share: "disabled",
+      autoupdate: false,
+      instructions: [],
+      plugin: [],
+      provider: {
+        openrouter: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "OpenRouter",
+          options: { baseURL: input.proxyUrl, apiKey: "legacy-proxy-token" },
+          models: {
+            "deepseek/deepseek-v4-flash-0731": { name: "deepseek/deepseek-v4-flash-0731" },
+          },
+        },
+      },
+      permission: { "*": "allow" },
+    }),
+    { mode: 0o600 },
+  );
+
+  const child = spawn(
+    resolvePinnedOpenCodeCommand(),
+    ["serve", "--hostname", "127.0.0.1", "--port", "0"],
+    {
+      cwd: input.workspace,
+      env: {
+        PATH: process.env.PATH,
+        HOME: isolatedHome,
+        XDG_CONFIG_HOME: configHome,
+        XDG_DATA_HOME: dataHome,
+        XDG_CACHE_HOME: cacheHome,
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENCODE_DISABLE_MODELS_FETCH: "true",
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+        OPENCODE_SERVER_USERNAME: "paperclip",
+        OPENCODE_SERVER_PASSWORD: "legacy-password",
+        NO_PROXY: "127.0.0.1,localhost",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let output = "";
+  child.stdout?.on("data", (chunk) => {
+    output = `${output}${chunk}`.slice(-16_384);
   });
+  child.stderr?.on("data", (chunk) => {
+    output = `${output}${chunk}`.slice(-16_384);
+  });
+  const exited = once(child, "exit");
+  try {
+    let baseUrl: string | undefined;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      baseUrl = output.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+      if (baseUrl) break;
+      await delay(50);
+    }
+    if (!baseUrl) throw new Error(`Legacy OpenCode failed to start: ${output}`);
+
+    const headers = {
+      Authorization: `Basic ${Buffer.from("paperclip:legacy-password").toString("base64")}`,
+      "Content-Type": "application/json",
+    };
+    const created = await (
+      await fetch(`${baseUrl}/session`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ title: "Legacy snapshot session" }),
+      })
+    ).json() as { id: string };
+
+    await fetch(`${baseUrl}/session/${encodeURIComponent(created.id)}/prompt_async`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: { providerID: "openrouter", modelID: "deepseek/deepseek-v4-flash-0731" },
+        parts: [{ type: "text", text: "Initial legacy turn." }],
+      }),
+    });
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const messages = await (
+        await fetch(`${baseUrl}/session/${encodeURIComponent(created.id)}/message`, { headers })
+      ).json() as Array<{ info?: { role?: string; finish?: string } }>;
+      if (messages.some((message) => message.info?.role === "assistant" && message.info?.finish === "stop")) {
+        break;
+      }
+      await delay(50);
+    }
+
+    return {
+      driverKind: "opencode_server",
+      driverSessionId: created.id,
+      providerSessionId: created.id,
+      runId: "run-upgrade-1",
+      normalizedSessionId: input.normalizedSessionId,
+      harnessStateDirectory: input.harnessStateDirectory,
+      activeTurnId: null,
+      lastSourceSequence: 0,
+      semanticResult: null,
+      terminalTurns: [],
+    };
+  } finally {
+    child.kill("SIGKILL");
+    await exited;
+  }
 }
 
 describe("OpenCodeServerDriver snapshot disabling", () => {
@@ -313,7 +451,7 @@ describe("OpenCodeServerDriver snapshot disabling", () => {
     }
   }, 30_000);
 
-  it("recovers a persisted session saved without snapshot: false and completes subsequent and mid-run turns under snapshot: false", async () => {
+  it("recovers a persisted session saved under legacy snapshot-enabled settings and completes subsequent and mid-run turns under snapshot: false", async () => {
     const rawRoot = await mkdtemp(join(tmpdir(), "paperclip-opencode-upgrade-"));
     roots.push(rawRoot);
     const root = await realpath(rawRoot);
@@ -327,40 +465,32 @@ describe("OpenCodeServerDriver snapshot disabling", () => {
     await initGitWorkspace(workspace);
 
     const upstream = await startMockOpenRouterServer([
-      { kind: "text", content: "Initial turn complete." },
+      { kind: "text", content: "Legacy snapshot turn complete." },
       { kind: "text", content: "Recovered turn complete." },
       { kind: "text", content: "Mid-run cutover turn complete." },
     ]);
 
-    let firstSession: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
     let recoveredSession: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
     let midRunSession: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
     let continuedSession: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
     try {
-      const driver = new OpenCodeServerDriver({
-        model: "openrouter/deepseek/deepseek-v4-flash-0731",
-        command: resolvePinnedOpenCodeCommand(),
-        runtimeDirectory,
+      const legacySnapshot = await createLegacySnapshotEnabledSession({
+        root,
+        workspace,
         harnessStateDirectory,
-        environment: {
-          PATH: process.env.PATH,
-          PAPERCLIP_OPENROUTER_PROXY_URL: upstream.proxyUrl,
-          PAPERCLIP_OPENROUTER_PROXY_TOKEN: "synthetic-proxy-token",
-        },
-      });
-      firstSession = await driver.openSession({
-        runId: "run-upgrade-1",
         normalizedSessionId: "upgrade-session",
-        workingDirectory: workspace,
+        proxyUrl: upstream.proxyUrl,
       });
-      await firstSession.startTurn({ message: { role: "user", text: "First turn." } });
-      expect((await collectTurnEvents(firstSession.events())).at(-1)?.eventType).toBe("turn.completed");
-      const savedSnapshot = await firstSession.snapshot();
-      await firstSession.close({ reason: "simulate upgrade restart" });
-      firstSession = undefined;
 
-      const configPath = join(runtimeDirectory, "upgrade-session", "config", "opencode", "opencode.json");
-      await expect(stat(configPath)).rejects.toMatchObject({ code: "ENOENT" });
+      const legacySnapshotDir = join(
+        harnessStateDirectory,
+        "opencode",
+        harnessStateSessionDirectoryName("upgrade-session"),
+        "data",
+        "opencode",
+        "snapshot",
+      );
+      expect((await stat(legacySnapshotDir)).isDirectory()).toBe(true);
 
       const upgradedDriver = new OpenCodeServerDriver({
         model: "openrouter/deepseek/deepseek-v4-flash-0731",
@@ -373,9 +503,10 @@ describe("OpenCodeServerDriver snapshot disabling", () => {
           PAPERCLIP_OPENROUTER_PROXY_TOKEN: "synthetic-proxy-token",
         },
       });
-      const recovery = await upgradedDriver.recoverSession(savedSnapshot);
+      const recovery = await upgradedDriver.recoverSession(legacySnapshot);
       expect(recovery.recovered).toBe(true);
       recoveredSession = recovery.session;
+      const configPath = join(runtimeDirectory, "upgrade-session", "config", "opencode", "opencode.json");
       const rewrittenConfig = JSON.parse(await readFile(configPath, "utf8"));
       expect(rewrittenConfig.snapshot).toBe(false);
 
@@ -406,7 +537,7 @@ describe("OpenCodeServerDriver snapshot disabling", () => {
       midRunSession = midRunRecovery.session;
       expect((await midRunSession!.snapshot()).activeTurnId).toBe("turn-in-flight-cutover");
       expect(await midRunSession!.reconcile?.()).toMatchObject({
-        sessionId: savedSnapshot.providerSessionId,
+        sessionId: legacySnapshot.providerSessionId,
       });
       await midRunSession!.close({ reason: "reconciled mid-run session" });
       midRunSession = undefined;
@@ -421,7 +552,6 @@ describe("OpenCodeServerDriver snapshot disabling", () => {
       const midRunEvents = await collectTurnEvents(continuedSession!.events());
       expect(midRunEvents.at(-1)?.eventType).toBe("turn.completed");
     } finally {
-      await firstSession?.close({ reason: "cleanup" });
       await recoveredSession?.close({ reason: "cleanup" });
       await midRunSession?.close({ reason: "cleanup" });
       await continuedSession?.close({ reason: "cleanup" });
