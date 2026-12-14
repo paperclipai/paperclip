@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import express from "express";
 import request from "supertest";
@@ -501,7 +501,7 @@ describe("GET /api/cloud/stacks", () => {
 });
 
 describe("GET /api/cloud/stacks credential handling", () => {
-  async function listen(handler: Parameters<typeof createServer>[0]) {
+  async function listen(handler: RequestListener) {
     const server = createServer(handler);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     return { server, origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
