@@ -155,7 +155,8 @@ export async function authorizeUpgrade(
   if (!token) {
     if (opts.deploymentMode === "local_trusted") {
       const operator = localOperatorCredential();
-      if (operator.required && !operator.hasBrowserToken(url.searchParams.get(LOCAL_OPERATOR_SOCKET_PARAM))) return null;
+      const socketToken = new URL(req.url ?? "/", "http://localhost").searchParams.get(LOCAL_OPERATOR_SOCKET_PARAM);
+      if (operator.required && !operator.hasBrowserToken(socketToken)) return null;
       if (!(await localAgentProcessBoundary().grantsImplicitBoard(req.socket))) return null;
       return {
         companyId,

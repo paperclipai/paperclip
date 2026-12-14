@@ -120,9 +120,8 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
       try {
         const upgrade = (query: string) => authorizeUpgrade(
           {} as Db,
-          { headers: {}, socket } as never,
+          { headers: {}, socket, url: `/api/companies/company-1/events/ws${query}` } as never,
           "company-1",
-          new URL(`http://127.0.0.1/api/companies/company-1/events/ws${query}`),
           { deploymentMode: "local_trusted" },
         );
         expect(await upgrade("")).toBeNull();
