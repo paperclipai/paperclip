@@ -452,7 +452,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # node_modules, so the rest of /app is copied without it.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --exclude=**/node_modules --from=build /app /app
-COPY --chown=node:node --from=prod-deps /package-modules/ /app/
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
 COPY --chown=node:node --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 # Managed plugin workers start with tsx's loader from server/node_modules
 # (server/src/services/bundled-plugin-runtime.ts). Fail the build if the
