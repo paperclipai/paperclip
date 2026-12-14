@@ -111,6 +111,11 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
+import { workspaceRootsFor } from "../../tool-file-changes.js";
+import {
+  mergeOpenCodeWorkspaceChange,
+  openCodeWorkspaceFilesFromPart,
+} from "./workspace-changes.js";
 import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
@@ -547,6 +552,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #normalizedSessionId: string;
   readonly #providerSessionId: string;
   readonly #workingDirectory: string;
+  readonly #workingRoots: readonly string[];
   readonly #harnessStateDirectory: string | undefined;
   readonly #runnerInstanceId: string;
   readonly #model: string;
@@ -631,6 +637,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #interruptedTurnId: string | null = null;
   #pendingToolCalls = 0;
   readonly #runningNativeToolParts = new Set<string>();
+  readonly #recordedWorkspaceToolParts = new Set<string>();
   #abort = new AbortController();
 
   constructor(input: {
@@ -666,6 +673,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#normalizedSessionId = input.normalizedSessionId;
     this.#providerSessionId = input.providerSessionId;
     this.#workingDirectory = input.workingDirectory;
+    this.#workingRoots = workspaceRootsFor(input.workingDirectory);
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#runnerInstanceId = input.runnerInstanceId;
     this.#model = input.model;
@@ -2270,38 +2278,23 @@ class OpenCodeHarnessSession implements HarnessSession {
       // counts as this turn's work.
       if (turnId === this.#activeTurnId) this.#toolWorkTurnId = turnId;
     }
-    if (partType === "patch") {
-      const paths = Array.isArray(part.files) ? part.files : [];
-      const files = paths
-        .slice(0, 2_000)
-        .flatMap((value): Record<string, unknown>[] => {
-          const path = text(value).replaceAll("\\", "/");
-          if (!path || path.startsWith("/") || path.split("/").includes(".."))
-            return [];
-          return [
-            {
-              path,
-              operation: "modify",
-              previousPath: null,
-              additions: null,
-              deletions: null,
-              binary: false,
-              diff: null,
-            },
-          ];
-        });
-      if (files.length > 0) {
-        const previous = this.#workspaceChangesByTurn.get(turnId);
-        const payload = {
-          schema: "paperclip.workspace.diff.v1",
-          changeSetId: `${turnId}:workspace`,
-          revision: Number(record(previous).revision ?? 0) + 1,
-          source: "harness_reported",
-          complete: false,
-          files,
-          totals: { files: files.length, additions: null, deletions: null },
-          patchArtifactRef: null,
-        };
+    const isCompletedToolPart =
+      ["tool", "tool-call", "tool_call"].includes(partType) &&
+      text(record(part.state).status).toLowerCase() === "completed";
+    const workspaceKey = `${turnId}:${partId}`;
+    if (
+      turnId === this.#activeTurnId &&
+      (partType === "patch" ||
+        (isCompletedToolPart && !this.#recordedWorkspaceToolParts.has(workspaceKey)))
+    ) {
+      const files = openCodeWorkspaceFilesFromPart(part, this.#workingRoots);
+      const payload = mergeOpenCodeWorkspaceChange(
+        this.#workspaceChangesByTurn.get(turnId),
+        turnId,
+        files,
+      );
+      if (payload) {
+        if (isCompletedToolPart) this.#recordedWorkspaceToolParts.add(workspaceKey);
         this.#workspaceChangesByTurn.set(turnId, payload);
         this.#emit("workspace.change.updated", payload, {
           turnId,
@@ -2620,6 +2613,13 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(eventType)) {
       this.#clearEmptyResponseAckTimer();
+      if (refs.turnId) {
+        this.#workspaceChangesByTurn.delete(refs.turnId);
+        const turnPrefix = `${refs.turnId}:`;
+        for (const key of this.#recordedWorkspaceToolParts) {
+          if (key.startsWith(turnPrefix)) this.#recordedWorkspaceToolParts.delete(key);
+        }
+      }
       const performance = this.#runtime.performanceDiagnostics?.take(this.#performanceBoundaryMs);
       this.#performanceBoundaryMs = this.#now().getTime();
       if (performance) this.#emit("harness.diagnostic", performance, refs);
@@ -2795,6 +2795,7 @@ async function startRuntime(input: {
       small_model: input.options.model,
       share: "disabled",
       autoupdate: false,
+      snapshot: false,
       ...(performanceDiagnostics ? { experimental: { openTelemetry: true } } : {}),
       // The configured entry is already composed exactly once into the session
       // system prompt; siblings remain available through the read-only root.
