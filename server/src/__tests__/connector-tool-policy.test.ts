@@ -92,7 +92,6 @@ describe("reviewed connector risk dispatch", () => {
   });
 
   it("classifies Remembrance's rating, feedback, and outcome tools as writes the generic verbs miss", () => {
-    // Red without the reviewed policy: "submit" and "report" are not generic write verbs.
     expect(classifyRisk({ name: "submit_feedback" }, "custom")).toBe("read");
     expect(classifyRisk({ name: "report_task_outcome" }, "custom")).toBe("read");
     for (const name of ["submit_query_feedback", "submit_feedback", "report_task_outcome"]) {
@@ -104,7 +103,6 @@ describe("reviewed connector risk dispatch", () => {
       expect(classifyRisk({ name }, "remembrance")).toBe("read");
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "remembrance")).toBe("read");
     }
-    // Unreviewed names stay writes even when the provider hints read-only, and are quarantined.
     expect(classifyRisk({ name: "future_tool", annotations: { readOnlyHint: true } }, "remembrance")).toBe("write");
     expect(classifyRisk({ name: "query_skills", annotations: { readOnlyHint: false } }, "remembrance")).toBe("write");
     expect(classifyRisk({ name: "query_skills", annotations: { destructiveHint: true } }, "remembrance")).toBe("destructive");
