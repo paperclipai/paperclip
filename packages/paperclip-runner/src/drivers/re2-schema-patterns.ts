@@ -197,47 +197,99 @@ function nonNullSchemaTypes(type: Json): string[] {
   return [];
 }
 
+function resolveLocalRef(ref: string, root: Json): Record<string, Json> | null {
+  if (!ref.startsWith("#/") || !isPlainSchemaObject(root)) return null;
+  let current: Json = root;
+  for (const segment of ref.slice(2).split("/")) {
+    if (!isPlainSchemaObject(current)) return null;
+    const decoded = segment.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (!Object.prototype.hasOwnProperty.call(current, decoded)) return null;
+    current = current[decoded];
+  }
+  return isPlainSchemaObject(current) ? current : null;
+}
+
+function extractStringEnumValues(schema: Json): string[] | null {
+  if (!isPlainSchemaObject(schema)) return null;
+  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every((value): value is string => typeof value === "string")) {
+    return schema.enum;
+  }
+  if (typeof schema.const === "string") {
+    return [schema.const];
+  }
+  return null;
+}
+
 function resolveSimpleItemType(schema: Json): string | null {
   if (!isPlainSchemaObject(schema)) return null;
   const types = nonNullSchemaTypes(schema.type);
   if (types.length === 1) return types[0]!;
-  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every((value) => typeof value === "string")) {
-    return "string";
-  }
+  if (extractStringEnumValues(schema)) return "string";
   if ("const" in schema) return inferJsonSchemaType(schema.const);
   if (isPlainSchemaObject(schema.properties)) return "object";
   return null;
 }
 
-function normalizeArrayItemsFromBranches(branches: Json[]): Record<string, Json> {
+function normalizeArrayItemsFromBranches(
+  branches: Json[],
+  root: Json,
+  seenRefs: ReadonlySet<string>,
+): Record<string, Json> {
   const nonNullBranches = branches.filter(
     (branch) => !(isPlainSchemaObject(branch) && branch.type === "null"),
   );
   if (nonNullBranches.length === 0) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
   if (nonNullBranches.length === 1) {
-    return normalizeArrayItems(nonNullBranches[0]);
+    return normalizeArrayItems(nonNullBranches[0], root, seenRefs);
   }
-  const resolvedTypes = nonNullBranches.map(resolveSimpleItemType);
+  const resolvedBranches = nonNullBranches.map((branch) =>
+    isPlainSchemaObject(branch) && typeof branch.$ref === "string"
+      ? normalizeArrayItems(branch, root, seenRefs)
+      : branch,
+  );
+  const enumParts = resolvedBranches.map(extractStringEnumValues);
+  if (enumParts.every((part): part is string[] => part !== null)) {
+    const merged = Array.from(new Set(enumParts.flat()));
+    return { enum: merged };
+  }
+  const resolvedTypes = resolvedBranches.map(resolveSimpleItemType);
   const firstType = resolvedTypes[0];
   if (firstType && resolvedTypes.every((entry) => entry === firstType)) {
     return firstType === "array"
       ? { type: "array", items: { ...DEFAULT_ARRAY_ITEM_SCHEMA } }
       : { type: firstType };
   }
+  const firstResolvableIndex = resolvedTypes.findIndex((entry) => entry !== null);
+  if (firstResolvableIndex >= 0) {
+    return normalizeArrayItems(resolvedBranches[firstResolvableIndex], root, seenRefs);
+  }
   return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
 }
 
-function normalizeArrayItems(value: Json): Record<string, Json> {
+function normalizeArrayItems(
+  value: Json,
+  root: Json,
+  seenRefs: ReadonlySet<string>,
+): Record<string, Json> {
   if (Array.isArray(value)) {
-    return normalizeArrayItemsFromBranches(value);
+    return normalizeArrayItemsFromBranches(value, root, seenRefs);
   }
   if (!isPlainSchemaObject(value) || Object.keys(value).length === 0) {
     return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
   }
-  if (typeof value.type === "string" && value.type !== "null") {
-    return value;
-  }
   if (typeof value.$ref === "string" && value.$ref.length > 0) {
+    if (seenRefs.has(value.$ref)) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    const target = resolveLocalRef(value.$ref, root);
+    if (!target) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    const nextSeen = new Set(seenRefs);
+    nextSeen.add(value.$ref);
+    return normalizeArrayItems(compactSchemaNode(target, root, nextSeen), root, nextSeen);
+  }
+  if (typeof value.type === "string" && value.type !== "null") {
     return value;
   }
   if (Array.isArray(value.enum) && value.enum.length > 0) {
@@ -248,10 +300,10 @@ function normalizeArrayItems(value: Json): Record<string, Json> {
   }
   if (Array.isArray(value.type)) {
     const types = nonNullSchemaTypes(value.type);
-    if (types.length === 1) {
+    if (types.length >= 1) {
       const normalized: Record<string, Json> = { ...value, type: types[0]! };
       if (types[0] === "array") {
-        normalized.items = normalizeArrayItems(normalized.items);
+        normalized.items = normalizeArrayItems(normalized.items, root, seenRefs);
       }
       return normalized;
     }
@@ -262,7 +314,7 @@ function normalizeArrayItems(value: Json): Record<string, Json> {
     if (!inferredType) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
     const normalized: Record<string, Json> = { ...value, type: inferredType };
     if (inferredType === "array") {
-      normalized.items = normalizeArrayItems(normalized.items);
+      normalized.items = normalizeArrayItems(normalized.items, root, seenRefs);
     }
     return normalized;
   }
@@ -272,22 +324,17 @@ function normalizeArrayItems(value: Json): Record<string, Json> {
       ? value.oneOf
       : null;
   if (unionBranches) {
-    return normalizeArrayItemsFromBranches(unionBranches);
+    return normalizeArrayItemsFromBranches(unionBranches, root, seenRefs);
   }
   return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
 }
 
-/**
- * Compact a JSON Schema for MCP clients with a tight total tool-declaration
- * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
- * drops large tools like `paperclip_finish` when the server overflows).
- * Drops metadata/format/pattern/range keywords from schema nodes while
- * preserving all property names (including keys named `description` or
- * `title`), nullable types, literal `enum`/`const` values, and `required`
- * lists. Calls are still validated against the original full schema.
- */
-export function compactToolInputSchema(schema: Json): Json {
-  if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
+function compactSchemaNode(
+  schema: Json,
+  root: Json,
+  seenRefs: ReadonlySet<string>,
+): Json {
+  if (Array.isArray(schema)) return schema.map((entry) => compactSchemaNode(entry, root, seenRefs));
   if (schema === null || typeof schema !== "object") return schema;
   const record = schema as Record<string, Json>;
   const hasStringEnumOrConst =
@@ -302,16 +349,36 @@ export function compactToolInputSchema(schema: Json): Json {
       result[key] = structuredClone(value);
     } else if ((key === "patternProperties" || SCHEMA_MAP_KEYWORDS.has(key)) && value !== null && typeof value === "object" && !Array.isArray(value)) {
       const entries: Record<string, Json> = {};
+      const isDefsMap = key === "$defs" || key === "definitions";
       for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
-        entries[propName] = compactToolInputSchema(propSchema);
+        if (isDefsMap) {
+          const entrySeen = new Set(seenRefs);
+          entrySeen.add(`#/${key}/${propName.replace(/~/g, "~0").replace(/\//g, "~1")}`);
+          entries[propName] = compactSchemaNode(propSchema, root, entrySeen);
+        } else {
+          entries[propName] = compactSchemaNode(propSchema, root, seenRefs);
+        }
       }
       result[key] = entries;
     } else {
-      result[key] = compactToolInputSchema(value);
+      result[key] = compactSchemaNode(value, root, seenRefs);
     }
   }
   if (isArraySchemaType(result.type)) {
-    result.items = normalizeArrayItems(result.items);
+    result.items = normalizeArrayItems(result.items, root, seenRefs);
   }
   return result;
+}
+
+/**
+ * Compact a JSON Schema for MCP clients with a tight total tool-declaration
+ * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
+ * drops large tools like `paperclip_finish` when the server overflows).
+ * Drops metadata/format/pattern/range keywords from schema nodes while
+ * preserving all property names (including keys named `description` or
+ * `title`), nullable types, literal `enum`/`const` values, and `required`
+ * lists. Calls are still validated against the original full schema.
+ */
+export function compactToolInputSchema(schema: Json): Json {
+  return compactSchemaNode(schema, schema, new Set());
 }

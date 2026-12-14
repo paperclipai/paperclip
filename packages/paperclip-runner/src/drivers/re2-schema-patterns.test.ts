@@ -508,6 +508,16 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
 it("adds Gemini-compatible items to array schemas lacking a non-empty object items schema while preserving original call validation", async () => {
   const rawSchema = {
     type: "object",
+    $defs: {
+      Block: { type: "object", description: "Block def", properties: { id: { type: "string" } } },
+      Tag: { type: "string", description: "Tag def" },
+      Node: {
+        type: "object",
+        properties: {
+          children: { type: "array", items: { $ref: "#/$defs/Node" } },
+        },
+      },
+    },
     properties: {
       blocks: { type: "array" },
       ops: { type: "array" },
@@ -518,13 +528,19 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
       tupleItems: { type: "array", items: [{ type: "string" }, { type: "number" }] },
       homogeneousTupleItems: { type: "array", items: [{ type: "string" }, { type: "string" }] },
       nullableStringItems: { type: "array", items: { type: ["string", "null"] } },
+      multiTypePrimitiveItems: { type: "array", items: { type: ["number", "string"] } },
       nullableAnyOfNumberItems: { type: "array", items: { anyOf: [{ type: "number" }, { type: "null" }] } },
       nullableOneOfBooleanItems: { type: "array", items: { oneOf: [{ type: "boolean" }, { type: "null" }] } },
-      heterogeneousAnyOfItems: { type: "array", items: { anyOf: [{ type: "string" }, { type: "object" }] } },
+      heterogeneousAnyOfItems: { type: "array", items: { anyOf: [{ type: "string" }, { type: "number" }] } },
+      enumUnionItems: { type: "array", items: { anyOf: [{ enum: ["a"] }, { enum: ["b", "a"] }] } },
+      constUnionItems: { type: "array", items: { oneOf: [{ const: "x" }, { const: "y" }, { type: "null" }] } },
       constStringItems: { type: "array", items: { type: "string", const: "only" } },
       constNumberItems: { type: "array", items: { const: 42 } },
       nestedArray: { type: "array", items: { type: "array" } },
       refItems: { type: "array", items: { $ref: "#/$defs/Block" } },
+      refPrimitiveItems: { type: "array", items: { $ref: "#/$defs/Tag" } },
+      recursiveRefItems: { type: "array", items: { $ref: "#/$defs/Node" } },
+      unresolvedRefItems: { type: "array", items: { $ref: "#/$defs/Missing" } },
       propertiesOnlyItems: { type: "array", items: { properties: { id: { type: "string" } } } },
       typedStrings: { type: "array", items: { type: "string", description: "Tag" } },
       enumStrings: { type: "array", items: { type: "string", enum: ["a", "b"] } },
@@ -542,12 +558,15 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
   expect(compacted.properties.emptyItems).toEqual({ type: "array", items: { type: "object" } });
   expect(compacted.properties.metadataOnlyItems).toEqual({ type: "array", items: { type: "object" } });
   expect(compacted.properties.booleanItems).toEqual({ type: "array", items: { type: "object" } });
-  expect(compacted.properties.tupleItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.tupleItems).toEqual({ type: "array", items: { type: "string" } });
   expect(compacted.properties.homogeneousTupleItems).toEqual({ type: "array", items: { type: "string" } });
   expect(compacted.properties.nullableStringItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.multiTypePrimitiveItems).toEqual({ type: "array", items: { type: "number" } });
   expect(compacted.properties.nullableAnyOfNumberItems).toEqual({ type: "array", items: { type: "number" } });
   expect(compacted.properties.nullableOneOfBooleanItems).toEqual({ type: "array", items: { type: "boolean" } });
-  expect(compacted.properties.heterogeneousAnyOfItems).toEqual({ type: "array", items: { type: "object" } });
+  expect(compacted.properties.heterogeneousAnyOfItems).toEqual({ type: "array", items: { type: "string" } });
+  expect(compacted.properties.enumUnionItems).toEqual({ type: "array", items: { enum: ["a", "b"] } });
+  expect(compacted.properties.constUnionItems).toEqual({ type: "array", items: { enum: ["x", "y"] } });
   expect(compacted.properties.constStringItems).toEqual({ type: "array", items: { type: "string", const: "only" } });
   expect(compacted.properties.constNumberItems).toEqual({ type: "array", items: { type: "number", const: 42 } });
   expect(compacted.properties.nestedArray).toEqual({
@@ -556,7 +575,24 @@ it("adds Gemini-compatible items to array schemas lacking a non-empty object ite
   });
   expect(compacted.properties.refItems).toEqual({
     type: "array",
-    items: { $ref: "#/$defs/Block" },
+    items: { type: "object", properties: { id: { type: "string" } } },
+  });
+  expect(compacted.properties.refPrimitiveItems).toEqual({
+    type: "array",
+    items: { type: "string" },
+  });
+  expect(compacted.properties.recursiveRefItems).toEqual({
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        children: { type: "array", items: { type: "object" } },
+      },
+    },
+  });
+  expect(compacted.properties.unresolvedRefItems).toEqual({
+    type: "array",
+    items: { type: "object" },
   });
   expect(compacted.properties.propertiesOnlyItems).toEqual({
     type: "array",
