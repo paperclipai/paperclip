@@ -59,7 +59,7 @@ function clippingAncestor(node: Element) {
   return null;
 }
 
-async function renderDialog() {
+async function renderDialog(onOpenChange: (open: boolean) => void = () => {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -69,7 +69,7 @@ async function renderDialog() {
       <QueryClientProvider client={client}>
         <RoutineRunVariablesDialog
           open
-          onOpenChange={() => {}}
+          onOpenChange={onOpenChange}
           companyId="company"
           routineName="Keep model catalogs and sandbox harnesses current"
           projects={projects}
@@ -86,7 +86,8 @@ async function renderDialog() {
 }
 
 it("lets the project menu extend outside the run dialog so every option stays visible", async () => {
-  await renderDialog();
+  const onOpenChange = vi.fn();
+  await renderDialog(onOpenChange);
   expect(document.body.textContent).toContain("Run routine");
 
   await act(async () => {
@@ -106,6 +107,7 @@ it("lets the project menu extend outside the run dialog so every option stays vi
 
   expect(document.body.textContent).toContain("Run routine");
   expect(fieldTrigger("Project").textContent).toContain("Northwind");
+  expect(onOpenChange).not.toHaveBeenCalledWith(false);
 
   await act(async () => {
     fieldTrigger("Agent *").click();
