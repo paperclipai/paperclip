@@ -5476,6 +5476,24 @@ html:not(.dark) .coordinator-sidebar {
 @media (min-width: 768px) {
   .coordinator-workspace [data-testid="task-chat-thread"] { position: relative; }
   .coordinator-workspace .task-chat-composer-dock { position: absolute; inset-inline: 0; bottom: 0; }
+  /* The thread scrolls behind the overlaid dock. A square backing would cut it
+     off around the composer's rounded top corners, so while the dock holds only
+     surfaces of their own it backs just its bottom band: the composer's bottom
+     corners and the dock's bottom padding (none when streamlined, spacing 2
+     otherwise). The thread then shows past the top corners and is clipped round
+     at the bottom ones. Bare text (errors, footers, accessories) keeps the full
+     backing so it stays legible over the thread. */
+  .coordinator-workspace .task-chat-composer-dock:not(:has(> :not(
+    [data-testid="task-chat-composer-stack"],
+    [data-testid="task-chat-turn-status-island"],
+    [data-testid="runner-goal-widget"]
+  ))) {
+    background: linear-gradient(
+      to top,
+      var(--background) calc(var(--radius-task-composer) + var(--spacing) * 2),
+      transparent 0
+    );
+  }
   .coordinator-workspace [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
     padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 4);
   }
