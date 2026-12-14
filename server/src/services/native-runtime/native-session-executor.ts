@@ -152,6 +152,7 @@ import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, run
   type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
+import { isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
@@ -6250,9 +6251,20 @@ async function recoverPluginRunnerCheckpoint(input: {
     if (quarantined) return deny("quarantined_prior_owner_unverified");
     return;
   }
-  const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
-    NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
-  if (!isSettledRemoteWarmControlState(control, identity)) return deny("journal_not_settled");
+  const controlPath = resolve(root, "control-plane", "control-plane-state.json");
+  const controlBytes = readBoundedNativeFile(controlPath,
+    NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8");
+  const control = record(JSON.parse(controlBytes));
+  const pendingSuspend = pendingPluginRunnerSuspend(control, identity);
+  if (!isSettledRemoteWarmControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
+  const journalUnchanged = () => {
+    try {
+      return readBoundedNativeFile(controlPath,
+        NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8") === controlBytes;
+    } catch {
+      return false;
+    }
+  };
   const resumeFrom = await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
     leaseId: target.leaseId, priorIdentity: identity, inspectCheckpoint: true });
   let checkpoint: ReturnType<typeof environmentTaskResultSchema.parse>;
@@ -6263,16 +6275,16 @@ async function recoverPluginRunnerCheckpoint(input: {
     // retained session state is no longer available, allow the caller to retire
     // the settled prior root cleanly into a fresh session instead of failing.
     if (!quarantined && isConfirmedStoppedUnavailablePluginCheckpoint(error)) {
+      if (!journalUnchanged()) return deny("journal_changed");
       return { checkpointUnavailable: true };
     }
     throw error;
   }
-  if (checkpoint.kind !== "state" || checkpoint.state.lifecycle !== "suspended" ||
-      !Array.isArray(checkpoint.state.outbox) || checkpoint.state.outbox.length !== 0 ||
-      checkpoint.state.pendingTerminalDelivery != null || checkpoint.state.pendingProviderCleanup != null ||
-      checkpoint.state.warmTransition != null) return deny("checkpoint_not_settled");
+  if (checkpoint.kind !== "state" || !isPluginRunnerCheckpointSettled(control, identity, checkpoint.state)) return deny("checkpoint_not_settled");
+  if (!journalUnchanged()) return deny("journal_changed");
   savePluginRunnerCheckpoint(root, checkpoint.state, identity);
   if (await verifyPriorRunnerdStateForSessionScope({ ...input, root, identity, allowVerifiedBackup: true }) !== "verified") return deny("checkpoint_unverified");
+  if (!journalUnchanged()) return deny("journal_changed");
   if (quarantined) {
     if (existsSync(scoped)) return deny("quarantine_destination_exists");
     renameSync(root, scoped);

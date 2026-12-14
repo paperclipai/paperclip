@@ -23230,7 +23230,7 @@ describe("runnerd provider runtime wiring", () => {
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
   });
 
-  it.each(["claude", "codex"].flatMap(provider => (["per_turn", "warm"] as const).flatMap(policy => ["canonical", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "quarantined", "empty-runner", "empty-runner-quarantined", "nonempty-runner", "wrong-identity", "active", "foreign-scope", "no-stop-proof", "not-suspended", "pending-outbox", "pending-command", "missing-terminal", "ambiguous", "contradictory"].filter(mode => policy === "per_turn" || !mode.startsWith("resumed")).map(mode => [provider, policy, mode] as const))))(
+  it.each(["claude", "codex"].flatMap(provider => (["per_turn", "warm"] as const).flatMap(policy => ["canonical", "suspend-ack-lost", "suspend-ack-unproven", "suspend-ack-journal-changed", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "quarantined", "empty-runner", "empty-runner-quarantined", "nonempty-runner", "wrong-identity", "active", "foreign-scope", "no-stop-proof", "not-suspended", "pending-outbox", "pending-command", "missing-terminal", "ambiguous", "contradictory"].filter(mode => policy === "per_turn" || !mode.startsWith("resumed")).map(mode => [provider, policy, mode] as const))))(
     "recovers a blocked %s %s plugin checkpoint on a replacement lease: %s", async (provider, policy, mode) => {
       const { permissionPolicy: _permissionPolicy, ...claudeProfile } = QUALIFIED_ACPX_PROFILES.claude;
       const first = { ...scopedNativeExecution(`plugin-${provider}-${policy}-${mode}`),
@@ -23245,7 +23245,12 @@ describe("runnerd provider runtime wiring", () => {
         runnerInstanceId: "plugin-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item" };
       const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
       await mkdir(join(scoped, "control-plane"), { recursive: true });
-      const journal = JSON.stringify({ ...durableControlPlaneState(identity), commands: [{ status: mode.endsWith("pending-command") ? "pending" : "completed" }],
+      const suspend = { schema: "paperclip.prp.command.v1", commandId: `command_close_suspend_${"e".repeat(32)}`,
+        controllerSeq: 2, type: "runner.suspend", issuedAt: "2020-01-01T00:00:00.000Z", payload: {}, status: "pending", result: null };
+      const commands = mode.startsWith("suspend-ack-")
+        ? [{ ...suspend, commandId: "command_prp_00000001", controllerSeq: 1, type: "run.prepare", status: "completed" }, suspend]
+        : [{ status: mode.endsWith("pending-command") ? "pending" : "completed" }];
+      const journal = JSON.stringify({ ...durableControlPlaneState(identity), commands,
         committedEvents: mode.endsWith("missing-terminal") ? [] : [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "blocked" } } },
           ...(mode === "local-receipt-late-notice" ? [{ eventType: "provider.notice.recorded", envelope: { ...identity, payload: { schema: "paperclip.prp.event.v1", eventType: "provider.notice.recorded",
             runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, sourceInstanceId: identity.runnerInstanceId, sourceKind: "runner",
@@ -23275,7 +23280,7 @@ describe("runnerd provider runtime wiring", () => {
         ? priorNativeRunDb(mode === "foreign-scope" ? { ...first, binding: { ...first.binding, agentId: "foreign" } } : first,
           mode === "active" ? "running" : "succeeded").select(fields as never)
         : ordinarySelect(fields as never)) as Db["select"];
-      const throughExecutor = policy === "warm" && ["canonical", "local-receipt", "pending-outbox"].includes(mode);
+      const throughExecutor = policy === "warm" && ["canonical", "local-receipt", "pending-outbox", "suspend-ack-lost"].includes(mode);
       let inspected = false;
       const resume = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockImplementation(async (_db, request) => {
         if (request.inspectCheckpoint) inspected = true;
@@ -23290,9 +23295,23 @@ describe("runnerd provider runtime wiring", () => {
           timedOut = true;
           throw new Error("fixture_remote_state_timeout");
         }
+        if (mode === "suspend-ack-journal-changed" && operation.kind === "read_state") {
+          await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+            ...JSON.parse(journal), commands: [...commands, { ...suspend, commandId: "late-work", controllerSeq: 3, type: "turn.start" }],
+          }));
+        }
         if (operation.kind === "read_state") return { kind: "state", taskId: "replacement-task", state: {
           ...durableRunnerState(identity, mode === "not-suspended" ? "ready" : "suspended"),
           outbox: mode === "pending-outbox" ? [{}] : [], pendingTerminalDelivery: null,
+          ...(mode.startsWith("suspend-ack-") ? {
+            lastControllerCommandSeq: suspend.controllerSeq,
+            processedCommands: mode === "suspend-ack-unproven" ? {} : {
+              [suspend.commandId]: { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+                commandType: suspend.type, status: "completed", result: { status: "suspended" } },
+            },
+            pendingTerminalDelivery: { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+              commandType: suspend.type, lifecycle: "suspended" },
+          } : {}),
           ...(mode === "wrong-identity" ? { itemId: "foreign" } : {}),
         } };
         return { kind: "description", taskId: "replacement-task", launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1,
@@ -23324,7 +23343,7 @@ describe("runnerd provider runtime wiring", () => {
           expect(await readFile(join(scoped, "control-plane/control-plane-state.json"), "utf8")).toBe(journal);
         }
         const backend = throughExecutor ? executePaperclipNativeSession({ ...launch, useRunnerd: true }) : createRunnerdBackend(launch);
-        if (["canonical", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "quarantined", "empty-runner", "empty-runner-quarantined"].includes(mode)) {
+        if (["canonical", "suspend-ack-lost", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "quarantined", "empty-runner", "empty-runner-quarantined"].includes(mode)) {
           await expect(backend).resolves.toBeDefined();
           expect(state.createBackend).toHaveBeenCalledOnce();
           expect(owner).toHaveBeenCalledWith(expect.objectContaining({ priorIdentity: identity,
@@ -23335,6 +23354,8 @@ describe("runnerd provider runtime wiring", () => {
           expect(await readFile(join(scoped, "control-plane/control-plane-state.json"), "utf8")).toBe(journal);
         } else {
           await expect(backend).rejects.toThrow({
+            "suspend-ack-unproven": "plugin_checkpoint_recovery_unproven: checkpoint_not_settled",
+            "suspend-ack-journal-changed": "plugin_checkpoint_recovery_unproven: journal_changed",
             "local-receipt-late-work": "plugin_checkpoint_recovery_unproven: journal_not_settled",
             "local-receipt-missing-terminal": "plugin_checkpoint_recovery_unproven: journal_not_settled",
             "local-receipt-pending-command": "plugin_checkpoint_recovery_unproven: journal_not_settled",
@@ -23345,6 +23366,7 @@ describe("runnerd provider runtime wiring", () => {
             "pending-outbox": "plugin_checkpoint_recovery_unproven: checkpoint_not_settled",
           }[mode as string] ?? "");
           expect(state.createBackend).not.toHaveBeenCalled();
+          if (mode.startsWith("suspend-ack-")) expect(existsSync(join(scoped, "plugin-runner-state.json"))).toBe(false);
           if (["local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "active", "foreign-scope", "pending-command", "missing-terminal", "ambiguous", "contradictory", "nonempty-runner", "no-stop-proof"].includes(mode)) {
             expect(task).not.toHaveBeenCalled();
           }
@@ -23367,7 +23389,7 @@ describe("runnerd provider runtime wiring", () => {
       .toBe(!antigravityRelease.antigravityForcesSameSessionRecovery(antigravity.provider));
   });
 
-  it.each([
+  it.each(([
     "stopped-state-unavailable",
     "stopped-availability-omitted",
     "stop-unconfirmed",
@@ -23375,9 +23397,9 @@ describe("runnerd provider runtime wiring", () => {
     "run-stopped-state-unavailable",
     "run-stopped-unacknowledged",
     "run-stopped-other-failure",
-  ] as const)(
-    "handles unconfirmed plugin checkpoint status on replacement lease: %s",
-    async mode => {
+  ] as const).flatMap(mode => [false, true].map(pendingSuspend => [mode, pendingSuspend] as const)))(
+    "handles unconfirmed plugin checkpoint status on replacement lease: %s (pending suspend=%s)",
+    async (mode, pendingSuspend) => {
       const first = {
         ...scopedNativeExecution(`plugin-checkpoint-unconfirmed-${mode}`),
         schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
@@ -23395,7 +23417,10 @@ describe("runnerd provider runtime wiring", () => {
       await mkdir(join(scoped, "control-plane"), { recursive: true });
       const journal = JSON.stringify({
         ...durableControlPlaneState(identity),
-        commands: [{ type: "turn.start", status: "completed" }],
+        commands: [
+          { commandId: "turn-start", controllerSeq: 1, type: "turn.start", status: "completed" },
+          ...(pendingSuspend ? [{ commandId: "command_close_suspend_1", controllerSeq: 2, type: "runner.suspend", status: "pending", result: null }] : []),
+        ],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       });
       await writeFile(join(scoped, "control-plane/control-plane-state.json"), journal);
