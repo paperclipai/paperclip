@@ -1,0 +1,14 @@
+# Overlay on upstream docker-compose.quickstart.yml, from the docker directory.
+# Keep the service behind an authenticated private network or HTTPS proxy.
+services:
+  paperclip:
+    build:
+      target: production
+    restart: unless-stopped
+    ports: !override
+      - "127.0.0.1:${PAPERCLIP_PORT:-3100}:3100"
+    environment:
+      PAPERCLIP_DEPLOYMENT_MODE: authenticated
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: private
+      PAPERCLIP_PUBLIC_URL: "${PAPERCLIP_PUBLIC_URL:?Set the actual private HTTPS URL or SSH tunnel URL}"
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "${PAPERCLIP_TOOL_ACTION_SIGNING_SECRET:?Set independent approval signing secret}"
