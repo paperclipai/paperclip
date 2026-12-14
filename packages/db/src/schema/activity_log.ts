@@ -72,5 +72,9 @@ export const activityLog = pgTable(
       .on(table.companyId, table.createdAt.desc().nullsFirst())
       .where(sql`${table.entityType} = 'issue' AND ${table.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')`)
       .concurrently(),
+    companyAgentIssueIdx: index("activity_log_company_agent_issue_idx")
+      .on(table.companyId, table.agentId, table.entityId)
+      .where(sql`${table.entityType} = 'issue' AND ${table.agentId} IS NOT NULL`)
+      .concurrently(),
   }),
 );

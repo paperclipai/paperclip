@@ -122,7 +122,9 @@ describe("Connect account dialog", () => {
       expect(button(waiting)?.disabled).toBe(true);
       expect(button("Next")).toBeUndefined();
       expect(button("Back")).toBeUndefined();
-      expect(host.querySelector("a")).toBeNull();
+      const reopen = host.querySelector('a[href="https://example.test/login"]');
+      expect(reopen?.textContent).toBe("Open sign-in link again");
+      expect(reopen?.getAttribute("target")).toBe("_blank");
     } finally {
       open.mockRestore();
     }

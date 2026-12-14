@@ -74,7 +74,7 @@ export function attentionRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const timing = createAttentionReadTiming();
     const summary = await svc.summary(companyId, { userId: req.actor.userId, actor: req.actor, timing });
     res.setHeader("Server-Timing", timing.header());
@@ -85,7 +85,7 @@ export function attentionRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const timing = createAttentionReadTiming();
     const taskIndex = await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor, timing });
     res.setHeader("Server-Timing", timing.header());
@@ -96,7 +96,7 @@ export function attentionRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const cursor = z.object({ at: z.string().datetime(), id: z.string().uuid() }).strict();
     const before = Object.keys(req.query).length ? cursor.safeParse(req.query) : null;
     if (before && !before.success) throw badRequest("Invalid run history cursor");
@@ -115,7 +115,7 @@ export function attentionRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const query = z.object({
       cursor: z.string().max(1000).optional(), limit: z.coerce.number().int().min(1).max(100).optional(),
       search: z.string().trim().max(200).optional(), outcome: z.string().max(40).optional(),
@@ -145,7 +145,7 @@ export function attentionRoutes(
     assertCompanyAccess(req, companyId);
     assertBoard(req);
     if (!req.actor.userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
 
@@ -212,7 +212,7 @@ export function attentionRoutes(
   router.post("/companies/:companyId/attention/:sourceKind/:sourceId/claim", async (req, res) => {
     const { companyId, userId, sourceKind, sourceId } = cardRequest(req);
     if (!userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
 
@@ -256,7 +256,7 @@ export function attentionRoutes(
     async (req, res) => {
       const { companyId, userId, sourceKind, sourceId } = cardRequest(req);
       if (!userId) {
-        res.status(403).json({ error: "Board user context required" });
+        res.status(403).json({ error: "User context required" });
         return;
       }
       const body = req.body as { mode: "withdraw" | "archive" | "snooze"; reason?: string | null; until?: string | null; fingerprint?: string | null };
@@ -343,7 +343,7 @@ export function attentionRoutes(
     async (req, res) => {
       const { companyId, userId, sourceKind, sourceId } = cardRequest(req);
       if (!userId) {
-        res.status(403).json({ error: "Board user context required" });
+        res.status(403).json({ error: "User context required" });
         return;
       }
       const body = req.body as { userId: string; reason?: string | null };

@@ -109,6 +109,7 @@ describeEmbeddedPostgres("issue review attention", () => {
     executionState?: Record<string, unknown> | null;
     monitorNextCheckAt?: Date | null;
     executionPolicy?: Record<string, unknown> | null;
+    lastStatusDecisionId?: string | null;
   }) {
     const id = randomUUID();
     await db.insert(issues).values({
@@ -123,6 +124,7 @@ describeEmbeddedPostgres("issue review attention", () => {
       executionState: input.executionState ?? null,
       monitorNextCheckAt: input.monitorNextCheckAt ?? null,
       executionPolicy: input.executionPolicy ?? null,
+      lastStatusDecisionId: input.lastStatusDecisionId ?? null,
     });
     return id;
   }
@@ -260,8 +262,11 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(byId.get(interactionIssueId)?.paths).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "interaction", responder: "Review Agent" }),
     ]));
+    expect(byId.get(approvalIssueId)?.paths).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "approval", responder: "Eligible approver" }),
+    ]));
     expect(byId.get(humanOnlyInteractionIssueId)?.paths).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "interaction", responder: "Board" }),
+      expect.objectContaining({ kind: "interaction", responder: "Eligible responder" }),
     ]));
   });
 
@@ -789,5 +794,207 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(observedSubPhases).not.toContain("recovery_actions");
     expect(baseTiming.header()).toContain("attention_lane_review_liveness;dur=");
     expect(baseTiming.header()).not.toContain("active_runs");
+  });
+
+  it("skips all database queries for terminal and non-review issues", async () => {
+    const { companyId, agentId } = await seed();
+    const statuses = ["done", "cancelled", "todo", "in_progress", "blocked", "backlog"] as const;
+    const rows = statuses.map((status) => ({
+      id: randomUUID(),
+      companyId,
+      status,
+      externalConversationState: null as null,
+      lastStatusDecisionId: randomUUID(),
+      assigneeAgentId: agentId,
+    }));
+
+    let queryCount = 0;
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      queryCount += 1;
+      return Reflect.apply(origUnsafe, this, args);
+    };
+
+    let externalWaitCalls = 0;
+    try {
+      const map = await svc.listReviewAttention(companyId, rows, db, {
+        readExternalReviewWaits: async () => {
+          externalWaitCalls += 1;
+          return [];
+        },
+      });
+      expect(queryCount).toBe(0);
+      expect(externalWaitCalls).toBe(0);
+      for (const row of rows) {
+        expect(map.get(row.id)).toEqual({ state: "none", paths: [], reason: null });
+      }
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+  });
+
+  it("matches traced path across all review states and external waits in one consolidated fact query", async () => {
+    const { companyId, agentId } = await seed();
+    const stalledId = await insertReview({ companyId, agentId, identifier: "RVA-C1" });
+    const humanId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-C2",
+      assigneeUserId: "board-user",
+    });
+    const participantUserId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-C3",
+      executionState: { status: "pending", currentParticipant: { type: "user", userId: "reviewer-user" } },
+    });
+    const activeRunId = await insertReview({ companyId, agentId, identifier: "RVA-C4" });
+    const queuedWakeId = await insertReview({ companyId, agentId, identifier: "RVA-C5" });
+    const interactionId = await insertReview({ companyId, agentId, identifier: "RVA-C6" });
+    const approvalIssueId = await insertReview({ companyId, agentId, identifier: "RVA-C7" });
+    const recoveryActionIssueId = await insertReview({ companyId, agentId, identifier: "RVA-C8" });
+    const recoveryChildSourceId = await insertReview({ companyId, agentId, identifier: "RVA-C9" });
+    const fakeDecisionId = randomUUID();
+    const externalWaitIssueId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-C10",
+      lastStatusDecisionId: fakeDecisionId,
+    });
+    const doneId = randomUUID();
+    const cancelledId = randomUUID();
+    await db.insert(issues).values([
+      { id: doneId, companyId, identifier: "RVA-D1", title: "Done", status: "done", priority: "medium", assigneeAgentId: agentId },
+      { id: cancelledId, companyId, identifier: "RVA-D2", title: "Cancelled", status: "cancelled", priority: "medium", assigneeAgentId: agentId },
+      {
+        companyId,
+        identifier: "RVA-REC-C9",
+        title: "Recover C9",
+        status: "todo",
+        priority: "medium",
+        originKind: "stranded_issue_recovery",
+        originId: recoveryChildSourceId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "running",
+      contextSnapshot: { issueId: activeRunId },
+    });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "automation",
+      reason: "issue_commented",
+      status: "queued",
+      payload: { issueId: queuedWakeId },
+    });
+    await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId: interactionId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      payload: { version: 1, prompt: "Confirm?" },
+    });
+    const approvalId = randomUUID();
+    await db.insert(approvals).values({
+      id: approvalId,
+      companyId,
+      type: "request_board_approval",
+      status: "pending",
+      payload: { title: "Approve" },
+    });
+    await db.insert(issueApprovals).values({ companyId, issueId: approvalIssueId, approvalId });
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: recoveryActionIssueId,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: agentId,
+      cause: "review_path_lost",
+      fingerprint: "review-path-consolidated",
+      evidence: {},
+      nextAction: "Restore review path",
+    });
+
+    const waitCreatedAt = new Date("2026-01-01T00:00:00.000Z");
+    const mockReadExternalWaits = async (candidateIds: string[]) =>
+      candidateIds
+        .filter((id) => id === externalWaitIssueId)
+        .map((issueId) => ({
+          id: fakeDecisionId,
+          companyId,
+          issueId,
+          status: "waiting",
+          createdAt: waitCreatedAt,
+        }));
+
+    const reviewInputIds = [
+      stalledId,
+      humanId,
+      participantUserId,
+      activeRunId,
+      queuedWakeId,
+      interactionId,
+      approvalIssueId,
+      recoveryActionIssueId,
+      recoveryChildSourceId,
+      externalWaitIssueId,
+    ];
+    const hintedInputs = [
+      ...reviewInputIds.map((id) => ({
+        id,
+        companyId,
+        status: "in_review" as const,
+        externalConversationState: null as null,
+        lastStatusDecisionId: id === externalWaitIssueId ? fakeDecisionId : null,
+        assigneeAgentId: id === humanId ? null : agentId,
+      })),
+      { id: doneId, companyId, status: "done" as const, externalConversationState: null as null, lastStatusDecisionId: null, assigneeAgentId: agentId },
+      { id: cancelledId, companyId, status: "cancelled" as const, externalConversationState: null as null, lastStatusDecisionId: null, assigneeAgentId: agentId },
+    ];
+    const unhintedInputs = hintedInputs.map(({ id, companyId: cId, status, externalConversationState }) => ({
+      id,
+      companyId: cId,
+      status,
+      externalConversationState,
+    }));
+
+    let consolidatedQueryCount = 0;
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      consolidatedQueryCount += 1;
+      return Reflect.apply(origUnsafe, this, args);
+    };
+
+    let consolidatedWithHints: Awaited<ReturnType<typeof svc.listReviewAttention>>;
+    try {
+      consolidatedWithHints = await svc.listReviewAttention(companyId, hintedInputs, db, {
+        readExternalReviewWaits: mockReadExternalWaits,
+      });
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(consolidatedQueryCount).toBe(1);
+    expect(consolidatedWithHints.get(externalWaitIssueId)).toMatchObject({
+      state: "covered",
+      paths: [expect.objectContaining({ kind: "external_response", ref: fakeDecisionId })],
+    });
+    expect(consolidatedWithHints.get(doneId)).toEqual({ state: "none", paths: [], reason: null });
+    expect(consolidatedWithHints.get(cancelledId)).toEqual({ state: "none", paths: [], reason: null });
+
+    const consolidatedWithoutHints = await svc.listReviewAttention(companyId, unhintedInputs, db, {
+      readExternalReviewWaits: mockReadExternalWaits,
+    });
+    const tracedWithExternalWaits = await svc.listReviewAttention(companyId, unhintedInputs, db, {
+      readExternalReviewWaits: mockReadExternalWaits,
+      traceSubPhase: async (_subPhase, work) => work(() => undefined),
+    });
+    expect(consolidatedWithHints).toEqual(consolidatedWithoutHints);
+    expect(consolidatedWithHints).toEqual(tracedWithExternalWaits);
   });
 });

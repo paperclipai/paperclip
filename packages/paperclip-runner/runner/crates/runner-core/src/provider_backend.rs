@@ -658,7 +658,7 @@ fn admit_terminal_tool_authority(
                                 .get("continuation")
                                 .and_then(|continuation| continuation.get("kind"))
                                 .and_then(Value::as_str),
-                            Some("response_wake" | "monitor" | "case_handoff" | "same_agent")
+                            Some("response_wake" | "monitor" | "same_agent")
                         )))
         }
         "paperclip_block" => disposition == "blocked",
@@ -2131,7 +2131,8 @@ impl CodexCommandExecutor {
         {
             return Err(DurableRunnerError::invalid(
                 "OpenCode run.prepare launch does not match the runner-owned qualified profile",
-            ));
+            )
+            .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let mut digest = Sha256::new();
         digest.update(b"paperclip.runner.opencode-launch-profile.v1\0");
@@ -2160,8 +2161,8 @@ impl CodexCommandExecutor {
     // its own. Re-bind a saved session to the current profile only when:
     // - The saved release digest equals this startup's executable digest.
     //   State written before that field existed stays exact.
-    // - The saved config names this startup's command and proxy paths
-    //   (bind_opencode_launch_profile has already checked this).
+    // - Moved Node command and proxy paths rebind to the current startup
+    //   profile before `bind_opencode_launch_profile` validates and hashes them.
     // - No provider work is in flight: no active or ambiguous turn, startup
     //   attempt, receipt-limit interrupt, pending tool call, undelivered event
     //   or working goal. The next launch only loads the conversation. An
@@ -2594,6 +2595,12 @@ impl CodexCommandExecutor {
             ))
         })?;
         state.validate()?;
+        if state.config.provider == "opencode" && self.rebinds_settled_opencode_session(&state) {
+            if let Some(profile) = self.opencode_launch_profile.as_ref() {
+                state.config.command = profile.command.path.clone();
+                state.config.args = vec![profile.proxy_script.path.to_string_lossy().into_owned()];
+            }
+        }
         let expected_launch_profile_digest = self.bind_opencode_launch_profile(&state.config)?;
         if state.opencode_launch_profile_digest != expected_launch_profile_digest
             && self.rebinds_settled_opencode_session(&state)

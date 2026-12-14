@@ -142,6 +142,10 @@ export const heartbeatRuns = pgTable(
     nativeUnpresentedResponseIdx: index("heartbeat_runs_native_unpresented_response_idx")
       .on(table.companyId, table.nativeIssueId, table.id)
       .where(sql`${table.runtimeMode} = 'native' AND ${table.status} in ('succeeded', 'failed', 'timed_out') AND ${table.finishedAt} is not null AND jsonb_typeof(${table.resultJson} #> '{presentationDecision,commentId}') is distinct from 'string'`),
+    nativeSucceededUnpresentedResponseIdx: index("heartbeat_runs_native_succeeded_unpresented_idx")
+      .on(table.companyId, table.nativeIssueId, table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'succeeded' AND ${table.finishedAt} is not null AND ${table.nativeIssueId} is not null AND jsonb_typeof(${table.resultJson} #> '{presentationDecision,commentId}') is distinct from 'string' AND coalesce(${table.resultJson} #> '{presentationDecision,commentAction}', '"create"'::jsonb) = '"create"'::jsonb AND ${table.resultJson} #>> '{responsePublication,state}' is distinct from 'failed' AND ${table.contextSnapshot}->'skipIssueComment' is distinct from 'true'::jsonb`)
+      .concurrently(),
     cancelledWorkspacePreservationIdx: index("heartbeat_runs_cancelled_workspace_preservation_idx").on(table.id, table.companyId)
       .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'cancelled'
         AND ${table.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
@@ -320,6 +324,16 @@ export const heartbeatRuns = pgTable(
     companyLiveCtxIssueIdx: index("heartbeat_runs_company_live_ctx_issue_idx")
       .on(table.companyId, sql`(coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId'))`)
       .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
+      .concurrently(),
+    legacyInterruptQueueIdx: index("heartbeat_runs_legacy_interrupt_queue_idx")
+      .on(
+        table.companyId,
+        sql`(${table.resultJson} ->> 'queuedCommentInterruptQueueId')`,
+        table.agentId,
+      )
+      .where(
+        sql`${table.runtimeMode} = 'legacy' AND ${table.status} = 'cancelled' AND (${table.resultJson} ->> 'queuedCommentInterruptQueueId') IS NOT NULL`,
+      )
       .concurrently(),
   }),
 );

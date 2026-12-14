@@ -23,14 +23,17 @@ export function OnboardingApiKeyField({
   rejected: boolean;
   onChange: (normalizedValue: string) => void;
   onSubmit: () => void;
-  onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local" | "grok_local") => void;
+  onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local" | "grok_local" | "antigravity_runtime") => void;
   availableAdapterTypes: ReadonlySet<string>;
 }) {
   const mismatchedProvider = detectMismatchedApiKeyProvider(value, adapterType);
   const canSwitch = Boolean(mismatchedProvider) && availableAdapterTypes.has(mismatchedProvider!.targetAdapterType);
   const apiKeysHelp = rejected ? providerApiKeysHelp(adapterType) : null;
   const article =
-    mismatchedProvider?.detectedLabel === "Anthropic" || mismatchedProvider?.detectedLabel === "OpenAI" || mismatchedProvider?.detectedLabel === "xAI"
+    mismatchedProvider?.detectedLabel === "Anthropic" ||
+    mismatchedProvider?.detectedLabel === "OpenAI" ||
+    mismatchedProvider?.detectedLabel === "xAI" ||
+    mismatchedProvider?.detectedLabel === "Antigravity"
       ? "an"
       : "a";
 

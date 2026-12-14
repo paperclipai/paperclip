@@ -56,10 +56,10 @@ for its selected provider; the provider name alone is insufficient evidence.
 Remote OpenCode runs use only keys forwarded to the remote process. Keys present
 on the Paperclip server do not establish a remote run's billing category.
 
-Board cost readers can inspect bounded details at
+Users with cost access can inspect bounded details at
 `GET /api/companies/{companyId}/costs/data-quality`, with the same date bounds as
 other cost reports. Details contain no provider errors or credentials and load
-only when expanded in the UI. Authorized board members can request recording at
+only when expanded in the UI. Authorized users can request recording at
 `POST /api/companies/{companyId}/costs/retry-accounting` with `{ "runId": "uuid" }`.
 
 ## Cost Events API

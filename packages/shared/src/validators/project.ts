@@ -131,6 +131,7 @@ export const createProjectSchema = z.object({
   environmentId: z.string().guid().optional(),
   expectedStorageProviderPluginId: z.string().guid().nullable().optional(),
   workspace: createProjectWorkspaceSchema.optional(),
+  gitAuthorizationGrantId: z.string().uuid().optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
 });
