@@ -5835,6 +5835,56 @@ describeEmbeddedPostgres("issueService.clearExecutionRunIfTerminal", () => {
     });
   });
 
+  it.each(["harness", "http"])("durably audits %s first checkout and later recheckout without changing the first receipt", async (caller) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await seedCodexCoder(db, companyId, agentId);
+    const runId = caller === "harness" ? randomUUID() : null;
+    if (runId) await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", invocationSource: "manual" });
+    const issue = await svc.create(companyId, { title: "Checkout audit", status: "todo", assigneeAgentId: agentId });
+    expect(issue.status).toBe("todo");
+    expect(issue.startedAt).toBeNull();
+    const receipts = () => db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)).orderBy(asc(activityLog.createdAt));
+    expect((await receipts()).filter(row => row.action === "issue.checkout_transition")).toHaveLength(0);
+
+    const first = await svc.checkout(issue.id, agentId, ["todo"], runId);
+    const firstReceipts = (await receipts()).filter(row => row.action === "issue.checkout_transition");
+    expect(firstReceipts).toHaveLength(1);
+    expect(firstReceipts[0]).toMatchObject({ companyId, agentId, runId, entityId: issue.id,
+      details: { transitionedAt: first.updatedAt.toISOString(), changes: { status: { from: "todo", to: "in_progress" } } } });
+    expect(first.updatedAt.getTime()).toBeGreaterThanOrEqual(issue.createdAt.getTime());
+
+    // An idempotent check of an active claim is not a new pickup.
+    await svc.checkout(issue.id, agentId, ["todo"], runId);
+    expect((await receipts()).filter(row => row.action === "issue.checkout_transition")).toHaveLength(1);
+    await svc.update(issue.id, { status: "todo" });
+    await svc.checkout(issue.id, agentId, ["todo"], runId);
+    const laterReceipts = (await receipts()).filter(row => row.action === "issue.checkout_transition");
+    expect(laterReceipts).toHaveLength(2);
+    expect(laterReceipts[0]).toEqual(firstReceipts[0]);
+  });
+
+  it("rolls back a checkout if its transition receipt cannot be saved", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await seedCodexCoder(db, companyId, agentId);
+    const issue = await svc.create(companyId, { title: "Atomic checkout audit", status: "todo", assigneeAgentId: agentId });
+    // Real PostgreSQL trigger: fail persistence after the claim UPDATE.
+    await db.execute(sql`CREATE OR REPLACE FUNCTION reject_checkout_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'issue.checkout_transition' THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$`);
+    await db.execute(sql`CREATE TRIGGER reject_checkout_audit BEFORE INSERT ON activity_log FOR EACH ROW EXECUTE FUNCTION reject_checkout_audit()`);
+    try {
+      await expect(svc.checkout(issue.id, agentId, ["todo"], null)).rejects.toThrow();
+      const [row] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(row.status).toBe("todo");
+      expect(row.startedAt).toBeNull();
+    } finally {
+      await db.execute(sql`DROP TRIGGER reject_checkout_audit ON activity_log`);
+      await db.execute(sql`DROP FUNCTION reject_checkout_audit()`);
+    }
+  });
+
   it("does not clear execution locks owned by live runs", async () => {
     const { issueId, runId } = await seedIssueWithRun("running");
 
