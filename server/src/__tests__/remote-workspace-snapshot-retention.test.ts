@@ -305,6 +305,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
         epoch: 1,
         status: "committed",
         deleteAfter: null,
+        metadata: { retentionPin: { kind: "operation", operationId: randomUUID() } },
       });
     }
     await db.insert(executionWorkspaces).values(workspacesToInsert);
@@ -369,23 +370,29 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
 
     expect(captured).toHaveLength(2);
 
-    const client = (db as unknown as { $client: { unsafe: (q: string, params?: unknown[]) => Promise<Array<Record<string, unknown>>> } }).$client;
-    await db.execute(sql`SET plan_cache_mode = 'force_generic_plan'`);
-    try {
-      const candidatePlan = (await client.unsafe(`EXPLAIN (ANALYZE, BUFFERS) ${captured[0]!.sql}`, captured[0]!.params))
-        .map(row => String(row["QUERY PLAN"]))
-        .join("\n");
-      expect(candidatePlan).toContain("execution_workspace_snapshots_cleanup_idx");
-      expect(candidatePlan).not.toMatch(/Index Scan using execution_workspace_snapshots_pkey on execution_workspace_snapshots\s+\(/);
-      expect(candidatePlan).not.toContain("Seq Scan on execution_workspace_snapshots");
+    const client = (db as unknown as {
+      $client: {
+        begin: <T>(
+          fn: (tx: { unsafe: (q: string, params?: unknown[]) => Promise<Array<Record<string, unknown>>> }) => Promise<T>,
+        ) => Promise<T>;
+      };
+    }).$client;
+    const { candidatePlan, deadlinePlan } = await client.begin(async tx => {
+      await tx.unsafe("SET LOCAL plan_cache_mode = 'force_generic_plan'");
+      const candidateRows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) ${captured[0]!.sql}`, captured[0]!.params);
+      const deadlineRows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) ${captured[1]!.sql}`, captured[1]!.params);
+      return {
+        candidatePlan: candidateRows.map(row => String(row["QUERY PLAN"])).join("\n"),
+        deadlinePlan: deadlineRows.map(row => String(row["QUERY PLAN"])).join("\n"),
+      };
+    });
 
-      const deadlinePlan = (await client.unsafe(`EXPLAIN (ANALYZE, BUFFERS) ${captured[1]!.sql}`, captured[1]!.params))
-        .map(row => String(row["QUERY PLAN"]))
-        .join("\n");
-      expect(deadlinePlan).toContain("execution_workspace_snapshots_cleanup_idx");
-      expect(deadlinePlan).not.toContain("Seq Scan on execution_workspace_snapshots");
-    } finally {
-      await db.execute(sql`RESET plan_cache_mode`);
-    }
+    expect(candidatePlan).toContain("execution_workspace_snapshots_cleanup_idx");
+    expect(candidatePlan).not.toMatch(/Index Scan using execution_workspace_snapshots_pkey on execution_workspace_snapshots\s+\(/);
+    expect(candidatePlan).not.toContain("Seq Scan on execution_workspace_snapshots");
+    expect(candidatePlan).toMatch(/on workspace_operations[^\n]*\(never executed\)/);
+
+    expect(deadlinePlan).toContain("execution_workspace_snapshots_cleanup_idx");
+    expect(deadlinePlan).not.toContain("Seq Scan on execution_workspace_snapshots");
   }, 60_000);
 });
