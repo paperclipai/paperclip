@@ -1,0 +1,363 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  CompanyRecord,
+  CompanyRecordDetail,
+  RecordColumn,
+  RecordDatabaseDetail,
+} from "@paperclipai/shared";
+import { RecordDetailContent } from "@/components/records/RecordDetailContent";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
+const mockRecordsApi = vi.hoisted(() => ({
+  getDatabase: vi.fn(),
+  queryRecords: vi.fn(),
+  listRecords: vi.fn(),
+  updateRecord: vi.fn(),
+  linkRelations: vi.fn(),
+  unlinkRelations: vi.fn(),
+  uploadAttachment: vi.fn(),
+  removeAttachment: vi.fn(),
+}));
+
+vi.mock("@/api/records", () => ({
+  recordsApi: mockRecordsApi,
+  useRecordDetailMutations: vi.fn(),
+}));
+
+vi.mock("@/components/MarkdownEditor", () => ({
+  MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div>,
+}));
+
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({ children }: { children: string }) => <div>{children}</div>,
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: { id: "company-1", name: "Paperclip", issuePrefix: "PAP" },
+    companies: [{ id: "company-1", name: "Paperclip", issuePrefix: "PAP" }],
+    loading: false,
+  }),
+  useOptionalCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: { id: "company-1", name: "Paperclip", issuePrefix: "PAP" },
+  }),
+}));
+
+function makeColumn(
+  databaseId: string,
+  partial: Pick<RecordColumn, "id" | "key" | "name" | "kind" | "position"> &
+    Partial<RecordColumn>,
+): RecordColumn {
+  return {
+    companyId: "company-1",
+    databaseId,
+    description: null,
+    config: {},
+    required: false,
+    relationTargetDatabaseId: null,
+    relationTargetDatabasePath: null,
+    relationTargetDatabaseName: null,
+    pairedColumnId: null,
+    pairedColumnKey: null,
+    isCanonicalEdgeOwner: false,
+    archivedAt: null,
+    createdAt: "2026-12-10T00:00:00.000Z",
+    updatedAt: "2026-12-10T00:00:00.000Z",
+    ...partial,
+  };
+}
+
+const CAMPAIGN_COLUMNS: RecordColumn[] = [
+  makeColumn("db-campaigns", {
+    id: "col-camp-slug",
+    key: "slug",
+    name: "Slug",
+    kind: "text",
+    position: 0,
+  }),
+  makeColumn("db-campaigns", {
+    id: "col-camp-waves",
+    key: "waves",
+    name: "Waves",
+    kind: "relation",
+    position: 1,
+    config: { cardinality: "many" },
+    relationTargetDatabaseId: "db-waves",
+    relationTargetDatabasePath: "marketing/waves",
+    relationTargetDatabaseName: "Waves",
+    pairedColumnId: "col-wave-campaign",
+    pairedColumnKey: "campaign",
+    isCanonicalEdgeOwner: true,
+  }),
+  makeColumn("db-campaigns", {
+    id: "col-camp-private",
+    key: "private_notes",
+    name: "Private Notes",
+    kind: "relation",
+    position: 2,
+    config: { cardinality: "many" },
+    relationTargetDatabaseId: "db-private",
+    relationTargetDatabasePath: "internal/private",
+    relationTargetDatabaseName: "Private Notes",
+    pairedColumnId: "col-priv-campaign",
+    pairedColumnKey: "campaign",
+    isCanonicalEdgeOwner: true,
+  }),
+];
+
+const WAVES_DATABASE: RecordDatabaseDetail = {
+  id: "db-waves",
+  companyId: "company-1",
+  path: "marketing/waves",
+  name: "Waves",
+  singularName: "Wave",
+  description: null,
+  icon: null,
+  instructions: null,
+  useTitleInNaturalKey: true,
+  naturalKeyColumnIds: [],
+  accessMode: "company_open",
+  schemaVersion: 1,
+  createdByUserId: "user-1",
+  createdByAgentId: null,
+  archivedAt: null,
+  createdAt: "2026-12-10T00:00:00.000Z",
+  updatedAt: "2026-12-10T00:00:00.000Z",
+  derivedJsonSchema: {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: "marketing/waves",
+    title: "Waves",
+    type: "object",
+    properties: {},
+    required: [],
+    additionalProperties: false,
+  },
+  recordCount: 1,
+  columns: [
+    makeColumn("db-waves", {
+      id: "col-wave-window",
+      key: "window",
+      name: "Window",
+      kind: "text",
+      position: 0,
+    }),
+    makeColumn("db-waves", {
+      id: "col-wave-campaign",
+      key: "campaign",
+      name: "Campaign",
+      kind: "relation",
+      position: 1,
+      relationTargetDatabaseId: "db-campaigns",
+      relationTargetDatabasePath: "marketing/campaigns",
+      relationTargetDatabaseName: "Campaigns",
+      pairedColumnId: "col-camp-waves",
+      pairedColumnKey: "waves",
+      isCanonicalEdgeOwner: false,
+    }),
+  ],
+  views: [
+    {
+      id: "view-waves-default",
+      companyId: "company-1",
+      databaseId: "db-waves",
+      name: "All waves",
+      layout: "table",
+      groupByColumnId: null,
+      filters: [],
+      sorts: [{ field: "position", direction: "asc" }],
+      visibleColumnIds: null,
+      position: 0,
+      isDefault: true,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    },
+  ],
+};
+
+const WAVE_RECORDS: CompanyRecord[] = [
+  {
+    id: "rec-wave-1",
+    companyId: "company-1",
+    databaseId: "db-waves",
+    recordKey: "wave-1",
+    naturalKeyHash: null,
+    documentId: null,
+    title: "Wave 1: Launch Day",
+    properties: { window: "D+0" },
+    rawValues: { "col-wave-window": "D+0" },
+    externalRef: null,
+    generation: 1,
+    position: 0,
+    createdByUserId: "user-1",
+    createdByAgentId: null,
+    updatedByUserId: "user-1",
+    updatedByAgentId: null,
+    archivedAt: null,
+    createdAt: "2026-12-10T00:00:00.000Z",
+    updatedAt: "2026-12-10T00:00:00.000Z",
+  },
+];
+
+const CAMPAIGN_RECORD: CompanyRecordDetail = {
+  id: "rec-camp-1",
+  companyId: "company-1",
+  databaseId: "db-campaigns",
+  recordKey: "google-antigravity",
+  naturalKeyHash: null,
+  documentId: "doc-1",
+  title: "Google Antigravity in Paperclip",
+  properties: { slug: "google-antigravity" },
+  rawValues: { "col-camp-slug": "google-antigravity" },
+  relationsByColumnId: {
+    "col-camp-waves": [
+      { id: "rec-wave-1", recordKey: "wave-1", title: "Wave 1: Launch Day" },
+    ],
+    "col-camp-private": [
+      { id: "rec-priv-1", recordKey: null, title: "Private record", redacted: true },
+    ],
+  },
+  attachments: [],
+  body: "## Metadata\n\nCampaign brief.",
+  document: {
+    documentId: "doc-1",
+    format: "markdown",
+    body: "## Metadata\n\nCampaign brief.",
+    latestRevisionId: "rev-1",
+    latestRevisionNumber: 1,
+    updatedAt: "2026-12-10T00:00:00.000Z",
+    updatedByUserId: "user-1",
+    updatedByAgentId: null,
+  },
+  linkedIssues: [],
+  externalRef: null,
+  generation: 1,
+  position: 0,
+  createdByUserId: "user-1",
+  createdByAgentId: null,
+  updatedByUserId: "user-1",
+  updatedByAgentId: null,
+  archivedAt: null,
+  createdAt: "2026-12-10T00:00:00.000Z",
+  updatedAt: "2026-12-10T00:00:00.000Z",
+};
+
+describe("RecordRelationTableSection in RecordDetailContent", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    vi.clearAllMocks();
+    mockRecordsApi.getDatabase.mockResolvedValue(WAVES_DATABASE);
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: WAVE_RECORDS,
+      nextCursor: null,
+    });
+    mockRecordsApi.listRecords.mockResolvedValue({
+      records: [],
+      nextCursor: null,
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  async function render(node: ReactNode) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>{node}</MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    // Flush microtasks for React Query resolution
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it("renders relation columns as replicated target tables above the document, omits back-link column, and handles redacted relations", async () => {
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    // Wait for both dependent queries (getDatabase -> queryRecords) to settle
+    await vi.waitFor(() => {
+      const relatedSection = container.querySelector('section[aria-label="Related records"]');
+      expect(relatedSection?.textContent).toContain("D+0");
+    });
+
+    const propertiesSection = container.querySelector('section[aria-label="Record properties"]')!;
+    const relatedSection = container.querySelector('section[aria-label="Related records"]')!;
+
+    // Scalar column stays in properties; relation columns move out to Related records
+    expect(propertiesSection.textContent).toContain("Slug");
+    expect(propertiesSection.textContent).not.toContain("Waves");
+
+    // Related records renders Waves as a table with target columns (Window) and omits redundant Campaign back-link
+    expect(relatedSection.textContent).toContain("Waves");
+    expect(relatedSection.textContent).toContain("Wave 1: Launch Day");
+    expect(relatedSection.textContent).toContain("D+0");
+    const tableHeaders = Array.from(relatedSection.querySelectorAll("th")).map((th) =>
+      th.textContent?.trim(),
+    );
+    expect(tableHeaders).toContain("Wave");
+    expect(tableHeaders).toContain("Window");
+    expect(tableHeaders).not.toContain("Campaign");
+
+    // No row-level unlink X button
+    expect(
+      relatedSection.querySelector('button[aria-label*="Unlink"]'),
+    ).toBeNull();
+
+    // Redacted relation renders private notice without fetching private database
+    expect(relatedSection.textContent).toContain("Private Notes");
+    expect(relatedSection.textContent).toContain("Private database · 1 linked record");
+
+    // Related records appears before the document body
+    const fullText = container.textContent ?? "";
+    expect(fullText.indexOf("Wave 1: Launch Day")).toBeLessThan(
+      fullText.indexOf("Campaign brief."),
+    );
+  });
+});

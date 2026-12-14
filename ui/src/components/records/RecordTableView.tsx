@@ -174,7 +174,7 @@ const RecordTableRow = memo(function RecordTableRow({
           !wrapContent && "h-9 overflow-hidden whitespace-nowrap",
         )}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="relative flex items-center">
           <button
             type="button"
             onClick={() => onOpenRecord(record.id)}
@@ -202,7 +202,7 @@ const RecordTableRow = memo(function RecordTableRow({
             size="xs"
             aria-label={`Open ${record.title}`}
             onClick={() => onOpenRecord(record.id)}
-            className="hidden h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground sm:inline-flex"
+            className="pointer-events-none absolute top-1/2 right-0 z-10 hidden h-6 -translate-y-1/2 gap-1 bg-background px-1.5 text-xs text-muted-foreground opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 hover:bg-accent hover:text-foreground dark:bg-background dark:hover:bg-accent sm:inline-flex"
           >
             <PanelRightOpen className="size-3" />
             <span>Open</span>
