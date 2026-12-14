@@ -3,6 +3,7 @@ import {
   LOCAL_OPERATOR_HEADER,
   localOperatorSocketProtocols,
 } from "@paperclipai/shared/local-operator-constants";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import { browserReachableHost } from "./websocket-url";
 
 /**
@@ -11,7 +12,7 @@ import { browserReachableHost } from "./websocket-url";
  * URL fragment. The token lives in this origin's storage, which a server on
  * another local port cannot read, and rides on the board's own requests.
  */
-const STORAGE_KEY = "paperclip.localOperatorToken";
+const STORAGE_KEY = DEVICE_STORAGE_KEYS.localOperatorToken;
 
 function storage(): Storage | null {
   try {
