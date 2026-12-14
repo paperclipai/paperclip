@@ -483,8 +483,17 @@ type SkillReferenceIndex = {
 };
 
 const skillInventoryRefreshPromises = new WeakMap<Db, Map<string, Promise<void>>>();
-const bundledSkillTemplatesCache = new Map<string, Promise<ImportedSkill[]>>();
-const bundledSkillReleaseSnapshotsCache = new Map<string, Promise<BundledSkillReleaseSnapshot[]>>();
+const bundledSkillTemplatesCache = new Map<string, ImportedSkill[]>();
+const bundledSkillTemplatesInFlight = new Map<string, Promise<ImportedSkill[]>>();
+const bundledSkillReleaseSnapshotsCache = new Map<string, BundledSkillReleaseSnapshot[]>();
+const bundledSkillReleaseSnapshotsInFlight = new Map<string, Promise<BundledSkillReleaseSnapshot[]>>();
+
+function isMissingPathError(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? (error as { code?: unknown }).code
+    : null;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
 
 function selectCompanySkillListColumns() {
   return {
@@ -3271,17 +3280,28 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const cacheKey = process.cwd();
     const cached = bundledSkillTemplatesCache.get(cacheKey);
     if (cached) return cached;
+    const inFlight = bundledSkillTemplatesInFlight.get(cacheKey);
+    if (inFlight) return inFlight;
     const promise = (async () => {
+      let hadTransientReadError = false;
       const firstTaskSkill = await readLocalSkillImportFromDirectory(
         "bundled",
         fileURLToPath(new URL("../onboarding-assets/first-task/skills/first-task/", import.meta.url)),
         { metadata: { sourceKind: "paperclip_bundled" } },
       );
       for (const skillsRoot of resolveBundledSkillsRoot()) {
-        const stats = await fs.stat(skillsRoot).catch(() => null);
-        if (!stats?.isDirectory()) continue;
-        const bundledSkills = await readLocalSkillImports("bundled", skillsRoot)
-          .then((skills) => skills.map((skill) => ({
+        let stats: Awaited<ReturnType<typeof fs.stat>> | null = null;
+        try {
+          stats = await fs.stat(skillsRoot);
+        } catch (error) {
+          if (!isMissingPathError(error)) hadTransientReadError = true;
+          continue;
+        }
+        if (!stats.isDirectory()) continue;
+        let bundledSkills: ImportedSkill[] = [];
+        try {
+          const loaded = await readLocalSkillImports("bundled", skillsRoot);
+          bundledSkills = loaded.map((skill) => ({
             ...skill,
             key: deriveCanonicalSkillKey("bundled", {
               ...skill,
@@ -3294,20 +3314,30 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
               ...(skill.metadata ?? {}),
               sourceKind: "paperclip_bundled",
             },
-          })))
-          .catch(() => [] as ImportedSkill[]);
+          }));
+        } catch (error) {
+          if (!isMissingPathError(error)) hadTransientReadError = true;
+          continue;
+        }
         if (bundledSkills.length === 0) continue;
-        return [...bundledSkills, firstTaskSkill];
+        const result = [...bundledSkills, firstTaskSkill];
+        bundledSkillTemplatesCache.set(cacheKey, result);
+        return result;
       }
-      return [firstTaskSkill];
-    })().catch((error) => {
-      if (bundledSkillTemplatesCache.get(cacheKey) === promise) {
-        bundledSkillTemplatesCache.delete(cacheKey);
+      const fallback = [firstTaskSkill];
+      if (!hadTransientReadError) {
+        bundledSkillTemplatesCache.set(cacheKey, fallback);
       }
-      throw error;
-    });
-    bundledSkillTemplatesCache.set(cacheKey, promise);
-    return promise;
+      return fallback;
+    })();
+    bundledSkillTemplatesInFlight.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (bundledSkillTemplatesInFlight.get(cacheKey) === promise) {
+        bundledSkillTemplatesInFlight.delete(cacheKey);
+      }
+    }
   }
 
   async function ensureBundledSkills(
@@ -3365,41 +3395,56 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     };
   }
 
-  async function readBundledSkillReleaseRegistry() {
+  async function readBundledSkillReleaseRegistry(): Promise<{
+    entries: Array<BundledSkillReleaseManifestEntry & { releaseDir: string }>;
+    hadTransientReadError: boolean;
+  }> {
+    let hadTransientReadError = false;
     for (const registryRoot of resolveBundledSkillReleasesRoot()) {
       const manifestPath = path.join(registryRoot, "releases.json");
-      const manifestText = await fs.readFile(manifestPath, "utf8").catch(() => null);
+      let manifestText: string | null = null;
+      try {
+        manifestText = await fs.readFile(manifestPath, "utf8");
+      } catch (error) {
+        if (!isMissingPathError(error)) hadTransientReadError = true;
+        continue;
+      }
       if (!manifestText) continue;
       const parsed = JSON.parse(manifestText) as unknown;
       if (!Array.isArray(parsed)) throw new Error(`Invalid bundled skill release manifest: ${manifestPath}`);
-      return parsed.map((entry): BundledSkillReleaseManifestEntry & { releaseDir: string } => {
-        if (!isPlainRecord(entry)) throw new Error(`Invalid bundled skill release entry: ${manifestPath}`);
-        const id = asString(entry.id);
-        const releaseName = asString(entry.releaseName);
-        const releasedAt = asString(entry.releasedAt);
-        const notes = asString(entry.notes);
-        const dir = asString(entry.dir);
-        if (!id || !releaseName || !releasedAt || !notes || !dir) {
-          throw new Error(`Incomplete bundled skill release entry: ${manifestPath}`);
-        }
-        const releaseDir = path.resolve(registryRoot, dir);
-        const relativeReleaseDir = path.relative(registryRoot, releaseDir);
-        if (relativeReleaseDir.startsWith("..") || path.isAbsolute(relativeReleaseDir)) {
-          throw new Error(`Bundled skill release directory escapes registry root: ${dir}`);
-        }
-        return { id, releaseName, releasedAt, notes, dir, releaseDir };
-      });
+      return {
+        entries: parsed.map((entry): BundledSkillReleaseManifestEntry & { releaseDir: string } => {
+          if (!isPlainRecord(entry)) throw new Error(`Invalid bundled skill release entry: ${manifestPath}`);
+          const id = asString(entry.id);
+          const releaseName = asString(entry.releaseName);
+          const releasedAt = asString(entry.releasedAt);
+          const notes = asString(entry.notes);
+          const dir = asString(entry.dir);
+          if (!id || !releaseName || !releasedAt || !notes || !dir) {
+            throw new Error(`Incomplete bundled skill release entry: ${manifestPath}`);
+          }
+          const releaseDir = path.resolve(registryRoot, dir);
+          const relativeReleaseDir = path.relative(registryRoot, releaseDir);
+          if (relativeReleaseDir.startsWith("..") || path.isAbsolute(relativeReleaseDir)) {
+            throw new Error(`Bundled skill release directory escapes registry root: ${dir}`);
+          }
+          return { id, releaseName, releasedAt, notes, dir, releaseDir };
+        }),
+        hadTransientReadError: false,
+      };
     }
-    return [];
+    return { entries: [], hadTransientReadError };
   }
 
   async function readBundledSkillReleaseSnapshots(): Promise<BundledSkillReleaseSnapshot[]> {
     const cacheKey = process.cwd();
     const cached = bundledSkillReleaseSnapshotsCache.get(cacheKey);
     if (cached) return cached;
+    const inFlight = bundledSkillReleaseSnapshotsInFlight.get(cacheKey);
+    if (inFlight) return inFlight;
     const promise = (async () => {
-      const registry = await readBundledSkillReleaseRegistry();
-      return Promise.all(registry.map(async (release) => {
+      const { entries, hadTransientReadError } = await readBundledSkillReleaseRegistry();
+      const snapshots = await Promise.all(entries.map(async (release) => {
         const fileInventory = serializeVersionFileInventory(
           await collectVersionFileInventoryFromDirectory(release.releaseDir),
         );
@@ -3409,14 +3454,19 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           registryHash: bundledSkillReleaseInventoryHash(fileInventory),
         };
       }));
-    })().catch((error) => {
-      if (bundledSkillReleaseSnapshotsCache.get(cacheKey) === promise) {
-        bundledSkillReleaseSnapshotsCache.delete(cacheKey);
+      if (!hadTransientReadError) {
+        bundledSkillReleaseSnapshotsCache.set(cacheKey, snapshots);
       }
-      throw error;
-    });
-    bundledSkillReleaseSnapshotsCache.set(cacheKey, promise);
-    return promise;
+      return snapshots;
+    })();
+    bundledSkillReleaseSnapshotsInFlight.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (bundledSkillReleaseSnapshotsInFlight.get(cacheKey) === promise) {
+        bundledSkillReleaseSnapshotsInFlight.delete(cacheKey);
+      }
+    }
   }
 
   async function collectVersionFileInventoryFromDirectory(
@@ -3624,12 +3674,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         ensureBundledSkills(companyId, { templates, existingKeysWithVersion }));
       await measureRunPhase("skills.inventory.releases", () =>
         ensureBundledSkillReleases(companyId, bundledResult.paperclipSkillId, releaseSnapshots));
-      if (bundledResult.mutated || bundledFoldersNeedReconciliation(inventoryRows, folderViews)) {
-        await measureRunPhase("skills.inventory.folders", () => reconcilePaperclipSkillFolders(companyId));
-      }
-      if (hasExternalLocalPathSkills(inventoryRows)) {
-        await measureRunPhase("skills.inventory.local_sources", () => reconcileLocalPathSkillSources(companyId));
-      }
+      await measureRunPhase("skills.inventory.folders", async () => {
+        if (bundledResult.mutated || bundledFoldersNeedReconciliation(inventoryRows, folderViews)) {
+          await reconcilePaperclipSkillFolders(companyId);
+        }
+      });
+      await measureRunPhase("skills.inventory.local_sources", async () => {
+        if (hasExternalLocalPathSkills(inventoryRows)) {
+          await reconcileLocalPathSkillSources(companyId);
+        }
+      });
     })();
 
     refreshes.set(companyId, refreshPromise);

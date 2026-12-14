@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
 import request from "supertest";
 import { and, eq, like } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { agents, companySkills, companySkillVersions, folders } from "@paperclipai/db";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { folderService } from "../services/folders.js";
@@ -194,6 +195,56 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect((await bundledFolders(company.companyId)).map((row) => row.id)).not.toContain(category!.id);
     } finally {
       statements.uninstall();
+    }
+  }, 60_000);
+
+  it("retries bundled skill and release disk reads after a transient filesystem error", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills transient retry");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+    const transientCwd = `${process.cwd()}/nonexistent-transient-${randomUUID()}`;
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(transientCwd);
+    const originalStat = fs.stat.bind(fs);
+    const originalReadFile = fs.readFile.bind(fs);
+    const statSpy = vi.spyOn(fs, "stat").mockImplementation((async (targetPath: Parameters<typeof fs.stat>[0], ...rest: unknown[]) => {
+      if (String(targetPath).endsWith("/skills")) {
+        const error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+        throw error;
+      }
+      return (originalStat as (...args: unknown[]) => ReturnType<typeof fs.stat>)(targetPath, ...rest);
+    }) as typeof fs.stat);
+    const readFileSpy = vi.spyOn(fs, "readFile").mockImplementation((async (targetPath: Parameters<typeof fs.readFile>[0], ...rest: unknown[]) => {
+      if (String(targetPath).endsWith("/releases.json")) {
+        const error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+        throw error;
+      }
+      return (originalReadFile as (...args: unknown[]) => ReturnType<typeof fs.readFile>)(targetPath, ...rest);
+    }) as typeof fs.readFile);
+
+    try {
+      const degraded = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      expect(degraded.body.map((item: { key: string }) => item.key)).toEqual(["paperclipai/paperclip/first-task"]);
+
+      statSpy.mockRestore();
+      readFileSpy.mockRestore();
+
+      const recovered = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      const keys = recovered.body.map((item: { key: string }) => item.key);
+      expect(keys).toContain("paperclipai/paperclip/paperclip");
+      expect(keys.length).toBeGreaterThan(1);
+
+      const paperclipSkill = recovered.body.find((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip");
+      const releaseVersions = await ctx.db
+        .select({ releaseId: companySkillVersions.releaseId })
+        .from(companySkillVersions)
+        .where(and(
+          eq(companySkillVersions.companyId, company.companyId),
+          eq(companySkillVersions.companySkillId, paperclipSkill.id),
+        ));
+      expect(releaseVersions.some((row) => row.releaseId !== null)).toBe(true);
+    } finally {
+      statSpy.mockRestore();
+      readFileSpy.mockRestore();
+      cwdSpy.mockRestore();
     }
   }, 60_000);
 });
