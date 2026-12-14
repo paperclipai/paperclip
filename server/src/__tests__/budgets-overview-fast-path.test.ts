@@ -41,6 +41,7 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
+    vi.useRealTimers();
     await db.delete(browserUseRuns);
     await db.delete(browserUseSessions);
     await db.delete(connectionGrants);
@@ -64,6 +65,10 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
   });
 
   it("matches computeObservedSpends parity in 1 SQL statement across 50+ policies and thousands of events", async () => {
+    const fixedNow = new Date("2025-06-15T12:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+
     const companyId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
@@ -239,6 +244,15 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       },
       {
         companyId,
+        scopeType: "company",
+        scopeId: companyId,
+        metric: "attempted_runs",
+        windowKind: "rolling_72h",
+        amount: 100,
+        unpricedUsagePolicy: "allow",
+      },
+      {
+        companyId,
         scopeType: "agent",
         scopeId: deletedAgentId,
         metric: "billed_cents",
@@ -251,7 +265,22 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         scopeType: "agent",
         scopeId: id,
         metric: i % 6 === 0 ? "attempted_runs" : "billed_cents",
-        windowKind: i % 6 === 0 ? "rolling_24h" : i % 3 === 0 ? "lifetime" : "calendar_month_utc",
+        windowKind:
+          i % 6 === 0
+            ? i === 0
+              ? "rolling_24h"
+              : i === 6
+                ? "rolling_72h"
+                : "rolling_7d"
+            : i % 7 === 0
+              ? "rolling_24h"
+              : i % 7 === 1
+                ? "rolling_72h"
+                : i % 7 === 2
+                  ? "rolling_7d"
+                  : i % 3 === 0
+                    ? "lifetime"
+                    : "calendar_month_utc",
         amount: 2500,
         isActive: i !== 10,
         unpricedUsagePolicy: i % 2 === 0 ? "block" : "allow",
@@ -260,8 +289,8 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         companyId,
         scopeType: "project",
         scopeId: id,
-        metric: "billed_cents",
-        windowKind: i % 3 === 0 ? "lifetime" : "calendar_month_utc",
+        metric: i === 1 ? "attempted_runs" : "billed_cents",
+        windowKind: i === 1 ? "rolling_7d" : i % 3 === 0 ? "lifetime" : "calendar_month_utc",
         amount: 4000,
         unpricedUsagePolicy: i === 0 ? "block" : "allow",
       })),
@@ -274,6 +303,8 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       { companyId, agentId: agentIds[0], projectId: projectIds[0], triggerKind: "delegated", outcome: "admitted", attemptedAt: new Date(now.getTime() - 10 * 60_000) },
       { companyId, agentId: agentIds[0], projectId: projectIds[0], triggerKind: "manual", outcome: "pre_lease_failed", attemptedAt: new Date(now.getTime() - 5 * 60_000) },
       { companyId, agentId: agentIds[0], projectId: projectIds[0], triggerKind: "webhook", outcome: "blocked", attemptedAt: new Date(now.getTime() - 2 * 60_000) },
+      { companyId, agentId: agentIds[6], projectId: projectIds[1], triggerKind: "retried", outcome: "admitted", attemptedAt: new Date(now.getTime() - 48 * 60 * 60_000) },
+      { companyId, agentId: agentIds[12], projectId: projectIds[1], triggerKind: "webhook", outcome: "admitted", attemptedAt: new Date(now.getTime() - 5 * 24 * 60 * 60_000) },
     ]);
 
     const [approval] = await db
@@ -293,8 +324,8 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         scopeId: savedPolicies[0]!.scopeId,
         metric: savedPolicies[0]!.metric,
         windowKind: savedPolicies[0]!.windowKind,
-        windowStart: new Date("2026-12-01T00:00:00Z"),
-        windowEnd: new Date("2027-01-01T00:00:00Z"),
+        windowStart: new Date("2025-06-01T00:00:00Z"),
+        windowEnd: new Date("2025-07-01T00:00:00Z"),
         thresholdType: "hard",
         amountLimit: 50000,
         amountObserved: 50100.5,
@@ -308,8 +339,8 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         scopeId: savedPolicies[1]!.scopeId,
         metric: savedPolicies[1]!.metric,
         windowKind: savedPolicies[1]!.windowKind,
-        windowStart: new Date("2026-12-01T00:00:00Z"),
-        windowEnd: new Date("2027-01-01T00:00:00Z"),
+        windowStart: new Date("2025-06-01T00:00:00Z"),
+        windowEnd: new Date("2025-07-01T00:00:00Z"),
         thresholdType: "soft",
         amountLimit: 1000,
         amountObserved: 900,
@@ -362,10 +393,16 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       }
     }
 
-    const companyPolicy = overview.policies.find((p) => p.scopeType === "company");
+    const companyPolicy = overview.policies.find((p) => p.scopeType === "company" && p.metric === "billed_cents");
     expect(companyPolicy?.unpricedEventCount).toBe(1);
     expect(companyPolicy?.unpricedUsageBlocked).toBe(true);
     expect(companyPolicy?.pendingRunCount).toBe(2);
+
+    const companyRunCap = overview.policies.find((p) => p.scopeType === "company" && p.metric === "attempted_runs");
+    expect(companyRunCap?.observedAmount).toBe(5);
+
+    const project1RunCap = overview.policies.find((p) => p.scopeType === "project" && p.scopeId === projectIds[1]);
+    expect(project1RunCap?.observedAmount).toBe(2);
 
     const project0Policy = overview.policies.find((p) => p.scopeType === "project" && p.scopeId === projectIds[0]);
     expect(project0Policy?.unpricedUsageBlocked).toBe(true);

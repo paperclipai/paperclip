@@ -67,21 +67,22 @@ export type InvocationBlockCause = "company_paused" | "budget_exhausted";
 type PolicyRow = typeof budgetPolicies.$inferSelect;
 type IncidentRow = typeof budgetIncidents.$inferSelect;
 
-type OverviewPolicyPayload = {
-  id: string;
-  companyId: string;
-  scopeType: string;
-  scopeId: string;
-  metric: string;
-  windowKind: string;
-  amount: number;
-  reservationCents: string;
-  warnPercent: number;
-  hardStopEnabled: boolean;
-  unpricedUsagePolicy: string;
-  notifyEnabled: boolean;
-  isActive: boolean;
-};
+type OverviewPolicyPayload = Pick<
+  PolicyRow,
+  | "id"
+  | "companyId"
+  | "scopeType"
+  | "scopeId"
+  | "metric"
+  | "windowKind"
+  | "amount"
+  | "reservationCents"
+  | "warnPercent"
+  | "hardStopEnabled"
+  | "unpricedUsagePolicy"
+  | "notifyEnabled"
+  | "isActive"
+>;
 
 type OverviewScopeCompany = {
   companyId: string;
@@ -387,7 +388,7 @@ function scopePauseBlock(scopeType: BudgetScopeType, scopeId: string, scope: Sco
   return null;
 }
 
-function unpricedUsageBlocks(policy: PolicyRow, observed: ObservedSpend) {
+function unpricedUsageBlocks(policy: Pick<PolicyRow, "unpricedUsagePolicy">, observed: ObservedSpend) {
   return policy.unpricedUsagePolicy !== "allow"
     && (observed.unpricedEventCount > 0 || observed.unknownBrowserRunCount > 0);
 }
@@ -399,7 +400,7 @@ function shouldResolveSoftIncident(policy: PolicyRow, observed: ObservedSpend) {
 
 /** Spend reached the limit, or the operator blocks unpriced usage. Only this
  * opens a hard-stop incident, pauses a scope, or stops running work. */
-function hardStopReached(policy: PolicyRow, observed: Awaited<ReturnType<typeof computeObservedSpend>>) {
+function hardStopReached(policy: Pick<PolicyRow, "isActive" | "hardStopEnabled" | "amount" | "unpricedUsagePolicy">, observed: Awaited<ReturnType<typeof computeObservedSpend>>) {
   if (!policy.isActive || !policy.hardStopEnabled || policy.amount <= 0) return false;
   return compareCents(observed.totalExact, policy.amount) >= 0 || unpricedUsageBlocks(policy, observed);
 }
@@ -635,7 +636,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .orderBy(desc(budgetPolicies.updatedAt));
   }
 
-  function buildPolicySummary(policy: PolicyRow, scope: ScopeRecord, observed: ObservedSpend): BudgetPolicySummary {
+  function buildPolicySummary(policy: OverviewPolicyPayload, scope: ScopeRecord, observed: ObservedSpend): BudgetPolicySummary {
     const { total: observedAmount, totalExact: observedAmountExact, unpricedEventCount, pendingRunCount } = observed;
     const { windowStart: start, windowEnd: end } = observed;
     const amount = policy.isActive ? policy.amount : 0;
@@ -1616,7 +1617,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       if (!row?.company_exists) throw notFound("Company not found");
 
       const policies = (row.policies ?? []).map((item) => {
-        const policy = item.policy as unknown as PolicyRow;
+        const policy = item.policy;
         const scope = joinedSummaryScope(policy, {
           company: item.company
             ? { ...item.company, pausedAt: item.company.pausedAt ? new Date(item.company.pausedAt) : null }
