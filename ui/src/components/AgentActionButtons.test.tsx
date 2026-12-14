@@ -10,11 +10,15 @@ import { AgentActionButtons } from "./AgentActionButtons";
 
 const agentsApiMocks = vi.hoisted(() => ({
   terminate: vi.fn(),
+  restore: vi.fn(),
+  remove: vi.fn(),
 }));
 
 vi.mock("../api/agents", () => ({
   agentsApi: {
     terminate: agentsApiMocks.terminate,
+    restore: agentsApiMocks.restore,
+    remove: agentsApiMocks.remove,
   },
 }));
 
@@ -68,6 +72,7 @@ async function act(callback: () => void | Promise<void>) {
 
 function renderButtons(props: {
   workActionsInMenu: boolean;
+  agentOverride?: Agent;
   onBeforeNavigate?: () => boolean;
   onTerminateSuccess?: (terminated: Agent) => void;
 }) {
@@ -79,7 +84,7 @@ function renderButtons(props: {
     root?.render(
       <QueryClientProvider client={queryClient}>
         <AgentActionButtons
-          agent={agent}
+          agent={props.agentOverride ?? agent}
           companyId={agent.companyId}
           workActionsInMenu={props.workActionsInMenu}
           onBeforeNavigate={props.onBeforeNavigate}
@@ -120,6 +125,8 @@ afterEach(() => {
   root = null;
   container = null;
   agentsApiMocks.terminate.mockReset();
+  agentsApiMocks.restore.mockReset();
+  agentsApiMocks.remove.mockReset();
 });
 
 describe.each([{ workActionsInMenu: false }, { workActionsInMenu: true }])(
@@ -168,3 +175,35 @@ describe.each([{ workActionsInMenu: false }, { workActionsInMenu: true }])(
     });
   },
 );
+
+describe("AgentActionButtons terminated agent restore and delete", () => {
+  const terminatedAgent = {
+    ...agent,
+    status: "terminated",
+    lifecycleState: "terminated",
+  } as unknown as Agent;
+
+  it("calls restore when Restore is clicked for a terminated agent", async () => {
+    agentsApiMocks.restore.mockResolvedValue({ ...terminatedAgent, status: "paused", lifecycleState: "preparing" });
+    const host = renderButtons({ workActionsInMenu: false, agentOverride: terminatedAgent });
+
+    await click(findButton("Restore", host));
+
+    expect(agentsApiMocks.restore).toHaveBeenCalledWith(terminatedAgent.id, terminatedAgent.companyId);
+  });
+
+  it("requires confirmation before permanently deleting a terminated agent", async () => {
+    agentsApiMocks.remove.mockResolvedValue({ ok: true });
+    const host = renderButtons({ workActionsInMenu: true, agentOverride: terminatedAgent });
+
+    const trigger = host.querySelector<HTMLButtonElement>(`[aria-label="Open actions for ${terminatedAgent.name}"]`);
+    await click(trigger);
+    await click(findButton("Delete permanently"));
+
+    expect(agentsApiMocks.remove).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(`Permanently delete ${terminatedAgent.name}?`);
+
+    await click(findButton("Delete permanently"));
+    expect(agentsApiMocks.remove).toHaveBeenCalledWith(terminatedAgent.id, terminatedAgent.companyId);
+  });
+});

@@ -9118,11 +9118,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
                       ? "Agent Chat is disabled in Experimental settings."
-                      : cloudTrial.llmBlocked
-                        ? "Connect a model provider to send messages."
-                        : treeControlStateError
-                          ? "Couldn’t check whether this task is paused. Refresh to try again."
-                          : null
+                      : conversationAgent?.status === "terminated"
+                        ? "This agent is terminated. Restore it to continue the conversation."
+                        : cloudTrial.llmBlocked
+                          ? "Connect a model provider to send messages."
+                          : treeControlStateError
+                            ? "Couldn’t check whether this task is paused. Refresh to try again."
+                            : null
                   }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}

@@ -4173,14 +4173,22 @@ export function agentRoutes(
   router.get("/companies/:companyId/agents", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const unsupportedQueryParams = Object.keys(req.query).sort();
+    const unsupportedQueryParams = Object.keys(req.query)
+      .filter((key) => key !== "includeTerminated")
+      .sort();
     if (unsupportedQueryParams.length > 0) {
       res.status(400).json({
         error: `Unsupported query parameter${unsupportedQueryParams.length === 1 ? "" : "s"}: ${unsupportedQueryParams.join(", ")}`,
       });
       return;
     }
-    const result = await filterAgentsForActor(req, await svc.list(companyId));
+    const rawIncludeTerminated = req.query.includeTerminated;
+    if (rawIncludeTerminated !== undefined && rawIncludeTerminated !== "true" && rawIncludeTerminated !== "false") {
+      res.status(400).json({ error: "Invalid includeTerminated query parameter: expected 'true' or 'false'" });
+      return;
+    }
+    const includeTerminated = rawIncludeTerminated === "true";
+    const result = await filterAgentsForActor(req, await svc.list(companyId, { includeTerminated }));
     const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
     if (canReadConfigs) {
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
@@ -6297,6 +6305,38 @@ export function agentRoutes(
           wakeupsCancelled: cancellation.wakeupsCancelled,
         },
       },
+    });
+
+    res.json(redactAgentRowForResponse(agent));
+  });
+
+  router.post("/agents/:id/restore", async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleAgent(req, res, id);
+    if (!existing) {
+      return;
+    }
+    await assertBoardCanTerminateAgent(req, existing);
+    if (existing.orgChainHealth?.status === "invalid_org_chain") {
+      res.status(409).json({
+        error: existing.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before restoring it",
+      });
+      return;
+    }
+
+    const agent = await svcLifecycle.restoreAgent(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+
+    await logActivity(db, {
+      companyId: agent.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "agent.restored",
+      entityType: "agent",
+      entityId: agent.id,
     });
 
     res.json(redactAgentRowForResponse(agent));

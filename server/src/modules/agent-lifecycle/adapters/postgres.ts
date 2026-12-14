@@ -108,6 +108,19 @@ export async function wakeStoppingAgentLifecycleInTransaction(
   return true;
 }
 
+async function resolvePolicyHolds(tx: Db, effects: LifecycleEffects, agent: LifecycleRow, initialHolds: readonly string[]): Promise<string[]> {
+  const [company] = await tx.select().from(companies).where(eq(companies.id, agent.companyId));
+  const policies = await tx.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, agent.companyId),
+    eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agent.id)));
+  let budgetBlocked = false;
+  for (const policy of policies) if (await effects.policyBlocks(tx, policy)) budgetBlocked = true;
+  const holds = initialHolds.filter(hold => hold !== "budget" && hold !== "company_archived" && hold !== "company_paused");
+  if (budgetBlocked) holds.push("budget");
+  if (company.status === "archived") holds.push("company_archived");
+  if (company.status === "paused") holds.push("company_paused");
+  return holds;
+}
+
 /** The caller owns the accounting transaction and has locked this agent. */
 async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: LifecycleRow,
   command: LifecycleCommand, options: ChangeOptions = {}, policyHolds?: string[], restartPause = false) {
@@ -146,15 +159,10 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   const reason = options.reason ?? "manual";
   if (command === "reconcile" && policyHolds === undefined) {
     if (["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return agent;
-    const [company] = await tx.select().from(companies).where(eq(companies.id, agent.companyId));
-    const policies = await tx.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, agent.companyId),
-      eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agent.id)));
-    let budgetBlocked = false;
-    for (const policy of policies) if (await effects.policyBlocks(tx, policy)) budgetBlocked = true;
-    holds = holds.filter(hold => hold !== "budget" && hold !== "company_archived" && hold !== "company_paused");
-    if (budgetBlocked) holds.push("budget");
-    if (company.status === "archived") holds.push("company_archived");
-    if (company.status === "paused") holds.push("company_paused");
+    holds = await resolvePolicyHolds(tx, effects, agent, holds);
+  }
+  if (command === "restore" && agent.lifecycleState === "terminated") {
+    holds = await resolvePolicyHolds(tx, effects, agent, []);
   }
   if (command === "pause") holds = [...new Set([...holds, reason])];
   if (command === "resume") holds = holds.filter(hold => reason === "user" ? ["budget", "company_archived", "company_paused"].includes(hold) : hold !== reason);
@@ -197,7 +205,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     lifecycleHolds: holds, lifecycleState: next, lifecycleVersion: agent.lifecycleVersion + 1, lifecycleError: null,
     lifecycleOperation: operation, status,
     pauseReason: holds[0] ?? null,
-    pausedAt: next === "pausing" ? new Date() : next === "ready" ? null : agent.pausedAt,
+    pausedAt: next === "pausing" ? new Date() : next === "ready" || command === "restore" ? null : agent.pausedAt,
     updatedAt: new Date(),
   }).where(eq(agents.id, agent.id)).returning();
   if (next === "terminating" || next === "rejected") {
@@ -205,6 +213,9 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     await effects.clearPrimary(tx, agent.companyId, agent.id);
   }
   if (command === "approve") await effects.recordCreation(tx, agent.companyId, agent.id);
+  if (command === "restore" && agent.lifecycleState === "terminated") {
+    await effects.recordStatus(tx, agent.companyId, agent.id, "terminated", status === "paused" ? "paused" : "idle");
+  }
   if (next === "pausing" || next === "resuming" || next === "terminating" || next === "rejected") {
     await effects.recordStatus(tx, agent.companyId, agent.id,
       next === "resuming" ? "paused" : "idle",
