@@ -1181,14 +1181,24 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
   });
 
-  async function seedAcknowledgedStop(input: { companyId: string; agentId: string; issueId: string }): Promise<string> {
-    const { companyId, agentId, issueId } = input;
+  async function seedAcknowledgedStop(input: {
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    requestedAt?: Date;
+    finishedAt?: Date;
+  }): Promise<string> {
+    const { companyId, agentId, issueId, requestedAt, finishedAt = new Date() } = input;
     const runId = await seedRun({ companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, errorCode: "operator_interrupted",
-      finishedAt: new Date(), resultJson: {
+      finishedAt, resultJson: {
         operatorInterrupted: true, interruptionSource: "issue_comment_interrupt", interruptedIssueId: issueId,
         interruptedByActorType: "user", interruptedByActorId: "board-user",
         cancelledByActorType: "user", cancelledByUserId: "board-user",
+        ...(requestedAt ? { cancellation: {
+          source: "operator", expected: true, initiator: { type: "user", id: "board-user" },
+          reason: "Operator stopped the run", recordedAt: requestedAt.toISOString(),
+        } } : {}),
         nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId,
           scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
           intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() },
@@ -1242,7 +1252,13 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       eq(heartbeatRuns.agentId, agentId)))).toHaveLength(1);
   });
 
-  it("runs a comment the stopped agent receives after the Stop when the other agent's run finishes", async () => {
+  it.each([
+    { name: "during Stop cleanup", commentDelay: 15_000, recordRequest: true },
+    { name: "after a legacy Stop finishes", commentDelay: 45_000, recordRequest: false },
+  ])("runs a comment the stopped agent receives $name when the other agent's run finishes", async ({ commentDelay, recordRequest }) => {
+    const stopRequestedAt = new Date(Date.now() - 60_000);
+    const stopFinishedAt = new Date(stopRequestedAt.getTime() + 30_000);
+    const commentAt = new Date(stopRequestedAt.getTime() + commentDelay);
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });
     const mentionedAgentId = await seedAgent({ companyId, name: "Mentioned" });
@@ -1251,8 +1267,8 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const mentionWakeId = await seedDeferredWake({ companyId, agentId: mentionedAgentId, issueId });
     await db.update(agentWakeupRequests).set({ reason: "issue_comment_mentioned" })
       .where(eq(agentWakeupRequests.id, mentionWakeId));
-    const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId });
-    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, stoppedRunId));
+    const stoppedRunId = await seedAcknowledgedStop({ companyId, agentId, issueId, finishedAt: stopFinishedAt,
+      requestedAt: recordRequest ? stopRequestedAt : undefined });
     await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 120_000) })
       .where(eq(agentWakeupRequests.id, ownWakeId));
     const { release } = createRecordingRelease();
@@ -1261,10 +1277,11 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const [mentionedRun] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, mentionedAgentId)));
     const [comment] = await db.insert(issueComments).values({
-      companyId, issueId, authorType: "user", authorUserId: "board-user", body: "Please continue now.",
+      companyId, issueId, authorType: "user", authorUserId: "board-user", body: "Please continue now.", createdAt: commentAt,
     }).returning();
     const newWakeId = await seedDeferredWake({ companyId, agentId, issueId,
       payload: withQueuedCommentIdsInWakePayload({ issueId, commentId: comment.id }, [comment.id]) });
+    await db.update(agentWakeupRequests).set({ requestedAt: commentAt }).where(eq(agentWakeupRequests.id, newWakeId));
     await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, mentionedRun!.id));
     await db.update(issues).set({ executionRunId: mentionedRun!.id }).where(eq(issues.id, issueId));

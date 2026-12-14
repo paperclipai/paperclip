@@ -13,7 +13,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
-import { readRunCancellation } from "../../../services/run-cancellation.js";
+import { readRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
@@ -288,7 +288,7 @@ async function isHeldByEarlierStop(tx: Db, input: {
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!latest || latest.id === input.finishingRunId || !isAcknowledgedOperatorStop(latest)) return false;
   if (readNonEmptyString(latest.resultJson?.queuedCommentInterruptQueueId) === wake.id) return false;
-  const stoppedAt = latest.finishedAt ?? latest.updatedAt;
+  const stoppedAt = userStopBoundaryAt(latest) ?? latest.updatedAt;
   if (wake.requestedAt > stoppedAt) return false;
   const latestRequestAt = readNonEmptyString(parseObject(wake.payload)[LATEST_WAKE_REQUEST_AT_KEY]);
   if (latestRequestAt && new Date(latestRequestAt) > stoppedAt) return false;
