@@ -61,6 +61,82 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
     expect(await readRun(f.run.id)).toEqual(before);
   });
 
+  for (const boundary of ["assignment", "comment run", "comment delivery"] as const) {
+    for (const code of ["40P01", "40001", "23503"] as const) {
+      it(`rechecks ${boundary} after ${code} only when the transaction abort is retryable`, async () => {
+        const f = await seed();
+        const message = boundary === "assignment" ? undefined : await comment(f, "agent");
+        const receipt = await wake(f, message ? { commentIds: [message] } : {});
+        const run = await readRun(f.run.id);
+        const error = new Error("query failed", { cause: Object.assign(new Error("database abort"), { code }) });
+        const transaction = db.transaction.bind(db);
+        let failures = 0;
+        let attempts = 0;
+        const spy = vi.spyOn(db, "transaction").mockImplementation(async (callback, config) => {
+          attempts += 1;
+          try {
+            return await transaction(async tx => {
+              const select = tx.select.bind(tx);
+              const selectSpy = vi.spyOn(tx, "select").mockImplementation((...args: Parameters<typeof tx.select>) => {
+                const builder = select(...args);
+                const from = builder.from.bind(builder);
+                vi.spyOn(builder, "from").mockImplementation(table => {
+                  const query = from(table);
+                  if (table === agents && failures === 0) {
+                    const orderBy = query.orderBy.bind(query);
+                    vi.spyOn(query, "orderBy").mockImplementation((...order) => {
+                      const ordered = orderBy(...order);
+                      vi.spyOn(ordered, "for").mockImplementation(() => {
+                        failures += 1;
+                        throw error;
+                      });
+                      return ordered;
+                    });
+                  }
+                  return query;
+                });
+                return builder;
+              });
+              try { return await callback(tx); } finally { selectSpy.mockRestore(); }
+            }, config);
+          } catch (caught) {
+            await restriction(f.sender, boundary === "assignment"
+              ? { canAssignTasksToAgents: false } : { canCommentOnOtherTasks: false });
+            throw caught;
+          }
+        });
+        const check = () => boundary === "comment delivery"
+          ? recheckQueuedCommentInteractionDelivery(db, { companyId: f.companyId, issueId: f.issueId,
+            agentId: f.recipient, commentId: message!, queueId: receipt.id })
+          : recheckQueuedRunInteractions(db, run);
+        try {
+          if (code === "23503") await expect(check()).rejects.toBe(error);
+          else if (boundary === "comment delivery") await expect(check()).rejects.toMatchObject({ status: 403 });
+          else await expect(check()).resolves.toMatchObject({ denied: true });
+          expect(failures).toBe(1);
+          expect(attempts).toBe(code === "23503" ? 1 : 2);
+          const saved = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0]!;
+          expect(saved.status).toBe(code === "23503" ? "queued" : "skipped");
+        } finally { spy.mockRestore(); }
+      });
+    }
+  }
+
+  it.each(["run", "comment"] as const)("bounds retries for repeated %s transaction aborts", async boundary => {
+    const f = await seed();
+    const message = await comment(f, "agent");
+    const receipt = await wake(f, { commentIds: [message] });
+    const error = Object.assign(new Error("deadlock detected"), { code: "40P01" });
+    const spy = vi.spyOn(db, "transaction").mockRejectedValue(error);
+    try {
+      const result = boundary === "run" ? recheckQueuedRunInteractions(db, f.run)
+        : recheckQueuedCommentInteractionDelivery(db, { companyId: f.companyId, issueId: f.issueId,
+          agentId: f.recipient, commentId: message, queueId: receipt.id });
+      await expect(result).rejects.toBe(error);
+      expect(spy).toHaveBeenCalledTimes(5);
+    } finally { spy.mockRestore(); }
+  });
+
   it("rechecks a prepared assignment without waiting on a locked agent row", async () => {
     const f = await seed(); await wake(f);
     let release!: () => void;
