@@ -5,7 +5,11 @@ import {
   issues,
   type Db,
 } from "@paperclipai/db";
-import { canonicalIssueActivityLogFilter } from "./issue-participation-candidates.js";
+import {
+  canonicalIssueActivityLogFilter,
+  lowercaseUuidTextCondition,
+  supportsPgInputIsValid,
+} from "./issue-participation-candidates.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 
 export type IssueUpdatedCandidate = {
@@ -14,16 +18,9 @@ export type IssueUpdatedCandidate = {
   latestLogAt: Date | null;
 };
 
-/**
- * Maximum matching-row count for which a selectively filtered list (e.g. a
- * single project, assignee, parent, or priority bucket) probes per-issue
- * comments/logs directly instead of scanning company-wide activity since
- * `t_cutoff`.
- */
-const NARROW_INLINE_PROBE_LIMIT = 1500;
-
-/** Canonical lowercase UUID text check matching `issues.id::text`. */
-const CANONICAL_UUID_REGEX = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+const NARROW_INLINE_PROBE_LIMIT = 4000;
+const NARROW_BOUNDED_ACTIVITY_MIN_REMAINING = 300;
+const ADAPTIVE_ACTIVITY_ROW_CAP = 2500;
 
 type RankedCandidateRow = {
   id: string;
@@ -88,7 +85,7 @@ export async function selectUpdatedCandidatePage(
     ? NARROW_INLINE_PROBE_LIMIT + 1
     : pageWindow;
 
-  type SeedRowRaw = {
+  type CandidateRowRaw = {
     total_cnt?: number;
     id: string;
     updated_at_us: string | bigint;
@@ -98,15 +95,22 @@ export async function selectUpdatedCandidatePage(
     latest_log_at: Date | string | null;
   };
 
+  const toRankedRow = (row: CandidateRowRaw): RankedCandidateRow => ({
+    id: row.id,
+    updatedAtUs: toBigInt(row.updated_at_us),
+    canonicalAtUs: toBigInt(row.canonical_at_us),
+    canonicalAtIso: row.canonical_at_iso,
+    latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
+    latestLogAt: parseSqlTimestamp(row.latest_log_at),
+  });
+
+  const usePgInputIsValid = await supportsPgInputIsValid(db);
+  const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
+
   let seedRows: RankedCandidateRow[];
 
   if (probeLimit > pageWindow) {
-    // Narrow indexed filter: first apply `ORDER BY ... LIMIT probeLimit` in
-    // `narrow_limited` (preserving PostgreSQL's bounded Top-N heap sort when
-    // the filter uses a bitmap scan) before assigning `row_number()` in
-    // `narrow_raw`. `seed_top` and `inline_probed` then run inside the same
-    // statement/snapshot so `whereClause` is never dropped.
-    const narrowRows = toArray<SeedRowRaw>(
+    const narrowRows = toArray<CandidateRowRaw>(
       await db.execute(sql`
         WITH
           narrow_limited AS MATERIALIZED (
@@ -165,6 +169,85 @@ export async function selectUpdatedCandidatePage(
           seed_cutoff AS MATERIALIZED (
             SELECT MIN(canonical_at) AS t_cutoff FROM seed_top
           ),
+          bounded_recent_comments AS MATERIALIZED (
+            SELECT
+              ${issueComments.issueId} AS id,
+              ${issueComments.createdAt} AS created_at
+            FROM ${issueComments}
+            WHERE (SELECT total_cnt FROM narrow_stats) > ${pageWindow + NARROW_BOUNDED_ACTIVITY_MIN_REMAINING}
+              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
+              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
+              AND ${issueComments.companyId} = ${companyId}
+              AND ${issueComments.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
+            ORDER BY ${issueComments.createdAt} DESC
+            LIMIT ${ADAPTIVE_ACTIVITY_ROW_CAP + 1}
+          ),
+          bounded_recent_logs AS MATERIALIZED (
+            SELECT
+              ${activityLog.entityId} AS entity_id,
+              ${activityLog.createdAt} AS created_at
+            FROM ${activityLog}
+            WHERE (SELECT total_cnt FROM narrow_stats) > ${pageWindow + NARROW_BOUNDED_ACTIVITY_MIN_REMAINING}
+              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
+              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
+              AND ${canonicalLogFilter}
+              AND ${activityLog.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
+            ORDER BY ${activityLog.createdAt} DESC
+            LIMIT ${ADAPTIVE_ACTIVITY_ROW_CAP + 1}
+          ),
+          activity_bounds AS MATERIALIZED (
+            SELECT (
+              NOT (
+                (SELECT total_cnt FROM narrow_stats) > ${pageWindow + NARROW_BOUNDED_ACTIVITY_MIN_REMAINING}
+                AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
+              )
+              OR (SELECT count(*) FROM bounded_recent_comments) > ${ADAPTIVE_ACTIVITY_ROW_CAP}
+              OR (SELECT count(*) FROM bounded_recent_logs) > ${ADAPTIVE_ACTIVITY_ROW_CAP}
+            ) AS use_inline_probe
+          ),
+          bounded_comment_issues AS MATERIALIZED (
+            SELECT
+              id,
+              MAX(created_at) AS latest_comment_at
+            FROM bounded_recent_comments
+            WHERE NOT (SELECT use_inline_probe FROM activity_bounds)
+            GROUP BY id
+          ),
+          bounded_log_issues AS MATERIALIZED (
+            SELECT
+              entity_id,
+              MAX(created_at) AS latest_log_at
+            FROM bounded_recent_logs
+            WHERE NOT (SELECT use_inline_probe FROM activity_bounds)
+            GROUP BY entity_id
+          ),
+          bounded_log_uuids AS MATERIALIZED (
+            SELECT
+              entity_id::uuid AS id,
+              latest_log_at
+            FROM bounded_log_issues
+            WHERE ${uuidCondition}
+          ),
+          bounded_joined AS (
+            SELECT
+              n.id::text AS id,
+              (EXTRACT(EPOCH FROM n.updated_at) * 1000000)::bigint AS updated_at_us,
+              rc.latest_comment_at,
+              rl.latest_log_at,
+              GREATEST(
+                n.updated_at,
+                COALESCE(rc.latest_comment_at, to_timestamp(0)),
+                COALESCE(rl.latest_log_at, to_timestamp(0))
+              ) AS canonical_at
+            FROM narrow_raw n
+            LEFT JOIN bounded_comment_issues rc ON rc.id = n.id
+            LEFT JOIN bounded_log_uuids rl ON rl.id = n.id
+            WHERE n.rn > ${pageWindow}
+              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
+              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
+              AND NOT (SELECT use_inline_probe FROM activity_bounds)
+              AND (rc.latest_comment_at IS NOT NULL OR rl.latest_log_at IS NOT NULL)
+          ),
           inline_probed AS (
             SELECT
               n.id::text AS id,
@@ -198,6 +281,7 @@ export async function selectUpdatedCandidatePage(
             WHERE n.rn > ${pageWindow}
               AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
               AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
+              AND (SELECT use_inline_probe FROM activity_bounds)
               AND (lc.latest_comment_at IS NOT NULL OR ll.latest_log_at IS NOT NULL)
           )
         SELECT
@@ -211,20 +295,15 @@ export async function selectUpdatedCandidatePage(
         FROM (
           SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM seed_top
           UNION ALL
+          SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM bounded_joined
+          UNION ALL
           SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM inline_probed
         ) r
       `),
     );
     if (narrowRows.length === 0) return [];
     const totalCnt = Number(narrowRows[0]!.total_cnt ?? narrowRows.length);
-    seedRows = narrowRows.map((row) => ({
-      id: row.id,
-      updatedAtUs: toBigInt(row.updated_at_us),
-      canonicalAtUs: toBigInt(row.canonical_at_us),
-      canonicalAtIso: row.canonical_at_iso,
-      latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
-      latestLogAt: parseSqlTimestamp(row.latest_log_at),
-    }));
+    seedRows = narrowRows.map(toRankedRow);
     if (totalCnt <= NARROW_INLINE_PROBE_LIMIT) {
       seedRows.sort(compareDescCandidate);
       return seedRows.slice(offset, offset + limit).map((row) => ({
@@ -234,7 +313,7 @@ export async function selectUpdatedCandidatePage(
       }));
     }
   } else {
-    const seedRaw = toArray<SeedRowRaw>(
+    const seedRaw = toArray<CandidateRowRaw>(
       await db.execute(sql`
         WITH
           seed_raw AS MATERIALIZED (
@@ -284,14 +363,7 @@ export async function selectUpdatedCandidatePage(
       `),
     );
     if (seedRaw.length === 0) return [];
-    seedRows = seedRaw.map((row) => ({
-      id: row.id,
-      updatedAtUs: toBigInt(row.updated_at_us),
-      canonicalAtUs: toBigInt(row.canonical_at_us),
-      canonicalAtIso: row.canonical_at_iso,
-      latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
-      latestLogAt: parseSqlTimestamp(row.latest_log_at),
-    }));
+    seedRows = seedRaw.map(toRankedRow);
     if (seedRows.length < pageWindow) {
       seedRows.sort(compareDescCandidate);
       return seedRows.slice(offset, offset + limit).map((row) => ({
@@ -309,28 +381,9 @@ export async function selectUpdatedCandidatePage(
     }
   }
   const tCutoffIso = minSeed.canonicalAtIso;
-
-  // Query 2: single round-trip bounded delta scan using the concrete
-  // `tCutoffIso::timestamptz` parameter (avoiding the InitPlan 33% selectivity
-  // trap that forced a full Seq Scan on `issue_comments`). `recent_log_issues`
-  // is materialized BEFORE the canonical UUID regex runs on the small distinct
-  // `entity_id` set so PostgreSQL keeps accurate selectivity and uses
-  // Bitmap Heap Scan + HashAggregate on `activity_log`.
-  //
-  // Consistency note: Query 1 (`seed_top`), Query 2 (delta scan), and Phase 2
-  // (`inArray(issues.id, pageIds)` hydration in `issueService.list`) execute
-  // under PostgreSQL's standard read-committed visibility without wrapping the
-  // read path in an extra `REPEATABLE READ` transaction round-trip. Concurrent
-  // deletes or visibility flips between phases are filtered safely by Phase 2.
   const seedIds = seedRows.map((row) => row.id);
-  const extraMatched = toArray<{
-    id: string;
-    updated_at_us: string | bigint;
-    canonical_at_us: string | bigint;
-    canonical_at_iso: string;
-    latest_comment_at: Date | string | null;
-    latest_log_at: Date | string | null;
-  }>(
+
+  const extraMatched = toArray<CandidateRowRaw>(
     await db.execute(sql`
       WITH
         recent_comment_issues AS MATERIALIZED (
@@ -356,8 +409,7 @@ export async function selectUpdatedCandidatePage(
             entity_id::uuid AS id,
             latest_log_at
           FROM recent_log_issues
-          WHERE length(entity_id) = 36
-            AND entity_id ~ ${CANONICAL_UUID_REGEX}
+          WHERE ${uuidCondition}
         ),
         extra_ranked AS MATERIALIZED (
           SELECT
@@ -394,14 +446,7 @@ export async function selectUpdatedCandidatePage(
   );
 
   for (const row of extraMatched) {
-    seedRows.push({
-      id: row.id,
-      updatedAtUs: toBigInt(row.updated_at_us),
-      canonicalAtUs: toBigInt(row.canonical_at_us),
-      canonicalAtIso: row.canonical_at_iso,
-      latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
-      latestLogAt: parseSqlTimestamp(row.latest_log_at),
-    });
+    seedRows.push(toRankedRow(row));
   }
 
   seedRows.sort(compareDescCandidate);
