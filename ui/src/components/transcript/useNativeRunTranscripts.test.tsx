@@ -52,6 +52,32 @@ describe("useNativeRunTranscripts", () => {
     vi.useRealTimers();
   });
 
+  it("shows ACPX totals only when the linked run's saved accounting is a ready per-run receipt", async () => {
+    let state: ReturnType<typeof useNativeRunTranscripts>;
+    const usageEvent = (runId: string) => ({
+      id: `${runId}-usage`, runId, companyId: "company", seq: 1, eventType: "usage.reported", createdAt: new Date().toISOString(),
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", eventType: "usage.reported", runId, schemaVersion: 1,
+        emittedAt: new Date().toISOString(), payload: { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } } } },
+    });
+    eventsMock.mockImplementation((id: string) => Promise.resolve([usageEvent(id)]));
+    const linkedRunUsage = { inputTokens: 120, input_tokens: 120, outputTokens: 12, output_tokens: 12,
+      cachedInputTokens: 40, cached_input_tokens: 40, cache_read_input_tokens: 40,
+      costUsd: 0.05, cost_usd: 0.05, total_cost_usd: 0.05, usageSource: "per_run", accountingReceiptReady: true, costStatus: "reported" };
+    function Runs() {
+      state = useNativeRunTranscripts([
+        { id: "ready", status: "succeeded", runtimeMode: "native", usageJson: linkedRunUsage },
+        { id: "pending", status: "succeeded", runtimeMode: "native", usageJson: { ...linkedRunUsage, accountingReceiptReady: false } },
+      ]);
+      return null;
+    }
+    await act(async () => { root.render(<Runs />); });
+    await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+    expect(state!.transcriptByRun.get("ready")).toContainEqual(expect.objectContaining({
+      kind: "result", inputTokens: 120, cachedTokens: 40, outputTokens: 12, costUsd: 0.05 }));
+    expect(state!.transcriptByRun.get("pending")?.some((entry) => entry.kind === "result")).toBe(false);
+    expect(state!.transcriptByRun.get("pending")).toContainEqual(expect.objectContaining({ title: "Token usage unknown" }));
+  });
+
   it("expands from sequence zero without duplicating the preview or withholding new runs", async () => {
     let state: ReturnType<typeof useNativeRunTranscripts>;
     const event = (seq: number, text: string) => ({

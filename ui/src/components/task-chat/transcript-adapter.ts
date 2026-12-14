@@ -1237,13 +1237,13 @@ export function transcriptToTaskChatItems(
                   entry.text ||
                   "This cumulative usage can include earlier runs in the resumed provider session.",
               }
-            : {}),
+            : entry.costUsd === null ? { detail: "Cost is unknown." } : {}),
           usage: {
             used: inputTokens + outputTokens + (entry.cachedTokens || 0),
             size: 0,
             inputTokens,
             outputTokens,
-            ...(entry.costUsd > 0 ? { costUsd: entry.costUsd } : {}),
+            ...(entry.costUsd !== null && entry.costUsd > 0 ? { costUsd: entry.costUsd } : {}),
           },
         });
         resetInline();

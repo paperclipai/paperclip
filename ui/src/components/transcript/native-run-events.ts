@@ -692,7 +692,7 @@ function fileChangeDiffEntries(
   return entries;
 }
 
-export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]): TranscriptEntry[] {
+export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[], runUsage?: Record<string, unknown> | null): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   // A subagent's spawning call also arrives as a tool lifecycle on some
   // transports. Its delegation card owns it, so the tool row is hidden.
@@ -705,12 +705,13 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   const startedToolIds = new Set<string>();
   const toolSignatures = new Map<string, string>();
   const completedToolIds = new Set<string>();
+  let unverifiedUsageAt: string | null = null;
   let usageSummary: {
     ts: string;
     inputTokens: number;
     outputTokens: number;
     cachedTokens: number;
-    costUsd: number;
+    costUsd: number | null;
   } | null = null;
   let cumulativeUsageSummary: {
     ts: string;
@@ -1299,6 +1300,24 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
 
     if (event.eventType === "usage.reported") {
+      const provider = text(payload.provider);
+      const certified = provider === "acpx" && runUsage?.usageSource === "per_run"
+        && runUsage.accountingReceiptReady === true
+        && [runUsage.inputTokens, runUsage.outputTokens, runUsage.cachedInputTokens].every(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
+      if (certified) {
+        const hasPrice = (runUsage!.costStatus === "reported" || runUsage!.costStatus === "estimated")
+          && typeof runUsage!.costUsd === "number" && Number.isFinite(runUsage!.costUsd) && runUsage!.costUsd >= 0;
+        usageSummary = { ts, inputTokens: runUsage!.inputTokens as number, outputTokens: runUsage!.outputTokens as number,
+          cachedTokens: runUsage!.cachedInputTokens as number, costUsd: hasPrice ? runUsage!.costUsd as number : null };
+        continue;
+      }
+      if (!provider || provider === "codex" || provider === "acpx") {
+        unverifiedUsageAt = ts;
+        usageSummary = null;
+        cumulativeUsageSummary = null;
+        continue;
+      }
+      if (unverifiedUsageAt) continue;
       // A provider may report only session-cumulative usage. Preserve the
       // latest snapshot as explicitly session-scoped usage instead of either
       // summing cumulative values or relabelling them as a per-run delta.
@@ -1332,7 +1351,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
             inputTokens: usageSummary.inputTokens + next.inputTokens,
             outputTokens: usageSummary.outputTokens + next.outputTokens,
             cachedTokens: usageSummary.cachedTokens + next.cachedTokens,
-            costUsd: usageSummary.costUsd + next.costUsd,
+            costUsd: usageSummary.costUsd === null ? null : usageSummary.costUsd + next.costUsd,
           }
         : next;
       continue;
@@ -1449,7 +1468,10 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
   }
 
-  if (usageSummary) {
+  if (unverifiedUsageAt) {
+    entries.push({ kind: "provider_activity", ts: unverifiedUsageAt, family: "provider_notice", eventType: "accounting.unknown",
+      status: "completed", title: "Token usage unknown", summary: "Complete request usage is unavailable.", payload: {} });
+  } else if (usageSummary) {
     entries.push({
       kind: "result",
       ...usageSummary,
