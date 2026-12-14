@@ -148,7 +148,7 @@ import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeSt
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
-  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap,
+  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap, unconnectedAuthorityRefusals,
   type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
@@ -16913,20 +16913,16 @@ export async function verifyRemoteRunnerOrSettledExit(
     const attemptLimit = Math.max(input.admittedAttemptLimit ?? 0, freshBootstrap && input.claim.replaceUnansweredRunner === true
       ? NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT + 1 : NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT);
     if (input.providerAttempt > attemptLimit) throw error;
-    const unconnectedAuthority = diagnostic !== null
+    if (diagnostic !== null
       && ((diagnostic.stage === "runner_state" && diagnostic.reason === "state_read_failed")
-        || (diagnostic.stage === "identity_marker" && diagnostic.reason === "marker_missing"))
-      && target?.kind === "remote" && target.transport === "sandbox" && Boolean(target.runner)
-      && target.sandboxLeaseAcquisition?.outcome !== "replacement"
-      && input.claim.remote.kind !== "plugin_task"
-      && input.claim.remote.providerLeaseId === target.sandboxLeaseAcquisition?.providerLeaseId
-      && input.claim.remote.remoteCwd === target.remoteCwd
-      && input.controlPlaneRoot !== undefined
-      && runnerdStateProvesUnconnectedAuthority(
-        input.controlPlaneRoot,
-        unconnectedAuthorityIdentity(input.identity, input.runId, input.normalizedSessionId),
-      );
-    if (unconnectedAuthority) return undefined;
+        || (diagnostic.stage === "identity_marker" && diagnostic.reason === "marker_missing"))) {
+      const refusals = unconnectedAuthorityRelaunchRefusals({
+        target, claim: input.claim, controlPlaneRoot: input.controlPlaneRoot,
+        expected: unconnectedAuthorityIdentity(input.identity, input.runId, input.normalizedSessionId),
+      });
+      if (refusals.length === 0) return undefined;
+      attachRemoteRunnerRecoveryDiagnostic(error, { ...diagnostic, freshRelaunchRefusedBy: refusals });
+    }
     const noTurnCommand = input.controlPlaneRoot !== undefined
       && runnerdStateProvesNoRemoteTurnCommand(input.controlPlaneRoot);
     const policy: SettledRemoteRunnerExitPolicy = freshBootstrap
@@ -16961,6 +16957,35 @@ export async function verifyRemoteRunnerOrSettledExit(
   }
   input.unansweredRunnerProgress.onReplace();
   return undefined;
+}
+
+export function unconnectedAuthorityRelaunchRefusals(input: {
+  target: AdapterExecutionTarget | null | undefined;
+  claim: Parameters<typeof verifyRemoteRunnerReattachment>[0]["claim"];
+  controlPlaneRoot: string | undefined;
+  expected: UnconnectedAuthorityIdentity;
+}): string[] {
+  const { target } = input;
+  const remote = input.claim.remote;
+  const refusals: string[] = [];
+  if (remote.kind === "plugin_task") refusals.push("plugin_task");
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
+    refusals.push("target_not_remote_sandbox");
+  } else {
+    if (target.sandboxLeaseAcquisition?.outcome === "replacement") refusals.push("replacement_lease");
+    if (remote.kind !== "plugin_task") {
+      if (remote.providerLeaseId !== target.sandboxLeaseAcquisition?.providerLeaseId) refusals.push("provider_lease_mismatch");
+      if (remote.remoteCwd !== target.remoteCwd) refusals.push("remote_cwd_mismatch");
+    }
+  }
+  if (input.controlPlaneRoot === undefined) return [...refusals, "control_plane_root_missing"];
+  let state: Record<string, unknown>;
+  try {
+    state = readRunnerdControlPlaneState(input.controlPlaneRoot);
+  } catch {
+    return [...refusals, "control_plane_unreadable"];
+  }
+  return [...refusals, ...unconnectedAuthorityRefusals(state, input.expected)];
 }
 
 function remoteRunnerStateMatchesIdentity(

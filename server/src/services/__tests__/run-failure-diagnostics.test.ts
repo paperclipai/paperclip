@@ -266,6 +266,19 @@ describe("run failure diagnostics", () => {
     } }), {}).execution).toEqual({ remoteRunnerRecoveryStage: "process_verification", remoteRunnerRecoveryReason: "process_not_running" });
   });
 
+  it("exports why a missing remote runner state could not relaunch fresh", () => {
+    const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("runner_remote_state_unavailable: exit=1 timedOut=false"),
+      { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: ["connected", "identity_mismatch:turnId"] });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: transport })).execution)
+      .toEqual({ remoteRunnerRecoveryStage: "runner_state", remoteRunnerRecoveryReason: "state_read_failed",
+        remoteRunnerFreshRelaunchRefusedBy: "connected,identity_mismatch:turnId" });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+      remoteRunnerRecovery: { stage: "runner_state", reason: "state_read_failed",
+        freshRelaunchRefusedBy: ["private path /tmp/x", 7, "leases"] },
+    } }), {}).execution).toEqual({ remoteRunnerRecoveryStage: "runner_state", remoteRunnerRecoveryReason: "state_read_failed",
+      remoteRunnerFreshRelaunchRefusedBy: "leases" });
+  });
+
   it("exports the remote recovery stage and reason from an error thrown before the result was saved", () => {
     const thrown = Object.assign(new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running" }),
       { path: "private-path", pid: 123 });

@@ -29,6 +29,7 @@ export interface RemoteRunnerRecoveryDiagnostic {
   runnerDiagnostics?: string[];
   /** process_not_running: a redacted tail of the Runner's sandbox-local stderr and exit diagnostic files. */
   runnerExitEvidence?: string;
+  freshRelaunchRefusedBy?: string[];
 }
 
 /** Bounds for the exit evidence a recovery event carries. */
@@ -36,6 +37,8 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS = 4_096;
 const RUNNER_DIAGNOSTIC_MAX_CHARS = 500;
 const RUNNER_DIAGNOSTIC_COUNT = 4;
 const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
+const RELAUNCH_REFUSAL_PATTERN = /^[a-z_]{1,40}(:[A-Za-z]{1,40})?$/;
+const RELAUNCH_REFUSAL_COUNT = 16;
 
 /**
  * Prints a bounded tail of the exited Runner's sandbox-local exit evidence: the
@@ -135,7 +138,7 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
   if (!value || typeof value !== "object") return null;
   try {
     const { stage, reason, runnerLifecycle, runnerSettled, providerTurnIssued, runnerRecoverableFailure, runnerDiagnostics,
-      runnerExitEvidence } = value as Record<string, unknown>;
+      runnerExitEvidence, freshRelaunchRefusedBy } = value as Record<string, unknown>;
     if (!stages.some(candidate => candidate === stage) || !reasons.some(candidate => candidate === reason)) return null;
     const diagnostics = Array.isArray(runnerDiagnostics)
       ? runnerDiagnostics.filter((entry): entry is string => typeof entry === "string").slice(-RUNNER_DIAGNOSTIC_COUNT)
@@ -151,10 +154,18 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
       ...(diagnostics.length ? { runnerDiagnostics: diagnostics } : {}),
       ...(typeof runnerExitEvidence === "string" && runnerExitEvidence
         ? { runnerExitEvidence: runnerExitEvidence.slice(-REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS) } : {}),
+      ...readRelaunchRefusals(freshRelaunchRefusedBy),
     } as RemoteRunnerRecoveryDiagnostic;
   } catch {
     return null;
   }
+}
+
+function readRelaunchRefusals(value: unknown): Pick<RemoteRunnerRecoveryDiagnostic, "freshRelaunchRefusedBy"> {
+  if (!Array.isArray(value)) return {};
+  const refusals = value.filter((entry): entry is string => typeof entry === "string" && RELAUNCH_REFUSAL_PATTERN.test(entry))
+    .slice(0, RELAUNCH_REFUSAL_COUNT);
+  return refusals.length ? { freshRelaunchRefusedBy: refusals } : {};
 }
 
 export function readRemoteRunnerRecoveryError(error: unknown): RemoteRunnerRecoveryDiagnostic | null {
