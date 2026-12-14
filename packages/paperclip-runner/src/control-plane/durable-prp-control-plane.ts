@@ -691,6 +691,16 @@ function detectEventArrayDelta(
     if (shifted) {
       return { kind: "append", evicted: previous[0]!, added: next[nextLen - 1]! };
     }
+    let diffIndex = -1;
+    for (let i = 0; i < prevLen; i += 1) {
+      if (previous[i] !== next[i]) {
+        if (diffIndex >= 0) return null;
+        diffIndex = i;
+      }
+    }
+    if (diffIndex >= 0 && previous[diffIndex]!.sourceSeq === next[diffIndex]!.sourceSeq) {
+      return { kind: "replay", previous: previous[diffIndex]!, updated: next[diffIndex]! };
+    }
   }
   return null;
 }

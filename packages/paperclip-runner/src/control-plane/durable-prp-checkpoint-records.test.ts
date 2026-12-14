@@ -282,7 +282,7 @@ it("keeps incremental flushCheckpoint byte-identical to full capture across stre
     const earlierSnapshot = persisted[0]!;
     const earlierEntries = entries(earlierSnapshot);
 
-    for (let step = 0; step < 270; step += 1) {
+    for (let step = 0; step < 450; step += 1) {
       sourceSeq += 1;
       const eventType = step % 15 === 0 ? "usage.reported" : step % 3 === 0 ? "item.delta" : "item.completed";
       const state = working.state;
@@ -295,8 +295,33 @@ it("keeps incremental flushCheckpoint byte-identical to full capture across stre
         await core.flushCheckpoint();
       }
     }
+    expect(persisted.length).toBeGreaterThan(260);
     assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
     expect(entries(earlierSnapshot)).toEqual(earlierEntries);
+
+    const replayTargetIndex = working.state.committedEvents.findIndex(entry => entry.eventType === "item.completed");
+    expect(replayTargetIndex).toBeGreaterThanOrEqual(0);
+    const replayTarget = working.state.committedEvents[replayTargetIndex]!;
+    working.commit({
+      ...working.state,
+      replayDeliveries: working.state.replayDeliveries + 1,
+      committedEvents: working.state.committedEvents.map((entry, idx) =>
+        idx === replayTargetIndex ? { ...replayTarget, deliveryCount: replayTarget.deliveryCount + 1 } : entry),
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
+
+    const usageReplayIndex = working.state.committedEvents.findLastIndex(entry => entry.eventType === "usage.reported");
+    expect(usageReplayIndex).toBeGreaterThanOrEqual(0);
+    const usageReplayTarget = working.state.committedEvents[usageReplayIndex]!;
+    working.commit({
+      ...working.state,
+      replayDeliveries: working.state.replayDeliveries + 1,
+      committedEvents: working.state.committedEvents.map((entry, idx) =>
+        idx === usageReplayIndex ? { ...usageReplayTarget, deliveryCount: usageReplayTarget.deliveryCount + 1 } : entry),
+    }, true);
+    await core.flushCheckpoint();
+    assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, false);
 
     core.queueCommand("session.snapshot", { step: "after-compaction" }, "cmd-after-compaction");
     await core.flushCheckpoint();
