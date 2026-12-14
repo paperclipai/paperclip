@@ -360,4 +360,97 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       fullText.indexOf("Campaign brief."),
     );
   });
+
+  it("supports Load more pagination when linked records span multiple pages", async () => {
+    mockRecordsApi.queryRecords
+      .mockResolvedValueOnce({
+        records: WAVE_RECORDS,
+        nextCursor: "cursor-page-2",
+      })
+      .mockResolvedValueOnce({
+        records: [
+          {
+            ...WAVE_RECORDS[0]!,
+            id: "rec-wave-2",
+            recordKey: "wave-2",
+            title: "Wave 2: Workflows",
+            properties: { window: "D+3" },
+            rawValues: { "col-wave-window": "D+3" },
+            position: 1,
+          },
+        ],
+        nextCursor: null,
+      });
+
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const loadMoreBtn = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Load more",
+      );
+      expect(loadMoreBtn).toBeTruthy();
+    });
+
+    const loadMoreBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Load more",
+    )!;
+    await act(async () => {
+      loadMoreBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Wave 2: Workflows");
+      expect(container.textContent).toContain("D+3");
+    });
+  });
+
+  it("surfaces read errors with retry and keeps placeholder rows read-only when queryRecords fails", async () => {
+    mockRecordsApi.queryRecords.mockRejectedValue(new Error("Relation query failed"));
+
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Relation query failed");
+    });
+
+    // Placeholder title remains visible, and its property cells are disabled (read-only)
+    const relatedSection = container.querySelector('section[aria-label="Related records"]')!;
+    expect(relatedSection.textContent).toContain("Wave 1: Launch Day");
+    const editWindowBtn = relatedSection.querySelector(
+      'button[aria-label*="Edit Window"]',
+    ) as HTMLButtonElement | null;
+    expect(editWindowBtn?.disabled).toBe(true);
+  });
 });

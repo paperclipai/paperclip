@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
@@ -17,6 +17,7 @@ import type {
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -114,8 +115,8 @@ export function RecordRelationTableSection({
     queryKey: queryKeys.records.database(companyId, targetDbRef),
     queryFn: () => recordsApi.getDatabase(companyId, targetDbRef),
     enabled: Boolean(companyId && targetDbRef && !hasOnlyRedactedItems),
-    retry: false,
   });
+  const targetDbQueryView = useQueryView(targetDbQuery);
 
   const targetDb = targetDbQuery.data ?? null;
 
@@ -170,14 +171,15 @@ export function RecordRelationTableSection({
 
   const pairedFilterField = column.pairedColumnId ?? column.pairedColumnKey ?? null;
 
-  const linkedRecordsQuery = useQuery({
+  const linkedRecordsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.query(companyId, targetDbRef, {
       relationParentRecordId: record.id,
       relationColumnId: column.id,
       visibleIdSignature,
       sorts: effectiveSorts,
     }),
-    queryFn: async () => {
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) => {
       if (pairedFilterField) {
         return recordsApi.queryRecords(companyId, targetDbRef, {
           filters: [
@@ -189,10 +191,12 @@ export function RecordRelationTableSection({
           ],
           sorts: effectiveSorts,
           limit: 100,
+          cursor: pageParam,
         });
       }
       const list = await recordsApi.listRecords(companyId, targetDbRef, {
         limit: 100,
+        cursor: pageParam,
       });
       const idSet = new Set(visibleItems.map((i) => i.id));
       return {
@@ -200,6 +204,7 @@ export function RecordRelationTableSection({
         records: list.records.filter((r) => idSet.has(r.id)),
       };
     },
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: Boolean(
       companyId &&
         targetDbRef &&
@@ -207,8 +212,8 @@ export function RecordRelationTableSection({
         visibleItems.length > 0 &&
         !collapsed,
     ),
-    retry: false,
   });
+  const linkedRecordsQueryView = useQueryView(linkedRecordsQuery);
 
   const candidateRecordsQuery = useQuery({
     queryKey: queryKeys.records.query(companyId, targetDbRef, {
@@ -305,14 +310,23 @@ export function RecordRelationTableSection({
       files: File[];
     }) => {
       let currentGen = targetRecord.generation;
-      for (const file of files) {
-        const res = await recordsApi.uploadAttachment(
-          companyId,
-          targetRecord.id,
-          file,
-          { column: columnKey, expectedGeneration: currentGen },
-        );
-        currentGen = res.record.generation;
+      let uploadedAny = false;
+      try {
+        for (const file of files) {
+          const res = await recordsApi.uploadAttachment(
+            companyId,
+            targetRecord.id,
+            file,
+            { column: columnKey, expectedGeneration: currentGen },
+          );
+          currentGen = res.record.generation;
+          uploadedAny = true;
+        }
+      } catch (err) {
+        if (uploadedAny) {
+          await invalidateRecords();
+        }
+        throw err;
       }
     },
     onSuccess: invalidateRecords,
@@ -376,10 +390,23 @@ export function RecordRelationTableSection({
     [column.relationTargetDatabaseId, companyId, targetDb?.id, visibleItems],
   );
 
-  const resolvedRecords =
-    linkedRecordsQuery.data?.records && linkedRecordsQuery.data.records.length > 0
-      ? linkedRecordsQuery.data.records
-      : fallbackRecords;
+  const loadedRecords = useMemo(() => {
+    const pages = linkedRecordsQuery.data?.pages ?? [];
+    if (pages.length === 0) return [];
+    const seen = new Set<string>();
+    const flattened: CompanyRecord[] = [];
+    for (const page of pages) {
+      for (const rec of page.records) {
+        if (seen.has(rec.id)) continue;
+        seen.add(rec.id);
+        flattened.push(rec);
+      }
+    }
+    return flattened;
+  }, [linkedRecordsQuery.data?.pages]);
+
+  const hasLoadedRecords = loadedRecords.length > 0;
+  const resolvedRecords = hasLoadedRecords ? loadedRecords : fallbackRecords;
 
   const isTableLoading =
     visibleItems.length > 0 &&
@@ -388,8 +415,26 @@ export function RecordRelationTableSection({
 
   const targetReadOnly =
     !targetDb ||
+    !hasLoadedRecords ||
     targetDb.effectivePermissions?.update === false ||
     updatePropertyMutation.isPending;
+
+  const readErrorView =
+    targetDbQueryView.kind === "error"
+      ? {
+          error: targetDbQueryView.error,
+          retry: targetDbQueryView.retry,
+          retrying: targetDbQueryView.isFetching,
+          action: `load ${column.name} schema`,
+        }
+      : linkedRecordsQueryView.kind === "error"
+        ? {
+            error: linkedRecordsQueryView.error,
+            retry: linkedRecordsQueryView.retry,
+            retrying: linkedRecordsQueryView.isFetching,
+            action: `load linked ${column.name}`,
+          }
+        : null;
 
   const resolvedTargetPath = targetDb?.path ?? targetDbPath;
   const targetDbLabel =
@@ -515,6 +560,16 @@ export function RecordRelationTableSection({
         </div>
       ) : null}
 
+      {readErrorView ? (
+        <QueryErrorState
+          size="inline"
+          error={readErrorView.error}
+          action={readErrorView.action}
+          onRetry={readErrorView.retry}
+          retrying={readErrorView.retrying}
+        />
+      ) : null}
+
       {hasOnlyRedactedItems ? (
         <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
           <Lock className="size-3 shrink-0" aria-hidden="true" />
@@ -545,6 +600,15 @@ export function RecordRelationTableSection({
             readOnly={targetReadOnly}
             userLabels={userLabels}
             agentLabels={agentLabels}
+            nextCursor={linkedRecordsQuery.hasNextPage ? "more" : null}
+            loadingMore={linkedRecordsQuery.isFetchingNextPage}
+            onLoadMore={
+              linkedRecordsQuery.hasNextPage
+                ? () => {
+                    void linkedRecordsQuery.fetchNextPage();
+                  }
+                : undefined
+            }
             uploadingFiles={uploadFilesMutation.isPending}
             onSortColumn={targetDb ? handleSortColumn : undefined}
             onOpenRecord={handleOpenRecord}
