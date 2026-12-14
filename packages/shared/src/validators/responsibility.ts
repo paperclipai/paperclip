@@ -239,8 +239,14 @@ export const responsibilityLinkLookupQuerySchema = z.object({
 
 export type ResponsibilityLinkLookupQuery = z.infer<typeof responsibilityLinkLookupQuerySchema>;
 
-/** What can be filed under a responsibility by kind and id. */
-export const RESPONSIBILITY_FILE_ITEM_KINDS = ["project", "task", "routine", "skill"] as const;
+  /** What can be filed under a responsibility by kind and id. */
+export const RESPONSIBILITY_FILE_ITEM_KINDS = [
+  "project",
+  "task",
+  "routine",
+  "skill",
+  "record_database",
+] as const;
 export type ResponsibilityFileItemKind = (typeof RESPONSIBILITY_FILE_ITEM_KINDS)[number];
 
 const fileItem = z.object({

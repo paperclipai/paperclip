@@ -1,5 +1,6 @@
 import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
 import {
+  documents,
   recordColumns,
   recordDatabases,
   records,
@@ -45,6 +46,7 @@ import {
   validateCompanyPrincipalsInValues,
 } from "./records-relations.js";
 import { validateAndSyncRecordFileColumnsInTx } from "./records-attachments.js";
+import { onRecordCreatedInTx, onRecordPatchedInTx } from "../coordination/index.js";
 
 async function loadAllColumnsForDatabase(
   tx: DbOrTx,
@@ -339,6 +341,8 @@ export async function createRecord(
       });
     }
 
+    await onRecordCreatedInTx({ tx, companyId, database, recordRow: createdRow, activeColumns });
+
     return hydrateCompanyRecordDetailInTx({
       tx,
       companyId,
@@ -430,6 +434,15 @@ async function applyRecordPatchToExistingInTx(params: {
     values: nextValues,
     columns: activeColumns,
   });
+
+  const beforeDocMeta = existingRecord.documentId
+    ? await tx
+        .select({ latestBody: documents.latestBody, latestRevisionNumber: documents.latestRevisionNumber })
+        .from(documents)
+        .where(and(eq(documents.companyId, companyId), eq(documents.id, existingRecord.documentId)))
+        .limit(1)
+        .then((rows) => rows[0] ?? null)
+    : null;
 
   let nextDocumentId = existingRecord.documentId;
   if (patch.body !== undefined && patch.body !== null) {
@@ -568,6 +581,8 @@ async function applyRecordPatchToExistingInTx(params: {
       actor,
     });
   }
+
+  await onRecordPatchedInTx({ tx, companyId, database, beforeRow: existingRecord, beforeDocMeta, afterRow: updatedRow, activeColumns });
 
   return hydrateCompanyRecordDetailInTx({
     tx,
@@ -938,6 +953,8 @@ export async function upsertRecord(
             actor,
           });
         }
+
+        await onRecordCreatedInTx({ tx: sp, companyId, database, recordRow: inserted!, activeColumns });
 
         const detail = await hydrateCompanyRecordDetailInTx({
           tx: sp,

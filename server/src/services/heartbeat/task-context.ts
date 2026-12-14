@@ -19,6 +19,7 @@ import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
 import { loadDashboardConversationGuidance } from "../responsibility-dashboard-guidance.js";
 import { loadStatusRefreshReminder, loadStatusUpdateGuidance } from "../responsibility-status-guidance.js";
+import { loadResponsibilityStandardsForIssueInTx } from "../coordination/responsibility-overview.js";
 import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
@@ -355,6 +356,23 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         agentId: agent.id,
       })
       : null,
+    responsibilityStandardsGuidance:
+      experimentalInstanceSettings.enableResponsibilities === true &&
+      issueRef &&
+      issueContext &&
+      !isConversation(issueContext)
+        ? await loadResponsibilityStandardsForIssueInTx(db, agent.companyId, issueRef.id).then(
+            (items) =>
+              items.length > 0
+                ? items
+                    .map(
+                      (item) =>
+                        `<responsibility_standards title=${JSON.stringify(item.title)}>\n${item.standardsMarkdown.trim()}\n</responsibility_standards>`,
+                    )
+                    .join("\n\n")
+                : null,
+          )
+        : null,
     conversationConfirmations: issueRef && isConversation(issueContext)
       ? await getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : null,

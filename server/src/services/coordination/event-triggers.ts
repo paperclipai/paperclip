@@ -1,0 +1,657 @@
+import { and, asc, eq, inArray, isNotNull, isNull, lte } from "drizzle-orm";
+import {
+  companies,
+  recordDatabases,
+  recordRequirements,
+  requirements,
+  routineEventTriggers,
+  routineTriggerEventBuffer,
+  routines,
+  type Db,
+  type RoutineEventTriggerRow,
+} from "@paperclipai/db";
+import {
+  evaluateCelBoolean,
+  humanizeRoutineEventTrigger,
+  type CanonicalRecordView,
+  type RecordEventType,
+  type ReviewEventType,
+  type RoutineEventTriggerDto,
+  type UpsertRoutineEventTriggerInput,
+} from "@paperclipai/shared";
+import { notFound } from "../../errors.js";
+import { logger } from "../../middleware/logger.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
+import type { DbOrTx } from "../records/common.js";
+import {
+  reconcileDependentsForEntityInTx,
+  refreshRecordRequirementCacheInTx,
+  wakeTasksUnblockedByRequirements,
+} from "./evaluation.js";
+
+export function mapRoutineEventTriggerRow(params: {
+  row: RoutineEventTriggerRow;
+  databaseName: string;
+  databasePath: string;
+  requirementTitle?: string | null;
+}): RoutineEventTriggerDto {
+  const { row, databaseName, databasePath, requirementTitle } = params;
+  const humanized = humanizeRoutineEventTrigger({
+    kind: row.kind,
+    databaseName,
+    databasePath,
+    eventTypes: row.eventTypes ?? [],
+    enteredCel: row.enteredCel ?? null,
+    batchWindowSeconds: row.batchWindowSeconds,
+    requirementTitle: requirementTitle ?? null,
+  });
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    routineId: row.routineId,
+    kind: row.kind,
+    label: row.label ?? null,
+    enabled: row.enabled,
+    watchDatabaseId: row.watchDatabaseId,
+    watchDatabaseName: databaseName,
+    watchDatabasePath: databasePath,
+    watchRequirementId: row.watchRequirementId ?? null,
+    eventTypes: row.eventTypes ?? [],
+    enteredCel: row.enteredCel ?? null,
+    filterCel: row.filterCel ?? null,
+    batchWindowSeconds: row.batchWindowSeconds,
+    maxBatchSize: row.maxBatchSize,
+    nextFlushAt: row.nextFlushAt ? row.nextFlushAt.toISOString() : null,
+    lastFiredAt: row.lastFiredAt ? row.lastFiredAt.toISOString() : null,
+    humanSummary: humanized.humanSummary,
+    whenThisRunsSegments: humanized.whenThisRunsSegments,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function listRoutineEventTriggersForRoutinesInTx(
+  tx: DbOrTx,
+  companyId: string,
+  routineIds: readonly string[],
+): Promise<Map<string, RoutineEventTriggerDto[]>> {
+  const out = new Map<string, RoutineEventTriggerDto[]>();
+  if (routineIds.length === 0) return out;
+
+  const rows = await tx
+    .select({
+      trigger: routineEventTriggers,
+      dbName: recordDatabases.name,
+      dbPath: recordDatabases.path,
+      reqTitle: requirements.title,
+    })
+    .from(routineEventTriggers)
+    .innerJoin(recordDatabases, eq(recordDatabases.id, routineEventTriggers.watchDatabaseId))
+    .leftJoin(requirements, eq(requirements.id, routineEventTriggers.watchRequirementId))
+    .where(
+      and(
+        eq(routineEventTriggers.companyId, companyId),
+        inArray(routineEventTriggers.routineId, [...routineIds]),
+      ),
+    )
+    .orderBy(asc(routineEventTriggers.createdAt));
+
+  for (const r of rows) {
+    const list = out.get(r.trigger.routineId) ?? [];
+    list.push(
+      mapRoutineEventTriggerRow({
+        row: r.trigger,
+        databaseName: r.dbName,
+        databasePath: r.dbPath,
+        requirementTitle: r.reqTitle ?? null,
+      }),
+    );
+    out.set(r.trigger.routineId, list);
+  }
+  return out;
+}
+
+export async function upsertRoutineEventTrigger(
+  db: Db,
+  routineId: string,
+  input: UpsertRoutineEventTriggerInput,
+): Promise<RoutineEventTriggerDto> {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
+    const [routine] = await tx
+      .select({ id: routines.id, companyId: routines.companyId })
+      .from(routines)
+      .where(eq(routines.id, routineId))
+      .limit(1);
+    if (!routine) throw notFound("Routine not found");
+
+    const [watchDb] = await tx
+      .select({
+        id: recordDatabases.id,
+        name: recordDatabases.name,
+        path: recordDatabases.path,
+      })
+      .from(recordDatabases)
+      .where(
+        and(
+          eq(recordDatabases.companyId, routine.companyId),
+          eq(recordDatabases.id, input.watchDatabaseId),
+          isNull(recordDatabases.archivedAt),
+        ),
+      )
+      .limit(1);
+    if (!watchDb) throw notFound("Watched record database not found");
+
+    let reqTitle: string | null = null;
+    if (input.watchRequirementId) {
+      const [reqRow] = await tx
+        .select({ id: requirements.id, title: requirements.title })
+        .from(requirements)
+        .where(
+          and(
+            eq(requirements.companyId, routine.companyId),
+            eq(requirements.id, input.watchRequirementId),
+          ),
+        )
+        .limit(1);
+      if (!reqRow) throw notFound("Watched requirement not found");
+      reqTitle = reqRow.title;
+    }
+
+    const now = new Date();
+    let saved: RoutineEventTriggerRow;
+
+    if (input.triggerId) {
+      const [updated] = await tx
+        .update(routineEventTriggers)
+        .set({
+          kind: input.kind,
+          label: input.label ?? null,
+          enabled: input.enabled ?? true,
+          watchDatabaseId: watchDb.id,
+          watchRequirementId: input.watchRequirementId ?? null,
+          eventTypes: input.eventTypes,
+          enteredCel: input.enteredCel ?? null,
+          filterCel: input.filterCel ?? null,
+          batchWindowSeconds: input.batchWindowSeconds ?? 15,
+          maxBatchSize: input.maxBatchSize ?? 50,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(routineEventTriggers.companyId, routine.companyId),
+            eq(routineEventTriggers.routineId, routine.id),
+            eq(routineEventTriggers.id, input.triggerId),
+          ),
+        )
+        .returning();
+      if (!updated) throw notFound("Routine event trigger not found");
+      saved = updated;
+    } else {
+      const [inserted] = await tx
+        .insert(routineEventTriggers)
+        .values({
+          companyId: routine.companyId,
+          routineId: routine.id,
+          kind: input.kind,
+          label: input.label ?? null,
+          enabled: input.enabled ?? true,
+          watchDatabaseId: watchDb.id,
+          watchRequirementId: input.watchRequirementId ?? null,
+          eventTypes: input.eventTypes,
+          enteredCel: input.enteredCel ?? null,
+          filterCel: input.filterCel ?? null,
+          batchWindowSeconds: input.batchWindowSeconds ?? 15,
+          maxBatchSize: input.maxBatchSize ?? 50,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      saved = inserted!;
+    }
+
+    return mapRoutineEventTriggerRow({
+      row: saved,
+      databaseName: watchDb.name,
+      databasePath: watchDb.path,
+      requirementTitle: reqTitle,
+    });
+  });
+}
+
+export async function deleteRoutineEventTrigger(
+  db: Db,
+  routineId: string,
+  triggerId: string,
+): Promise<boolean> {
+  const deleted = await db
+    .delete(routineEventTriggers)
+    .where(
+      and(
+        eq(routineEventTriggers.routineId, routineId),
+        eq(routineEventTriggers.id, triggerId),
+      ),
+    )
+    .returning({ id: routineEventTriggers.id });
+  return deleted.length > 0;
+}
+
+async function enqueueTriggerBufferEventInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  trigger: RoutineEventTriggerRow;
+  recordId: string;
+  eventType: string;
+  payload: Record<string, unknown>;
+  now: Date;
+}): Promise<void> {
+  const { tx, companyId, trigger, recordId, eventType, payload, now } = params;
+  const flushDeadline = new Date(now.getTime() + trigger.batchWindowSeconds * 1000);
+  const nextFlushAt =
+    trigger.nextFlushAt && trigger.nextFlushAt.getTime() <= flushDeadline.getTime()
+      ? trigger.nextFlushAt
+      : flushDeadline;
+
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
+
+  await tx
+    .insert(routineTriggerEventBuffer)
+    .values({
+      companyId,
+      triggerId: trigger.id,
+      recordId,
+      eventType,
+      payload,
+      bufferedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: [routineTriggerEventBuffer.triggerId, routineTriggerEventBuffer.recordId],
+      set: {
+        eventType,
+        payload,
+        bufferedAt: now,
+      },
+    });
+
+  await tx
+    .update(routineEventTriggers)
+    .set({
+      nextFlushAt,
+      updatedAt: now,
+    })
+    .where(eq(routineEventTriggers.id, trigger.id));
+}
+
+export async function bufferMatchingRecordEventTriggersInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  databaseId: string;
+  recordId: string;
+  eventType: RecordEventType;
+  beforeView: CanonicalRecordView | null;
+  afterView: CanonicalRecordView;
+  now?: Date;
+}): Promise<void> {
+  const { tx, companyId, databaseId, recordId, eventType, beforeView, afterView } = params;
+  const now = params.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  const triggers = await tx
+    .select({ trigger: routineEventTriggers })
+    .from(routineEventTriggers)
+    .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
+    .where(
+      and(
+        eq(routineEventTriggers.companyId, companyId),
+        eq(routineEventTriggers.watchDatabaseId, databaseId),
+        eq(routineEventTriggers.kind, "record_event"),
+        eq(routineEventTriggers.enabled, true),
+        eq(routines.status, "active"),
+      ),
+    );
+
+  for (const { trigger } of triggers) {
+    if (!(trigger.eventTypes ?? []).includes(eventType)) continue;
+
+    if (trigger.filterCel) {
+      const ok = evaluateCelBoolean(trigger.filterCel, {
+        r: afterView,
+        self: afterView,
+        now: nowIso,
+      });
+      if (!ok) continue;
+    }
+
+    if (trigger.enteredCel) {
+      const afterMatches = evaluateCelBoolean(trigger.enteredCel, {
+        r: afterView,
+        self: afterView,
+        now: nowIso,
+      });
+      if (!afterMatches) continue;
+
+      const beforeMatches = beforeView
+        ? evaluateCelBoolean(trigger.enteredCel, {
+            r: beforeView,
+            self: beforeView,
+            now: nowIso,
+          })
+        : false;
+      if (beforeMatches) continue;
+    }
+
+    await enqueueTriggerBufferEventInTx({
+      tx,
+      companyId,
+      trigger,
+      recordId,
+      eventType,
+      payload: {
+        recordId,
+        recordKey: afterView.recordKey,
+        title: afterView.title,
+        databaseId,
+        databasePath: afterView.databasePath,
+        eventType,
+        props: afterView.props,
+      },
+      now,
+    });
+  }
+}
+
+export async function bufferMatchingReviewEventTriggersInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  databaseId: string;
+  recordId: string;
+  requirementId: string;
+  recordRequirementId: string;
+  reviewEventType: ReviewEventType;
+  afterView: CanonicalRecordView;
+  note?: string | null;
+  now?: Date;
+}): Promise<void> {
+  const {
+    tx,
+    companyId,
+    databaseId,
+    recordId,
+    requirementId,
+    recordRequirementId,
+    reviewEventType,
+    afterView,
+  } = params;
+  const now = params.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  const triggers = await tx
+    .select({ trigger: routineEventTriggers })
+    .from(routineEventTriggers)
+    .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
+    .where(
+      and(
+        eq(routineEventTriggers.companyId, companyId),
+        eq(routineEventTriggers.watchDatabaseId, databaseId),
+        eq(routineEventTriggers.kind, "review_event"),
+        eq(routineEventTriggers.enabled, true),
+        eq(routines.status, "active"),
+      ),
+    );
+
+  for (const { trigger } of triggers) {
+    if (trigger.watchRequirementId && trigger.watchRequirementId !== requirementId) continue;
+    if (!(trigger.eventTypes ?? []).includes(reviewEventType)) continue;
+
+    if (trigger.filterCel) {
+      const ok = evaluateCelBoolean(trigger.filterCel, {
+        r: afterView,
+        self: afterView,
+        now: nowIso,
+      });
+      if (!ok) continue;
+    }
+
+    await enqueueTriggerBufferEventInTx({
+      tx,
+      companyId,
+      trigger,
+      recordId,
+      eventType: reviewEventType,
+      payload: {
+        recordId,
+        recordKey: afterView.recordKey,
+        title: afterView.title,
+        databaseId,
+        databasePath: afterView.databasePath,
+        requirementId,
+        recordRequirementId,
+        reviewEventType,
+        note: params.note ?? null,
+      },
+      now,
+    });
+  }
+}
+
+export function coordinationDeadlinesService(
+  db: Db,
+  deps: {
+    heartbeat?: IssueAssignmentWakeupDeps;
+    checkIssueReady: (issueId: string) => Promise<boolean>;
+    dispatchRoutineBatch: (params: {
+      routineId: string;
+      companyId: string;
+      triggerId: string;
+      payload: Record<string, unknown>;
+      idempotencyKey: string;
+    }) => Promise<void>;
+  },
+) {
+  return {
+    async nextDeadlineAt(): Promise<number | null> {
+      const [nextReq, nextFlush] = await Promise.all([
+        db
+          .select({ at: recordRequirements.nextEvalAt })
+          .from(recordRequirements)
+          .innerJoin(companies, eq(companies.id, recordRequirements.companyId))
+          .where(and(eq(companies.status, "active"), isNotNull(recordRequirements.nextEvalAt)))
+          .orderBy(asc(recordRequirements.nextEvalAt))
+          .limit(1)
+          .then((rows) => rows[0]?.at?.getTime() ?? null),
+        db
+          .select({ at: routineEventTriggers.nextFlushAt })
+          .from(routineEventTriggers)
+          .innerJoin(companies, eq(companies.id, routineEventTriggers.companyId))
+          .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
+          .where(
+            and(
+              eq(companies.status, "active"),
+              eq(routineEventTriggers.enabled, true),
+              eq(routines.status, "active"),
+              isNotNull(routineEventTriggers.nextFlushAt),
+            ),
+          )
+          .orderBy(asc(routineEventTriggers.nextFlushAt))
+          .limit(1)
+          .then((rows) => rows[0]?.at?.getTime() ?? null),
+      ]);
+
+      if (nextReq === null) return nextFlush;
+      if (nextFlush === null) return nextReq;
+      return Math.min(nextReq, nextFlush);
+    },
+
+    async tickDeadlines(
+      now: Date,
+      canContinue: () => boolean = () => true,
+    ): Promise<{ evaluatedRequirements: number; flushedTriggers: number }> {
+      let evaluatedRequirements = 0;
+      let flushedTriggers = 0;
+
+      // 1. Evaluate due temporal record_requirements
+      const dueRequirements = await db
+        .select({
+          rr: recordRequirements,
+          req: requirements,
+        })
+        .from(recordRequirements)
+        .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+        .innerJoin(companies, eq(companies.id, recordRequirements.companyId))
+        .where(
+          and(
+            eq(companies.status, "active"),
+            isNotNull(recordRequirements.nextEvalAt),
+            lte(recordRequirements.nextEvalAt, now),
+          ),
+        )
+        .orderBy(asc(recordRequirements.nextEvalAt))
+        .limit(100);
+
+      for (const { rr, req } of dueRequirements) {
+        if (!canContinue()) break;
+        const newlySatisfiedByCompany: string[] = [];
+        await db.transaction(async (rawTx) => {
+          const tx = rawTx as unknown as DbOrTx;
+          const { previousOutcome, evaluated } = await refreshRecordRequirementCacheInTx({
+            tx,
+            companyId: rr.companyId,
+            recordRequirement: rr,
+            requirement: req,
+            now,
+          });
+          evaluatedRequirements += 1;
+          if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
+            newlySatisfiedByCompany.push(rr.id);
+            const depRes = await reconcileDependentsForEntityInTx({
+              tx,
+              companyId: rr.companyId,
+              recordRequirementId: rr.id,
+              now,
+            });
+            newlySatisfiedByCompany.push(...depRes.newlySatisfiedRecordRequirementIds);
+          }
+        });
+
+        if (newlySatisfiedByCompany.length > 0) {
+          await wakeTasksUnblockedByRequirements({
+            db,
+            companyId: rr.companyId,
+            satisfiedRecordRequirementIds: newlySatisfiedByCompany,
+            heartbeat: deps.heartbeat,
+            checkIssueReady: deps.checkIssueReady,
+          });
+        }
+      }
+
+      // 2. Flush due routine_event_triggers batches
+      const dueTriggers = await db
+        .select({
+          trigger: routineEventTriggers,
+          dbPath: recordDatabases.path,
+          dbName: recordDatabases.name,
+        })
+        .from(routineEventTriggers)
+        .innerJoin(companies, eq(companies.id, routineEventTriggers.companyId))
+        .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
+        .innerJoin(recordDatabases, eq(recordDatabases.id, routineEventTriggers.watchDatabaseId))
+        .where(
+          and(
+            eq(companies.status, "active"),
+            eq(routineEventTriggers.enabled, true),
+            eq(routines.status, "active"),
+            isNotNull(routineEventTriggers.nextFlushAt),
+            lte(routineEventTriggers.nextFlushAt, now),
+          ),
+        )
+        .orderBy(asc(routineEventTriggers.nextFlushAt))
+        .limit(50);
+
+      for (const { trigger, dbPath, dbName } of dueTriggers) {
+        if (!canContinue()) break;
+
+        const claimed = await db.transaction(async (rawTx) => {
+          const tx = rawTx as unknown as DbOrTx;
+          const buffered = await tx
+            .select()
+            .from(routineTriggerEventBuffer)
+            .where(eq(routineTriggerEventBuffer.triggerId, trigger.id))
+            .orderBy(asc(routineTriggerEventBuffer.bufferedAt))
+            .limit(trigger.maxBatchSize + 1);
+
+          if (buffered.length === 0) {
+            await tx
+              .update(routineEventTriggers)
+              .set({ nextFlushAt: null, updatedAt: now })
+              .where(eq(routineEventTriggers.id, trigger.id));
+            return null;
+          }
+
+          const batch = buffered.slice(0, trigger.maxBatchSize);
+          const hasMore = buffered.length > trigger.maxBatchSize;
+          const nextFlushAt = hasMore
+            ? new Date(now.getTime() + Math.max(1, trigger.batchWindowSeconds) * 1000)
+            : null;
+
+          if (nextFlushAt) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, trigger.companyId);
+          }
+
+          await tx
+            .delete(routineTriggerEventBuffer)
+            .where(
+              inArray(
+                routineTriggerEventBuffer.id,
+                batch.map((b) => b.id),
+              ),
+            );
+
+          await tx
+            .update(routineEventTriggers)
+            .set({
+              nextFlushAt,
+              lastFiredAt: now,
+              updatedAt: now,
+            })
+            .where(eq(routineEventTriggers.id, trigger.id));
+
+          return batch;
+        });
+
+        if (!claimed || claimed.length === 0) continue;
+
+        try {
+          await deps.dispatchRoutineBatch({
+            routineId: trigger.routineId,
+            companyId: trigger.companyId,
+            triggerId: trigger.id,
+            idempotencyKey: `coord-trigger:${trigger.id}:${now.getTime()}:${claimed[0]!.id}`,
+            payload: {
+              coordinationTriggerId: trigger.id,
+              kind: trigger.kind,
+              databaseId: trigger.watchDatabaseId,
+              databaseName: dbName,
+              databasePath: dbPath,
+              eventCount: claimed.length,
+              events: claimed.map((e) => ({
+                recordId: e.recordId,
+                eventType: e.eventType,
+                bufferedAt: e.bufferedAt.toISOString(),
+                ...e.payload,
+              })),
+            },
+          });
+          flushedTriggers += 1;
+        } catch (err) {
+          logger.warn(
+            { err, routineId: trigger.routineId, triggerId: trigger.id },
+            "failed to dispatch batched routine event trigger",
+          );
+        }
+      }
+
+      return { evaluatedRequirements, flushedTriggers };
+    },
+  };
+}

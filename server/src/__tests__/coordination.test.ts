@@ -1,0 +1,808 @@
+import { createHash, randomUUID } from "node:crypto";
+import http from "node:http";
+import express from "express";
+import request from "supertest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  agentApiKeys,
+  agents,
+  approvals,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  issues,
+  routines,
+  type Db,
+} from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { approvalRoutes } from "../routes/approvals.js";
+import { coordinationRoutes } from "../routes/coordination.js";
+import { recordRoutes } from "../routes/records.js";
+import { responsibilityRoutes } from "../routes/responsibilities.js";
+import { approvalService } from "../services/approvals.js";
+import { coordinationDeadlinesService } from "../services/coordination/index.js";
+import { callCoordinationTool } from "../services/coordination-tools.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { issueService } from "../services/issues.js";
+import { buildRunnerApiCatalog } from "../services/native-runtime/runner-api-catalog.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+function sha256(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlines, and Runner tools", () => {
+  let db!: Db;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  let companyId!: string;
+  let ownerUserId!: string;
+  let writerAgentId!: string;
+  let writerAgentToken!: string;
+  let reviewerAgentId!: string;
+  let reviewerAgentToken!: string;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-coordination-");
+    db = createDb(tempDb.connectionString, { maxConnections: 10 });
+  }, 30_000);
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  beforeEach(async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableRecords: true,
+      enableResponsibilities: true,
+    });
+
+    ownerUserId = `user-owner-${randomUUID()}`;
+    const issuePrefix = `C${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`;
+
+    const [company] = await db
+      .insert(companies)
+      .values({ name: `Coordination Co ${issuePrefix}`, issuePrefix })
+      .returning();
+    companyId = company!.id;
+
+    await db.insert(authUsers).values({
+      id: ownerUserId,
+      name: "Board Owner",
+      email: `${ownerUserId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: ownerUserId,
+      membershipRole: "owner",
+      status: "active",
+    });
+
+    const [writerAgent, reviewerAgent] = await db
+      .insert(agents)
+      .values([
+        {
+          companyId,
+          name: "campaign-writer",
+          role: "marketer",
+          adapterType: "process",
+          status: "idle",
+        },
+        {
+          companyId,
+          name: "peer-reviewer",
+          role: "qa",
+          adapterType: "process",
+          status: "idle",
+        },
+      ])
+      .returning();
+
+    writerAgentId = writerAgent!.id;
+    reviewerAgentId = reviewerAgent!.id;
+    writerAgentToken = `pck_writer_${randomUUID()}`;
+    reviewerAgentToken = `pck_reviewer_${randomUUID()}`;
+
+    await db.insert(agentApiKeys).values([
+      {
+        companyId,
+        agentId: writerAgentId,
+        name: "writer-key",
+        keyHash: sha256(writerAgentToken),
+        responsibleUserId: ownerUserId,
+      },
+      {
+        companyId,
+        agentId: reviewerAgentId,
+        name: "reviewer-key",
+        keyHash: sha256(reviewerAgentToken),
+        responsibleUserId: ownerUserId,
+      },
+    ]);
+  });
+
+  function createTestApp() {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use("/api", recordRoutes(db));
+    app.use("/api", responsibilityRoutes(db));
+    app.use("/api", coordinationRoutes(db));
+    app.use("/api", approvalRoutes(db));
+    app.use(errorHandler);
+    return app;
+  }
+
+  it("enforces auto-attached human quality reviews, rising-edge 409 gates, snapshot invalidation on body edits, and Inbox approval sync", async () => {
+    const app = createTestApp();
+
+    // 1. Create a metric-free Responsibility (allowed when enableRecords is enabled) + Standards + Campaigns database
+    const respRes = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Feature Launches",
+        status: "active",
+      })
+      .expect(201);
+    const responsibilityId = respRes.body.id as string;
+
+    const std1 = await request(app)
+      .put(`/api/responsibilities/${responsibilityId}/standards`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ markdown: "# Launch Standards\n\nUse `/launch-copy` for every messaging brief." })
+      .expect(200);
+    expect(std1.body.revisionNumber).toBe(1);
+
+    const std2 = await request(app)
+      .put(`/api/responsibilities/${responsibilityId}/standards`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ markdown: "# Launch Standards v2\n\nUse `/launch-copy` and `/brand-voice`." })
+      .expect(200);
+    expect(std2.body.revisionNumber).toBe(2);
+
+    const dbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/campaigns",
+        name: "Campaigns",
+        singularName: "Campaign",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [
+                { key: "briefing", label: "Briefing", group: "not_started" },
+                { key: "production", label: "Production", group: "active" },
+                { key: "live", label: "Live", group: "done" },
+              ],
+            },
+          },
+          {
+            key: "tier",
+            name: "Tier",
+            kind: "select",
+            config: { options: [{ key: "tier_1", label: "Tier 1" }, { key: "tier_2", label: "Tier 2" }] },
+          },
+        ],
+      })
+      .expect(201);
+    const campaignsDbId = dbRes.body.id as string;
+
+    await request(app)
+      .put(`/api/responsibilities/${responsibilityId}/databases/${campaignsDbId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({})
+      .expect(201);
+
+    // 2. Define reusable human review gate with auto-attach rule
+    const reqRes = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        ownerResponsibilityId: responsibilityId,
+        ownerDatabaseId: campaignsDbId,
+        key: "messaging_brief_approved",
+        title: "Messaging brief approved",
+        description: "Verify positioning hook before production.",
+        kind: "quality",
+        strength: "required",
+        blocksWhenCel: "r.props.status in ['production', 'live']",
+        reviewConfig: {
+          reviewerKind: "human",
+          invalidateOnChange: { body: true, columns: ["tier"] },
+        },
+        autoAttach: {
+          databaseId: campaignsDbId,
+          appliesWhenCel: "true",
+          position: 0,
+        },
+      })
+      .expect(201);
+    const requirementId = reqRes.body.requirement.id as string;
+    expect(reqRes.body.requirement.humanRuleSummary).not.toContain("r.props.");
+
+    // 3. Create Campaign in briefing -> requirement auto-attaches as unmet
+    const campRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${campaignsDbId}/records/upsert`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        recordKey: "slack-launch",
+        title: "Slack in Paperclip",
+        properties: { status: "briefing", tier: "tier_1" },
+        body: "# Messaging Brief\n\nInitial hook.",
+      })
+      .expect(201);
+    const campaignId = campRes.body.record.id as string;
+
+    const listReqRes = await request(app)
+      .get(`/api/companies/${companyId}/records/${campaignId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(listReqRes.body.requirements).toHaveLength(1);
+    const rrId = listReqRes.body.requirements[0].id as string;
+    expect(listReqRes.body.requirements[0].outcome).toBe("unmet");
+
+    // 4. Advancing into gated stage 'production' fails with 409 record_requirement_blocked
+    const blockedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${campaignId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "production" } })
+      .expect(409);
+    expect(blockedPatch.body.code).toBe("record_requirement_blocked");
+    expect(blockedPatch.body.blockers).toEqual(
+      expect.arrayContaining([expect.objectContaining({ requirementKey: "messaging_brief_approved" })]),
+    );
+
+    // 5. Agent cannot mark a required human gate not_applicable or approve it
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${campaignId}/requirements`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        items: [{ requirementId, overrideOutcome: "not_applicable", resolutionReason: "skip" }],
+      })
+      .expect(403);
+
+    const revReq = await request(app)
+      .post(`/api/companies/${companyId}/records/${campaignId}/reviews/request`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ recordRequirementIds: [rrId], note: "Ready for review" })
+      .expect(200);
+    expect(revReq.body.requirements[0].approvalId).toBeTruthy();
+
+    // Agent cannot approve human review
+    await request(app)
+      .post(`/api/companies/${companyId}/record-requirements/${rrId}/review-decision`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ decision: "approved" })
+      .expect(403);
+
+    // Responsibility coordination overview surfaces the pending review and extracted skills
+    const overviewRes = await request(app)
+      .get(`/api/responsibilities/${responsibilityId}/coordination`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(overviewRes.body.pendingReviews).toHaveLength(1);
+    expect(overviewRes.body.responsibility.evaluation).toBeNull();
+    expect(overviewRes.body.skills.map((s: { slug: string }) => s.slug)).toEqual(
+      expect.arrayContaining(["launch-copy", "brand-voice"]),
+    );
+
+    // 6. Human approves review -> captures snapshot -> outcome becomes met
+    const approvedRes = await request(app)
+      .post(`/api/companies/${companyId}/record-requirements/${rrId}/review-decision`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ decision: "approved", note: "LGTM" })
+      .expect(200);
+    expect(approvedRes.body.recordRequirement.outcome).toBe("met");
+    expect(approvedRes.body.recordRequirement.reviewPhase).toBe("approved");
+
+    // 7. Editing watched Markdown body while still in 'briefing' is allowed, but marks review stale!
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${campaignId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ body: "# Messaging Brief\n\nRewritten hook after approval!" })
+      .expect(200);
+
+    const afterEditReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${campaignId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(afterEditReqs.body.requirements[0].isStaleReview).toBe(true);
+    expect(afterEditReqs.body.requirements[0].reviewPhase).toBe("stale");
+    expect(afterEditReqs.body.requirements[0].outcome).toBe("unmet");
+
+    // Advancing to 'production' while stale is blocked again!
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${campaignId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "production" } })
+      .expect(409);
+
+    // 8. Re-request review and approve via Inbox approvalService.approve -> syncs back to record_requirements
+    const secondReq = await request(app)
+      .post(`/api/companies/${companyId}/records/${campaignId}/reviews/request`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ recordRequirementIds: [rrId] })
+      .expect(200);
+    const approvalId = secondReq.body.requirements[0].approvalId as string;
+    const [approvalRow] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+    expect(approvalRow?.status).toBe("pending");
+
+    await approvalService(db).approve(approvalId, ownerUserId, "Approved from Inbox");
+
+    // Advancing to 'production' now succeeds!
+    const unblockedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${campaignId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "production" } })
+      .expect(200);
+    expect(unblockedPatch.body.properties.status).toBe("production");
+  });
+
+  it("reconciles collection fan-in requirements with requireScopeFinalized and enforces agent disallowSelfReview", async () => {
+    const app = createTestApp();
+
+    const assetsDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/assets",
+        name: "Assets",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [
+                { key: "draft", label: "Draft", group: "not_started" },
+                { key: "approved", label: "Approved", group: "done" },
+              ],
+            },
+          },
+        ],
+      })
+      .expect(201);
+
+    const deliverablesDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/deliverables",
+        name: "Deliverables",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [
+                { key: "drafting", label: "Drafting", group: "active" },
+                { key: "published", label: "Published", group: "done" },
+              ],
+            },
+          },
+          {
+            key: "assets",
+            name: "Assets",
+            kind: "relation",
+            relationTargetDatabase: "marketing/assets",
+            config: { cardinality: "many" },
+          },
+        ],
+      })
+      .expect(201);
+
+    // Collection fan-in gate requiring scopeFinalized + all linked assets in statusGroup == 'done'
+    const fanInReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        ownerDatabaseId: deliverablesDb.body.id,
+        key: "all_assets_approved",
+        title: "All linked assets approved",
+        kind: "state",
+        strength: "required",
+        blocksWhenCel: "r.props.status == 'published'",
+        predicate: {
+          kind: "collection",
+          source: { kind: "relation", fromRecordId: "self", columnKey: "assets" },
+          requireScopeFinalized: true,
+          cel: "rows.size() >= 1 && rows.all(a, a.props.statusGroup == 'done')",
+        },
+        autoAttach: {
+          databaseId: deliverablesDb.body.id,
+          appliesWhenCel: "true",
+        },
+      })
+      .expect(201);
+
+    // Peer agent review requirement with disallowSelfReview: true on assets
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        ownerDatabaseId: assetsDb.body.id,
+        key: "peer_qa_check",
+        title: "Peer QA check",
+        kind: "quality",
+        strength: "required",
+        reviewConfig: {
+          reviewerKind: "agent",
+          disallowSelfReview: true,
+          invalidateOnChange: { body: true },
+        },
+        autoAttach: {
+          databaseId: assetsDb.body.id,
+          appliesWhenCel: "true",
+        },
+      })
+      .expect(201);
+
+    const asset1 = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${assetsDb.body.id}/records/upsert`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ recordKey: "clip-1", title: "Clip 1", properties: { status: "approved" } })
+      .expect(201);
+    const asset2 = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${assetsDb.body.id}/records/upsert`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ recordKey: "clip-2", title: "Clip 2", properties: { status: "draft" } })
+      .expect(201);
+
+    // Verify disallowSelfReview blocks writerAgent from approving its own review request, while reviewerAgent succeeds
+    const asset2Reqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${asset2.body.record.id}/requirements`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .expect(200);
+    const asset2RrId = asset2Reqs.body.requirements[0].id as string;
+
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${asset2.body.record.id}/reviews/request`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ recordRequirementIds: [asset2RrId] })
+      .expect(200);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-requirements/${asset2RrId}/review-decision`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ decision: "approved" })
+      .expect(403);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-requirements/${asset2RrId}/review-decision`)
+      .set("Authorization", `Bearer ${reviewerAgentToken}`)
+      .send({ decision: "approved", note: "Peer QA passed" })
+      .expect(200);
+
+    // Create Deliverable linking both assets
+    const deliv = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${deliverablesDb.body.id}/records/upsert`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        recordKey: "launch-post",
+        title: "Launch Post",
+        properties: { status: "drafting" },
+      })
+      .expect(201);
+    const delivId = deliv.body.record.id as string;
+
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${delivId}/relations`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        column: "assets",
+        targetRecords: [asset1.body.record.id, asset2.body.record.id],
+      })
+      .expect(200);
+
+    // Finalize scope while asset2 is still 'draft' -> requirement remains unmet and blocks publishing
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${delivId}/requirements`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        items: [{ requirementId: fanInReq.body.requirement.id, scopeFinalized: true }],
+      })
+      .expect(200);
+
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${delivId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "published" } })
+      .expect(409);
+
+    // Move asset2 to 'approved' -> reverse dependency edges automatically flip deliverable's fan-in requirement to 'met'!
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${asset2.body.record.id}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "approved" } })
+      .expect(200);
+
+    const delivReqsAfter = await request(app)
+      .get(`/api/companies/${companyId}/records/${delivId}/requirements`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .expect(200);
+    expect(delivReqsAfter.body.requirements[0].outcome).toBe("met");
+
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${delivId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "published" } })
+      .expect(200);
+  });
+
+  it("bounds frontier depth, deduplicates open fulfillment tasks while allowing rework, blocks tasks on unmet requirements, and flushes sleep-aware event triggers", async () => {
+    const app = createTestApp();
+
+    const dispatchedBatches: Array<{ routineId: string; triggerId: string; payload: Record<string, unknown> }> = [];
+    const deadlines = coordinationDeadlinesService(db, {
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async (batch) => {
+        dispatchedBatches.push(batch);
+      },
+    });
+
+    // Sleep-aware deadline worker is completely idle when nothing is scheduled/buffered
+    expect(await deadlines.nextDeadlineAt()).toBeNull();
+
+    const scriptsDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/scripts",
+        name: "Scripts",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [
+                { key: "draft", label: "Draft", group: "not_started" },
+                { key: "approved", label: "Approved", group: "done" },
+              ],
+            },
+          },
+        ],
+      })
+      .expect(201);
+    const scriptsDbId = scriptsDb.body.id as string;
+
+    const scriptRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${scriptsDbId}/records/upsert`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ recordKey: "demo-script", title: "Demo Script", properties: { status: "draft" } })
+      .expect(201);
+    const scriptId = scriptRec.body.record.id as string;
+
+    // Create depth-1 requirement A (script approved) and depth-2 requirement B depending on A
+    const reqA = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        ownerDatabaseId: scriptsDbId,
+        key: "script_approved",
+        title: "Script approved",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "record", recordId: "self", cel: "r.props.status == 'approved'" },
+      })
+      .expect(201);
+
+    const attachA = await request(app)
+      .put(`/api/companies/${companyId}/records/${scriptId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ items: [{ requirementId: reqA.body.requirement.id }] })
+      .expect(200);
+    const rrAId = attachA.body.requirements[0].id as string;
+
+    const reqB = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        ownerDatabaseId: scriptsDbId,
+        key: "video_filmed",
+        title: "Video filmed after script",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "requirement", recordRequirementId: rrAId },
+      })
+      .expect(201);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${scriptId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ items: [{ requirementId: reqB.body.requirement.id }] })
+      .expect(200);
+
+    // Depth-1 frontier reports only rrA and counts rrB in deeperHorizons
+    const frontierD1 = await request(app)
+      .get(`/api/companies/${companyId}/coordination/frontier?database=marketing/scripts&depth=1`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .expect(200);
+    expect(frontierD1.body.unaddressedFrontier.map((i: { requirementKey: string }) => i.requirementKey)).toEqual([
+      "script_approved",
+    ]);
+    expect(frontierD1.body.deeperHorizons.count).toBe(1);
+
+    const frontierAll = await request(app)
+      .get(`/api/companies/${companyId}/coordination/frontier?database=marketing/scripts&depth=all`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .expect(200);
+    expect(frontierAll.body.unaddressedFrontier).toHaveLength(2);
+
+    // Reject dependency cycles in createCoordinatedTasks
+    await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        tasks: [
+          { key: "a", title: "Task A", blockedByKeys: ["b"] },
+          { key: "b", title: "Task B", blockedByKeys: ["a"] },
+        ],
+      })
+      .expect(400);
+
+    // Create coordinated tasks: T1 fulfills rrA, T2 is blocked by rrA
+    const createdTasks = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        tasks: [
+          {
+            key: "write_script",
+            title: "Write demo script",
+            fulfillsRecordRequirementIds: [rrAId],
+            records: [{ recordId: scriptId, relationship: "work" }],
+          },
+          {
+            key: "film_video",
+            title: "Film demo video",
+            blockedByRecordRequirementIds: [rrAId],
+            records: [{ recordId: scriptId, relationship: "output" }],
+          },
+        ],
+      })
+      .expect(201);
+    const t1Id = createdTasks.body.tasks[0].issueId as string;
+    const t2Id = createdTasks.body.tasks[1].issueId as string;
+    expect(createdTasks.body.tasks[0].deduplicated).toBe(false);
+    expect(createdTasks.body.tasks[1].isWaitingOnPrerequisites).toBe(true);
+
+    // T2 is blocked in issueService.getDependencyReadiness while rrA is unmet!
+    const readinessBefore = await issueService(db).getDependencyReadiness(t2Id);
+    expect(readinessBefore.isDependencyReady).toBe(false);
+
+    // Open-fulfillment dedup returns the same T1 while T1 is still open ('todo')
+    const dedupRes = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        tasks: [{ title: "Duplicate write script", fulfillsRecordRequirementIds: [rrAId] }],
+      })
+      .expect(201);
+    expect(dedupRes.body.tasks[0].deduplicated).toBe(true);
+    expect(dedupRes.body.tasks[0].issueId).toBe(t1Id);
+
+    // Once T1 is marked 'done' while rrA is still unmet, rework creates a fresh task!
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, t1Id));
+    const reworkRes = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        tasks: [{ title: "Rework demo script", fulfillsRecordRequirementIds: [rrAId] }],
+      })
+      .expect(201);
+    expect(reworkRes.body.tasks[0].deduplicated).toBe(false);
+    expect(reworkRes.body.tasks[0].issueId).not.toBe(t1Id);
+
+    // Configure an event-driven routine trigger watching marketing/scripts entering status == 'approved'
+    const [routineRow] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Film approved scripts",
+        description: "Run `/video-capture` for newly approved scripts.",
+        assigneeAgentId: reviewerAgentId,
+        status: "active",
+        priority: "medium",
+        createdByUserId: ownerUserId,
+        responsibleUserId: ownerUserId,
+      })
+      .returning();
+
+    await request(app)
+      .post(`/api/routines/${routineRow!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "record_event",
+        watchDatabaseId: scriptsDbId,
+        eventTypes: ["updated"],
+        enteredCel: "r.props.status == 'approved'",
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+
+    // Transition script to 'approved' -> satisfies rrA, unblocks T2, AND buffers the rising-edge event trigger!
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${scriptId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ properties: { status: "approved" } })
+      .expect(200);
+
+    const readinessAfter = await issueService(db).getDependencyReadiness(t2Id);
+    expect(readinessAfter.isDependencyReady).toBe(true);
+
+    expect(await deadlines.nextDeadlineAt()).not.toBeNull();
+    const tickRes = await deadlines.tickDeadlines(new Date(Date.now() + 1000));
+    expect(tickRes.flushedTriggers).toBe(1);
+    expect(dispatchedBatches).toHaveLength(1);
+    expect(dispatchedBatches[0]?.routineId).toBe(routineRow!.id);
+    expect(await deadlines.nextDeadlineAt()).toBeNull();
+
+    // Verify Runner API catalog dedicated tool mappings + Native Runner callCoordinationTool loopback
+    const catalog = buildRunnerApiCatalog();
+    const frontierOp = catalog.find((op) => op.path === "/api/companies/{companyId}/coordination/frontier");
+    const tasksOp = catalog.find((op) => op.path === "/api/companies/{companyId}/coordination/tasks");
+    expect(frontierOp?.dedicatedTools).toEqual(["inspect_work_frontier"]);
+    expect(tasksOp?.dedicatedTools).toEqual(["create_coordinated_tasks"]);
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const addr = server.address() as { port: number };
+      const toolFrontier = await callCoordinationTool({
+        name: "inspect_work_frontier",
+        arguments: { database: "marketing/scripts", depth: 1 },
+        apiUrl: `http://127.0.0.1:${addr.port}/api`,
+        token: writerAgentToken,
+        companyId,
+        issueId: t2Id,
+        agentId: writerAgentId,
+        companyPrefix: "ACME",
+      });
+      expect(toolFrontier).toMatchObject({
+        unaddressedFrontier: [],
+        planChecklistSummary: {
+          totalRequirements: 2,
+          resolvedRequirements: 2,
+          unmetRequirements: 0,
+        },
+        isConverged: false,
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

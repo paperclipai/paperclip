@@ -56,11 +56,13 @@ export const updateRoutineToolInput = z.object({
   priority: z.enum(ISSUE_PRIORITIES).optional(),
   schedule: z.unknown().optional(),
   fileUnder: uuid.optional(),
+  eventTriggers: z.array(z.record(z.string(), z.unknown())).max(20).optional(),
+  deleteEventTriggerIds: z.array(uuid).max(20).optional(),
 }).strict();
 
 /** What a write reports beside its body: the Dashboard version it saved, if any, and whose Dashboard it is. */
 type ApiMeta = { version?: string | null; owner?: string | null };
-type ApiCall = (method: "GET" | "POST" | "PATCH", path: string, body?: unknown, meta?: ApiMeta) => Promise<unknown>;
+type ApiCall = (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, meta?: ApiMeta) => Promise<unknown>;
 
 function apiCaller(input: { apiUrl: string; token: string }, fetcher: typeof fetch): ApiCall {
   return async (method, path, body, meta) => {
@@ -124,10 +126,11 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function updateRoutine(call: ApiCall, args: unknown, prefix: string | null | undefined) {
+async function updateRoutine(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = updateRoutineToolInput.parse(args);
   const schedule = input.schedule === undefined || input.schedule === null ? input.schedule : parseSchedule(input.schedule);
   const id = encodeURIComponent(input.routineId);
+  const hasEventTriggerMutations = Boolean(input.eventTriggers?.length || input.deleteEventTriggerIds?.length);
   const before = await call("GET", `/routines/${id}`) as RoutineDetail;
   const patch: Record<string, unknown> = {};
   if (input.title !== undefined) patch.title = input.title;
@@ -140,7 +143,7 @@ async function updateRoutine(call: ApiCall, args: unknown, prefix: string | null
     patch.schedule = schedule === null ? null
       : { cronExpression: routineSuggestionCronExpression(schedule), ...(schedule.timezone ? { timezone: schedule.timezone } : {}) };
   }
-  if (Object.keys(patch).length === 0 && !input.fileUnder) {
+  if (Object.keys(patch).length === 0 && !input.fileUnder && !hasEventTriggerMutations) {
     throw new HttpError(422, "Send at least one field to change");
   }
   // The fields and the schedule are one change and one revision; a change made since `before` makes it fail instead of mixing.
@@ -161,9 +164,28 @@ async function updateRoutine(call: ApiCall, args: unknown, prefix: string | null
         ...(meta.version ? { dashboardVersionId: meta.version, dashboardOwnerUserId: meta.owner ?? null } : {}),
       };
     } catch (error) {
-      if (Object.keys(patch).length === 0) throw error;
+      if (Object.keys(patch).length === 0 && !hasEventTriggerMutations) throw error;
       filedUnder = { responsibilityId: input.fileUnder, failed: true, error: errorMessage(error), note: "The routine change above was saved; only the filing failed." };
     }
+  }
+  for (const triggerId of input.deleteEventTriggerIds ?? []) {
+    await call("DELETE", `/routines/${id}/event-triggers/${encodeURIComponent(triggerId)}`);
+  }
+  const savedEventTriggers: unknown[] = [];
+  for (const rawTrigger of input.eventTriggers ?? []) {
+    const payload: Record<string, unknown> = { ...rawTrigger };
+    if (typeof payload.watchDatabase === "string" && payload.watchDatabase.trim()) {
+      const dbRef = payload.watchDatabase.trim();
+      delete payload.watchDatabase;
+      if (uuid.safeParse(dbRef).success) {
+        payload.watchDatabaseId = dbRef;
+      } else {
+        const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}`) as { id: string };
+        payload.watchDatabaseId = db.id;
+      }
+    }
+    const res = await call("POST", `/routines/${id}/event-triggers`, payload) as { trigger: unknown };
+    savedEventTriggers.push(res.trigger);
   }
   const after = await call("GET", `/routines/${id}`) as RoutineDetail;
   const enabledSchedules = (triggers: readonly ScheduleTrigger[]) =>
@@ -181,6 +203,8 @@ async function updateRoutine(call: ApiCall, args: unknown, prefix: string | null
       schedule: { label: routineSuggestionCadenceLabel(schedule), cronExpression: current.cronExpression, timezone: current.timezone },
     } : {}),
     ...(filedUnder ? { filedUnder } : {}),
+    ...(savedEventTriggers.length > 0 ? { eventTriggers: savedEventTriggers } : {}),
+    ...(input.deleteEventTriggerIds?.length ? { deletedEventTriggerIds: input.deleteEventTriggerIds } : {}),
     ...(after.latestRevisionNumber !== before.latestRevisionNumber ? {
       undo: `The routine${schedule !== undefined ? " and its schedule" : ""} saved as revision ${after.latestRevisionNumber}; restoring revision ${before.latestRevisionNumber} from the routine's history undoes that${input.fileUnder ? " (not the filing; see filedUnder)" : ""}.`,
     } : {}),
@@ -200,6 +224,6 @@ export async function callRoutineTool(input: {
   const call = apiCaller(input, fetcher);
   switch (input.name) {
     case "list_routines": return listRoutines(call, input.companyId, input.arguments, input.companyPrefix);
-    case "update_routine": return updateRoutine(call, input.arguments, input.companyPrefix);
+    case "update_routine": return updateRoutine(call, input.companyId, input.arguments, input.companyPrefix);
   }
 }

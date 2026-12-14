@@ -95,6 +95,7 @@ const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
 const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
 const RecordPathRoute = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordPathRoute })));
+const RequirementDetail = lazy(() => import("./pages/RequirementDetail").then((module) => ({ default: module.RequirementDetail })));
 
 function RecordsExperimentalGate({ children }: { children: ReactNode }) {
   const { data: experimentalSettings, isFetched } = useQuery({
@@ -386,6 +387,10 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route
         path="records/*"
         element={<RecordsExperimentalGate><RecordPathRoute /></RecordsExperimentalGate>}
+      />
+      <Route
+        path="requirements/:requirementId"
+        element={<RecordsExperimentalGate><RequirementDetail /></RecordsExperimentalGate>}
       />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />

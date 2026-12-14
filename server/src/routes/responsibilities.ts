@@ -33,6 +33,11 @@ import {
   issueReferenceService,
   logActivity,
 } from "../services/index.js";
+import {
+  attachDatabaseToResponsibility,
+  detachDatabaseFromResponsibility,
+  resolveRecordServiceActor,
+} from "../services/index.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { skillAccessService } from "../services/skill-access.js";
 import {
@@ -58,7 +63,9 @@ const NOT_FOUND = "Responsibility not found";
 
 const AGENT_LINKABLE_STATUSES = new Set(["proposed", "active"]);
 
-function fileTarget(item: { kind: ResponsibilityFileItemKind; id: string }): ResponsibilityLinkTarget {
+function fileTarget(
+  item: { kind: Exclude<ResponsibilityFileItemKind, "record_database">; id: string },
+): ResponsibilityLinkTarget {
   return { kind: item.kind === "task" ? "issue" : item.kind, id: item.id };
 }
 
@@ -92,7 +99,11 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
    * agent proposing one must always send the whole bar.
    */
   async function validateCreateResponsibility(req: Request, _res: Response, next: NextFunction) {
-    const fullCreate = req.actor.type !== "agent" || (await agentPersonInCompany(db, req, req.params.companyId as string)) !== null;
+    const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
+    const fullCreate =
+      recordsEnabled ||
+      req.actor.type !== "agent" ||
+      (await agentPersonInCompany(db, req, req.params.companyId as string)) !== null;
     req.body = (fullCreate ? createResponsibilitySchema : proposeResponsibilitySchema).parse(req.body);
     next();
   }
@@ -307,6 +318,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }, async ({ svc: scoped, areas }: ScopedServices) => {
       // The area by title is made in the same transaction, so a refused create leaves no area behind.
       const area = areaTitle ? await areas.create(companyId, ownerUserId, { title: areaTitle }, areaActorFor(req, actsFor)) : null;
+      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
       const result = await scoped.create(
         companyId,
         { ...body, ...(area ? { areaId: area.area.id } : {}) },
@@ -315,7 +327,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
             : { type: "agent", agentId: actor.actorId },
         ownerUserId,
         // An agent's retry, or two of its calls at once, reuse the live one with that title.
-        { reuseLiveTitle: req.actor.type === "agent" },
+        { reuseLiveTitle: req.actor.type === "agent", barOptional: recordsEnabled },
       );
       return { ...result, newArea: area?.created ? area.area : null };
     });
@@ -482,7 +494,13 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     if (req.body.moveFrom) await assertWriter(req, row);
     else await assertAgentMayFileUnder(req, row);
     const actsFor = req.actor.type === "agent" ? await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId) : null;
-    const targets = req.body.items.map(fileTarget);
+    const rawItems = req.body.items as Array<{ kind: ResponsibilityFileItemKind; id: string }>;
+    const dbItems = rawItems.filter((item) => item.kind === "record_database");
+    const stdItems = rawItems.filter(
+      (item): item is { kind: Exclude<ResponsibilityFileItemKind, "record_database">; id: string } =>
+        item.kind !== "record_database",
+    );
+    const targets = stdItems.map(fileTarget);
     let moveFromIds: string[] = [];
     const owners = new Set([row.ownerUserId]);
     if (req.body.moveFrom === "all") {
@@ -495,8 +513,31 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       owners.add(source.ownerUserId);
     }
     const scope = await readScope(req, row.companyId);
-    const result = await inChange(req, res, { companyId: row.companyId, ownerUserIds: req.actor.type === "agent" && !actsFor ? [] : [...owners] },
-      ({ svc: scoped }) => scoped.fileItems(row, targets, scope, { moveFromIds }));
+    const result = targets.length > 0
+      ? await inChange(req, res, { companyId: row.companyId, ownerUserIds: req.actor.type === "agent" && !actsFor ? [] : [...owners] },
+          ({ svc: scoped }) => scoped.fileItems(row, targets, scope, { moveFromIds }))
+      : { filed: [], unfiled: [] };
+    const dbFiled: Array<{ link: unknown; created: boolean }> = [];
+    if (dbItems.length > 0) {
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      for (const dbItem of dbItems) {
+        const attached = await attachDatabaseToResponsibility(db, row.id, dbItem.id, coordActor);
+        if (attached.created) {
+          await logMutation(req, row.companyId, "responsibility.database_linked", row.id, {
+            databaseId: attached.databaseId,
+          });
+        }
+        dbFiled.push({
+          link: {
+            id: `${row.id}:${attached.databaseId}`,
+            companyId: row.companyId,
+            responsibilityId: row.id,
+            databaseId: attached.databaseId,
+          },
+          created: attached.created,
+        });
+      }
+    }
     for (const entry of result.filed.filter((item) => item.created)) {
       await logMutation(req, row.companyId, "responsibility.linked", row.id, {
         linkId: entry.link.id,
@@ -513,7 +554,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       });
     }
     res.json({
-      filed: result.filed.map((entry) => ({ link: entry.link, created: entry.created })),
+      filed: [...result.filed.map((entry) => ({ link: entry.link, created: entry.created })), ...dbFiled],
       unfiled: result.unfiled,
     });
   });
@@ -524,9 +565,28 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const row = await loadForWrite(req, res);
     if (!row) return;
     await assertWriter(req, row);
-    const targets = req.body.items.map(fileTarget);
-    const removed = await inChange(req, res, { companyId: row.companyId, ownerUserIds: [row.ownerUserId] },
-      ({ svc: scoped }) => scoped.unfileItems(row, targets));
+    const rawItems = req.body.items as Array<{ kind: ResponsibilityFileItemKind; id: string }>;
+    const dbItems = rawItems.filter((item) => item.kind === "record_database");
+    const stdItems = rawItems.filter(
+      (item): item is { kind: Exclude<ResponsibilityFileItemKind, "record_database">; id: string } =>
+        item.kind !== "record_database",
+    );
+    const targets = stdItems.map(fileTarget);
+    const removed = targets.length > 0
+      ? await inChange(req, res, { companyId: row.companyId, ownerUserIds: [row.ownerUserId] },
+          ({ svc: scoped }) => scoped.unfileItems(row, targets))
+      : [];
+    if (dbItems.length > 0) {
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      for (const dbItem of dbItems) {
+        const detached = await detachDatabaseFromResponsibility(db, row.id, dbItem.id, coordActor);
+        if (detached) {
+          await logMutation(req, row.companyId, "responsibility.database_unlinked", row.id, {
+            databaseId: dbItem.id,
+          });
+        }
+      }
+    }
     for (const link of removed) {
       await logMutation(req, row.companyId, "responsibility.unlinked", row.id, {
         linkId: link.id,

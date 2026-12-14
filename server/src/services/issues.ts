@@ -91,6 +91,7 @@ import { isExplicitContinuationRetryClaim } from "./explicit-continuation-retry-
 import { nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
 import { markdownToPlainText, parseMarkdown } from "chat";
 import { createExternalReviewWaitReader, type ExternalReviewWaitReader } from "./native-runtime/external-review-wait.js";
+import { reconcileDependentsForEntityInTx } from "./coordination/evaluation.js";
 import {
   and,
   asc,
@@ -133,6 +134,8 @@ import {
   companyMemberships,
   documentRevisions,
   documents,
+  issueRequirementLinks,
+  recordRequirements,
   fastResponseRequests,
   goals,
   heartbeatRuns,
@@ -2926,6 +2929,37 @@ export async function listIssueDependencyReadinessMap(
       current.allBlockersDone = false;
       current.isDependencyReady = false;
     }
+    readinessMap.set(row.issueId, current);
+  }
+
+  const reqBlockerQuery = dbOrTx
+    .select({
+      issueId: issueRequirementLinks.issueId,
+      recordRequirementId: issueRequirementLinks.recordRequirementId,
+      outcome: recordRequirements.cachedOutcome,
+    })
+    .from(issueRequirementLinks)
+    .innerJoin(
+      recordRequirements,
+      eq(recordRequirements.id, issueRequirementLinks.recordRequirementId),
+    )
+    .where(
+      and(
+        eq(issueRequirementLinks.companyId, companyId),
+        eq(issueRequirementLinks.role, "blocked_by"),
+        inArray(issueRequirementLinks.issueId, uniqueIssueIds),
+      ),
+    );
+  const reqBlockerRows = await (lockSources
+    ? reqBlockerQuery.for("update", { noWait: true })
+    : reqBlockerQuery);
+  for (const row of reqBlockerRows) {
+    if (row.outcome !== "unmet") continue;
+    const current =
+      readinessMap.get(row.issueId) ?? createIssueDependencyReadiness(row.issueId);
+    current.unresolvedBlockerCount += 1;
+    current.allBlockersDone = false;
+    current.isDependencyReady = false;
     readinessMap.set(row.issueId, current);
   }
 
@@ -10366,7 +10400,13 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!blockerIssue) return [];
 
-      const candidates = await db
+      const coordSatisfied = await reconcileDependentsForEntityInTx({
+        tx: db,
+        companyId: blockerIssue.companyId,
+        issueId: blockerIssueId,
+      });
+
+      const directCandidates = await db
         .select({
           id: issues.id,
           assigneeAgentId: issues.assigneeAgentId,
@@ -10383,6 +10423,37 @@ export function issueService(db: Db) {
             isNull(issues.conversationAgentId),
           ),
         );
+
+      const reqCandidates =
+        coordSatisfied.newlySatisfiedRecordRequirementIds.length > 0
+          ? await db
+              .select({
+                id: issues.id,
+                assigneeAgentId: issues.assigneeAgentId,
+                status: issues.status,
+                blockedTransitionAt: issues.blockedTransitionAt,
+              })
+              .from(issueRequirementLinks)
+              .innerJoin(issues, eq(issueRequirementLinks.issueId, issues.id))
+              .where(
+                and(
+                  eq(issueRequirementLinks.companyId, blockerIssue.companyId),
+                  eq(issueRequirementLinks.role, "blocked_by"),
+                  inArray(
+                    issueRequirementLinks.recordRequirementId,
+                    coordSatisfied.newlySatisfiedRecordRequirementIds,
+                  ),
+                  isNull(issues.conversationAgentId),
+                ),
+              )
+          : [];
+
+      const reqTriggeredIds = new Set(reqCandidates.map((c) => c.id));
+      const candidateById = new Map<string, (typeof directCandidates)[number]>();
+      for (const c of [...directCandidates, ...reqCandidates]) {
+        candidateById.set(c.id, c);
+      }
+      const candidates = [...candidateById.values()];
       if (candidates.length === 0) return [];
 
       const wakeableCandidates = candidates.filter(
@@ -10411,13 +10482,17 @@ export function issueService(db: Db) {
           return { candidate, readiness };
         })
         .filter(
-          ({ readiness }) =>
-            readiness.isDependencyReady && readiness.blockerIssueIds.length > 0,
+          ({ candidate, readiness }) =>
+            readiness.isDependencyReady &&
+            (readiness.blockerIssueIds.length > 0 || reqTriggeredIds.has(candidate.id)),
         )
         .map(({ candidate, readiness }) => ({
           id: candidate.id,
           assigneeAgentId: candidate.assigneeAgentId!,
-          blockerIssueIds: readiness.blockerIssueIds,
+          blockerIssueIds:
+            readiness.blockerIssueIds.length > 0
+              ? readiness.blockerIssueIds
+              : [blockerIssueId],
           blockedTransitionAt: candidate.blockedTransitionAt,
         }));
     },

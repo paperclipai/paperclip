@@ -27,6 +27,12 @@ import {
   listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
   updateRecordDatabaseAction, upsertRecordAction,
 } from "./records.js";
+import {
+  createCoordinatedTasksAction,
+  inspectWorkFrontierAction,
+  setRecordRequirementsAction,
+  upsertRequirementAction,
+} from "./coordination.js";
 import { searchApiAction } from "./search-api.js";
 import { callApiAction } from "./call-api.js";
 import { administerCompanyAction } from "./administer-company.js";
@@ -113,6 +119,10 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   upsertRecordAction,
   updateRecordAction,
   attachRecordFileAction,
+  upsertRequirementAction,
+  setRecordRequirementsAction,
+  inspectWorkFrontierAction,
+  createCoordinatedTasksAction,
   searchApiAction,
   callApiAction,
   administerCompanyAction,

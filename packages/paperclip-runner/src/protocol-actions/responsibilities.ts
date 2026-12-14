@@ -58,7 +58,7 @@ export const listResponsibilitiesAction = responsibilityAction({
 
 export const getResponsibilityAction = responsibilityAction({
   id: "get_responsibility", title: "Read responsibility", order: 85, write: false,
-  description: "Read one responsibility in full: its bar and health, area, the projects, tasks and routines under it (with link IDs for items filed directly, and items under it through a filed project), its skills (filed by hand, with a link ID, and computed from the agents doing its work), and its latest status report.",
+  description: "Read one responsibility in full. Includes bar, area, linked work, skills, and status report.",
   schema: { type: "object", additionalProperties: false, required: ["responsibilityId"], properties: {
     responsibilityId: { type: "string", pattern: uuidPattern, description: "Responsibility ID from list_responsibilities or find_responsibilities_for." },
   } }, example: { responsibilityId: "00000000-0000-4000-8000-000000000001" },
@@ -66,7 +66,7 @@ export const getResponsibilityAction = responsibilityAction({
 
 export const findResponsibilitiesForAction = responsibilityAction({
   id: "find_responsibilities_for", title: "Find responsibilities for an item", order: 86, write: false,
-  description: "List the proposed and active responsibilities a project, task, routine or company skill is filed under, directly or (for a task or routine) through its project. An empty list means it is uncovered.",
+  description: "List responsibilities an item is filed under. Empty means uncovered.",
   schema: { type: "object", additionalProperties: false, required: ["kind", "id"], properties: {
     kind: { type: "string", enum: ["project", "task", "routine", "skill"], description: "What the item is." },
     id: { type: "string", minLength: 1, maxLength: 200, description: "The item's ID. For a task, an identifier such as PAP-123 also works." },
@@ -78,25 +78,12 @@ const nullableText = (description: string) => ({ type: ["string", "null"], maxLe
 const title = { type: "string", minLength: 1, maxLength: 200 } as const;
 const items = {
   type: "array", minItems: 1, maxItems: 50,
-  description: "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
-  items: { type: "object", additionalProperties: false, required: ["kind", "id"], properties: {
-    kind: { type: "string", enum: ["project", "task", "routine", "skill"] },
-    id: { type: "string", minLength: 1, maxLength: 200 },
-  } },
+  description: "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
+  items: { type: "object", additionalProperties: true },
 } as const;
 const bar = {
-  type: "object", additionalProperties: false, required: ["name"],
-  description: "The metric that measures the bar. volume and percentage need target; range needs low and high; yes_no needs only name (the statement that should be true).",
-  properties: {
-    kind: { type: "string", enum: ["volume", "percentage", "yes_no", "range"], description: "Default: percentage when unit is %, otherwise volume." },
-    name: { type: "string", minLength: 1, maxLength: 200, description: "What is measured, e.g. Investors contacted." },
-    unit: { type: ["string", "null"], maxLength: 40 },
-    target: { type: ["number", "null"] },
-    low: { type: ["number", "null"] },
-    high: { type: ["number", "null"] },
-    direction: { type: "string", enum: ["at_least", "at_most"] },
-    current: { type: ["number", "boolean", "null"], description: "The latest reading; true or false for yes_no." },
-  },
+  type: "object", additionalProperties: true,
+  description: "Optional evaluation metric { name, kind?: volume|percentage|yes_no|range, unit?, target?, low?, high?, direction?: at_least|at_most, current? }.",
 } as const;
 const actsFor = "When the person this run works for directed it (it is their own chat or task, or their message woke you), you act for them and may do what they could; each change is saved in their Dashboard history, where they can undo it. Otherwise the change is saved as a proposal for a person to confirm.";
 
@@ -134,6 +121,7 @@ export const createResponsibilityAction = responsibilityAction({
     title, ownerUserId: { type: "string", minLength: 1, maxLength: 200, description: "Another person's user ID from list_people. Omit for the person this run works for." },
     areaId: id("Area ID. Send areaId or areaTitle, not both."), areaTitle: { ...title, description: "Area by title; created when no live area has it." },
     description: nullableText("More about it."), standard: nullableText("The bar as one sentence: what must be true."),
+    standardsMarkdown: { type: ["string", "null"], description: "Revisioned Standards markdown document for workflow coordination." },
     bar, runByAgentId: id("The agent that runs the work and keeps the metric current."),
     evidence: nullableText("Why you created it, shown to the person on a proposal."),
     status: { type: "string", enum: ["active", "proposed"], description: "Default active. Use proposed to let the person confirm it." },
@@ -143,10 +131,11 @@ export const createResponsibilityAction = responsibilityAction({
 
 export const updateResponsibilityAction = responsibilityAction({
   id: "update_responsibility", title: "Update responsibility", order: 91, write: true,
-  description: `Change a responsibility: its title, description, bar sentence (standard), metric (bar; null clears it), area (areaId, null for none, or areaTitle), the agent that runs it, order, health override and note, or status (active, proposed, let_go to stop it, dismissed for a proposal). ${actsFor}`,
+  description: `Update a responsibility's title, standards, optional bar, area, or status. ${actsFor}`,
   schema: { type: "object", additionalProperties: false, required: ["responsibilityId"], properties: {
     responsibilityId: id("Responsibility ID from list_responsibilities."),
     title, description: nullableText("More about it."), standard: nullableText("The bar as one sentence."),
+    standardsMarkdown: { type: ["string", "null"], description: "Revisioned Standards markdown document for workflow coordination." },
     bar: { ...bar, type: ["object", "null"] },
     areaId: { type: ["string", "null"], pattern: uuidPattern, description: "Move it to this area; null for no area." },
     areaTitle: { ...title, description: "Move it to the area with this title; created when no live area has it." },

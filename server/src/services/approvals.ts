@@ -9,6 +9,7 @@ import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { syncRecordReviewFromBoardApproval } from "./coordination/reviews.js";
 
 import { instanceSettingsService } from "./instance-settings.js";
 
@@ -93,7 +94,7 @@ export function approvalRecords(db: Db) {
       }
 
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -105,6 +106,16 @@ export function approvalRecords(db: Db) {
         .where(eq(approvals.id, id))
         .returning()
         .then((rows) => rows[0]), { approvalId: id });
+      if (existing.payload?.kind === "record_requirement_review") {
+        await syncRecordReviewFromBoardApproval({
+          db,
+          approvalId: id,
+          status: "revision_requested",
+          userId: decidedByUserId,
+          note: decisionNote ?? null,
+        });
+      }
+      return updated;
     },
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {
@@ -196,7 +207,17 @@ export function approvalService(db: Db) {
       const result = await decideHire({ approvalId: id }, status, userId, note);
       return { approval: result!.approval!, applied: result!.applied };
     }
-    return resolveApproval(id, status, userId, note);
+    const resolved = await resolveApproval(id, status, userId, note);
+    if (approval.payload?.kind === "record_requirement_review") {
+      await syncRecordReviewFromBoardApproval({
+        db,
+        approvalId: id,
+        status,
+        userId,
+        note: note ?? null,
+      });
+    }
+    return resolved;
   }
   return { ...records,
     approveHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "approved", userId, note),

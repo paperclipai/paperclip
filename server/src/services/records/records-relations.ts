@@ -31,6 +31,7 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
 
 export async function validateCompanyPrincipalsInValues(params: {
   tx: DbOrTx;
@@ -719,6 +720,13 @@ export async function modifyRecordRelationsInTx(params: {
     });
     throw new RecordGenerationConflictError(currentDetail);
   }
+
+  await reconcileDependentsForEntityInTx({
+    tx,
+    companyId,
+    recordId: updatedRecord.id,
+    databaseId: database.id,
+  });
 
   return hydrateCompanyRecordDetailInTx({
     tx,

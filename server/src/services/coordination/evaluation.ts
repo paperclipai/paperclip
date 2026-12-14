@@ -1,0 +1,600 @@
+import { and, eq, inArray, or } from "drizzle-orm";
+import {
+  coordinationDependencyEdges,
+  issueRequirementLinks,
+  issues,
+  recordRequirements,
+  requirements,
+  type Db,
+  type RecordRequirementRow,
+  type RequirementRow,
+} from "@paperclipai/db";
+import {
+  evaluateCelBoolean,
+  evaluateCoordinationPredicate,
+  extractRequirementWatchDescriptors,
+  type CanonicalIssueView,
+  type CanonicalRecordView,
+  type IssueStatus,
+  type RecordReviewPhase,
+  type RequirementOutcome,
+} from "@paperclipai/shared";
+import { HttpError } from "../../errors.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
+import type { DbOrTx } from "../records/common.js";
+import {
+  isApprovedSnapshotStale,
+  loadCanonicalRecordViewInTx,
+  loadCollectionCanonicalViewsInTx,
+  loadOneHopRelationsInTx,
+} from "./canonical-record.js";
+
+export interface RecordRequirementBlockerSummary {
+  recordRequirementId: string;
+  requirementId: string;
+  requirementKey: string;
+  title: string;
+  strength: "required" | "expected" | "optional";
+  outcome: RequirementOutcome;
+  reviewPhase: RecordReviewPhase | null;
+  reason: string;
+}
+
+export class RecordRequirementBlockedError extends HttpError {
+  readonly code = "record_requirement_blocked" as const;
+  readonly blockers: RecordRequirementBlockerSummary[];
+
+  constructor(blockers: RecordRequirementBlockerSummary[]) {
+    const names = blockers.map((b) => `${b.title} (${b.reason})`).join("; ");
+    const message = `Record transition blocked by unmet requirement(s): ${names}`;
+    super(409, message, { code: "record_requirement_blocked", blockers });
+    this.name = "RecordRequirementBlockedError";
+    this.blockers = blockers;
+  }
+}
+
+export interface LiveEvaluatedRequirementState {
+  outcome: RequirementOutcome;
+  effectiveReviewPhase: RecordReviewPhase | null;
+  isStaleReview: boolean;
+  reason: string;
+  progressLabel: string | null;
+  nextEvalAt: Date | null;
+}
+
+export async function syncRecordRequirementDependencyEdgesInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  recordRequirementId: string;
+  subjectRecordId: string;
+  requirement: Pick<RequirementRow, "predicate" | "reviewConfig" | "blocksWhenCel">;
+}): Promise<void> {
+  const { tx, companyId, recordRequirementId, subjectRecordId, requirement } = params;
+
+  await tx
+    .delete(coordinationDependencyEdges)
+    .where(
+      and(
+        eq(coordinationDependencyEdges.companyId, companyId),
+        eq(coordinationDependencyEdges.dependentRecordRequirementId, recordRequirementId),
+      ),
+    );
+
+  const descriptors = extractRequirementWatchDescriptors({
+    subjectRecordId,
+    predicate: requirement.predicate ?? null,
+    reviewConfig: requirement.reviewConfig ?? null,
+    blocksWhenCel: requirement.blocksWhenCel ?? null,
+  });
+
+  if (descriptors.length === 0) return;
+
+  await tx.insert(coordinationDependencyEdges).values(
+    descriptors.map((desc) => ({
+      companyId,
+      dependentRecordRequirementId: recordRequirementId,
+      watchKind: desc.watchKind,
+      watchRecordId: desc.recordId ?? null,
+      watchRelationColumnKey: desc.relationColumnKey ?? null,
+      watchDatabaseId: desc.databaseId ?? null,
+      watchIssueId: desc.issueId ?? null,
+      watchRecordRequirementId: desc.recordRequirementId ?? null,
+    })),
+  );
+}
+
+export async function evaluateRecordRequirementLiveInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  recordRequirement: RecordRequirementRow;
+  requirement: RequirementRow;
+  subjectView?: CanonicalRecordView;
+  now?: Date;
+}): Promise<LiveEvaluatedRequirementState> {
+  const { tx, companyId, recordRequirement, requirement } = params;
+  const now = params.now ?? new Date();
+
+  if (recordRequirement.overrideOutcome === "waived") {
+    return {
+      outcome: "waived",
+      effectiveReviewPhase: recordRequirement.reviewPhase ?? null,
+      isStaleReview: false,
+      reason: recordRequirement.resolutionReason
+        ? `Waived: ${recordRequirement.resolutionReason}`
+        : "Waived by reviewer.",
+      progressLabel: null,
+      nextEvalAt: null,
+    };
+  }
+
+  if (recordRequirement.overrideOutcome === "not_applicable") {
+    return {
+      outcome: "not_applicable",
+      effectiveReviewPhase: recordRequirement.reviewPhase ?? null,
+      isStaleReview: false,
+      reason: recordRequirement.resolutionReason
+        ? `Not applicable: ${recordRequirement.resolutionReason}`
+        : "Marked not applicable.",
+      progressLabel: null,
+      nextEvalAt: null,
+    };
+  }
+
+  let subjectView = params.subjectView;
+  if (!subjectView) {
+    const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordRequirement.recordId, {
+      includeArchived: true,
+    });
+    if (!loaded) {
+      return {
+        outcome: "unmet",
+        effectiveReviewPhase: recordRequirement.reviewPhase ?? null,
+        isStaleReview: false,
+        reason: "Record not found.",
+        progressLabel: null,
+        nextEvalAt: null,
+      };
+    }
+    subjectView = loaded.view;
+  }
+
+  let isStaleReview = false;
+  let effectiveReviewPhase: RecordReviewPhase | null = recordRequirement.reviewPhase ?? null;
+
+  if (requirement.kind === "quality") {
+    const storedPhase = recordRequirement.reviewPhase ?? "not_requested";
+    if (storedPhase === "approved") {
+      isStaleReview = isApprovedSnapshotStale({
+        view: subjectView,
+        snapshot: recordRequirement.approvedSnapshot ?? null,
+        reviewConfig: requirement.reviewConfig ?? null,
+      });
+      effectiveReviewPhase = isStaleReview ? "stale" : "approved";
+    } else {
+      effectiveReviewPhase = storedPhase;
+    }
+
+    if (effectiveReviewPhase !== "approved") {
+      const reviewReason =
+        effectiveReviewPhase === "stale"
+          ? "Record changed after sign-off — re-approval required."
+          : effectiveReviewPhase === "pending_review"
+            ? "Waiting on reviewer sign-off."
+            : effectiveReviewPhase === "changes_requested"
+              ? recordRequirement.lastReviewNote
+                ? `Changes requested: ${recordRequirement.lastReviewNote}`
+                : "Reviewer requested changes."
+              : "Review has not been requested yet.";
+      return {
+        outcome: "unmet",
+        effectiveReviewPhase,
+        isStaleReview,
+        reason: reviewReason,
+        progressLabel: null,
+        nextEvalAt: null,
+      };
+    }
+
+    // If quality requirement also carries an extra predicate, verify it too
+    if (!requirement.predicate) {
+      return {
+        outcome: "met",
+        effectiveReviewPhase: "approved",
+        isStaleReview: false,
+        reason: "Approved on current snapshot.",
+        progressLabel: null,
+        nextEvalAt: null,
+      };
+    }
+  }
+
+  if (!requirement.predicate) {
+    return {
+      outcome: "met",
+      effectiveReviewPhase,
+      isStaleReview,
+      reason: "Satisfied.",
+      progressLabel: null,
+      nextEvalAt: null,
+    };
+  }
+
+  const predResult = await evaluateCoordinationPredicate(requirement.predicate, {
+    now,
+    subjectRecord: subjectView,
+    scopeFinalized: recordRequirement.scopeFinalized,
+    resolveRecord: async (recordId) => {
+      const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
+      if (!loaded) return { record: null, relations: {} };
+      const relations = await loadOneHopRelationsInTx(
+        tx,
+        companyId,
+        loaded.row.id,
+        loaded.activeColumns,
+      );
+      return { record: loaded.view, relations };
+    },
+    resolveCollection: async (source) =>
+      loadCollectionCanonicalViewsInTx(tx, companyId, subjectView!.id, source),
+    resolveIssue: async (issueId): Promise<CanonicalIssueView | null> => {
+      const [iss] = await tx
+        .select({
+          id: issues.id,
+          identifier: issues.identifier,
+          title: issues.title,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+        .limit(1);
+      if (!iss) return null;
+      return {
+        id: iss.id,
+        identifier: iss.identifier ?? null,
+        title: iss.title,
+        status: iss.status as IssueStatus,
+        assigneeAgentId: iss.assigneeAgentId ?? null,
+      };
+    },
+    resolveRecordRequirement: async (targetRrId) => {
+      const [found] = await tx
+        .select({
+          rr: recordRequirements,
+          reqTitle: requirements.title,
+        })
+        .from(recordRequirements)
+        .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+        .where(
+          and(
+            eq(recordRequirements.companyId, companyId),
+            eq(recordRequirements.id, targetRrId),
+          ),
+        )
+        .limit(1);
+      if (!found) return null;
+      return {
+        outcome: found.rr.cachedOutcome,
+        resolvedAt: found.rr.resolvedAt ?? found.rr.lastReviewedAt ?? null,
+        title: found.reqTitle,
+      };
+    },
+  });
+
+  return {
+    outcome: predResult.satisfied ? "met" : "unmet",
+    effectiveReviewPhase,
+    isStaleReview,
+    reason: predResult.reason,
+    progressLabel: predResult.progressLabel,
+    nextEvalAt: predResult.nextEvalAt,
+  };
+}
+
+export async function refreshRecordRequirementCacheInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  recordRequirement: RecordRequirementRow;
+  requirement: RequirementRow;
+  subjectView?: CanonicalRecordView;
+  now?: Date;
+}): Promise<{
+  previousOutcome: RequirementOutcome;
+  evaluated: LiveEvaluatedRequirementState;
+  updatedRow: RecordRequirementRow;
+}> {
+  const { tx, companyId, recordRequirement, requirement } = params;
+  const now = params.now ?? new Date();
+  const previousOutcome = recordRequirement.cachedOutcome;
+
+  const evaluated = await evaluateRecordRequirementLiveInTx({
+    tx,
+    companyId,
+    recordRequirement,
+    requirement,
+    subjectView: params.subjectView,
+    now,
+  });
+
+  if (evaluated.nextEvalAt !== null) {
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
+  }
+
+  const isResolved =
+    evaluated.outcome === "met" ||
+    evaluated.outcome === "waived" ||
+    evaluated.outcome === "not_applicable";
+  const nextResolvedAt = isResolved
+    ? (recordRequirement.resolvedAt ?? now)
+    : recordRequirement.overrideOutcome
+      ? recordRequirement.resolvedAt
+      : null;
+
+  const [updatedRow] = await tx
+    .update(recordRequirements)
+    .set({
+      cachedOutcome: evaluated.outcome,
+      cachedReason: evaluated.reason,
+      cachedProgressLabel: evaluated.progressLabel,
+      cachedIsStaleReview: evaluated.isStaleReview,
+      nextEvalAt: evaluated.nextEvalAt,
+      lastEvaluatedAt: now,
+      resolvedAt: nextResolvedAt,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(recordRequirements.companyId, companyId),
+        eq(recordRequirements.id, recordRequirement.id),
+      ),
+    )
+    .returning();
+
+  return {
+    previousOutcome,
+    evaluated,
+    updatedRow: updatedRow ?? recordRequirement,
+  };
+}
+
+export async function assertRecordMutationAllowedByRequirementsInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  recordId: string;
+  beforeView: CanonicalRecordView | null;
+  afterView: CanonicalRecordView;
+  activeColumns: Parameters<typeof loadOneHopRelationsInTx>[3];
+  now?: Date;
+}): Promise<void> {
+  const { tx, companyId, recordId, beforeView, afterView, activeColumns } = params;
+  const now = params.now ?? new Date();
+
+  const attached = await tx
+    .select({
+      rr: recordRequirements,
+      req: requirements,
+    })
+    .from(recordRequirements)
+    .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+    .where(
+      and(
+        eq(recordRequirements.companyId, companyId),
+        eq(recordRequirements.recordId, recordId),
+      ),
+    );
+
+  if (attached.length === 0) return;
+
+  const afterRelations = await loadOneHopRelationsInTx(tx, companyId, recordId, activeColumns);
+  const nowIso = now.toISOString();
+  const blockers: RecordRequirementBlockerSummary[] = [];
+
+  for (const { rr, req } of attached) {
+    if (req.archivedAt !== null) continue;
+
+    const { evaluated } = await refreshRecordRequirementCacheInTx({
+      tx,
+      companyId,
+      recordRequirement: rr,
+      requirement: req,
+      subjectView: afterView,
+      now,
+    });
+
+    if (!req.blocksWhenCel) continue;
+    if (req.strength === "optional") continue;
+
+    const blocksAfter = evaluateCelBoolean(req.blocksWhenCel, {
+      r: afterView,
+      self: afterView,
+      rel: afterRelations,
+      now: nowIso,
+    });
+    if (!blocksAfter) continue;
+
+    const blocksBefore = beforeView
+      ? evaluateCelBoolean(req.blocksWhenCel, {
+          r: beforeView,
+          self: beforeView,
+          rel: afterRelations,
+          now: nowIso,
+        })
+      : false;
+
+    // Rising-edge gate check: block entering the gated stage while unmet.
+    // Editing a record already inside a stage (e.g. revising markdown after a review went stale) stays permitted.
+    if (!blocksBefore && evaluated.outcome === "unmet") {
+      blockers.push({
+        recordRequirementId: rr.id,
+        requirementId: req.id,
+        requirementKey: req.key,
+        title: req.title,
+        strength: req.strength,
+        outcome: evaluated.outcome,
+        reviewPhase: evaluated.effectiveReviewPhase,
+        reason: evaluated.reason,
+      });
+    }
+  }
+
+  if (blockers.length > 0) {
+    throw new RecordRequirementBlockedError(blockers);
+  }
+}
+
+export async function reconcileDependentsForEntityInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  recordId?: string;
+  databaseId?: string;
+  issueId?: string;
+  recordRequirementId?: string;
+  now?: Date;
+}): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
+  const { tx, companyId } = params;
+  const now = params.now ?? new Date();
+  const visited = new Set<string>();
+  const newlySatisfied = new Set<string>();
+
+  const seedClauses = [];
+  if (params.recordId) {
+    seedClauses.push(eq(coordinationDependencyEdges.watchRecordId, params.recordId));
+  }
+  if (params.databaseId) {
+    seedClauses.push(eq(coordinationDependencyEdges.watchDatabaseId, params.databaseId));
+  }
+  if (params.issueId) {
+    seedClauses.push(eq(coordinationDependencyEdges.watchIssueId, params.issueId));
+  }
+  if (params.recordRequirementId) {
+    seedClauses.push(
+      eq(coordinationDependencyEdges.watchRecordRequirementId, params.recordRequirementId),
+    );
+  }
+  if (seedClauses.length === 0) {
+    return { newlySatisfiedRecordRequirementIds: [] };
+  }
+
+  let frontierEdges = await tx
+    .select({
+      dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
+    })
+    .from(coordinationDependencyEdges)
+    .where(and(eq(coordinationDependencyEdges.companyId, companyId), or(...seedClauses)));
+
+  for (let hop = 0; hop < 8 && frontierEdges.length > 0; hop += 1) {
+    const candidateIds = [
+      ...new Set(frontierEdges.map((e) => e.dependentId).filter((id) => !visited.has(id))),
+    ];
+    if (candidateIds.length === 0) break;
+    candidateIds.forEach((id) => visited.add(id));
+
+    const rows = await tx
+      .select({
+        rr: recordRequirements,
+        req: requirements,
+      })
+      .from(recordRequirements)
+      .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+      .where(
+        and(
+          eq(recordRequirements.companyId, companyId),
+          inArray(recordRequirements.id, candidateIds),
+        ),
+      );
+
+    const changedIds: string[] = [];
+    for (const { rr, req } of rows) {
+      const { previousOutcome, evaluated } = await refreshRecordRequirementCacheInTx({
+        tx,
+        companyId,
+        recordRequirement: rr,
+        requirement: req,
+        now,
+      });
+      if (previousOutcome !== evaluated.outcome) {
+        changedIds.push(rr.id);
+        if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
+          newlySatisfied.add(rr.id);
+        }
+      }
+    }
+
+    if (changedIds.length === 0) break;
+
+    frontierEdges = await tx
+      .select({
+        dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
+      })
+      .from(coordinationDependencyEdges)
+      .where(
+        and(
+          eq(coordinationDependencyEdges.companyId, companyId),
+          inArray(coordinationDependencyEdges.watchRecordRequirementId, changedIds),
+        ),
+      );
+  }
+
+  return { newlySatisfiedRecordRequirementIds: [...newlySatisfied] };
+}
+
+export async function wakeTasksUnblockedByRequirements(params: {
+  db: Db;
+  companyId: string;
+  satisfiedRecordRequirementIds: readonly string[];
+  heartbeat?: IssueAssignmentWakeupDeps;
+  checkIssueReady: (issueId: string) => Promise<boolean>;
+}): Promise<string[]> {
+  const { db, companyId, satisfiedRecordRequirementIds, heartbeat, checkIssueReady } = params;
+  if (satisfiedRecordRequirementIds.length === 0) return [];
+
+  const linkedRows = await db
+    .select({
+      issueId: issues.id,
+      assigneeAgentId: issues.assigneeAgentId,
+      status: issues.status,
+    })
+    .from(issueRequirementLinks)
+    .innerJoin(issues, eq(issues.id, issueRequirementLinks.issueId))
+    .where(
+      and(
+        eq(issueRequirementLinks.companyId, companyId),
+        eq(issueRequirementLinks.role, "blocked_by"),
+        inArray(issueRequirementLinks.recordRequirementId, [...satisfiedRecordRequirementIds]),
+      ),
+    );
+
+  const uniqueCandidates = new Map<
+    string,
+    { id: string; assigneeAgentId: string | null; status: string }
+  >();
+  for (const row of linkedRows) {
+    if (!["done", "cancelled", "backlog"].includes(row.status)) {
+      uniqueCandidates.set(row.issueId, {
+        id: row.issueId,
+        assigneeAgentId: row.assigneeAgentId,
+        status: row.status,
+      });
+    }
+  }
+
+  const wokenIds: string[] = [];
+  for (const candidate of uniqueCandidates.values()) {
+    const ready = await checkIssueReady(candidate.id);
+    if (!ready) continue;
+    wokenIds.push(candidate.id);
+    if (heartbeat && candidate.assigneeAgentId) {
+      await queueIssueAssignmentWakeup({
+        heartbeat,
+        issue: candidate,
+        reason: "issue_dependency_resolved",
+        mutation: "coordination.requirement_satisfied",
+        contextSource: "coordination.requirement_unblock",
+        requestedByActorType: "system",
+      });
+    }
+  }
+
+  return wokenIds;
+}

@@ -1090,3 +1090,4 @@ export * from "./agent-commentary.js";
 export * from "./task-workspace.js";
 export * from "./workspace-repository.js";
 export * from "./records.js";
+export * from "./coordination.js";

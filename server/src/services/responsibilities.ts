@@ -1538,7 +1538,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
        * with the same title (any case) instead of making a copy, checked under
        * a lock so concurrent agent retries cannot both create one.
        */
-      opts: { reuseLiveTitle?: boolean } = {},
+      opts: { reuseLiveTitle?: boolean; barOptional?: boolean } = {},
     ): Promise<{ responsibility: ResponsibilityRow; activatedArea: ResponsibilityArea | null; created: boolean }> {
       if (actor.type === "agent") {
         // The route validates agents against `proposeResponsibilitySchema`; this keeps the rule for any other caller.
@@ -1550,7 +1550,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           metricTarget: input.metricTarget ?? null,
           metricLow: input.metricLow ?? null,
           metricHigh: input.metricHigh ?? null,
-        });
+        }, { barOptional: opts.barOptional });
       }
       if (input.areaId) await assertAreaUsable(companyId, ownerUserId, input.areaId);
       if (input.runByAgentId) await assertAgentInCompany(companyId, input.runByAgentId);

@@ -56,6 +56,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
@@ -559,6 +560,12 @@ export function RecordDetailContent({
           onUnlinkTask={onUnlinkTask}
         />
       </section>
+
+      <RecordRequirementsSection
+        companyId={companyId}
+        recordId={record.id}
+        readOnly={!canUpdate}
+      />
 
       {relationColumns.length > 0 ? (
         <section
