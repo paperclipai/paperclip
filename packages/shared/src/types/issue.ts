@@ -1062,6 +1062,7 @@ export interface Issue {
   myLastTouchAt?: Date | null;
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;
+  lastMessageAt?: Date | null;
   isUnreadForMe?: boolean;
   unreadMessageCount?: number;
   isArchivedForMe?: boolean;

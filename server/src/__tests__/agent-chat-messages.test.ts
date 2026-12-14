@@ -485,4 +485,26 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     expect(detail.status).toBe(200);
     expect(await detail.json()).toMatchObject({ id: a.conversationId, unreadMessageCount: 0 });
   });
+  it("lists chats by their latest real message, so other updates never reorder them", async () => {
+    const f = await fixture();
+    const userId = f.responsibleUserId!;
+    const [other] = await server.db.insert(agents).values({ companyId: f.companyId, name: "Order agent", status: "active", adapterType: "process" }).returning();
+    const chat = (agentId: string) => issueService(server.db).create(f.companyId, { title: "Chat", assigneeAgentId: agentId, conversationAgentId: agentId,
+      conversationUserId: userId, conversationState: "waiting", status: "in_review", createdByUserId: userId });
+    const quiet = await chat(f.agentId), recent = await chat(other.id);
+    await server.db.insert(issueComments).values([
+      { companyId: f.companyId, issueId: quiet.id, authorAgentId: f.agentId, body: "Older reply", createdAt: new Date("2026-10-01T00:00:00Z") },
+      { companyId: f.companyId, issueId: recent.id, authorUserId: userId, authorType: "user", body: "Newer question", createdAt: new Date("2026-10-02T00:00:00Z") },
+      { companyId: f.companyId, issueId: quiet.id, authorAgentId: f.agentId, body: "Notice", createdAt: new Date("2026-10-03T00:00:00Z"),
+        presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } },
+    ]);
+    await server.db.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, quiet.id));
+    const response = await fetch(`${server.apiUrl}/api/companies/${f.companyId}/chats`, { headers: { Cookie: await server.humanSession(userId) } });
+    expect(response.status).toBe(200);
+    const listed = await response.json() as Array<{ id: string; lastMessageAt: string | null; unreadMessageCount: number }>;
+    expect(listed.map(item => item.id)).toEqual([recent.id, quiet.id]);
+    expect(listed.map(item => item.lastMessageAt && new Date(item.lastMessageAt).toISOString()))
+      .toEqual(["2026-10-02T00:00:00.000Z", "2026-10-01T00:00:00.000Z"]);
+    expect(listed.map(item => item.unreadMessageCount)).toEqual([0, 1]);
+  });
 });

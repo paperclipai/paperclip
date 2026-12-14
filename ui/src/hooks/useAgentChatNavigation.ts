@@ -30,13 +30,15 @@ export function useAgentChatNavigation() {
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }
 
+const chatRecency = (chat: Issue) => new Date(chat.lastMessageAt ?? chat.createdAt).getTime();
+
 /** Puts a resolved chat where the Chat pages read it, newest first in the list. */
 function rememberChat(client: QueryClient, companyId: string, userId: string | null, agentId: string, chat: Issue) {
   client.setQueryData(queryKeys.agentChats.detail(companyId, userId, agentId), chat);
   client.setQueryData(queryKeys.issues.detail(chat.id), chat);
   client.setQueryData<Issue[]>(queryKeys.agentChats.list(companyId, userId), previous =>
     [chat, ...(previous ?? []).filter(item => item.id !== chat.id)]
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime() || b.id.localeCompare(a.id)));
+      .sort((a, b) => chatRecency(b) - chatRecency(a) || a.id.localeCompare(b.id)));
 }
 
 export interface StartAgentChatMessage {

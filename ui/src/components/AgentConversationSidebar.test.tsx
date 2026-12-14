@@ -102,7 +102,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
     return trigger!;
   }
 
-  it("places the kebab menu to the left of the pin and shows only 'Configure <Agent name>'", () => {
+  it("places the pin to the left of the kebab menu and shows only 'Configure <Agent name>'", () => {
     const onSelect = vi.fn();
     const onConfigureAgent = vi.fn();
     renderSidebar({ onSelect, onConfigureAgent });
@@ -118,7 +118,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
     const actionLabels = [...(row?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
       button.getAttribute("aria-label"),
     );
-    expect(actionLabels).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
+    expect(actionLabels).toEqual(["Pin Antigravity", "More actions for Antigravity"]);
 
     const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
     expect(items).toHaveLength(1);
@@ -133,7 +133,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/agents/antigravity/runtime");
   });
 
-  it("orders kebab, pin, and drag handle in one action cluster on pinned rows", () => {
+  it("orders pin, kebab, and drag handle in one action cluster on pinned rows", () => {
     renderSidebar({
       pinnedAgentIds: ["agent-1"],
       onReorderPins: vi.fn(),
@@ -149,15 +149,15 @@ describe("AgentConversationSidebar row kebab menu", () => {
       [...(pinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
         button.getAttribute("aria-label"),
       ),
-    ).toEqual(["More actions for Antigravity", "Pin Antigravity", "Reorder pinned Antigravity"]);
+    ).toEqual(["Pin Antigravity", "More actions for Antigravity", "Reorder pinned Antigravity"]);
     expect(
       [...(unpinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
         button.getAttribute("aria-label"),
       ),
-    ).toEqual(["More actions for Former Helper", "Pin Former Helper"]);
+    ).toEqual(["Pin Former Helper", "More actions for Former Helper"]);
   });
 
-  it("keeps kebab left of pin without overlap when pinnedAgentIds is passed without onReorderPins", () => {
+  it("keeps pin left of kebab without overlap when pinnedAgentIds is passed without onReorderPins", () => {
     renderSidebar({
       pinnedAgentIds: ["agent-1"],
     });
@@ -169,7 +169,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
       [...(pinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
         button.getAttribute("aria-label"),
       ),
-    ).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
+    ).toEqual(["Pin Antigravity", "More actions for Antigravity"]);
   });
 
   it("routes terminated agents to their configuration page by id", () => {
@@ -205,5 +205,98 @@ describe("AgentConversationSidebar row kebab menu", () => {
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toBe("Couldn't save pin preference.");
     expect(alert?.closest(".agent-contact-actions")).toBeNull();
+  });
+
+  it("puts 'Create a new agent' at the top of the chat list", () => {
+    const onCreateAgent = vi.fn();
+    renderSidebar({ onCreateAgent });
+    const create = [...container.querySelectorAll("button")].find((button) => button.textContent === "Create a new agent");
+    const nav = container.querySelector('nav[aria-label="Agent conversations"]');
+    expect(create).toBeTruthy();
+    expect(create!.compareDocumentPosition(nav!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => create!.click());
+    expect(onCreateAgent).toHaveBeenCalledTimes(1);
+  });
+
+  function rightClick(agentName: string) {
+    const link = container.querySelector<HTMLElement>(`a[aria-label="Open chat with ${agentName}"]`);
+    expect(link).toBeTruthy();
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+    act(() => {
+      link!.dispatchEvent(event);
+    });
+    return event;
+  }
+
+  function menuItem(label: string) {
+    return [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
+      .find((item) => item.textContent === label);
+  }
+
+  function dialogButton(label: string) {
+    return [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+      .find((button) => button.textContent === label);
+  }
+
+  it("deletes from the row menu only after confirmation", async () => {
+    const onDeleteAgent = vi.fn().mockResolvedValue(undefined);
+    renderSidebar({ onDeleteAgent });
+
+    openMenu("Antigravity");
+    const deleteItem = menuItem("Delete Antigravity");
+    expect(deleteItem).toBeTruthy();
+    act(() => {
+      deleteItem!.click();
+    });
+
+    const dialog = document.querySelector('[role="alertdialog"]');
+    expect(dialog?.textContent).toContain("Delete Antigravity?");
+    expect(dialog?.textContent).toContain("terminates");
+    expect(onDeleteAgent).not.toHaveBeenCalled();
+
+    act(() => {
+      dialogButton("Cancel")!.click();
+    });
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(onDeleteAgent).not.toHaveBeenCalled();
+
+    openMenu("Antigravity");
+    act(() => {
+      menuItem("Delete Antigravity")!.click();
+    });
+    await act(async () => {
+      dialogButton("Delete agent")!.click();
+    });
+    expect(onDeleteAgent).toHaveBeenCalledTimes(1);
+    expect(onDeleteAgent.mock.calls[0]?.[0]?.id).toBe("agent-1");
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it("warns that deleting a terminated agent is permanent and keeps the dialog open on failure", async () => {
+    const onDeleteAgent = vi.fn().mockRejectedValue(new Error("Complete termination before deleting the agent"));
+    renderSidebar({ onDeleteAgent });
+
+    openMenu("Former Helper");
+    act(() => {
+      menuItem("Delete Former Helper")!.click();
+    });
+    const dialog = document.querySelector('[role="alertdialog"]');
+    expect(dialog?.textContent).toContain("permanently");
+
+    await act(async () => {
+      dialogButton("Delete permanently")!.click();
+    });
+    expect(onDeleteAgent).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent)
+      .toBe("Complete termination before deleting the agent");
+  });
+
+  it("hides delete without a handler and leaves right click to the browser", () => {
+    renderSidebar({ onDeleteAgent: undefined });
+    expect(rightClick("Antigravity").defaultPrevented).toBe(false);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    openMenu("Antigravity");
+    expect(menuItem("Configure Antigravity")).toBeTruthy();
+    expect(menuItem("Delete Antigravity")).toBeUndefined();
   });
 });

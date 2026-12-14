@@ -6,7 +6,7 @@ import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNa
 import { useLocation, useNavigate } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentRouteRef } from "@/lib/utils";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
@@ -24,6 +24,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       ? [[chat.conversationAgentId, chat.unreadMessageCount] as const] : [])), [chats.data]);
   const openChat = useOpenAgentChat(companyId, userId);
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { openNewAgent } = useDialogActions();
   const memberships = useResourceMemberships(companyId);
   const { isMobile, setSidebarOpen } = useSidebar();
@@ -50,16 +51,14 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       const agent = chat.conversationAgentId ? byId.get(chat.conversationAgentId) : undefined;
       return agent ? [agent] : [];
     });
-    if (resolvedActive && !conversations.some(agent => agent.id === resolvedActive.id)) conversations.unshift(resolvedActive);
     const listedIds = new Set(conversations.map(agent => agent.id));
     const teammates = roster
-      .filter(agent => !listedIds.has(agent.id) && agent.status !== "terminated"
-        && (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left"))
+      .filter(agent => !listedIds.has(agent.id) && (agent.id === resolvedActive?.id || agent.status !== "terminated"
+        && (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left")))
       .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
-    return {
-      active: resolvedActive,
-      orderedAgents: [...conversations, ...teammates],
-    };
+    const orderedAgents = [...conversations, ...teammates];
+    if (resolvedActive && !orderedAgents.some(agent => agent.id === resolvedActive.id)) orderedAgents.push(resolvedActive);
+    return { active: resolvedActive, orderedAgents };
   }, [roster, chats.data, activeRef, historyAgentsSignature, memberships.isSuccess, memberships.data]);
   const activeId = active?.id;
   const existingChatAgentIds = useMemo(() => {
@@ -89,6 +88,18 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     onReorderPins={ids => agentChatPins.reorder(ids.map(id => agentChatPinKey(companyId!, id)))}
     onCreateAgent={openNewAgent}
     onConfigureAgent={isMobile ? () => setSidebarOpen(false) : undefined}
+    onDeleteAgent={async agent => {
+      const purge = agent.status === "terminated";
+      if (purge) await agentsApi.remove(agent.id, companyId!);
+      else await agentsApi.terminate(agent.id, companyId!);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId!) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) }),
+      ]);
+      if (purge) queryClient.removeQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+      else void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+      if (agent.id === activeId) navigate(purge ? "/chats" : `/chats/${encodeURIComponent(agent.id)}`, { replace: true });
+    }}
     renderAgentAction={agent => <AgentChatPin agent={agent} pins={agentChatPins} inline />}
     // Loaded chats stay listed through an outage (the banner covers it); an
     // outage before the first load is a skeleton, and only a real failure is an error.
