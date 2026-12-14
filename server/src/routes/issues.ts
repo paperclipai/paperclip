@@ -423,7 +423,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
-import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -4067,6 +4067,12 @@ export function issueRoutes(
   const memoizeIssueRead = createRequestPromiseMemo<
     Request,
     Awaited<ReturnType<typeof svc.getById>>
+  >({
+    shouldCache: (issue) => issue !== null,
+  });
+  const memoizeIssueReadAccessContext = createRequestPromiseMemo<
+    Request,
+    Awaited<ReturnType<typeof svc.getReadAccessContextById>>
   >({
     shouldCache: (issue) => issue !== null,
   });
@@ -8324,6 +8330,18 @@ export function issueRoutes(
   async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
+      if (req.method === "GET" && /^\/issues\/[^/]+\/comments\/?$/.test(req.path)) {
+        const context = await memoizeIssueReadAccessContext(
+          req,
+          identifier,
+          () => svc.getReadAccessContextById(identifier),
+        );
+        if (context) {
+          void memoizeIssueReadAccessContext(req, context.id, () => Promise.resolve(context));
+          return context.id;
+        }
+        return rawId;
+      }
       const issue = req.method === "GET"
         ? await memoizeIssueRead(req, identifier, () => svc.getByIdentifier(identifier))
         : await svc.getByIdentifier(identifier);
@@ -18700,7 +18718,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      memoizeIssueReadAccessContext(req, id, () => svc.getReadAccessContextById(id)),
       "Issue not found",
     );
     if (!issue) return;
@@ -18725,16 +18743,26 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
-    const comments = await svc.listComments(issue.id, {
-      companyId: issue.companyId,
-      afterCommentId,
-      order,
-      limit,
-    });
-    res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id,
-        await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, comments)),
-    );
+    const [comments, swarmMarkers, redactionValues] = await Promise.all([
+      svc.listComments(issue.id, {
+        companyId: issue.companyId,
+        afterCommentId,
+        order,
+        limit,
+      }),
+      svc.listAntigravitySwarmCommentMarkers(issue.companyId, issue.id),
+      runRedactions.redactionValuesForIssue(issue.companyId, issue.id),
+    ]);
+    const markedComments = swarmMarkers.size === 0
+      ? comments
+      : comments.map((comment) =>
+          comment.authorUserId
+          && !comment.authorAgentId
+          && swarmMarkers.has(`${comment.authorUserId}\0${comment.id}`)
+            ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND }
+            : comment,
+        );
+    res.json(redactRegisteredSecretValues(markedComments, redactionValues));
   });
 
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */
