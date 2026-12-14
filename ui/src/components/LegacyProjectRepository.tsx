@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { ProjectWorkspace } from "@paperclipai/shared";
+import type { Project, ProjectWorkspace } from "@paperclipai/shared";
 import { Link } from "lucide-react";
 import { projectsApi } from "@/api/projects";
 import { describeError } from "@/api/errors";
@@ -15,13 +15,23 @@ export function LegacyProjectRepository({ workspace, projectRef }: { workspace: 
   const save = useMutation({
     mutationFn: async () => {
       const repoUrl = draft?.trim() || null;
-      if (!repoUrl && !workspace.cwd && !workspace.remoteWorkspaceRef) return projectsApi.removeWorkspace(workspace.projectId, workspace.id);
+      if (!repoUrl && !workspace.cwd && !workspace.remoteWorkspaceRef) {
+        await projectsApi.removeWorkspace(workspace.projectId, workspace.id);
+        return null;
+      }
       return projectsApi.updateWorkspace(workspace.projectId, workspace.id, { repoUrl });
     },
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      for (const ref of new Set([workspace.projectId, projectRef])) {
+        client.setQueriesData<Project>({ queryKey: queryKeys.projects.detail(ref) }, (project) => project && {
+          ...project,
+          workspaces: updated
+            ? project.workspaces.map((entry) => entry.id === updated.id ? updated : entry)
+            : project.workspaces.filter((entry) => entry.id !== workspace.id),
+        });
+        void client.invalidateQueries({ queryKey: queryKeys.projects.detail(ref) });
+      }
       void client.invalidateQueries({ queryKey: queryKeys.projects.all(workspace.companyId) });
-      void client.invalidateQueries({ queryKey: queryKeys.projects.detail(workspace.projectId) });
-      void client.invalidateQueries({ queryKey: queryKeys.projects.detail(projectRef) });
       setDraft(null);
     },
   });
