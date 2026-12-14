@@ -230,3 +230,48 @@ it("shows steering before recovery guidance and omits request references when pr
     }
   }
 });
+
+it.each([true, false])("exports stopped dispatch and provider spans with tool content capture %s", async (capture) => {
+  const { observer, bodies } = setup({
+    ...environment, OTEL_LOG_TOOL_CONTENT: capture ? "1" : "0",
+  });
+  const name = "paperclip_finish";
+  const courtesy = { text: "Paperclip stopped the active provider turn", type: "inputText" };
+  const dispatch = (phase: "item.started" | "item.completed", id: string, item: Record<string, unknown>) =>
+    event(phase, { kind: "dynamicToolCall", item }, "run-one", id);
+  observer.observe(event("turn.submitted"));
+  observer.observe(dispatch("item.started", "stopped", { name }));
+  observer.observe(dispatch("item.completed", "stopped", { result: courtesy }), "cancelled");
+  observer.observe(event("tool.execution.completed", {
+    name, status: "completed", output: JSON.stringify(courtesy),
+  }, "run-one", "provider-stopped"));
+  observer.observe(event("tool.execution.started", { name }, "run-one", "pending"));
+  observer.observe(event("tool.execution.completed", {
+    name, status: "failed", output: "upstream failure",
+  }, "run-one", "failed"));
+  observer.observe(dispatch("item.started", "finished", { name }));
+  observer.observe(dispatch("item.completed", "finished", { result: "success" }));
+  observer.observe(event("turn.cancelled"));
+  await observer.close();
+
+  const spans = bodies[0].resourceSpans[0].scopeSpans[0].spans.slice(1);
+  expect(spans.map((span: any) => [span.status.code, spanAttributes(span)["paperclip.tool.outcome"]])).toEqual([
+    [0, "cancelled"], [0, "cancelled"], [0, "cancelled"], [2, undefined], [1, undefined],
+  ]);
+  expect(spanAttributes(spans[0])["braintrust.output"]).toBe(capture ? JSON.stringify(courtesy) : undefined);
+});
+
+it("keeps tool output with the stop wording as an ordinary result without a stop receipt", async () => {
+  const { observer, bodies } = setup();
+  observer.observe(event("turn.submitted"));
+  observer.observe(event("tool.execution.completed", {
+    name: "paperclip_finish", status: "completed",
+    output: '{"text":"Paperclip stopped the active provider turn","type":"inputText"}',
+  }, "run-one", "ordinary-result"));
+  observer.observe(event("turn.cancelled"));
+  await observer.close();
+
+  const span = bodies[0].resourceSpans[0].scopeSpans[0].spans[1];
+  expect(span.status.code).toBe(1);
+  expect(spanAttributes(span)["paperclip.tool.outcome"]).toBeUndefined();
+});

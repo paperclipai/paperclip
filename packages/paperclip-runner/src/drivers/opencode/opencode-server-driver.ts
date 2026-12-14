@@ -30,6 +30,7 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import { OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
 import {
   type OpenCodeProviderTrafficEvidence,
   type OpenCodeProviderTrafficMeter,
@@ -1480,7 +1481,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (!this.#dynamicToolHandler)
       throw new Error("Unsupported Paperclip operation");
     try {
-      const result = await this.#dynamicToolHandler({
+      const response = await this.#dynamicToolHandler({
         tool,
         callId: call.callId,
         threadId: this.#providerSessionId,
@@ -1488,6 +1489,8 @@ class OpenCodeHarnessSession implements HarnessSession {
         arguments: call.arguments,
         ...(call.signal ? { signal: call.signal } : {}),
       });
+      const stopped = response instanceof OpenCodeStoppedToolResult ? response : null;
+      const result = stopped ? stopped.content : response;
       this.#emit(
         "item.completed",
         {
@@ -1500,6 +1503,7 @@ class OpenCodeHarnessSession implements HarnessSession {
           },
         },
         { turnId, itemId: call.callId },
+        stopped ? { stoppedTool: true } : undefined,
       );
       return result;
     } catch (error) {
@@ -2581,7 +2585,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-    options?: { bypassTerminalTurnGate?: boolean },
+    options?: { bypassTerminalTurnGate?: boolean; stoppedTool?: true },
   ): void {
     if (
       !options?.bypassTerminalTurnGate &&
@@ -2636,7 +2640,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (this.#activeTraceFrameId !== null) {
       this.#activeTraceEmittedEventIds.push(event.sourceEventId);
     }
-    this.#companyObservability?.observe(event);
+    this.#companyObservability?.observe(event, options?.stoppedTool ? "cancelled" : undefined);
     this.#transcript.push(structuredClone(event));
     this.#events.push(event);
   }

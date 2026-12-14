@@ -3928,9 +3928,13 @@ impl CodexProvider {
             }
         }
         for request in pending.into_values() {
+            let mut result = codex_tool_failure("Paperclip stopped the active provider turn");
+            if self.config.provider == "opencode" {
+                result["outcome"] = json!("cancelled");
+            }
             if let Err(error) = self.send_courtesy_response(&json!({
                 "id": request.rpc_id,
-                "result": codex_tool_failure("Paperclip stopped the active provider turn"),
+                "result": result,
             })) {
                 first_error.get_or_insert(error);
             }

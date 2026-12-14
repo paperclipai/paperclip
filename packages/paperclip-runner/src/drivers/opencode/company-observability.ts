@@ -3,7 +3,12 @@ import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { redactObservabilityDiagnostic } from "../agent-observability.js";
 
 type Attributes = Record<string, string | number | boolean>;
-interface Span { id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes }
+interface Span {
+  id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes;
+  settled?: boolean;
+  cancelled?: boolean;
+  stopReply?: string;
+}
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
   tools: Map<string, Span>; usage: Map<string, Span>; truncated: boolean;
@@ -117,7 +122,8 @@ export function createOpenCodeCompanyObservability(input: {
       traceId: turn.traceId, spanId: span.id, ...(span !== turn.root ? { parentSpanId: turn.root.id } : {}),
       name: span.name, kind: 0, startTimeUnixNano: String(BigInt(Math.trunc(span.start)) * 1_000_000n),
       endTimeUnixNano: String(BigInt(Math.trunc(Math.max(span.start, span.end))) * 1_000_000n),
-      status: { code: span.failed ? 2 : 1 }, attributes: attributes({ ...resource, ...span.attributes,
+      status: { code: span.cancelled ? 0 : span.failed ? 2 : 1 }, attributes: attributes({ ...resource, ...span.attributes,
+        ...(span.cancelled ? { "paperclip.tool.outcome": "cancelled" } : {}),
         "paperclip.run.id": turn.runId, "paperclip.turn.id": turn.turnId }),
     }));
     // One bounded request per terminal turn, no idle worker, retries or durable secret-bearing queue.
@@ -155,7 +161,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent) {
+    observe(event: PrpEvent, dispatchOutcome?: "cancelled") {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -191,7 +197,28 @@ export function createOpenCodeCompanyObservability(input: {
           turn.tools.set(key, span);
         }
         if (span) {
-          span.end = time; span.failed = dynamic ? item.is_error === true : payload.status === "failed";
+          span.end = time;
+          const settled = event.eventType === "item.completed" || event.eventType === "tool.execution.completed";
+          if (settled) {
+            span.settled = true;
+            span.failed = dynamic ? item.is_error === true : payload.status === "failed";
+          }
+          if (dispatchOutcome === "cancelled") {
+            span.cancelled = true;
+            span.stopReply = outputText(item.result);
+          } else if (!dynamic && settled && !span.cancelled) {
+            // OpenCode can report the courtesy reply as a successful MCP tool
+            // result. Require a matching stop receipt from this turn's controller.
+            const name = span.attributes["gen_ai.tool.name"];
+            const stoppedDispatch = payload.status === "completed" && typeof payload.output === "string"
+              ? [...turn.tools.values()].find(candidate =>
+                  candidate.stopReply === payload.output
+                  && (candidate.attributes["gen_ai.tool.name"] === name
+                    || `paperclip_${candidate.attributes["gen_ai.tool.name"]}` === name))
+              : undefined;
+            if (stoppedDispatch) delete stoppedDispatch.stopReply;
+            span.cancelled = Boolean(stoppedDispatch) || payload.status === "cancelled" || payload.status === "interrupted";
+          }
           if (capture("OTEL_LOG_TOOL_CONTENT")) {
             if (dynamic && event.eventType === "item.started") {
               span.attributes["braintrust.input"] = argumentDiagnostics(item.arguments);
@@ -213,6 +240,13 @@ export function createOpenCodeCompanyObservability(input: {
           const previous = turn.usage.get(key);
           turn.usage.set(key, { ...makeSpan("opencode.model.usage", previous?.start ?? time, values), id: previous?.id ?? id(), end: time });
         } else turn.truncated = true;
+      }
+      if (event.eventType === "turn.cancelled" || event.eventType === "turn.interrupted") {
+        for (const span of turn.tools.values()) {
+          if (span.settled) continue;
+          span.cancelled = true;
+          span.end = time;
+        }
       }
       if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(event.eventType)) finish(event.eventType !== "turn.completed", time);
     },
