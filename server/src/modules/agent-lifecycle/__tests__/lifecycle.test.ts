@@ -1387,6 +1387,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }
     const board: Express.Request["actor"] = { type: "board", source: "session", userId: "board", companyIds: [companyId],
       memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "admin" })
+      .onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey => ({
+      companyId, principalType: "user", principalId: "board", permissionKey,
+    }))).onConflictDoNothing();
     const collision = await request(app(board)).post(`/api/agents/${original.id}/restore`).send({});
     expect(collision.status).toBe(409);
     expect(collision.body.error).toContain("shortname 'worker'");

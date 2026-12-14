@@ -163,7 +163,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     holds = await resolvePolicyHolds(tx, effects, agent, holds);
   }
   if (command === "restore" && agent.lifecycleState === "terminated") {
-    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, agent.companyId)).for("update");
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`agent-shortname:${agent.companyId}`}, 0))`);
     const companyAgents = await tx.select({
       id: agents.id,
       name: agents.name,
