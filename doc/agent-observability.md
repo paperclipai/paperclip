@@ -43,6 +43,15 @@ Provider SSE records for those declared tools use `opencode tool <name>` and
 remain available when failure occurs before dispatch, such as an oversized
 request. These are separate observations, not correlated calls. The
 `paperclip.tool.source` attribute distinguishes dispatch and provider records.
+Tool spans stopped during a turn carry `paperclip.tool.outcome=cancelled` and
+OTLP status UNSET. This includes a controller stop reply and its provider echo,
+an explicit provider cancellation, and tool spans still open when the turn
+is cancelled. OpenCode echoes an internal receipt in tool metadata to match
+concurrent calls without inspecting their output. The receipt stays out of the
+trace export. Braintrust can filter these spans with
+`metadata."paperclip.tool.outcome" = 'cancelled'`. Tool failures still use OTLP
+ERROR. Cancellation remains visible with tool details enabled and tool content
+disabled.
 Native tools retain their provider spans without submitted-argument diagnostics. OpenCode's performance-only OTLP sink stays separate.
 
 For known native task envelopes, OpenCode selects the task identifier, title and

@@ -1,12 +1,18 @@
 import { randomBytes } from "node:crypto";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { redactObservabilityDiagnostic } from "../agent-observability.js";
+import type { OpenCodeToolStop } from "./stopped-tool-result.js";
 
 type Attributes = Record<string, string | number | boolean>;
-interface Span { id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes }
+interface Span {
+  id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes;
+  settled?: boolean;
+  cancelled?: boolean;
+}
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
-  tools: Map<string, Span>; receipt?: { span: Span; overflow: boolean }; usage: Map<string, Span>; truncated: boolean;
+  tools: Map<string, Span>; usage: Map<string, Span>; stopReceipts: Set<string>; truncated: boolean;
+  receipt?: { span: Span; overflow: boolean };
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -128,7 +134,8 @@ export function createOpenCodeCompanyObservability(input: {
       traceId: turn.traceId, spanId: span.id, ...(span !== turn.root ? { parentSpanId: turn.root.id } : {}),
       name: span.name, kind: 0, startTimeUnixNano: String(BigInt(Math.trunc(span.start)) * 1_000_000n),
       endTimeUnixNano: String(BigInt(Math.trunc(Math.max(span.start, span.end))) * 1_000_000n),
-      status: { code: span.failed ? 2 : 1 }, attributes: attributes({ ...resource, ...span.attributes,
+      status: { code: span.cancelled ? 0 : span.failed ? 2 : 1 }, attributes: attributes({ ...resource, ...span.attributes,
+        ...(span.cancelled ? { "paperclip.tool.outcome": "cancelled" } : {}),
         "paperclip.run.id": turn.runId, "paperclip.turn.id": turn.turnId }),
     }));
     // One bounded request per terminal turn, no idle worker, retries or durable secret-bearing queue.
@@ -166,7 +173,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent) {
+    observe(event: PrpEvent, stop?: OpenCodeToolStop) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -174,7 +181,7 @@ export function createOpenCodeCompanyObservability(input: {
         if (current) finish(true, time);
         current = { runId: event.runId, turnId: event.turnId, traceId: randomBytes(16).toString("hex"),
           root: makeSpan("paperclip.opencode.turn", time, { "gen_ai.operation.name": "invoke_agent", "gen_ai.request.model": input.model }),
-          tools: new Map(), usage: new Map(), truncated: false };
+          tools: new Map(), usage: new Map(), stopReceipts: new Set(), truncated: false };
         if (capture("OTEL_LOG_USER_PROMPTS")) {
           const request = requestText(record(event.payload).text);
           current.root.attributes["braintrust.input"] = clean(request.text);
@@ -192,9 +199,11 @@ export function createOpenCodeCompanyObservability(input: {
       const item = record(payload.item);
       const canonicalTool = event.eventType.startsWith("tool.execution.");
       if ((dynamic || canonicalTool) && event.itemId && capture("OTEL_LOG_TOOL_DETAILS")) {
+        if (dynamic && stop?.source === "dispatch" && stop.receipt && turn.stopReceipts.size < maxRows)
+          turn.stopReceipts.add(stop.receipt);
         const key = `${dynamic ? "dispatch" : "native"}:${event.itemId}`;
         let span = turn.tools.get(key);
-        const confirmedReceipt = dynamic && event.eventType === "item.completed" &&
+        const confirmedReceipt = dynamic && event.eventType === "item.completed" && stop?.source !== "dispatch" &&
           item.name === "paperclip_call_assigned_tool" && item.is_error !== true && isConfirmedReceipt(item.result);
         if (!span) {
           const atCapacity = turn.tools.size >= maxRows;
@@ -213,7 +222,18 @@ export function createOpenCodeCompanyObservability(input: {
         }
         if (span) {
           if (confirmedReceipt && turn.tools.has(key)) turn.receipt = { span, overflow: false };
-          span.end = time; span.failed = dynamic ? item.is_error === true : payload.status === "failed";
+          span.end = time;
+          const settled = event.eventType === "item.completed" || event.eventType === "tool.execution.completed";
+          if (settled) {
+            span.settled = true;
+            span.failed = dynamic ? item.is_error === true : payload.status === "failed";
+          }
+          if (dynamic && stop?.source === "dispatch") {
+            span.cancelled = true;
+          } else if (!dynamic && settled && !span.cancelled) {
+            const stoppedDispatch = stop?.source === "provider" && turn.stopReceipts.delete(stop.receipt);
+            span.cancelled = stoppedDispatch || payload.status === "cancelled" || payload.status === "interrupted";
+          }
           if (capture("OTEL_LOG_TOOL_CONTENT")) {
             if (dynamic && event.eventType === "item.started") {
               span.attributes["braintrust.input"] = argumentDiagnostics(item.arguments);
@@ -235,6 +255,13 @@ export function createOpenCodeCompanyObservability(input: {
           const previous = turn.usage.get(key);
           turn.usage.set(key, { ...makeSpan("opencode.model.usage", previous?.start ?? time, values), id: previous?.id ?? id(), end: time });
         } else turn.truncated = true;
+      }
+      if (event.eventType === "turn.cancelled" || event.eventType === "turn.interrupted") {
+        for (const span of turn.tools.values()) {
+          if (span.settled) continue;
+          span.cancelled = true;
+          span.end = time;
+        }
       }
       if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(event.eventType)) finish(event.eventType !== "turn.completed", time);
     },
