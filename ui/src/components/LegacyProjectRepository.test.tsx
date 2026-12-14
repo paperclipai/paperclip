@@ -30,12 +30,13 @@ function seedWorkspace(overrides: Partial<ProjectWorkspace> = {}): ProjectWorksp
   } as ProjectWorkspace;
 }
 
-function seedProject(workspace: ProjectWorkspace): Project {
+function seedProject(workspace: ProjectWorkspace, overrides: Partial<Project> = {}): Project {
   return {
     id: "project-1",
     companyId: "company-1",
     urlKey: "my-project",
     workspaces: [workspace],
+    ...overrides,
   } as Project;
 }
 
@@ -129,5 +130,37 @@ describe("LegacyProjectRepository cached project updates", () => {
       expect(cached?.workspaces).toHaveLength(0);
     }
     expect(container.textContent).not.toContain("old.git");
+  });
+
+  it("clears primaryWorkspace and codebase repo fields when the primary workspace is removed", async () => {
+    const workspace = seedWorkspace();
+    const codebase = {
+      workspaceId: workspace.id,
+      repoUrl: workspace.repoUrl,
+      repoRef: "main",
+      defaultRef: "main",
+      repoName: "example/old",
+      localFolder: null,
+      managedFolder: "/paperclip/workspaces/project-1",
+      effectiveLocalFolder: "/paperclip/workspaces/project-1",
+      origin: "managed_checkout",
+    };
+    await mount(seedProject(workspace, { primaryWorkspace: workspace, codebase } as Partial<Project>));
+    projectsApiMock.removeWorkspace.mockResolvedValue(workspace);
+
+    click([...container.querySelectorAll("button")].find((button) => button.textContent === "Edit"));
+    const input = container.querySelector('input[aria-label="Existing repo URL"]') as HTMLInputElement;
+    flushSync(() => setInput(input, ""));
+    click([...container.querySelectorAll("button")].find((button) => button.textContent === "Save URL"));
+
+    await act(async () => { await Promise.resolve(); });
+
+    for (const ref of ["project-1", "my-project"]) {
+      const cached = client.getQueryData<Project>(queryKeys.projects.detail(ref));
+      expect(cached?.primaryWorkspace).toBeNull();
+      expect(cached?.codebase.workspaceId).toBeNull();
+      expect(cached?.codebase.repoUrl).toBeNull();
+      expect(cached?.codebase.repoName).toBeNull();
+    }
   });
 });

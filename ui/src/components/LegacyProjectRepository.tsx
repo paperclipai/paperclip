@@ -23,11 +23,18 @@ export function LegacyProjectRepository({ workspace, projectRef }: { workspace: 
     },
     onSuccess: (updated) => {
       for (const ref of new Set([workspace.projectId, projectRef])) {
-        client.setQueriesData<Project>({ queryKey: queryKeys.projects.detail(ref) }, (project) => project && {
-          ...project,
-          workspaces: updated
+        client.setQueriesData<Project>({ queryKey: queryKeys.projects.detail(ref) }, (project) => {
+          if (!project) return project;
+          const workspaces = updated
             ? project.workspaces.map((entry) => entry.id === updated.id ? updated : entry)
-            : project.workspaces.filter((entry) => entry.id !== workspace.id),
+            : project.workspaces.filter((entry) => entry.id !== workspace.id);
+          const primaryWorkspace = project.primaryWorkspace?.id === workspace.id ? updated : project.primaryWorkspace;
+          const codebase = project.codebase?.workspaceId === workspace.id
+            ? updated
+              ? { ...project.codebase, repoUrl: updated.repoUrl }
+              : { ...project.codebase, workspaceId: null, repoUrl: null, repoRef: null, defaultRef: null, repoName: null }
+            : project.codebase;
+          return { ...project, workspaces, primaryWorkspace, codebase };
         });
         void client.invalidateQueries({ queryKey: queryKeys.projects.detail(ref) });
       }
