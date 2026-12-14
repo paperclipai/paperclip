@@ -1,7 +1,7 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
@@ -283,6 +283,57 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     }),
   );
   return covering ?? null;
+}
+
+const COVERING_JOINED_RUN_STATUSES = new Set<string>([
+  "queued",
+  "scheduled_retry",
+  "running",
+  "succeeded",
+]);
+
+function wakeCoversDependencyStateKey(row: { status: string; joinedRunStatus: string | null }) {
+  if (IDEMPOTENT_DEPENDENCY_WAKE_STATUS_SET.has(row.status)) return true;
+  return row.status === "coalesced" && row.joinedRunStatus !== null &&
+    COVERING_JOINED_RUN_STATUSES.has(row.joinedRunStatus);
+}
+
+export function isIssueBlockersResolvedWakeStateKey(idempotencyKey: string | null | undefined): idempotencyKey is string {
+  return typeof idempotencyKey === "string" && idempotencyKey.startsWith(`${ISSUE_BLOCKERS_RESOLVED_WAKE_REASON}:state:`);
+}
+
+export async function findIssueBlockersResolvedWakeForStateKey(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    idempotencyKey: string | null | undefined;
+    excludeWakeupRequestId?: string | null;
+  },
+) {
+  if (!isIssueBlockersResolvedWakeStateKey(input.idempotencyKey)) return null;
+  const rows = await db
+    .select({
+      id: agentWakeupRequests.id,
+      status: agentWakeupRequests.status,
+      idempotencyKey: agentWakeupRequests.idempotencyKey,
+      requestedAt: agentWakeupRequests.requestedAt,
+      joinedRunStatus: heartbeatRuns.status,
+    })
+    .from(agentWakeupRequests)
+    .leftJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, agentWakeupRequests.runId),
+      eq(heartbeatRuns.companyId, agentWakeupRequests.companyId),
+    ))
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+        eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
+        input.excludeWakeupRequestId ? ne(agentWakeupRequests.id, input.excludeWakeupRequestId) : undefined,
+      ),
+    );
+  return rows.find(wakeCoversDependencyStateKey) ?? null;
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
