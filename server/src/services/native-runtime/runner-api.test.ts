@@ -556,26 +556,37 @@ describe("runner API request boundary", () => {
       error: "invalid_json_response",
     });
   });
-  it("rejects a string-encoded object before HTTP and allows a corrected request", async () => {
+  it("decodes a single JSON-encoded object body before HTTP dispatch", async () => {
+    const request = vi.fn<typeof fetch>(async () =>
+      Response.json({ name: "Borealis" }, { status: 201 }),
+    );
+    expect(
+      await executeRunnerApi(
+        { operationId: createProject, body: '{"name":"Borealis"}' },
+        context,
+        io(request),
+      ),
+    ).toMatchObject({ status: 201 });
+    const init = request.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual({ name: "Borealis" });
+  });
+  it.each([
+    ["a double-encoded object", JSON.stringify(JSON.stringify({ name: "Borealis" }))],
+    ["a JSON-encoded number", "123"],
+    ["a JSON-encoded string", '"Borealis"'],
+    ["an array body for an object schema", '[{"name":"Borealis"}]'],
+  ])("still rejects %s before HTTP", async (_label, body) => {
     const request = vi.fn<typeof fetch>(async () =>
       Response.json({ name: "Borealis" }, { status: 201 }),
     );
     await expect(
       executeRunnerApi(
-        { operationId: createProject, body: '{"name":"Borealis"}' },
+        { operationId: createProject, body },
         context,
         io(request),
       ),
-    ).rejects.toThrow("not a JSON-encoded string");
+    ).rejects.toThrow("requires body to be a JSON object");
     expect(request).not.toHaveBeenCalled();
-    expect(
-      await executeRunnerApi(
-        { operationId: createProject, body: { name: "Borealis" } },
-        context,
-        io(request),
-      ),
-    ).toMatchObject({ status: 201 });
-    expect(request).toHaveBeenCalledTimes(1);
   });
   it("does not follow redirects or pretend empty responses failed", async () => {
     expect(
@@ -861,14 +872,17 @@ describe("runner API request boundary", () => {
   it("preserves pre-dispatch body guidance for issue updates", async () => {
     const operationId = "PATCH /api/issues/{id}";
     const pathParams = { id: "issue-a" };
-    const request = vi.fn<typeof fetch>();
-    for (const body of ['{"status":"done"}', ["status", "done"]]) {
+    const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    for (const body of [["status", "done"], "123", '{"status":']) {
       await expect(executeRunnerApi({ operationId, pathParams, body }, context, io(request)))
         .rejects.toThrow(/requires body to be a JSON object.*Pass the object directly/);
     }
     await expect(executeRunnerApi({ operationId, pathParams }, context, io(request)))
       .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
     expect(request).not.toHaveBeenCalled();
+    await expect(executeRunnerApi({ operationId, pathParams, body: '{"status":"done"}' }, context, io(request)))
+      .resolves.toMatchObject({ ok: true });
+    expect(request).toHaveBeenCalledTimes(1);
   });
   it("still sends writes whose body is present or optional", async () => {
     const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
