@@ -20,6 +20,7 @@ import {
   isAgentUsingCloudTrialInference,
 } from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import { findLatestHeartbeatRunIdByContextOrNative } from "./heartbeat-run-issue-lookup.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
   isGitHubWorkspaceCloneAuthFailure,
@@ -1642,11 +1643,8 @@ export function connectionIntentService(db: Db) {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
       const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
-      const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, run.companyId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${context.issue.id}`,
-      )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-      if (latest?.id !== run.id) return null;
+      const latestRunId = await findLatestHeartbeatRunIdByContextOrNative(db, run.companyId, context.issue.id);
+      if (latestRunId !== run.id) return null;
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
       if (!agent) return null;
       const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
@@ -1703,11 +1701,8 @@ export function connectionIntentService(db: Db) {
         if (error instanceof HttpError && [403, 404, 409, 422].includes(error.status)) return null;
         throw error;
       }
-      const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, run.companyId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${context.issue.id}`,
-      )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-      if (latest?.id !== run.id) return null;
+      const latestRunId = await findLatestHeartbeatRunIdByContextOrNative(db, run.companyId, context.issue.id);
+      if (latestRunId !== run.id) return null;
       const [pendingGitHub] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
         eq(issueThreadInteractions.companyId, run.companyId),
         eq(issueThreadInteractions.issueId, context.issue.id),
