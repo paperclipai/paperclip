@@ -423,7 +423,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # node_modules, so the rest of /app is copied without it.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
-# Managed plugin workers start with tsx's loader from cli/node_modules
+# Managed plugin workers start with tsx's loader from server/node_modules
 # (server/src/services/bundled-plugin-runtime.ts). Fail the build if the
 # production-only install no longer provides it.
 RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
