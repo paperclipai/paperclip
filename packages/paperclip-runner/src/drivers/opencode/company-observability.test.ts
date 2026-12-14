@@ -84,6 +84,7 @@ it("bounds rows and content and marks an interrupted active turn on close", asyn
   expect(spanAttributes(spans[0])["paperclip.observability.truncated"]).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(bodies[0]))).toBeLessThan(1048576);
 });
+// The assigned gateway test checks that discovery emits this alias.
 const reviewOperation = "app_github_bot_12345678__submit_review_19185306238d";
 it.each([
   ["paperclip_call_assigned_tool", "1", { name: reviewOperation, arguments: { body: "private-review-body" } }],

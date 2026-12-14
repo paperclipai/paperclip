@@ -148,10 +148,12 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
     session = undefined;
     expect(dispatches).toBe(64);
     expect(exports).toHaveLength(1);
-    const [turn, ...spans] = exports[0].resourceSpans[0].scopeSpans[0].spans;
+    const [turn, ...spans]: Array<{
+      attributes: Array<{ key: string; value: { stringValue?: string; boolValue?: boolean } }>;
+    }> = exports[0].resourceSpans[0].scopeSpans[0].spans;
     expect(spans).toHaveLength(64);
-    expect(turn.attributes).toContainEqual({ key: "paperclip.observability.truncated", value: { boolValue: true } });
-    expect(spans.find(span => span.attributes.some((attribute: any) =>
+    expect(turn?.attributes).toContainEqual({ key: "paperclip.observability.truncated", value: { boolValue: true } });
+    expect(spans.find(span => span.attributes.some(attribute =>
       attribute.key === "braintrust.output" && attribute.value.stringValue?.includes(receipt.receipt.summaryUrl),
     ))).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
     expect(JSON.stringify(exports)).not.toContain("private-review-body");

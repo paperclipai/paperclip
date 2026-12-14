@@ -136,11 +136,13 @@ describe("assigned MCP runner tools", () => {
   it("names the closest permitted assigned tools when a name is mistyped, without calling any of them", async () => {
     const read = descriptor("github_bot:read_pull_request");
     const begin = descriptor("github_bot:begin_review", "write");
-    const submit = descriptor("github_bot:submit_review", "write");
+    const submit = descriptor("github-bot.12345678-1234-4123-8123-123456789abc:submit_review", "write");
     const f = fixture([read, begin, submit, ...Array.from({ length: 6 }, (_, i) => descriptor(`calendar:event_${i}`))]);
     const assigned = await createAssignedMcpTools({ ...f, delivery: "on_demand" });
-    const page = await assigned.execute({ tool: searchName, arguments: { query: "github_bot", limit: 20 } }) as { tools: Array<{ name: string }> };
+    const page = await assigned.execute({ tool: searchName, arguments: { query: "github", limit: 20 } }) as { tools: Array<{ name: string }> };
     const alias = (tool: ToolGatewayDescriptor) => page.tools.find(entry => entry.name.includes(tool.name.split(":")[1]!))!.name;
+    // The OpenCode receipt retention regressions use this emitted alias.
+    expect(alias(submit)).toBe("app_github_bot_12345678__submit_review_19185306238d");
     const unknown = (name: string, mode?: "planning") =>
       assigned.execute({ tool: callName, arguments: { name, arguments: {} } }, mode).then(() => "", (error: Error) => error.message);
 
