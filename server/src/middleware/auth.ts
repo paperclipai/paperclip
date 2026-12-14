@@ -1,7 +1,7 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
 import { and, eq, exists, isNull, sql, type Placeholder } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -60,7 +60,12 @@ import {
 import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
-import { cloudTenantPrimaryCompanyId, isCloudManagedInstance } from "../services/cloud-instance.js";
+import {
+  cloudTenantPrimaryCompanyId,
+  cloudTenantStackIdAccepted,
+  isCloudManagedInstance,
+  presentedCloudTenantCredential,
+} from "../services/cloud-instance.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -675,15 +680,16 @@ async function resolveCloudTenantActorOnce(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  const expectedToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!expectedToken) return null;
-
-  const token = req.header("x-paperclip-cloud-tenant-token")?.trim();
-  if (!token || !constantTimeStringEqual(token, expectedToken)) return null;
+  const credential = presentedCloudTenantCredential((name) => req.header(name));
+  if (!credential) return null;
 
   const userId = requiredCloudHeader(req, "x-paperclip-cloud-user-id");
   const userEmail = requiredCloudHeader(req, "x-paperclip-cloud-user-email").toLowerCase();
   const stackId = requiredCloudHeader(req, "x-paperclip-cloud-stack-id");
+  if (!cloudTenantStackIdAccepted(credential, stackId)) {
+    logger.warn("Rejected Cloud trusted headers that do not name this workspace");
+    return null;
+  }
   const stackRole = stackMembershipRole(req.header("x-paperclip-cloud-stack-role"));
   const userName = req.header("x-paperclip-cloud-user-name")?.trim() || userEmail;
   const paperclipCompanyId = req.header("x-paperclip-cloud-paperclip-company-id")?.trim();
@@ -922,12 +928,6 @@ function stackMembershipRole(value: string | undefined): "owner" | "admin" | "me
     return value;
   }
   throw new Error("Invalid trusted Cloud tenant stack role");
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
 function cloudTenantCompanyId(stackId: string): string {
