@@ -3711,6 +3711,13 @@
       "when": 1797193540630,
       "tag": "0531_mean_skreet",
       "breakpoints": true
+    },
+    {
+      "idx": 532,
+      "version": "7",
+      "when": 1797206316678,
+      "tag": "0532_freezing_gertrude_yorkes",
+      "breakpoints": true
     }
   ]
 }
