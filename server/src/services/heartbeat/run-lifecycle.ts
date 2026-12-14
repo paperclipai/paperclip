@@ -52,6 +52,8 @@ import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
+  acknowledgedNativeGitHubSupersessionStopSql,
+  hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeStopIntent,
@@ -113,6 +115,7 @@ import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
+  appendHeartbeatRunEventBatch,
   type AppendHeartbeatRunEventInput,
 } from "../heartbeat-run-events.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -1445,8 +1448,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
+      const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
       if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
-        || hasAcknowledgedNativeLifecycleStopIntent(run)) terminalStatus = "cancelled";
+        || hasAcknowledgedNativeLifecycleStopIntent(run) || acknowledgedGitHubSupersession) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
       // never reached "running", so a running-only update would miss it and leave
@@ -1461,12 +1465,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
           errorCode:
             run.errorCode ??
-            (terminalStatus === "interrupted"
-              ? "lease_released_before_terminal"
-              : null),
+            (acknowledgedGitHubSupersession
+              ? "github_review_superseded"
+              : terminalStatus === "interrupted"
+                ? "lease_released_before_terminal"
+                : null),
         },
         undefined,
-        terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
+        terminalStatus === "cancelled"
+          ? undefined
+          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
@@ -2258,20 +2266,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
   }
 
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    event: {
-      eventType: string;
-      stream?: "system" | "stdout" | "stderr";
-      level?: "info" | "warn" | "error";
-      color?: string;
-      message?: string;
-      payload?: Record<string, unknown>;
-      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-    },
+  type AppendRunEventInput = {
+    eventType: string;
+    stream?: "system" | "stdout" | "stderr";
+    level?: "info" | "warn" | "error";
+    color?: string;
+    message?: string;
+    payload?: Record<string, unknown>;
+    retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
+  };
+
+  function prepareRunEvent(
+    event: AppendRunEventInput,
+    currentUserRedactionOptions: Awaited<ReturnType<typeof getCurrentUserRedactionOptions>>,
+    eventAt: Date,
   ) {
-    const eventAt = new Date();
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const sanitizedMessage = event.message
       ? redactSensitiveText(
           redactCurrentUserText(event.message, currentUserRedactionOptions),
@@ -2289,28 +2298,23 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           currentUserRedactionOptions,
         )
       : secretSanitizedPayload;
-    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
       message: sanitizedMessage ?? null,
       payload: sanitizedPayload ?? null,
       at: eventAt,
     });
-    const persistedEvent = await appendHeartbeatRunEvent(db, {
-      companyId: run.companyId,
-      runId: run.id,
-      agentId: run.agentId,
-      eventType: event.eventType,
-      stream: event.stream,
-      level: event.level,
-      color: event.color,
-      message: sanitizedMessage,
-      payload: sanitizedPayload,
-      retryExhaustion: event.retryExhaustion,
-    });
-    if (persistedEvent.disposition === "duplicate") return;
-    const seq = persistedEvent.row.seq;
+    return { event, sanitizedMessage, sanitizedPayload, progress };
+  }
 
+  function publishPersistedRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    issueId: string | null,
+    eventAt: Date,
+    prepared: ReturnType<typeof prepareRunEvent>,
+    seq: number,
+  ) {
+    const { event, sanitizedMessage, sanitizedPayload, progress } = prepared;
     publishLiveEvent({
       companyId: run.companyId,
       type: "heartbeat.run.event",
@@ -2344,6 +2348,93 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         lastEventAt: progress.lastEventAt,
       });
       if (status) publishHeartbeatRunRuntimeProgress(status);
+    }
+  }
+
+  async function appendRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: AppendRunEventInput,
+  ) {
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = prepareRunEvent(event, currentUserRedactionOptions, eventAt);
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const persistedEvent = await appendHeartbeatRunEvent(db, {
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: event.eventType,
+      stream: event.stream,
+      level: event.level,
+      color: event.color,
+      message: prepared.sanitizedMessage,
+      payload: prepared.sanitizedPayload,
+      retryExhaustion: event.retryExhaustion,
+    });
+    if (persistedEvent.disposition === "duplicate") return;
+    publishPersistedRunEvent(run, issueId, eventAt, prepared, persistedEvent.row.seq);
+  }
+
+  async function appendRunEventBatch(
+    run: typeof heartbeatRuns.$inferSelect,
+    events: readonly AppendRunEventInput[],
+  ) {
+    if (events.length === 0) return;
+    if (events.length === 1) {
+      await appendRunEvent(run, events[0]!);
+      return;
+    }
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = events.map((event) =>
+      prepareRunEvent(event, currentUserRedactionOptions, eventAt),
+    );
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const batchInputs: AppendHeartbeatRunEventInput[] = prepared.map((item) => ({
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: item.event.eventType,
+      stream: item.event.stream,
+      level: item.event.level,
+      color: item.event.color,
+      message: item.sanitizedMessage,
+      payload: item.sanitizedPayload,
+      retryExhaustion: item.event.retryExhaustion,
+    }));
+    const MAX_RUN_EVENT_BATCH_SIZE = 500;
+    for (let offset = 0; offset < batchInputs.length; offset += MAX_RUN_EVENT_BATCH_SIZE) {
+      const chunkInputs = batchInputs.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
+      const chunkPrepared = prepared.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
+      try {
+        const persistedEvents = await appendHeartbeatRunEventBatch(db, chunkInputs);
+        for (let index = 0; index < persistedEvents.length; index += 1) {
+          const persistedEvent = persistedEvents[index]!;
+          if (persistedEvent.disposition === "duplicate") continue;
+          publishPersistedRunEvent(
+            run,
+            issueId,
+            eventAt,
+            chunkPrepared[index]!,
+            persistedEvent.row.seq,
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof Error && error.message === "heartbeat_run_event_batch_unsupported")) {
+          throw error;
+        }
+        for (let index = 0; index < chunkInputs.length; index += 1) {
+          const persistedEvent = await appendHeartbeatRunEvent(db, chunkInputs[index]!);
+          if (persistedEvent.disposition === "duplicate") continue;
+          publishPersistedRunEvent(
+            run,
+            issueId,
+            eventAt,
+            chunkPrepared[index]!,
+            persistedEvent.row.seq,
+          );
+        }
+      }
     }
   }
 
@@ -3236,6 +3327,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   return {
     appendRunEvent,
+    appendRunEventBatch,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

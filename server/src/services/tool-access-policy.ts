@@ -692,6 +692,29 @@ export function matchEnabledToolPolicies(
   return { matching };
 }
 
+const EMPTY_PROFILE_ENTRIES_BY_PROFILE: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> = new Map();
+
+function entryHasTimeWindowCondition(entry: typeof toolProfileEntries.$inferSelect): boolean {
+  return isRecord(entry.conditions) && Boolean(entry.conditions.timeWindow);
+}
+
+export function indexProfileEntriesByProfile(
+  entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect>,
+): ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> {
+  if (entries.length === 0) return EMPTY_PROFILE_ENTRIES_BY_PROFILE;
+  const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    const list = entriesByProfile.get(entry.profileId);
+    if (list) {
+      list.push(entry);
+    } else {
+      entriesByProfile.set(entry.profileId, [entry]);
+    }
+  }
+  return entriesByProfile;
+}
+
 function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
   const selected = entry.selectorType === "application" ? entry.applicationId === ctx.applicationId
     : entry.selectorType === "connection" ? entry.connectionId === ctx.connectionId
@@ -700,7 +723,40 @@ function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx:
     : entry.selectorType === "risk_level" ? entry.riskLevel === ctx.riskLevel : false;
   if (!selected) return false;
   const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
+  if (!conditions) return true;
   return evaluatePolicyConditions(conditions, ctx).matched;
+}
+
+export function profilePermitsTool(
+  profile: typeof toolProfiles.$inferSelect,
+  entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect> | undefined,
+  ctx: ToolAccessContext,
+): boolean {
+  let included = profile.defaultAction === "allow";
+  if (entries) {
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (!profileEntryMatches(entry, ctx)) continue;
+      if (entry.effect === "exclude") return false;
+      if (entry.effect === "include") included = true;
+    }
+  }
+  return included;
+}
+
+export function selectPermittingProfiles(
+  profiles: ReadonlyArray<typeof toolProfiles.$inferSelect>,
+  entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>,
+  ctx: ToolAccessContext,
+): Array<typeof toolProfiles.$inferSelect> {
+  const permitting: Array<typeof toolProfiles.$inferSelect> = [];
+  for (let index = 0; index < profiles.length; index += 1) {
+    const profile = profiles[index]!;
+    if (profilePermitsTool(profile, entriesByProfile.get(profile.id), ctx)) {
+      permitting.push(profile);
+    }
+  }
+  return permitting;
 }
 
 function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -1298,7 +1354,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const bindings = await cachedRead(cache, `profile-bindings:${ctx.companyId}`, async () =>
       db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, ctx.companyId)));
     const matchingBindings = bindings.filter((binding) => targetMatches(binding, ctx));
-    if (matchingBindings.length === 0) return { profiles: [], entries: [] as Array<typeof toolProfileEntries.$inferSelect> };
+    if (matchingBindings.length === 0) {
+      return {
+        profiles: [],
+        entries: [] as Array<typeof toolProfileEntries.$inferSelect>,
+        entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE,
+        hasTimeWindowConditions: false,
+      };
+    }
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
     const candidateProfiles = await cachedRead(cache, `profiles:${ctx.companyId}:${[...candidateProfileIds].sort().join(",")}`, async () =>
       db.select().from(toolProfiles).where(and(
@@ -1331,11 +1394,26 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const activeProfileIds = activeProfiles.map((profile) => profile.id);
     // The active profile set depends on the connection (additive app profiles),
     // so a batch reads the entries once per distinct set.
-    const entries = activeProfileIds.length > 0
-      ? await cachedRead(cache, `profile-entries:${ctx.companyId}:${[...activeProfileIds].sort().join(",")}`, async () =>
-          db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds))))
-      : [];
-    return { profiles: activeProfiles, entries };
+    const entryState = activeProfileIds.length > 0
+      ? await cachedRead(cache, `profile-entries:${ctx.companyId}:${[...activeProfileIds].sort().join(",")}`, async () => {
+          const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds)));
+          return {
+            entries,
+            entriesByProfile: indexProfileEntriesByProfile(entries),
+            hasTimeWindowConditions: entries.some(entryHasTimeWindowCondition),
+          };
+        })
+      : {
+          entries: [] as Array<typeof toolProfileEntries.$inferSelect>,
+          entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE,
+          hasTimeWindowConditions: false,
+        };
+    return {
+      profiles: activeProfiles,
+      entries: entryState.entries,
+      entriesByProfile: entryState.entriesByProfile,
+      hasTimeWindowConditions: entryState.hasTimeWindowConditions,
+    };
   }
 
   async function connectionAccessBoundary(
@@ -1650,11 +1728,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
     const permittingProfiles = blockedByConnectionInstall
       ? []
-      : profileState.profiles.filter((profile) => {
-          const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
-          return !matchingEntries.some((entry) => entry.effect === "exclude")
-            && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
-        });
+      : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
     const permittedByProfile = permittingProfiles.length > 0;
     const enabledPolicies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () => indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
@@ -1808,19 +1882,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
-    const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
-    for (const entry of profileState.entries) {
-      const list = entriesByProfile.get(entry.profileId) ?? [];
-      list.push(entry);
-      entriesByProfile.set(entry.profileId, list);
-    }
-    for (const profile of profileState.profiles) {
-      const entries = entriesByProfile.get(profile.id) ?? [];
-      const matchingEntries = entries.filter((entry) => profileEntryMatches(entry, ctx));
-      if (matchingEntries.some((entry) => entry.effect === "exclude")) continue;
-      if (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include")) {
-        return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
-      }
+    const allowedByProfile = profileState.hasTimeWindowConditions
+      ? profileState.profiles.some((profile) => profilePermitsTool(profile, profileState.entriesByProfile.get(profile.id), ctx))
+      : permittedByProfile;
+    if (allowedByProfile) {
+      return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });

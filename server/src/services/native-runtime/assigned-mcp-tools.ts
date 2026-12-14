@@ -446,6 +446,7 @@ export async function createAssignedMcpTools(input: {
   });
   const listing: AssignedListingEntry[] = [];
   const listedNames = new Map<string, string>();
+  const reviewPublicationTools = new Set<string>();
   for (const descriptor of deduplicateToolDescriptors(listed)) {
     const name = assignedToolName(descriptor.name);
     const previous = listedNames.get(name);
@@ -455,6 +456,9 @@ export async function createAssignedMcpTools(input: {
         "assigned_mcp_tool_name_collision");
     }
     listedNames.set(name, descriptor.name);
+    if (descriptor.providerType === "paperclip_github_chat" && descriptor.upstreamToolName === "submit_review") {
+      reviewPublicationTools.add(descriptor.name);
+    }
     const raw = (descriptor.parametersSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
     const serialized = JSON.stringify(raw);
     listing.push({
@@ -500,9 +504,9 @@ export async function createAssignedMcpTools(input: {
 
   // Intersect fresh grants with this session's pinned catalog. Revocations
   // take effect immediately; newly assigned tools require a new session.
-  async function authorizedTools(currentWorkMode?: WorkMode) {
+  async function authorizedTools(currentWorkMode?: WorkMode, candidateToolNames?: readonly string[]) {
     const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
-      gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken,
+      gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken, candidateToolNames,
     })).map(tool => [tool.name, tool]));
     return [...tools].filter(([, { tool }]) => {
       const fresh = current.get(tool.name);
@@ -528,8 +532,8 @@ export async function createAssignedMcpTools(input: {
       throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
     }
     const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    const authorized = await authorizedTools(currentWorkMode);
     if (hasSchemaTool) {
+      const authorized = await authorizedTools(currentWorkMode);
       const reference = resolveAssignedName(args.schemaTool as string, "schemaTool");
       const selected = authorized.find(([name]) => name === reference);
       if (!selected) {
@@ -544,10 +548,12 @@ export async function createAssignedMcpTools(input: {
     }
     // Keep offsets anchored to the pinned catalog while fresh grants only
     // decide which entries are returned from that stable sequence.
-    const authorizedNames = new Set(authorized.map(([name]) => name));
     const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
       terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
       .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const candidates = matches.slice(offset).map(([, { tool }]) => tool.name);
+    const authorized = await authorizedTools(currentWorkMode, candidates);
+    const authorizedNames = new Set(authorized.map(([name]) => name));
     const page: ToolDefinition[] = [];
     let nextOffset = offset;
     while (nextOffset < matches.length && page.length < limit) {
@@ -628,6 +634,17 @@ export async function createAssignedMcpTools(input: {
       // provider response from being reported as successful through PRP.
       if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
         throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+      }
+      if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+        const response = result.result as Record<string, unknown>;
+        const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+        if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
+          return { ...response, paperclipRetainToolReceipt: true };
+        }
+        if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+          const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+          return unmarked;
+        }
       }
       return result.result;
     },

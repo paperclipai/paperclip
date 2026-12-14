@@ -48,7 +48,7 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -348,6 +348,12 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
   if (failureCode === "native_workspace_sync_out_unrecoverable") {
     return "The sandbox holding unexported workspace changes is unavailable, so its files could not be saved.";
   }
+  if (failureCode === "native_plugin_workspace_branch_mismatch") {
+    return "Verifying the plugin workspace branch failed after 3 attempts. The agent's result is kept; follow the run's recovery action to repair the workspace branch and resume finalization.";
+  }
+  if (failureCode === "native_plugin_workspace_owner_mismatch") {
+    return "Verifying the plugin workspace owner failed after 3 attempts. The agent's result is kept; follow the run's recovery action to repair workspace ownership and resume finalization.";
+  }
   if (failureCode === "native_finalization_retry_exhausted") {
     return "Native run finalization failed after 3 attempts.";
   }
@@ -361,6 +367,20 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
 
 export const NATIVE_FINALIZATION_SUPERSEDED = "native_finalization_superseded";
 
+const PLUGIN_WORKSPACE_REPAIR_FAILURE_CODES = new Set([
+  "native_plugin_workspace_branch_mismatch",
+  "native_plugin_workspace_owner_mismatch",
+]);
+
+function priorRunErrorResultJsonPatch(failureCode: string) {
+  return sql`case when ${heartbeatRuns.status} <> 'cancelled'
+    and nullif(btrim(${heartbeatRuns.error}), '') is null
+    and nullif(btrim(${heartbeatRuns.errorCode}), '') is not null
+    and btrim(${heartbeatRuns.errorCode}) <> ${failureCode}
+    then jsonb_build_object('priorRunErrorCode', btrim(${heartbeatRuns.errorCode}))
+    else '{}'::jsonb end`;
+}
+
 /** The run columns that end a run whose finalization reached a terminal verdict. */
 function terminalFinalizationRunPatch(input: {
   status: "succeeded" | "failed" | "cancelled"; failureCode: string; error: string; now: Date;
@@ -372,9 +392,16 @@ function terminalFinalizationRunPatch(input: {
       else ${input.status} end`,
     finishedAt: sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.finishedAt}
       else coalesce(${heartbeatRuns.finishedAt}, ${input.now.toISOString()}::timestamptz) end`,
-    // A failed run names its cause. Keep an earlier root cause, and
+    // A failed run names its cause. Keep an earlier root cause when an error
+    // message was already recorded, replace a bare mid-run errorCode (such as a
+    // non-fatal authorization denial) with the finalization failure pair, and
     // leave a run that Stop already cancelled without a failure.
-    ...(input.status === "failed" ? explainFailedRun({ errorCode: input.failureCode, error: input.error }) : {}),
+    ...(input.status === "failed"
+      ? explainFailedRun(
+          { errorCode: input.failureCode, error: input.error },
+          { requireExistingError: true },
+        )
+      : {}),
   };
 }
 
@@ -431,6 +458,9 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
         executionStatusDeliveryId: randomUUID(),
         ...terminalFinalizationRunPatch({ status, failureCode: NATIVE_FINALIZATION_SUPERSEDED, now,
           error: terminalFinalizationFailureMessage(NATIVE_FINALIZATION_SUPERSEDED, workspace ? "workspace" : "provider") }),
+        ...(status === "failed"
+          ? { resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${priorRunErrorResultJsonPatch(NATIVE_FINALIZATION_SUPERSEDED)}` }
+          : {}),
         updatedAt: now,
       }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"))).returning();
       if (updated) await settleNativeTerminalWake(tx as unknown as Db, updated);
@@ -624,9 +654,12 @@ async function recordRetryableFailure(input: {
       supersededByNewerRun || exhausted
         ? ("terminal_failure" as const)
         : ("retryable_failure" as const);
+    const pluginWorkspaceRepairFailure =
+      input.failureScope === "workspace"
+      && PLUGIN_WORKSPACE_REPAIR_FAILURE_CODES.has(input.failureCode);
     const failureCode = supersededByNewerRun
       ? NATIVE_FINALIZATION_SUPERSEDED
-      : input.permanent
+      : input.permanent || pluginWorkspaceRepairFailure
         ? input.failureCode
         : exhausted
           ? input.failureScope === "workspace"
@@ -678,13 +711,16 @@ async function recordRetryableFailure(input: {
     // keeps the newer run's decision; this result is never applied.
     const projectsTerminalStatus =
       (exhausted || supersededByNewerRun) && input.projectRunStatus;
-    if (projectsTerminalStatus && !supersededByNewerRun && input.failureScope === "workspace") {
+    if (projectsTerminalStatus && !supersededByNewerRun && input.failureScope === "workspace" && !pluginWorkspaceRepairFailure) {
       await preserveNativeWorkspaceExportLease(tx as unknown as Db, input.run, input.coordinator.resultId);
     }
     if (projectsTerminalStatus) await notifyInstructionCollection(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyCancelledWorkspacePreservation(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
     const terminalRunStatus = input.failureScope === "workspace" ? "failed" : exhaustedRunStatus;
+    const priorRunErrorPatch = projectsTerminalStatus && terminalRunStatus === "failed"
+      ? priorRunErrorResultJsonPatch(failureCode)
+      : sql`'{}'::jsonb`;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
       .set({
@@ -705,7 +741,7 @@ async function recordRetryableFailure(input: {
           failureCause,
           ...(finalizationFailureCount === null ? {} : { finalizationFailureCount }),
           nextAttemptAt: supersededByNewerRun || exhausted ? null : nextAttemptAt.toISOString(),
-        })}::jsonb`,
+        })}::jsonb || ${priorRunErrorPatch}`,
         updatedAt: now,
       })
       .where(eq(heartbeatRuns.id, input.run.id))
@@ -930,7 +966,57 @@ async function materializeCommittedReviewResponse(db: Db, runId: string) {
   }
 }
 
-async function acceptedResponseDigestMatches(
+export function distinctIndexedRunEventSourcesSql(runId: string) {
+  return sql`with recursive distinct_sources as (
+    (
+      select source_instance_id, 1 as depth
+      from heartbeat_run_events
+      where run_id = ${runId}::uuid
+        and source_instance_id is not null
+        and source_seq is not null
+      order by source_instance_id asc
+      limit 1
+    )
+    union all
+    select next_source.source_instance_id, ds.depth + 1
+    from distinct_sources ds
+    cross join lateral (
+      select e.source_instance_id
+      from heartbeat_run_events e
+      where e.run_id = ${runId}::uuid
+        and e.source_instance_id is not null
+        and e.source_seq is not null
+        and e.source_instance_id > ds.source_instance_id
+      order by e.source_instance_id asc
+      limit 1
+    ) next_source
+    where ds.depth < 17
+  )
+  select source_instance_id from distinct_sources`;
+}
+
+export function confirmControlPlaneRunEventSourceQuery(
+  db: Db,
+  input: { companyId: string; runId: string; sourceInstanceId: string },
+) {
+  return db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, input.companyId),
+        eq(heartbeatRunEvents.runId, input.runId),
+        eq(heartbeatRunEvents.sourceInstanceId, input.sourceInstanceId),
+        isNotNull(heartbeatRunEvents.sourceInstanceId),
+        isNotNull(heartbeatRunEvents.sourceSeq),
+        sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'control_plane'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.sourceSeq))
+    .limit(1);
+}
+
+export async function acceptedResponseDigestMatches(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect,
     "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" |
@@ -948,15 +1034,42 @@ async function acceptedResponseDigestMatches(
     completionContractSha256: run.completionContractSha256,
     canonicalSha256: accepted.canonicalSha256,
   });
-  // The durable coordinator stores this canonical shape directly. The older
-  // ControlPlanePort also hashes its exact binding, which must be rebuilt from
-  // persisted run identity and the actual authenticated control-plane journal.
   if (
     `sha256:${nativeSha256(canonical)}` === accepted.canonicalSha256 &&
     `sha256:${fingerprint}` === accepted.serverFingerprint
   )
     return true;
   if (accepted.serverFingerprint !== fingerprint) return false;
+  const matchesSource = (sourceInstanceId: unknown) =>
+    typeof sourceInstanceId === "string" &&
+    nativeSha256({
+      binding: {
+        companyId: run.companyId,
+        issueId: run.nativeIssueId,
+        runId: run.id,
+        agentId: run.agentId,
+        sessionId: run.nativeSessionId,
+        completionContractId: run.completionContractId,
+        completionContractSha256: run.completionContractSha256,
+        sourceInstanceId: run.runnerInstanceId,
+        controlPlaneSourceInstanceId: sourceInstanceId,
+      },
+      ...canonical,
+    }) === accepted.canonicalSha256;
+  if (typeof db.execute === "function") {
+    const indexedRows = await db.execute(distinctIndexedRunEventSourcesSql(run.id));
+    if (indexedRows.length > 0 && indexedRows.length <= 16) {
+      const matched = indexedRows.find((row) => matchesSource(row.source_instance_id));
+      if (matched && typeof matched.source_instance_id === "string") {
+        const [confirmed] = await confirmControlPlaneRunEventSourceQuery(db, {
+          companyId: run.companyId,
+          runId: run.id,
+          sourceInstanceId: matched.source_instance_id,
+        });
+        if (confirmed) return true;
+      }
+    }
+  }
   const sources = await db
     .selectDistinct({ sourceInstanceId: heartbeatRunEvents.sourceInstanceId })
     .from(heartbeatRunEvents)
@@ -969,24 +1082,7 @@ async function acceptedResponseDigestMatches(
     )
     .limit(17);
   if (sources.length > 16) return false;
-  return sources.some(
-    ({ sourceInstanceId }) =>
-      typeof sourceInstanceId === "string" &&
-      nativeSha256({
-        binding: {
-          companyId: run.companyId,
-          issueId: run.nativeIssueId,
-          runId: run.id,
-          agentId: run.agentId,
-          sessionId: run.nativeSessionId,
-          completionContractId: run.completionContractId,
-          completionContractSha256: run.completionContractSha256,
-          sourceInstanceId: run.runnerInstanceId,
-          controlPlaneSourceInstanceId: sourceInstanceId,
-        },
-        ...canonical,
-      }) === accepted.canonicalSha256,
-  );
+  return sources.some(({ sourceInstanceId }) => matchesSource(sourceInstanceId));
 }
 
 async function hasLaterAppliedStatusDecision(db: Db, input: {
@@ -1360,16 +1456,6 @@ async function recoverCommittedNativeChatResponseInScope(
         terminal.turnTerminalState !== "completed" ||
         terminal.reportedWorkDisposition !== "yielded"
       ) return false;
-      await authorizeCommittedChatResponse(db, tx, {
-        ...input,
-        agentId: run.agentId,
-        resultId: accepted.id,
-      });
-      if (
-        (await resolveChatRunPresentationAuthorizationReason(tx, input)) !==
-        CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
-      )
-        return false;
       const resolved = resolveHeartbeatRunResponse({
         resultJson: {
           nativeResult: result,
@@ -1382,6 +1468,16 @@ async function recoverCommittedNativeChatResponseInScope(
       });
       if (!resolved.text || resolved.decision.commentAction !== "create")
         return false;
+      if (
+        (await resolveChatRunPresentationAuthorizationReason(tx, input)) !==
+        CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
+      )
+        return false;
+      await authorizeCommittedChatResponse(db, tx, {
+        ...input,
+        agentId: run.agentId,
+        resultId: accepted.id,
+      });
       await notifyChatRunMilestones(tx, input);
       const comment = await issueService(db).addComment(
         input.issueId,

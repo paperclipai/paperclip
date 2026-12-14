@@ -634,4 +634,210 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       await planDb.$client.end({ timeout: 1 });
     }
   });
+
+  it("skips active-only joins and Wave 2 loaders for done/cancelled issues while preserving exact output parity", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Terminal fast path", issuePrefix: `TF${companyId.slice(0, 5)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fast agent", adapterType: "paperclip_runner" });
+
+    const [
+      doneWithFailedRunAndWait,
+      cancelledWithCancelledRun,
+      doneWithoutRuns,
+      activeRunning,
+      activeFailedWithDisclosure,
+      unstartedTodo,
+    ] = await db
+      .insert(issues)
+      .values([
+        { companyId, title: "Done with failed run", status: "done", assigneeAgentId: agentId },
+        { companyId, title: "Cancelled with run", status: "cancelled", assigneeAgentId: agentId },
+        { companyId, title: "Done without runs", status: "done", assigneeAgentId: agentId },
+        { companyId, title: "Active running", status: "in_progress", assigneeAgentId: agentId },
+        { companyId, title: "Active failed disclosure", status: "in_progress", assigneeAgentId: agentId },
+        { companyId, title: "Unstarted todo", status: "todo", assigneeAgentId: agentId },
+      ])
+      .returning();
+
+    const doneFailedRunId = randomUUID();
+    const cancelledRunId = randomUUID();
+    const olderQueuedOwnerRunId = randomUUID();
+    const newerFailedOnActiveRunId = randomUUID();
+    const activeFailedRunId = randomUUID();
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: doneFailedRunId,
+        companyId,
+        agentId,
+        nativeIssueId: doneWithFailedRunAndWait!.id,
+        issueId: doneWithFailedRunAndWait!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "ai_authentication_required",
+        createdAt: new Date(Date.now() - 30_000),
+        finishedAt: new Date(Date.now() - 20_000),
+        contextSnapshot: { issueId: doneWithFailedRunAndWait!.id },
+      },
+      {
+        id: cancelledRunId,
+        companyId,
+        agentId,
+        nativeIssueId: cancelledWithCancelledRun!.id,
+        issueId: cancelledWithCancelledRun!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "cancelled",
+        createdAt: new Date(Date.now() - 30_000),
+        finishedAt: new Date(Date.now() - 20_000),
+        contextSnapshot: { issueId: cancelledWithCancelledRun!.id },
+      },
+      {
+        id: olderQueuedOwnerRunId,
+        companyId,
+        agentId,
+        nativeIssueId: activeRunning!.id,
+        issueId: activeRunning!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "queued",
+        createdAt: new Date(Date.now() - 60_000),
+        contextSnapshot: { issueId: activeRunning!.id },
+      },
+      {
+        id: newerFailedOnActiveRunId,
+        companyId,
+        agentId,
+        nativeIssueId: activeRunning!.id,
+        issueId: activeRunning!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "adapter_failed",
+        createdAt: new Date(Date.now() - 10_000),
+        finishedAt: new Date(Date.now() - 5_000),
+        contextSnapshot: { issueId: activeRunning!.id },
+      },
+      {
+        id: activeFailedRunId,
+        companyId,
+        agentId,
+        nativeIssueId: activeFailedWithDisclosure!.id,
+        issueId: activeFailedWithDisclosure!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "provider_error",
+        createdAt: new Date(Date.now() - 15_000),
+        finishedAt: new Date(Date.now() - 10_000),
+        contextSnapshot: { issueId: activeFailedWithDisclosure!.id },
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "startup",
+            category: "rate_limit",
+            httpStatus: 429,
+            retryability: "unknown",
+            message: "Rate limited by upstream provider.",
+          },
+        },
+      },
+    ]);
+
+    await db.update(issues).set({ executionRunId: olderQueuedOwnerRunId }).where(eq(issues.id, activeRunning!.id));
+
+    const [doneWait] = await db
+      .insert(agentWakeupRequests)
+      .values({
+        companyId,
+        agentId,
+        source: "on_demand",
+        reason: "issue_commented",
+        status: "deferred_issue_execution",
+        requestedByActorType: "user",
+        requestedAt: new Date(Date.now() - 5_000),
+        payload: { issueId: doneWithFailedRunAndWait!.id },
+      })
+      .returning();
+
+    const [doneApproval] = await db
+      .insert(approvals)
+      .values({ companyId, type: "hire_agent", status: "pending", payload: {} })
+      .returning();
+    await db.insert(issueApprovals).values({
+      companyId,
+      issueId: doneWithFailedRunAndWait!.id,
+      approvalId: doneApproval!.id,
+    });
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const terminalBatch = [doneWithFailedRunAndWait!, cancelledWithCancelledRun!, doneWithoutRuns!];
+      const terminalCaptured = await captureClientQueries(planDb, () =>
+        taskInterruptionPresentations(planDb, companyId, terminalBatch),
+      );
+
+      expect(terminalCaptured.queries).toHaveLength(2);
+      const terminalRunsQ = terminalCaptured.queries.find((q) => q.query.includes("native_interruption_run"));
+      expect(terminalRunsQ).toBeDefined();
+      expect(terminalRunsQ!.query).not.toContain('left join "agents"');
+
+      expect(terminalCaptured.result.get(doneWithFailedRunAndWait!.id)).toEqual({
+        intentId: doneWait!.id,
+        responsibility: "system",
+        state: "resolved",
+        nextRetryAt: null,
+        canRetry: false,
+        userAction: null,
+        sourceRunIds: [doneFailedRunId],
+        observedRunId: doneFailedRunId,
+        observedRunStatus: "failed",
+      });
+      expect(terminalCaptured.result.get(cancelledWithCancelledRun!.id)).toEqual({
+        intentId: null,
+        responsibility: "system",
+        state: "resolved",
+        nextRetryAt: null,
+        canRetry: false,
+        userAction: null,
+        sourceRunIds: [cancelledRunId],
+        observedRunId: cancelledRunId,
+        observedRunStatus: "cancelled",
+      });
+      expect(terminalCaptured.result.get(doneWithoutRuns!.id)).toBeNull();
+
+      const staleBatch = [
+        doneWithFailedRunAndWait!,
+        cancelledWithCancelledRun!,
+        doneWithoutRuns!,
+        { ...activeRunning!, executionRunId: null },
+        activeFailedWithDisclosure!,
+        unstartedTodo!,
+      ];
+
+      const mixedCaptured = await captureClientQueries(planDb, () =>
+        taskInterruptionPresentations(planDb, companyId, staleBatch),
+      );
+
+      expect(
+        mixedCaptured.queries.find((q) => q.query.includes("native_interruption_run"))?.query,
+      ).toContain('"req_interruption_issue"');
+      expect(mixedCaptured.result.get(activeRunning!.id)).toMatchObject({
+        state: "working",
+        canRetry: false,
+        observedRunId: olderQueuedOwnerRunId,
+        observedRunStatus: "queued",
+      });
+      expect(mixedCaptured.result.get(activeFailedWithDisclosure!.id)).toMatchObject({
+        state: "failed",
+        canRetry: true,
+        providerFailure: { category: "rate_limit", message: "Rate limited by upstream provider." },
+      });
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
 });

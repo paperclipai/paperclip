@@ -102,7 +102,7 @@ impl Fixture {
             "providerVersion": "0.22.0", "agent": "codex", "model": "gpt-5.6-sol",
             "acpxVersion": "0.22.0", "agentServerPackage": "@agentclientprotocol/codex-acp",
             "agentServerVersion": "1.6.2", "agentRuntimePackage": "@openai/codex",
-            "agentRuntimeVersion": "0.170.0", "commandDigest": PROFILE_DIGEST,
+            "agentRuntimeVersion": "0.177.4", "commandDigest": PROFILE_DIGEST,
             "sidecarCommand": sidecar, "sidecarArgs": args, "runtimeDirectory": directory,
             "normalizedSessionId": "session-1", "runId": "run-1", "cwd": directory,
             "instructions": "Complete the supplied work.",

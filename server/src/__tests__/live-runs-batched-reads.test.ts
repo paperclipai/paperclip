@@ -247,6 +247,24 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(second.statements.length).toBeLessThanOrEqual(20);
   });
 
+  it("folds board read decisions and watchdog output-silence lookups into the live-runs query without leaking internal columns", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    const rec = recording();
+    const res = await liveRuns(f.actors["board member"], f.companyId, rec.db);
+    expect(res.status).toBe(200);
+    const body = res.body as Array<Record<string, unknown>>;
+    expect(body.length).toBeGreaterThan(0);
+    for (const row of body) {
+      expect("_wdSilence" in row).toBe(false);
+      expect("_canRead" in row).toBe(false);
+    }
+    expect(rec.statements.filter((stmt) => /^select distinct on \("heartbeat_run_watchdog_decisions"/i.test(stmt))).toHaveLength(0);
+    expect(rec.statements.filter((stmt) => /^select distinct on \("issues"\."origin_id"\)/i.test(stmt))).toHaveLength(0);
+    expect(rec.statements.filter((stmt) => /^select "id" from "issues" where/i.test(stmt))).toHaveLength(0);
+    expect(rec.statements.length).toBeLessThanOrEqual(14);
+  });
+
   it("batches predecessor cleanup checks identically to single-run checks and emits Server-Timing on issue live runs", async () => {
     const taskId = f.publicIds[0]!;
     const predActiveLeaseId = randomUUID();

@@ -199,6 +199,15 @@ export function buildPaperclipTaskMarkdown(input: {
   if (input.externalChatProvider === "slack") {
     lines.push(...slackChatAgentGuidance(input.nativeRunner === true, input.slackCommand));
   }
+  if (input.externalChatProvider === "imessage-photon") {
+    lines.push(
+      "",
+      "iMessage formatting:",
+      "This reply will be delivered to Apple Messages (iMessage), which renders plain text only and does not render Markdown.",
+      "Write concise, conversational plain text. Do not use Markdown syntax such as **bold**, *italics*, `backticks`, [label](url) links, # headings, or Markdown tables.",
+      "When sharing links, write the bare URL after a short label (for example: Pull requests: https://github.com/pulls) so Apple Messages turns it into a clean tap-able link. For short lists, use simple bullet lines with • or numbered lines.",
+    );
+  }
   if (input.externalChatProvider && input.nativeRunner) {
     lines.push(
       "",

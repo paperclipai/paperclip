@@ -777,6 +777,15 @@ pnpm --filter @paperclipai/paperclip-runner demo:standalone
 
 ```
 
+The normal `test:rust` command covers the complete Rust workspace in two package
+partitions. Other crates keep the default test parallelism; `paperclip-runner-core`
+runs with the standard Rust harness `--test-threads=1`. Its process-lineage tests
+inspect the process-global same-user orphan census, while other core fixtures
+deliberately create orphaned children. Running those fixtures concurrently would
+make an unrelated orphan correctly prevent a clean-lineage proof. Every existing
+test and ignored-test policy stays in place; this does not relax orphan ownership
+or change reaper deadlines. Both partitions use the same release target cache.
+
 Live console provider-backed routes are loopback-only and reject wildcard/LAN
 binds. Browser mutations require same-origin Fetch Metadata, matching Origin,
 and JSON content; see the protocol-server tutorial for direct `curl` examples.
@@ -1202,7 +1211,10 @@ session name so an existing user MCP server named `paperclip` remains available.
 
 Prepare authentication, skills, and external MCP servers on the execution machine
 before launching. Runner does not install skills, copy or remove credentials, or
-rewrite user configuration in this mode. Providers can still refresh credentials
+rewrite user configuration in this mode. ACPX preconfigured and prepared Claude
+launches preserve `USER` and `LOGNAME` (falling back to the execution account's
+OS username) for host credential stores such as macOS Keychain, and forward
+`CLAUDE_CONFIG_DIR` only when explicitly configured. Providers can still refresh credentials
 and update their own metadata. Runner still supplies the requested
 model, task instructions, and its internal task/completion tools. Claude session
 loads and resumes receive the same native session options as session creation,
@@ -1215,12 +1227,14 @@ rules and hooks apply. Native Codex tools can read and modify the execution home
 (read-only for planning); credentials in that home are not isolated from tools.
 Native Codex separately denies Runner-owned protocol state; ACPX Claude retains
 its existing provider trust boundary. Execution is unattended: native Codex uses `never`, and
-ACPX rejects requests for approval. When Claude starts in its home directory,
+ACPX honors `acpxPermissionMode: "approve-all"` so default Claude Code permission
+settings can run shell and workspace tools without stalling on interactive prompts,
+while local deny rules and hooks still apply. When Claude starts in its home directory,
 its native user settings retain user trust even if the SDK also reports that
 same file as project settings. Other project settings keep the native trust filter.
 The initial ACPX mode requires the Runner
 setting `acpxPermissionMode: "approve-all"` (its default); other Runner modes are
-unqualified here and fail before launch. Local permission rules still apply.
+unqualified here and fail before launch. Local deny rules and hooks still apply.
 Preconfigured ACPX read-only/planning tasks also fail before provider launch
 until a read-only launch is qualified; use isolated mode or native Codex for planning.
 If local settings block a task, change them
@@ -1270,7 +1284,7 @@ ACPX adapters use the existing ACPX permission policy. Explicit native Codex too
 deny/prompt rules remain effective; requested approvals use the existing PRP
 permission request, bound to the active thread and turn. Only one-time accept, decline or cancel
 decisions are accepted. Shell escalation stays disabled.
-Preconfigured Claude remains unattended and rejects approval requests.
+Preconfigured Claude remains unattended under `acpxPermissionMode: "approve-all"`, while local deny rules and hooks still apply.
 
 The relay forwards tool schemas and native MCP content. For native Codex
 0.160/0.162, image-bearing results put structured metadata in a text block instead of

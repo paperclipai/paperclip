@@ -7,7 +7,12 @@ import {
   type PluginEnvironmentTaskCredential, type PluginEnvironmentTaskCredentialProvider,
 } from "@paperclipai/plugin-sdk";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
-import { sanitizeAntigravityCredential } from "../../vendor/paperclip-runner/index.js";
+import {
+  GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD,
+  readGeneratedAntigravitySwarmCredentialFacts,
+  sanitizeAntigravityCredential,
+} from "../../vendor/paperclip-runner/index.js";
+import { readAntigravityUsePaidCredits } from "./antigravity-runner-credentials.js";
 
 const ANTIGRAVITY_SIGN_IN_ENV = "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET";
 
@@ -81,13 +86,21 @@ export async function preparePluginRunnerCredentials(input: {
       if (input.environment[ANTIGRAVITY_SIGN_IN_ENV]?.trim()) throw new Error("Plugin Runner selected credential unavailable");
       if (!input.environment.GEMINI_API_KEY?.trim()) {
         if (!input.home) throw new Error("Google Antigravity needs a Gemini API key or a saved Google sign-in.");
+        const realHome = await realpath(input.home);
         let authJson: string;
         try {
-          authJson = sanitizeAntigravityCredential(await readLocalAiCredentialFile(join(await realpath(input.home), "antigravity-acp", "acp_token.json")));
+          authJson = sanitizeAntigravityCredential(await readLocalAiCredentialFile(join(realHome, "antigravity-acp", "acp_token.json")));
         } catch {
           throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
         }
-        const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider, content: authJson });
+        const usePaidCredits = await readAntigravityUsePaidCredits(realHome);
+        let content = authJson;
+        if (usePaidCredits === false) {
+          const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
+          if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
+          content = JSON.stringify({ ...JSON.parse(authJson) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
+        }
+        const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider, content });
         return { ...github, accountIdentity, credential, writeback: { mode: "live", requiresGoogleGeneration: true } };
       }
     }

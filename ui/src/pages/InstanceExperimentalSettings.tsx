@@ -525,6 +525,18 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Paperclip Google Workspace connector experimental setting"
         />
 
+        <ExperimentalToggleCard
+          title="Google Workspace Paperclip Closed Beta"
+          description="Show the self-managed Google Workspace Closed Beta connector that uses your own Google OAuth client."
+          footnote="On by default while Paperclip's official Google Workspace connector is in review. Turn off on stacks that should only offer the official managed connector."
+          checked={experimentalQuery.data?.enableGoogleWorkspaceSelfManagedConnector !== false}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableGoogleWorkspaceSelfManagedConnector: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableGoogleWorkspaceSelfManagedConnector"
+          managed={managedKeys.enableGoogleWorkspaceSelfManagedConnector}
+          ariaLabel="Toggle Google Workspace Paperclip Closed Beta connector setting"
+        />
+
 
         <ExperimentalToggleCard
           title="Grok Bot"

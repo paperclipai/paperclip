@@ -66,6 +66,9 @@ export function createRecordsClient(deps: RecordsClientDeps): PaperclipRecordsHa
         if (opts.prefix !== undefined && opts.prefix.trim().length > 0) {
           params.set("prefix", opts.prefix.trim());
         }
+        if (opts.search !== undefined && opts.search.trim().length > 0) {
+          params.set("search", opts.search.trim());
+        }
         if (opts.includeArchived !== undefined) {
           params.set("includeArchived", String(opts.includeArchived));
         }

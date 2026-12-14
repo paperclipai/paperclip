@@ -1,8 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, and } from "drizzle-orm";
-import { activityLog, agents, authUsers, companyMemberships, companies, createDb, heartbeatRuns, issues, issueComments } from "@paperclipai/db";
+import {
+  activityLog,
+  agents,
+  authUsers,
+  companyMemberships,
+  companies,
+  createDb,
+  environments,
+  executionWorkspaces,
+  heartbeatRuns,
+  issues,
+  issueComments,
+  plugins,
+  projects,
+  projectWorkspaces,
+} from "@paperclipai/db";
+import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { environmentService } from "../environments.js";
 import { issueService } from "../issues.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
@@ -218,6 +235,279 @@ describe("runner task reassignment", () => {
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
     await expect(f.authority.execute(f.call)).rejects.toThrow("binding_not_authorized");
     expect((await f.target()).assigneeAgentId).toBe(f.agentId);
+  });
+
+  it("rejects incompatible workspace storage handoffs before stopping active execution", async () => {
+    const f = await fixture("in_progress");
+    const storage = await createPluginWorkspaceFixture(db, f.companyId);
+    const [pluginRow] = await db.select().from(plugins).where(eq(plugins.id, storage.pluginId));
+    await db.update(plugins).set({
+      manifestJson: {
+        ...pluginRow!.manifestJson,
+        displayName: "Agent computers",
+        capabilities: [...pluginRow!.manifestJson.capabilities, "environment.drivers.register"],
+        environmentDrivers: [{
+          driverKey: "tasks",
+          supportsTasks: true,
+          freshWorkspaceVersion: 1,
+          displayName: "Agent Computer",
+          configSchema: { type: "object", properties: {} },
+        }],
+      },
+    }).where(eq(plugins.id, storage.pluginId));
+
+    const suffix = randomUUID().slice(0, 8);
+    const localEnv = await environmentService(db).ensureLocalEnvironment(f.companyId);
+    const [computerEnv, sandboxEnv] = await db.insert(environments).values([
+      {
+        name: `Paperclip Computer ${suffix}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: pluginRow!.pluginKey, driverKey: "tasks", driverConfig: {} },
+      },
+      {
+        name: `Paperclip Sandbox ${suffix}`,
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "daytona", snapshot: "snap-1" },
+      },
+    ]).returning();
+
+    const [localProcessAgent] = await db.insert(agents).values({
+      companyId: f.companyId,
+      name: "Local Process",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      defaultEnvironmentId: localEnv.id,
+    }).returning();
+
+    await db.update(agents).set({ defaultEnvironmentId: computerEnv!.id }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ defaultEnvironmentId: sandboxEnv!.id }).where(eq(agents.id, f.nextId));
+
+    const activeTargetRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: activeTargetRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      nativeIssueId: f.targetId,
+      runtimeMode: "native",
+      status: "running",
+      invocationSource: "assignment",
+      triggerDetail: "system",
+    });
+    await db.update(issues).set({
+      projectId: storage.input.projectId,
+      projectWorkspaceId: storage.input.projectWorkspaceId,
+      executionRunId: activeTargetRunId,
+    }).where(eq(issues.id, f.targetId));
+
+    await expect(f.authority.execute(f.call)).rejects.toMatchObject({
+      status: 409,
+      details: { code: "project_environment_incompatible" },
+    });
+    expect(f.stopTaskForReassignment).not.toHaveBeenCalled();
+    expect(f.enqueueWakeup).not.toHaveBeenCalled();
+    expect(await f.target()).toMatchObject({
+      assigneeAgentId: f.agentId,
+      status: "in_progress",
+      executionRunId: activeTargetRunId,
+    });
+
+    // Reverse direction: Core-storage repository task handed to storage-plugin agent.
+    const [coreProject] = await db.insert(projects).values({
+      companyId: f.companyId,
+      name: "Core Repo",
+      executionWorkspacePolicy: { enabled: true },
+    }).returning();
+    const [coreWorkspace] = await db.insert(projectWorkspaces).values({
+      companyId: f.companyId,
+      projectId: coreProject!.id,
+      name: "Core Git",
+      sourceType: "git_repo",
+      repoUrl: "https://github.com/example/core.git",
+      isPrimary: true,
+    }).returning();
+    await db.update(agents).set({ defaultEnvironmentId: sandboxEnv!.id }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ defaultEnvironmentId: computerEnv!.id }).where(eq(agents.id, f.nextId));
+    await db.update(issues).set({
+      projectId: coreProject!.id,
+      projectWorkspaceId: coreWorkspace!.id,
+    }).where(eq(issues.id, f.targetId));
+
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "reverse-handoff",
+      arguments: { ...f.call.arguments, idempotencyKey: "reverse-handoff" },
+    })).rejects.toMatchObject({
+      status: 409,
+      details: { code: "project_environment_incompatible" },
+    });
+    expect(f.stopTaskForReassignment).not.toHaveBeenCalled();
+
+    // Enrolled remote workspace handed to an incompatible local/process agent.
+    const [remoteWs] = await db.insert(executionWorkspaces).values({
+      companyId: f.companyId,
+      sourceIssueId: f.targetId,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Remote sandbox workspace",
+      status: "active",
+      providerType: "cloud_sandbox",
+      cwd: `/workspaces/${f.targetId}`,
+      metadata: {
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace.v1",
+          epoch: 1,
+          dirty: false,
+          source: { kind: "empty" },
+          snapshotId: randomUUID(),
+          writerRunId: null,
+          location: null,
+        },
+      },
+    }).returning();
+    await db.update(issues).set({
+      projectId: null,
+      projectWorkspaceId: null,
+      executionWorkspaceId: remoteWs!.id,
+    }).where(eq(issues.id, f.targetId));
+
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "remote-handoff",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "remote-handoff",
+        assigneeActorId: localProcessAgent!.id,
+      },
+    })).rejects.toMatchObject({
+      status: 409,
+      details: { code: "remote_workspace_environment_incompatible" },
+    });
+    expect(f.stopTaskForReassignment).not.toHaveBeenCalled();
+
+    // Task-directory task (not bound to repository storage) can still be handed off across environments.
+    await db.update(issues).set({
+      projectId: storage.input.projectId,
+      projectWorkspaceId: null,
+      executionWorkspaceId: null,
+      executionRunId: null,
+      status: "todo",
+      workspaceSelection: {
+        version: 1,
+        source: "task_default",
+        selection: { kind: "task_directory" },
+      },
+    }).where(eq(issues.id, f.targetId));
+    await db.update(agents).set({ defaultEnvironmentId: computerEnv!.id }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ defaultEnvironmentId: sandboxEnv!.id }).where(eq(agents.id, f.nextId));
+
+    const refreshedTarget = await f.target();
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "task-dir-handoff",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "task-dir-handoff",
+        expectedStatusVersion: refreshedTarget?.statusVersion ?? 0,
+      },
+    })).resolves.toMatchObject({ disposition: "applied" });
+
+    // A valid pending task_directory selection supersedes a previous incompatible executionWorkspaceId.
+    await db.update(issues).set({
+      assigneeAgentId: f.agentId,
+      executionWorkspaceId: remoteWs!.id,
+      workspaceBindingRevision: 3,
+      workspacePendingSelection: {
+        version: 1,
+        requestKey: "pending-task-dir-1",
+        expectedBindingRevision: 3,
+        intent: {
+          version: 1,
+          source: "explicit",
+          selection: { kind: "task_directory" },
+        },
+      },
+    }).where(eq(issues.id, f.targetId));
+
+    const pendingTarget = await f.target();
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "pending-task-dir-handoff",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "pending-task-dir-handoff",
+        assigneeActorId: localProcessAgent!.id,
+        expectedStatusVersion: pendingTarget?.statusVersion ?? 0,
+      },
+    })).resolves.toMatchObject({ disposition: "applied" });
+
+    // An adapter_managed plugin task workspace can be handed to another agent in the SAME plugin environment,
+    // while handing it to an agent in a different environment fails with plugin_workspace_owner_mismatch.
+    const [sameEnvPeer] = await db.insert(agents).values({
+      companyId: f.companyId,
+      name: "Same Computer Peer",
+      role: "general",
+      status: "active",
+      adapterType: "paperclip_runner",
+      defaultEnvironmentId: computerEnv!.id,
+    }).returning();
+    const computerEnvConfig = (computerEnv!.config ?? {}) as Record<string, unknown>;
+    const [adapterManagedWs] = await db.insert(executionWorkspaces).values({
+      companyId: f.companyId,
+      sourceIssueId: f.targetId,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Adapter-managed plugin workspace",
+      status: "active",
+      providerType: "adapter_managed",
+      cwd: `/workspaces/${f.targetId}`,
+      metadata: {
+        runnerTaskWorkspaceOwner: {
+          agentId: f.agentId,
+          environmentId: computerEnv!.id,
+          pluginKey: computerEnvConfig.pluginKey ?? null,
+          driverKey: computerEnvConfig.driverKey ?? null,
+        },
+      },
+    }).returning();
+    await db.update(issues).set({
+      projectId: null,
+      projectWorkspaceId: null,
+      assigneeAgentId: f.agentId,
+      executionWorkspaceId: adapterManagedWs!.id,
+      workspaceSelection: null,
+      workspacePendingSelection: null,
+    }).where(eq(issues.id, f.targetId));
+
+    f.stopTaskForReassignment.mockClear();
+    const mismatchTarget = await f.target();
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "plugin-owner-mismatch",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "plugin-owner-mismatch",
+        assigneeActorId: f.nextId,
+        expectedStatusVersion: mismatchTarget?.statusVersion ?? 0,
+      },
+    })).rejects.toMatchObject({
+      status: 409,
+      details: { code: "plugin_workspace_owner_mismatch" },
+    });
+    expect(f.stopTaskForReassignment).not.toHaveBeenCalled();
+
+    await expect(f.authority.execute({
+      ...f.call,
+      callId: "same-env-adapter-managed-handoff",
+      arguments: {
+        ...f.call.arguments,
+        idempotencyKey: "same-env-adapter-managed-handoff",
+        assigneeActorId: sameEnvPeer!.id,
+        expectedStatusVersion: mismatchTarget?.statusVersion ?? 0,
+      },
+    })).resolves.toMatchObject({ disposition: "applied" });
   });
 
 });

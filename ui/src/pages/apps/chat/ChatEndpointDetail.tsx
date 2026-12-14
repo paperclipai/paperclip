@@ -1,5 +1,6 @@
 import { SpekoPhoneLine } from "@/components/voice/SpekoPhoneLine";
 import { SpekoIncomingCalls } from "@/components/voice/SpekoIncomingCalls";
+import { PhotonPendingSenders } from "./PhotonPendingSenders";
 import { SpekoCallActivityItem, SpekoUnapprovedCallActivityItem, useSpekoCallHistory } from "@/components/voice/SpekoCallHistory";
 import { SpekoPhoneCallback } from "@/components/voice/SpekoPhoneCallback";
 import { deriveInitials } from "@/components/Identity";
@@ -343,9 +344,10 @@ export function ChatEndpointDetail() {
         <div className="flex min-w-0 items-center gap-3">
           <AgentAvatar agent={agentQuery.data ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName }} size={endpoint.provider === "github" ? 64 : 48} />
           <div className="min-w-0">
-          <h1 ref={heading} tabIndex={-1} className={endpoint.provider === "speko" ? "flex items-center gap-3 text-xl font-bold" : "text-xl font-bold"}>
+          <h1 ref={heading} tabIndex={-1} className={endpoint.provider === "speko" || endpoint.provider === "imessage-photon" ? "flex items-center gap-3 text-xl font-bold" : "text-xl font-bold"}>
             {endpoint.provider === "speko" && <AppLogo name="Speko" brandKey="speko" size={36} />}
-            {endpointName}{endpoint.provider === "speko" ? " in Speko" : ""}
+            {endpoint.provider === "imessage-photon" && <AppLogo name="iMessage Photon" brandKey="imessage-photon" size={36} />}
+            {endpointName}{endpoint.provider === "speko" ? " in Speko" : endpoint.provider === "imessage-photon" ? " in iMessage" : ""}
           </h1>
           <p className={cn("mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
             {endpoint.provider === "github" ? <><AppLogo name="GitHub" brandKey="github" compact className="size-4! rounded-sm bg-transparent" /><Link to={`/agents/${endpoint.assignedAgentId}`} className="hover:underline">{endpoint.assignedAgentName}</Link>{endpoint.providerAccountLabel && <span>· {endpoint.providerAccountLabel}</span>}</> : endpoint.providerAccountLabel ?? (endpoint.provider === "agentmail" ? endpoint.botExternalId ?? "Email connection" : "Chat connection")}
@@ -364,10 +366,16 @@ export function ChatEndpointDetail() {
               <span role="status" className="text-muted-foreground">{copyStatus}</span>
             </div>
           )}
+          {endpoint.provider === "imessage-photon" && endpoint.photonAllocation === "shared" && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Shared DMs · enroll senders and find each assigned number in Photon
+            </p>
+          )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {endpoint.provider === "speko" && <a href="https://platform.speko.ai/agents" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sm text-primary underline">Open Speko<ExternalLink className="size-3.5" aria-hidden="true" /></a>}
+          {endpoint.provider === "imessage-photon" && <a href="https://app.photon.codes/" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sm text-primary underline">Open Photon<ExternalLink className="size-3.5" aria-hidden="true" /></a>}
           {endpoint.provider === "slack" && !setupIncomplete && <Button asChild variant="outline"><a href={slackConversationUrl(endpoint, identitySettled ? userId : null)} target="_blank" rel="noopener noreferrer">Open Slack <ExternalLink className="size-4" /></a></Button>}
           {endpoint.provider === "telegram" && !setupIncomplete && endpoint.botUsername && (
             <Button asChild variant="outline">
@@ -394,7 +402,9 @@ export function ChatEndpointDetail() {
       </header>
       <div className={cn("space-y-6", ANALYTICS_MASK_CLASS)}>
       {endpoint.provider === "github" && <GitHubConnectionRecoveryNotice endpoint={endpoint} />}
-      {activeTab === "settings" && endpoint.provider === "speko" && endpoint.status === "active" && <div className="space-y-6"><SpekoPhoneCallback companyId={endpoint.companyId} endpointId={endpoint.id} /><SpekoPhoneLine companyId={endpoint.companyId} endpointId={endpoint.id} /><SpekoIncomingCalls companyId={endpoint.companyId} endpointId={endpoint.id} agentId={endpoint.assignedAgentId} /></div>}
+      {endpoint.provider === "speko" && endpoint.status === "active" && <SpekoIncomingCalls companyId={endpoint.companyId} endpointId={endpoint.id} agentId={endpoint.assignedAgentId} />}
+      {endpoint.provider === "imessage-photon" && endpoint.status !== "archived" && <PhotonPendingSenders endpointId={endpoint.id} agentName={endpoint.assignedAgentName} />}
+      {activeTab === "settings" && endpoint.provider === "speko" && endpoint.status === "active" && <div className="space-y-6"><SpekoPhoneCallback companyId={endpoint.companyId} endpointId={endpoint.id} /><SpekoPhoneLine companyId={endpoint.companyId} endpointId={endpoint.id} /></div>}
       {endpoint.provider === "slack" && <SlackTestMessageButton key={endpoint.id} endpointId={endpoint.id} />}
       {endpoint.provider === "github" && <div hidden={activeTab !== "settings" && activeTab !== "access"}>
         <GitHubBotManagement key={endpoint.id} endpoint={endpoint} view={activeTab === "access" ? "access" : "settings"} />
@@ -583,7 +593,11 @@ function Settings({
           <p className="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
             {endpoint.provider === "telegram"
               ? `Add @${endpoint.botUsername?.replace(/^@/, "") ?? "your_bot"} to a Telegram group or forum to enable it here.`
-              : "No destinations yet."}
+              : endpoint.provider === "imessage-photon"
+                ? endpoint.photonAllocation === "shared"
+                  ? "Direct messages are enabled automatically. Groups require a dedicated Photon line."
+                  : `Add ${endpoint.botExternalId ?? "this number"} to an Apple Messages group and send a message to discover it here.`
+                : "No destinations yet."}
           </p>
         ) : (
           <div className={endpoint.provider === "slack" ? "space-y-1" : "divide-y divide-border border-y border-border"}>
@@ -788,6 +802,54 @@ function Access({
             assignedAgentName={endpoint.assignedAgentName}
             botUsername={endpoint.botUsername}
           />
+        )}
+        {endpoint.provider === "imessage-photon" && (
+          <Dialog>
+            <DialogTrigger asChild><Button>Invite people</Button></DialogTrigger>
+            <DialogContent className={ANALYTICS_MASK_CLASS}>
+              <DialogHeader>
+                <DialogTitle>Invite people to text {endpoint.assignedAgentName}</DialogTitle>
+                <DialogDescription>
+                  {endpoint.photonAllocation === "shared"
+                    ? "Enroll each person in Photon first, then link their Messages identity in Paperclip."
+                    : `Share ${endpoint.botExternalId ?? "this number"} with someone in your company so they can text ${endpoint.assignedAgentName}.`}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-4 text-sm">
+                <ol className="list-decimal space-y-3 pl-5">
+                  {endpoint.photonAllocation === "shared" ? (
+                    <>
+                      <li>Enroll the person in your Photon project’s Users page and get their assigned number.</li>
+                      <li>Have them send a fresh iMessage to that assigned number.</li>
+                      <li>Create their personal confirmation link here in Paperclip and share it so they can sign in and confirm.</li>
+                    </>
+                  ) : (
+                    <>
+                      <li>Have them send a fresh iMessage to <span className="font-mono">{endpoint.botExternalId ?? "this Photon number"}</span>.</li>
+                      <li>Create their personal confirmation link here in Paperclip and share it so they can sign in and confirm.</li>
+                      <li>Once confirmed, any text they send starts or continues a task with {endpoint.assignedAgentName}.</li>
+                    </>
+                  )}
+                </ol>
+                <div className="flex justify-end">
+                  <Button
+                    onClick={() => {
+                      const instructions = endpoint.photonAllocation === "shared"
+                        ? `Text ${endpoint.assignedAgentName} on iMessage: once you're enrolled in Photon, send a fresh iMessage to your assigned Photon number, then open the personal Paperclip confirmation link I share to confirm your account.`
+                        : `Text ${endpoint.assignedAgentName} on iMessage at ${endpoint.botExternalId ?? "our Photon number"}. Send a fresh message, then open the personal Paperclip confirmation link I share to confirm your account.`;
+                      void copyTextToClipboard(instructions).then(
+                        () => setInviteCopied(true),
+                        () => pushToast({ title: "Couldn't copy invitation", tone: "error" }),
+                      );
+                    }}
+                  >
+                    {inviteCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                    {inviteCopied ? "Invitation copied" : "Copy invitation"}
+                  </Button>
+                </div>
+              </div>
+            </DialogContent>
+          </Dialog>
         )}
         {endpoint.provider === "slack" && <Dialog>
           <DialogTrigger asChild><Button>Invite people</Button></DialogTrigger>
