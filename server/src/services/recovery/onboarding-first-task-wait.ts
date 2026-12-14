@@ -36,6 +36,6 @@ export function voiceConversationAwaitingCallerSql(companyId: SQLWrapper, issueI
 }
 
 export function awaitingFirstUserInputSql(companyId: SQLWrapper, issueId: SQLWrapper, originKind: SQLWrapper) {
-  return sql`(${onboardingFirstTaskAwaitingUserSql(companyId, issueId, originKind)})
-    OR (${voiceConversationAwaitingCallerSql(companyId, issueId, originKind)})`;
+  return sql`((${onboardingFirstTaskAwaitingUserSql(companyId, issueId, originKind)})
+    OR (${voiceConversationAwaitingCallerSql(companyId, issueId, originKind)}))`;
 }

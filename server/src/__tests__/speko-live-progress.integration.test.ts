@@ -32,6 +32,7 @@ import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../services/heartbea
 import { resolveChatRunPresentationAuthorizationReason } from "../services/chat-run-publications.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService, resolveChatOriginPublicationBindings } from "../services/issues.js";
+import { awaitingFirstUserInputSql } from "../services/recovery/onboarding-first-task-wait.js";
 import { createSpekoProvider } from "../services/voice/speko-provider.js";
 import { voiceSessionService } from "../services/voice/voice-session-service.js";
 import type { InternalSetupState } from "../services/chat-channels/runtime-types.js";
@@ -744,6 +745,18 @@ function signWebhook(
     // 2. Recovery liveness sweep runs BEFORE submit_request arrives.
     //    It must NOT dispatch an empty issue_assigned run that would steal the
     //    conversation, drop chat:speko publication origin, and queue the caller's first turn.
+    //    Also verify awaitingFirstUserInputSql stays company-scoped inside Drizzle and().
+    const crossCompanyMatches = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, randomUUID()),
+          awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind),
+        ),
+      );
+    expect(crossCompanyMatches).toHaveLength(0);
+
     const heartbeat = heartbeatService(db);
     const sweepBeforeSpeech = await heartbeat.reconcileStrandedAssignedIssues();
     expect(sweepBeforeSpeech.issueIds).not.toContain(session!.issueId);
