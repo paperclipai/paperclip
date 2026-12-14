@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
+  defaultRemoteStreamChunkBytes,
   MAX_REMOTE_DELIVERABLE_BYTES,
   readRemoteWorkspaceApiFile,
   readVerifiedRemoteWorkspaceFile,
@@ -255,6 +256,15 @@ describe("streamRemoteWorkspaceFileToTemp and readRemoteWorkspaceApiFile", () =>
 
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("sizes default remote chunks to fit inside the SSH output limit even when MAX_ATTACHMENT_BYTES is small", () => {
+    const oneMiB = 1024 * 1024;
+    const chunk = defaultRemoteStreamChunkBytes(1024 * 1024 * 1024, oneMiB);
+    const encodedWithHeader = 4 * Math.ceil(chunk / 3) + 512;
+    const sshLimit = 4 * Math.ceil(oneMiB / 3);
+    expect(encodedWithHeader).toBeLessThanOrEqual(sshLimit);
+    expect(chunk).toBeGreaterThan(oneMiB - 2048);
   });
 
   it("streams multi-chunk remote workspace files to a temp file and accepts workspace-internal absolute paths", async () => {

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import multer from "multer";
@@ -35,7 +37,11 @@ import {
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
-import { badRequest, notFound, unprocessable } from "../errors.js";
+import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
+import {
+  recordUploadSpoolLimiter,
+  type RecordUploadSpoolLease,
+} from "../services/record-upload-spool-limiter.js";
 import type { StorageService } from "../storage/types.js";
 import {
   assetService,
@@ -87,12 +93,60 @@ function respondDomainError(res: Response, err: unknown): boolean {
   return false;
 }
 
-async function hashFileSha256(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk);
-  }
-  return hash.digest("hex");
+type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
+
+function createSpoolStorage(
+  uploadDir: string,
+  spoolLease: RecordUploadSpoolLease,
+): multer.StorageEngine {
+  return {
+    _handleFile(_req, file, callback) {
+      const destPath = path.join(uploadDir, "upload.bin");
+      const hash = createHash("sha256");
+      let byteSize = 0;
+
+      const meter = new Transform({
+        transform(chunk, _encoding, next) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          byteSize += buf.length;
+          try {
+            spoolLease.recordBytes(buf.length);
+          } catch (error) {
+            next(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          hash.update(buf);
+          next(null, buf);
+        },
+      });
+
+      pipeline(file.stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }))
+        .then(() => {
+          callback(null, {
+            destination: uploadDir,
+            filename: "upload.bin",
+            path: destPath,
+            size: byteSize,
+            sha256: hash.digest("hex"),
+          } as Partial<SpooledUploadedFile>);
+        })
+        .catch((error) => {
+          rm(destPath, { force: true })
+            .catch(() => undefined)
+            .finally(() => callback(error instanceof Error ? error : new Error(String(error))));
+        });
+    },
+    _removeFile(_req, file, callback) {
+      const target = file.path;
+      if (!target) {
+        callback(null);
+        return;
+      }
+      rm(target, { force: true })
+        .then(() => callback(null))
+        .catch((error) => callback(error instanceof Error ? error : new Error(String(error))));
+    },
+  };
 }
 
 export function recordRoutes(db: Db, storage?: StorageService) {
@@ -101,12 +155,14 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   const assets = assetService(db);
   const authz = authorizationService(db);
 
-  async function runSingleFileUpload(req: Request, res: Response, uploadDir: string) {
+  async function runSingleFileUpload(
+    req: Request,
+    res: Response,
+    uploadDir: string,
+    spoolLease: RecordUploadSpoolLease,
+  ) {
     const attachmentUpload = multer({
-      storage: multer.diskStorage({
-        destination: (_req, _file, cb) => cb(null, uploadDir),
-        filename: (_req, _file, cb) => cb(null, "upload.bin"),
-      }),
+      storage: createSpoolStorage(uploadDir, spoolLease),
       limits: { fileSize: MAX_RECORD_ATTACHMENT_BYTES, files: 1 },
     });
     await new Promise<void>((resolve, reject) => {
@@ -596,11 +652,50 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       });
     }
 
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-record-upload-"));
+    // Authorize record existence and database write permission BEFORE spooling
+    // any multipart bytes to disk.
     try {
+      await service.assertCanUploadToRecord({
+        companyId,
+        recordId,
+        contentType: "application/octet-stream",
+        columnRef: null,
+        actor,
+      });
+    } catch (err) {
+      if (respondDomainError(res, err)) return;
+      throw err;
+    }
+
+    let spoolLease: RecordUploadSpoolLease;
+    try {
+      spoolLease = recordUploadSpoolLimiter.acquire(companyId);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({
+          error: err.message,
+          code: "record_upload_spool_busy",
+        });
+        return;
+      }
+      throw err;
+    }
+
+    let tempDir: string | null = null;
+    try {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-record-upload-"));
       try {
-        await runSingleFileUpload(req, res, tempDir);
+        await runSingleFileUpload(req, res, tempDir, spoolLease);
       } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({
+            error: err.message,
+            code: "record_upload_spool_busy",
+          });
+          return;
+        }
         if (err instanceof multer.MulterError) {
           if (err.code === "LIMIT_FILE_SIZE") {
             res.status(422).json({
@@ -617,7 +712,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
 
       const file = (
         req as Request & {
-          file?: { mimetype: string; path: string; size: number; originalname: string };
+          file?: { mimetype: string; path: string; size: number; originalname: string; sha256?: string };
         }
       ).file;
       if (!file) {
@@ -697,7 +792,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
               contentType,
               body: createReadStream(file.path),
               byteSize: file.size,
-              sha256: await hashFileSha256(file.path),
+              sha256: file.sha256!,
               sourceFile: file.path,
             });
 
@@ -739,7 +834,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         throw err;
       }
     } finally {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
     }
   });
 

@@ -18009,7 +18009,14 @@ async function createRunnerdBackendWithinSessionClaim(
       ? (filePath, maxBytes) => readRemoteWorkspaceApiFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, filePath, maxBytes })
       : undefined,
     streamRemoteApiFile: !pluginTask && remoteTarget && remoteCommandRunner
-      ? (filePath, maxBytes) => streamRemoteWorkspaceFileToTemp({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, filePath, maxBytes })
+      ? (filePath, maxBytes, onBytesWritten) =>
+          streamRemoteWorkspaceFileToTemp({
+            runner: remoteCommandRunner,
+            workspaceRoot: remoteTarget.remoteCwd,
+            filePath,
+            maxBytes,
+            onBytesWritten,
+          })
       : undefined,
     currentWakeComments: currentWakeComments ?? undefined,
     chatAttachmentReadScope: input.chatAttachmentReadScope,

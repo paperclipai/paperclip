@@ -9,9 +9,27 @@ import { badRequest, HttpError } from "../../errors.js";
 
 export const MAX_REMOTE_DELIVERABLE_BYTES = MAX_ATTACHMENT_BYTES;
 export const REMOTE_FILE_STREAM_CHUNK_BYTES = 2 * 1024 * 1024;
+const REMOTE_CHUNK_HEADER_OVERHEAD_BYTES = 1024;
 const PREFIX = "paperclip_runner_file_handoff_";
 const READ_TIMEOUT_MS = 10_000;
 const CHUNK_READ_TIMEOUT_MS = 30_000;
+
+/**
+ * Computes a chunk size that fits inside `createNativeSshCommandRunner`'s
+ * stdout limit (`4 * Math.ceil(MAX_REMOTE_DELIVERABLE_BYTES / 3)`), leaving
+ * headroom for base64 expansion and the JSON metadata header line.
+ */
+export function defaultRemoteStreamChunkBytes(
+  maxBytes: number,
+  sshDeliverableLimitBytes = MAX_REMOTE_DELIVERABLE_BYTES,
+): number {
+  const sshMaxStdout = 4 * Math.ceil(Math.max(1, sshDeliverableLimitBytes) / 3);
+  const maxRawForSsh = Math.max(
+    1,
+    Math.floor((Math.max(4, sshMaxStdout - REMOTE_CHUNK_HEADER_OVERHEAD_BYTES) * 3) / 4),
+  );
+  return Math.max(1, Math.min(REMOTE_FILE_STREAM_CHUNK_BYTES, maxRawForSsh, maxBytes));
+}
 
 export interface StreamedWorkspaceFile {
   filePath: string;
@@ -286,13 +304,17 @@ export async function streamRemoteWorkspaceFileToTemp(input: {
   filePath: string;
   maxBytes: number;
   chunkBytes?: number;
+  onBytesWritten?: (delta: number) => void;
 }): Promise<StreamedWorkspaceFile> {
   const relativePath = resolveRemoteWorkspaceRelativePath(input.workspaceRoot, input.filePath);
   const maxBytes = input.maxBytes;
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw badRequest("Invalid maximum upload size", { code: "remote_workspace_file_too_large" });
   }
-  const chunkBytes = Math.max(1, Math.min(input.chunkBytes ?? REMOTE_FILE_STREAM_CHUNK_BYTES, maxBytes));
+  const chunkBytes = Math.max(
+    1,
+    Math.min(input.chunkBytes ?? defaultRemoteStreamChunkBytes(maxBytes), maxBytes),
+  );
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-remote-upload-"));
   const tempFile = path.join(tempDir, "payload.bin");
   const cleanup = async () => {
@@ -381,6 +403,7 @@ export async function streamRemoteWorkspaceFileToTemp(input: {
         const res = await handle.write(bytes, written, bytes.length - written, offset + written);
         written += res.bytesWritten;
       }
+      input.onBytesWritten?.(bytes.length);
       hash.update(bytes);
       offset += bytes.length;
     }

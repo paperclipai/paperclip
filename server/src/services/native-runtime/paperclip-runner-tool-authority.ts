@@ -26,7 +26,7 @@ import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryRead
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
-import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
@@ -127,6 +127,7 @@ import { logActivity, persistActivity, publishActivity } from "../activity-log.j
 import { captureRunIdentity } from "../run-identity.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
 import type { StreamedWorkspaceFile } from "./remote-deliverable-file.js";
 import {
   READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION,
@@ -298,7 +299,11 @@ type Binding = {
   /** Server-derived from the run's admitted OpenAI API-key connection; never tool input. */
   imageGeneration?: { connectionId: string; grantId: string };
   readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
-  streamRemoteApiFile?: (path: string, maxBytes: number) => Promise<StreamedWorkspaceFile>;
+  streamRemoteApiFile?: (
+    path: string,
+    maxBytes: number,
+    onBytesWritten?: (delta: number) => void,
+  ) => Promise<StreamedWorkspaceFile>;
   currentWakeComments?: CurrentWakeCommentsBinding;
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   syncIssueExternalObjects?: (issueId: string) => Promise<void>;
@@ -2006,6 +2011,16 @@ export class PaperclipRunnerToolAuthority {
   ): Promise<{ filePath: string; filename: string; contentType: string; cleanup: () => Promise<void> }> {
     const maxBytes = MAX_RECORD_ATTACHMENT_BYTES;
     await this.#assertDotApiFileAccess("", { files: [file] });
+    const spoolLease = recordUploadSpoolLimiter.acquire(this.binding.companyId);
+    let leaseOwnedByCaller = false;
+
+    const wrapCleanup = (cleanup: () => Promise<void>) => async () => {
+      try {
+        await cleanup();
+      } finally {
+        spoolLease.release();
+      }
+    };
 
     const createTempTarget = async () => {
       const tempDir = await mkdtemp(join(os.tmpdir(), "paperclip-record-tool-"));
@@ -2028,6 +2043,12 @@ export class PaperclipRunnerToolAuthority {
             callback(new HttpError(422, "File exceeds the record attachment size limit", { code: errorCode }));
             return;
           }
+          try {
+            spoolLease.recordBytes(buf.length);
+          } catch (error) {
+            callback(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
           callback(null, buf);
         },
       });
@@ -2043,147 +2064,172 @@ export class PaperclipRunnerToolAuthority {
       }
     };
 
-    if (this.binding.dotRuntime && file.path) {
-      const bytes = await readWorkspaceUploadFile(this.binding.workspaceRoot!, file.path);
-      await this.#assertDotApiFileAccess("", { files: [file] });
-      const temp = await createTempTarget();
-      try {
-        await writeFile(temp.filePath, bytes, { flag: "wx", mode: 0o600 });
+    try {
+      if (this.binding.dotRuntime && file.path) {
+        const { handle } = await openWorkspaceUploadFile(this.binding.workspaceRoot!, file.path, maxBytes);
+        let temp: { filePath: string; cleanup: () => Promise<void> } | undefined;
+        try {
+          temp = await streamToTemp(
+            handle.createReadStream({ autoClose: false }),
+            maxBytes,
+            "record_attachment_too_large",
+          );
+        } finally {
+          await handle.close();
+        }
+        try {
+          await this.#assertDotApiFileAccess("", { files: [file] });
+        } catch (error) {
+          await temp.cleanup();
+          throw error;
+        }
+        leaseOwnedByCaller = true;
         return {
           filePath: temp.filePath,
           filename: basename(file.path),
           contentType: "application/octet-stream",
-          cleanup: temp.cleanup,
+          cleanup: wrapCleanup(temp.cleanup),
         };
-      } catch (error) {
-        await temp.cleanup();
-        throw error;
       }
-    }
 
-    if (file.artifactId) {
-      const asset = await assetService(this.db).getById(file.artifactId);
-      if (!asset || asset.companyId !== this.binding.companyId) {
-        throw forbidden("Artifact is not available in this company");
-      }
-      const assertArtifactAccess = async () => {
-        const current = await this.#boundContext();
-        if (!(await canActorReadAssetContent(this.db, { ...this.#privacyActor(current.run), keyScope: this.#apiScope(current) }, asset))) {
-          throw forbidden("Artifact is not available to this actor");
+      if (file.artifactId) {
+        const asset = await assetService(this.db).getById(file.artifactId);
+        if (!asset || asset.companyId !== this.binding.companyId) {
+          throw forbidden("Artifact is not available in this company");
         }
-      };
-      await assertArtifactAccess();
-      if (asset.byteSize > maxBytes) {
-        throw new HttpError(422, "Artifact exceeds the record attachment size limit", { code: "record_attachment_too_large" });
-      }
-      const timeoutMs = Math.max(this.binding.storageReadTimeoutMs ?? ARTIFACT_STORAGE_READ_TIMEOUT_MS, 10 * 60_000);
-      const signal = AbortSignal.timeout(timeoutMs);
-      let object: Awaited<ReturnType<StorageService["getObject"]>> | undefined;
-      let temp: { filePath: string; cleanup: () => Promise<void> } | undefined;
-      try {
-        object = await (this.binding.storage ?? getStorageService()).getObject(this.binding.companyId, asset.objectKey, { signal });
-        temp = await streamToTemp(object.stream, maxBytes, "record_attachment_too_large");
-      } catch (error) {
-        await temp?.cleanup();
-        if (signal.aborted) {
-          throw new HttpError(504, "Timed out streaming artifact from storage", { code: "artifact_storage_timeout" });
-        }
-        throw error;
-      } finally {
-        object?.stream.destroy();
-      }
-      try {
+        const assertArtifactAccess = async () => {
+          const current = await this.#boundContext();
+          if (!(await canActorReadAssetContent(this.db, { ...this.#privacyActor(current.run), keyScope: this.#apiScope(current) }, asset))) {
+            throw forbidden("Artifact is not available to this actor");
+          }
+        };
         await assertArtifactAccess();
-      } catch (error) {
-        await temp.cleanup();
-        throw error;
-      }
-      return {
-        filePath: temp.filePath,
-        filename: asset.originalFilename ?? "file",
-        contentType: asset.contentType,
-        cleanup: temp.cleanup,
-      };
-    }
-
-    if (this.binding.executionTargetKind === "remote") {
-      if (this.binding.streamRemoteApiFile) {
-        await this.#boundContext();
-        const streamed = await this.binding.streamRemoteApiFile(file.path!, maxBytes);
+        if (asset.byteSize > maxBytes) {
+          throw new HttpError(422, "Artifact exceeds the record attachment size limit", { code: "record_attachment_too_large" });
+        }
+        const timeoutMs = Math.max(this.binding.storageReadTimeoutMs ?? ARTIFACT_STORAGE_READ_TIMEOUT_MS, 10 * 60_000);
+        const signal = AbortSignal.timeout(timeoutMs);
+        let object: Awaited<ReturnType<StorageService["getObject"]>> | undefined;
+        let temp: { filePath: string; cleanup: () => Promise<void> } | undefined;
         try {
-          await this.#boundContext();
+          object = await (this.binding.storage ?? getStorageService()).getObject(this.binding.companyId, asset.objectKey, { signal });
+          temp = await streamToTemp(object.stream, maxBytes, "record_attachment_too_large");
         } catch (error) {
-          await streamed.cleanup();
+          await temp?.cleanup();
+          if (signal.aborted) {
+            throw new HttpError(504, "Timed out streaming artifact from storage", { code: "artifact_storage_timeout" });
+          }
+          throw error;
+        } finally {
+          object?.stream.destroy();
+        }
+        try {
+          await assertArtifactAccess();
+        } catch (error) {
+          await temp.cleanup();
           throw error;
         }
-        return {
-          filePath: streamed.filePath,
-          filename: streamed.filename,
-          contentType: "application/octet-stream",
-          cleanup: streamed.cleanup,
-        };
-      }
-      if (!this.binding.readRemoteApiFile) {
-        throw badRequest("Remote workspace file uploads are unavailable for this execution provider", {
-          code: "remote_workspace_file_upload_unavailable",
-        });
-      }
-      await this.#boundContext();
-      const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
-      await this.#boundContext();
-      if (bytes.length > RUNNER_API_MAX_BYTES) {
-        throw new HttpError(422, "Workspace file exceeds API transfer limit", { code: "workspace_file_too_large" });
-      }
-      const temp = await createTempTarget();
-      try {
-        await writeFile(temp.filePath, bytes, { flag: "wx", mode: 0o600 });
+        leaseOwnedByCaller = true;
         return {
           filePath: temp.filePath,
-          filename: basename(file.path!),
-          contentType: "application/octet-stream",
-          cleanup: temp.cleanup,
+          filename: asset.originalFilename ?? "file",
+          contentType: asset.contentType,
+          cleanup: wrapCleanup(temp.cleanup),
         };
-      } catch (error) {
-        await temp.cleanup();
-        throw error;
       }
-    }
 
-    const resolved = await workspaceFileResourceService(this.db).prepareDownload(this.binding.issueId, { path: file.path!, workspace: "auto" });
-    if ("stream" in resolved) {
+      if (this.binding.executionTargetKind === "remote") {
+        if (this.binding.streamRemoteApiFile) {
+          await this.#boundContext();
+          const streamed = await this.binding.streamRemoteApiFile(
+            file.path!,
+            maxBytes,
+            (delta) => spoolLease.recordBytes(delta),
+          );
+          try {
+            await this.#boundContext();
+          } catch (error) {
+            await streamed.cleanup();
+            throw error;
+          }
+          leaseOwnedByCaller = true;
+          return {
+            filePath: streamed.filePath,
+            filename: streamed.filename,
+            contentType: "application/octet-stream",
+            cleanup: wrapCleanup(streamed.cleanup),
+          };
+        }
+        if (!this.binding.readRemoteApiFile) {
+          throw badRequest("Remote workspace file uploads are unavailable for this execution provider", {
+            code: "remote_workspace_file_upload_unavailable",
+          });
+        }
+        await this.#boundContext();
+        const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
+        await this.#boundContext();
+        if (bytes.length > RUNNER_API_MAX_BYTES) {
+          throw new HttpError(422, "Workspace file exceeds API transfer limit", { code: "workspace_file_too_large" });
+        }
+        spoolLease.recordBytes(bytes.length);
+        const temp = await createTempTarget();
+        try {
+          await writeFile(temp.filePath, bytes, { flag: "wx", mode: 0o600 });
+          leaseOwnedByCaller = true;
+          return {
+            filePath: temp.filePath,
+            filename: basename(file.path!),
+            contentType: "application/octet-stream",
+            cleanup: wrapCleanup(temp.cleanup),
+          };
+        } catch (error) {
+          await temp.cleanup();
+          throw error;
+        }
+      }
+
+      const resolved = await workspaceFileResourceService(this.db).prepareDownload(this.binding.issueId, { path: file.path!, workspace: "auto" });
+      if ("stream" in resolved) {
+        try {
+          const temp = await streamToTemp(resolved.stream, maxBytes, "record_attachment_too_large");
+          leaseOwnedByCaller = true;
+          return {
+            filePath: temp.filePath,
+            filename: resolved.resource.title,
+            contentType: resolved.resource.contentType ?? "application/octet-stream",
+            cleanup: wrapCleanup(temp.cleanup),
+          };
+        } finally {
+          await resolved.cleanup();
+        }
+      }
+
+      const handle = await openRunnerApiWorkspaceFile(resolved.realPath);
       try {
-        const temp = await streamToTemp(resolved.stream, maxBytes, "record_attachment_too_large");
+        const stat = await handle.stat();
+        if (!stat.isFile()) {
+          throw badRequest("Workspace path must be a regular file", { code: "workspace_file_path_denied" });
+        }
+        if (stat.size > maxBytes) {
+          throw new HttpError(422, "Workspace file exceeds the record attachment size limit", {
+            code: "record_attachment_too_large",
+          });
+        }
+        const temp = await streamToTemp(handle.createReadStream({ autoClose: false }), maxBytes, "record_attachment_too_large");
+        leaseOwnedByCaller = true;
         return {
           filePath: temp.filePath,
-          filename: resolved.resource.title,
-          contentType: resolved.resource.contentType ?? "application/octet-stream",
-          cleanup: temp.cleanup,
+          filename: basename(resolved.realPath),
+          contentType: "application/octet-stream",
+          cleanup: wrapCleanup(temp.cleanup),
         };
       } finally {
-        await resolved.cleanup();
+        await handle.close();
       }
-    }
-
-    const handle = await openRunnerApiWorkspaceFile(resolved.realPath);
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile()) {
-        throw badRequest("Workspace path must be a regular file", { code: "workspace_file_path_denied" });
-      }
-      if (stat.size > maxBytes) {
-        throw new HttpError(422, "Workspace file exceeds the record attachment size limit", {
-          code: "record_attachment_too_large",
-        });
-      }
-      const temp = await streamToTemp(handle.createReadStream({ autoClose: false }), maxBytes, "record_attachment_too_large");
-      return {
-        filePath: temp.filePath,
-        filename: basename(resolved.realPath),
-        contentType: "application/octet-stream",
-        cleanup: temp.cleanup,
-      };
     } finally {
-      await handle.close();
+      if (!leaseOwnedByCaller) {
+        spoolLease.release();
+      }
     }
   }
 
