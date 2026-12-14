@@ -3,10 +3,13 @@ import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issue
 import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
+import { textAsUuid } from "../database-id-filter.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 
 const taskId = sql<string>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text,
   ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`;
+const taskIdUuid = sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId},
+  ${textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`)})`;
 const account = sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
   nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', ''))`;
 
@@ -46,7 +49,7 @@ export async function scheduledProviderWaits(db: Db, companyId: string) {
 export async function recoveredProviderRuns(db: Db, companyId: string, runIds: string[], readCondition: SQL) {
   if (!runIds.length) return [];
   return db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .innerJoin(issues, and(eq(issues.companyId, companyId), sql`${issues.id}::text = ${taskId}`))
+    .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, taskIdUuid)))
     .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds),
       eq(heartbeatRuns.errorCode, "native_provider_usage_limit"), readCondition,
       or(inArray(issues.status, ["done", "cancelled"]), providerWorkResumed, sql`exists(
@@ -179,7 +182,7 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
     taskId: issues.id, taskTitle: issues.title, identifier: issues.identifier, status: issues.status,
     holdStatus: issueRecoveryActions.status, recordedAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`, code: heartbeatRuns.errorCode,
     resumed: providerWorkResumed })
-    .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId,companyId), sql`${issues.id}::text = ${taskId}`))
+    .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId,companyId), eq(issues.id, taskIdUuid)))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
     .leftJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${heartbeatRuns.id}::text`, eq(issueRecoveryActions.cause, "native_provider_usage_limit")))
