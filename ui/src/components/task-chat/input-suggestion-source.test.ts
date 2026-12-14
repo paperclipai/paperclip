@@ -78,10 +78,25 @@ describe("input suggestion source", () => {
     });
   });
 
+  it("accepts a persisted agent reply attributed to the run's responsible person", () => {
+    const attributedReply: IssueComment = {
+      ...reply,
+      onBehalfOfUserId: scope.viewerId,
+      metadata: { version: 1, authorizationReason: "allow_scoped_agent_write", sections: [] },
+    };
+    expect(findInputSuggestion(scope, covered(attributedReply), [run], true)).toEqual({
+      sourceId: JSON.stringify(["run", "reply"]), text: suggestion,
+    });
+    expect(findInputSuggestion(scope, covered({ ...attributedReply, createdByRunId: "another-run" }), [run], true)).toBeNull();
+    expect(findInputSuggestion(scope, covered(attributedReply, {
+      ...older, id: "new-request", authorUserId: scope.viewerId, createdAt: at(4),
+    }), [run], true)).toBeNull();
+  });
+
   it.each([
     { authorUserId: "viewer" }, { authorAgentId: "other" }, { issueId: "other" },
     { companyId: "other" }, { createdByRunId: null, derivedCreatedByRunId: "run" },
-    { onBehalfOfUserId: "person" }, { authorType: "system" }, { origin: "fast_response" },
+    { authorType: "system" }, { origin: "fast_response" },
     { metadata: { version: 1, sourceChannel: "slack", sections: [] } },
     { metadata: { version: 1, authorizationReason: "allow_chat_run_presentation", sections: [] } },
     { sourceTrust: { preset: "low_trust_review", disposition: "promoted" } },

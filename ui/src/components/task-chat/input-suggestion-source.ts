@@ -93,7 +93,6 @@ export function findInputSuggestion(
       reply.createdByRunId !== run.runId || reply.authorAgentId !== run.agentId ||
       reply.authorUserId != null || time(reply.createdAt) < time(run.startedAt) ||
       (scope.generation !== null && reply.conversationSessionGeneration !== scope.generation) ||
-      reply.onBehalfOfUserId != null ||
       reply.presentation?.kind === "system_notice" || (reply.origin !== undefined && reply.origin !== "comment") ||
       reply.fastResponseRequestId || reply.sourceTrust || reply.metadata?.recoveryResponsibility || reply.metadata?.sourceChannel || reply.metadata?.chatMessage ||
       reply.metadata?.attachmentPreparation || reply.metadata?.recovery ||
