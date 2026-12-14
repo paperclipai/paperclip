@@ -1145,7 +1145,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       .where(
         and(
           eq(chatActions.companyId, input.companyId),
-          eq(chatActions.kind, "inbound_wakeup"),
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
           sql`${chatActions.payload}->>'issueId' = ${issue.id}`,
           inArray(
             sql<string>`${chatActions.payload}->>'commentId'`,
@@ -1333,30 +1333,33 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       });
     }
     if (!destination) throw failedChatRetryDenied();
-    const newestSource = ordered.reduce(
-      (latest, action) =>
-        action.createdAt > latest ? action.createdAt : latest,
-      first.createdAt,
-    );
-    const [newer] = await tx
-      .select({ id: chatActions.id })
-      .from(chatActions)
-      .where(
-        and(
-          eq(chatActions.companyId, input.companyId),
-          eq(chatActions.conversationId, first.conversationId),
-          eq(chatActions.kind, "inbound_wakeup"),
-          notInArray(
-            chatActions.id,
-            ordered.map((action) => action.id),
+    if (!input.publication) {
+      const newestSource = ordered.reduce(
+        (latest, action) =>
+          action.createdAt > latest ? action.createdAt : latest,
+        first.createdAt,
+      );
+      const [newer] = await tx
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, input.companyId),
+            sql`${chatActions.payload}->>'issueId' = ${issue.id}`,
+            sql`${chatActions.kind} = 'inbound_wakeup'`,
+            eq(chatActions.conversationId, first.conversationId),
+            notInArray(
+              chatActions.id,
+              ordered.map((action) => action.id),
+            ),
+            gte(chatActions.createdAt, newestSource),
+            sql`exists (select 1 from agent_wakeup_requests newer_admission where newer_admission.id = ${chatActions.id}
+          and newer_admission.company_id = ${input.companyId}::uuid and newer_admission.status <> 'skipped')`,
           ),
-          gte(chatActions.createdAt, newestSource),
-          sql`exists (select 1 from agent_wakeup_requests newer_admission where newer_admission.id = ${chatActions.id}
-        and newer_admission.company_id = ${input.companyId}::uuid and newer_admission.status <> 'skipped')`,
-        ),
-      )
-      .limit(1);
-    if (newer && !input.publication) throw failedChatRetryDenied();
+        )
+        .limit(1);
+      if (newer) throw failedChatRetryDenied();
+    }
     const scope = {
       failedRunId: failedRun.id,
       sourceWakeupRequestId: failedRun.wakeupRequestId,
