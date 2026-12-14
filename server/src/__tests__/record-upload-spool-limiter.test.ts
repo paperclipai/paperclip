@@ -65,6 +65,31 @@ describe("createRecordUploadSpoolLimiter", () => {
     parent.release();
     expect(limiter.snapshot()).toEqual({ activeCount: 0, activeBytes: 0, activeCompanies: 0 });
   });
+
+  it("keeps the shared slot occupied when the parent releases before the child finishes", () => {
+    const limiter = createRecordUploadSpoolLimiter(() => ({
+      maxConcurrent: 1,
+      maxPerCompany: 1,
+      maxTotalBytes: 1000,
+    }));
+
+    const parent = limiter.acquire("company-a");
+    parent.recordBytes(300);
+    const child = limiter.acquire("company-a", parent.token);
+    child.recordBytes(300);
+
+    // Parent times out and releases while HTTP route child is still uploading
+    parent.release();
+    expect(limiter.snapshot()).toEqual({ activeCount: 1, activeBytes: 300, activeCompanies: 1 });
+    expect(() => limiter.acquire("company-a")).toThrow(/Too many concurrent record uploads/);
+    expect(() => limiter.acquire("company-a", parent.token)).toThrow(/Too many concurrent record uploads/);
+
+    // Once the child also finishes, the slot is freed
+    child.release();
+    expect(limiter.snapshot()).toEqual({ activeCount: 0, activeBytes: 0, activeCompanies: 0 });
+    const next = limiter.acquire("company-a");
+    next.release();
+  });
 });
 
 describe("openWorkspaceUploadFile", () => {

@@ -16,6 +16,12 @@ export interface RecordUploadSpoolLimits {
   maxTotalBytes: number;
 }
 
+interface SharedSpoolSlot {
+  companyId: string;
+  refs: number;
+  parentActive: boolean;
+}
+
 function positiveIntEnv(name: string, fallback: number): number {
   const raw = Number(process.env[name]);
   return Number.isSafeInteger(raw) && raw > 0 ? raw : fallback;
@@ -38,7 +44,7 @@ export function createRecordUploadSpoolLimiter(
   let activeCount = 0;
   let activeBytes = 0;
   const activeByCompany = new Map<string, number>();
-  const activeParents = new Map<string, { companyId: string }>();
+  const activeParents = new Map<string, SharedSpoolSlot>();
 
   function busyError(message: string): HttpError {
     return new HttpError(429, message, {
@@ -47,14 +53,28 @@ export function createRecordUploadSpoolLimiter(
     });
   }
 
+  function releaseSlotRef(slot: SharedSpoolSlot): void {
+    slot.refs = Math.max(0, slot.refs - 1);
+    if (slot.refs > 0) return;
+    activeCount = Math.max(0, activeCount - 1);
+    const remaining = (activeByCompany.get(slot.companyId) ?? 1) - 1;
+    if (remaining <= 0) {
+      activeByCompany.delete(slot.companyId);
+    } else {
+      activeByCompany.set(slot.companyId, remaining);
+    }
+  }
+
   return {
     acquire(companyId: string, parentLeaseToken?: string | null): RecordUploadSpoolLease {
       const limits = getLimits();
-      const parent =
+      const parentSlot =
         parentLeaseToken && typeof parentLeaseToken === "string"
           ? activeParents.get(parentLeaseToken)
           : undefined;
-      const inheritsSlot = Boolean(parent && parent.companyId === companyId);
+      const inheritsSlot = Boolean(
+        parentSlot && parentSlot.parentActive && parentSlot.companyId === companyId,
+      );
 
       if (!inheritsSlot) {
         const companyCount = activeByCompany.get(companyId) ?? 0;
@@ -67,10 +87,15 @@ export function createRecordUploadSpoolLimiter(
       }
 
       const token = randomUUID();
-      if (!inheritsSlot) {
+      let slot: SharedSpoolSlot;
+      if (inheritsSlot && parentSlot) {
+        parentSlot.refs += 1;
+        slot = parentSlot;
+      } else {
+        slot = { companyId, refs: 1, parentActive: true };
         activeCount += 1;
         activeByCompany.set(companyId, (activeByCompany.get(companyId) ?? 0) + 1);
-        activeParents.set(token, { companyId });
+        activeParents.set(token, slot);
       }
 
       let leasedBytes = 0;
@@ -93,15 +118,10 @@ export function createRecordUploadSpoolLimiter(
           activeBytes = Math.max(0, activeBytes - leasedBytes);
           leasedBytes = 0;
           if (!inheritsSlot) {
+            slot.parentActive = false;
             activeParents.delete(token);
-            activeCount = Math.max(0, activeCount - 1);
-            const remaining = (activeByCompany.get(companyId) ?? 1) - 1;
-            if (remaining <= 0) {
-              activeByCompany.delete(companyId);
-            } else {
-              activeByCompany.set(companyId, remaining);
-            }
           }
+          releaseSlotRef(slot);
         },
       };
     },
