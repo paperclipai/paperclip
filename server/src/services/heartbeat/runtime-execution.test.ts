@@ -619,19 +619,23 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       pricingProvenance: { source: "rate_card" }, usage: { inputTokens: 1000, outputTokens: 100000 } });
   });
 
-  it.each(["expected", "wrong"])("finalizes a plugin worktree through its owner (branch: %s)", async branch => {
+  it.each(["expected", "renamed", "detached", "pinned-mismatch"] as const)("finalizes a plugin worktree through its owner (branch: %s)", async branch => {
     const { input } = await fixture(true);
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: input.agent.companyId,
       name: "Plugin worktree", providerType: "plugin", providerRef: "provider:opaque-worktree", cwd: "/workspaces/plugin-only",
-      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch" }).returning();
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch",
+      ...(branch === "pinned-mismatch" ? { metadata: { workspaceProviderBranchMode: "existing" } } : {}) }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const inspectedBranchName = branch === "expected" ? "task-branch"
+      : branch === "renamed" ? "fix/descriptive-branch"
+        : branch === "detached" ? null : "other-branch";
     const inspect = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({ kind: "inspection",
-      branchName: branch === "expected" ? "task-branch" : "other-branch", headSha: "a".repeat(40),
+      branchName: inspectedBranchName, headSha: "a".repeat(40),
       hasDirtyTrackedFiles: true, hasUntrackedFiles: false, hasLocalOnlyData: true, isMergedIntoBase: false, remotelyRecoverable: false });
     try {
       const result = executeHeartbeatRuntime(db, input);
-      if (branch === "expected") {
+      if (branch === "expected" || branch === "renamed") {
         await expect(result).resolves.toMatchObject({ dispatched: true });
         expect(await finalizations()).toMatchObject([{ status: "succeeded" }]);
       } else {
@@ -748,7 +752,10 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     const binding = { pluginId: storage.pluginId, projectId: storage.input.projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: storage.input.projectWorkspaceId, sourceRevision: "revision", workspaceRef: "provider:remote-vm-worktree" };
     const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: input.agent.companyId, projectId: binding.projectId, projectWorkspaceId: binding.projectWorkspaceId, sourceIssueId: issue.id,
       name: "Remote VM plugin worktree", providerType: runnerTaskOwned ? "adapter_managed" : "plugin", providerRef: runnerTaskOwned ? null : binding.workspaceRef, cwd: runnerTaskOwned ? home : null,
-      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: runnerTaskOwned ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } } : { workspaceProvider: binding } }).returning();
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch",
+      metadata: runnerTaskOwned
+        ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } }
+        : { workspaceProvider: binding, ...(mode === "plugin-branch-mismatch" ? { workspaceProviderBranchMode: "existing" } : {}) } }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true,
