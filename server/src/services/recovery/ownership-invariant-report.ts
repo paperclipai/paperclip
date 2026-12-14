@@ -4,6 +4,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   statusDecisions,
@@ -629,6 +630,13 @@ async function checkVisibleNextAction(db: Db, now: Date, limit: number): Promise
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         isNull(issueRecoveryActions.resolvedAt)))),
       notExists(parkedResponseWakeWait(db)),
+      // A pending, non-dismissed thread interaction is a visible next action:
+      // resolving it wakes the assignee. Kind- and policy-agnostic on purpose.
+      notExists(db.select({ one: sql`1` }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, issues.companyId),
+        eq(issueThreadInteractions.issueId, issues.id),
+        eq(issueThreadInteractions.status, "pending"),
+        isNull(issueThreadInteractions.dismissedAt)))),
     )).orderBy(asc(issues.updatedAt), asc(issues.id)).limit(limit).offset(offset);
     rows.push(...page);
     if (page.length < limit) break;
