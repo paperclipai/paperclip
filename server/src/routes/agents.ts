@@ -1,5 +1,6 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -7417,7 +7418,13 @@ export function agentRoutes(
       verifiedCompanyScopeReadId: companyId,
     });
     const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
-    const payload = runs.map((run, index) => (readDecisions[index] ? run : redactHeartbeatRunListRow(run)));
+    // A Paperclip support session gets the unreadable shape for runs that
+    // used the owner's Google Workspace connections.
+    const googleRuns = isCloudSupportSession(req.actor)
+      ? await runsThatUsedGoogleWorkspace(db, companyId, runs.map((run) => run.id))
+      : null;
+    const payload = runs.map((run, index) =>
+      (readDecisions[index] && !googleRuns?.has(run.id) ? run : redactHeartbeatRunListRow(run)));
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     res.json(
       preloadedRegistries
