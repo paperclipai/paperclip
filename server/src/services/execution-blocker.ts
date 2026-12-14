@@ -1,8 +1,15 @@
-import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
+import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
-import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
+import {
+  classifyCandidateAction,
+  executionBlockerRowCandidateSql,
+  isOwnNativeResume,
+  legacyShutdownBeforeDispatchExclusionSql,
+  neverStartedDispatchCancellationExclusionSql,
+  verifyCandidateRecoveryActions,
+} from "./execution-blocker-candidates.js";
 import { and, desc, eq, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
@@ -163,56 +170,6 @@ const restoreHoldCausesSql = sql.join(
 );
 const legacyWorkspaceRecoverySchemaSql = sql.raw(`'${LEGACY_WORKSPACE_RECOVERY_SCHEMA.replaceAll("'", "''")}'`);
 
-function legacyShutdownBeforeDispatchExclusionSql() {
-  return sql`(${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation' and exists (
-    select 1 from ${heartbeatRuns}
-    where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
-      and ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
-      and ${issueRecoveryActions.sourceIssueId} = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
-      and ${legacyShutdownBeforeDispatchCondition()}
-      and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
-      and ${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null
-  ))`;
-}
-
-function neverStartedDispatchCancellationExclusionSql() {
-  return sql`(${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation' and exists (
-    select 1 from ${heartbeatRuns}
-    where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
-      and ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
-      and ${issueRecoveryActions.sourceIssueId} = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
-      and (${heartbeatRuns.issueId} is null or ${heartbeatRuns.issueId} = ${issueRecoveryActions.sourceIssueId})
-      and ${neverStartedDispatchCancellationPredicate()}
-      and ${heartbeatRuns.errorCode} <> 'issue_continuation_waiting_on_review'
-      and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
-      and coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${legacyWorkspaceRecoverySchemaSql}
-  ))`;
-}
-
-function unreconciledNativeExportRowCandidateSql() {
-  return and(
-    sql`${issueRecoveryActions.cause} in (${restoreHoldCausesSql})`,
-    or(
-      and(
-        or(
-          inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.resolutionNote, "new_source_execution_path")),
-        ),
-        sql`${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction' is null`,
-      ),
-      and(
-        eq(issueRecoveryActions.status, "resolved"),
-        sql`${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction'->>'schema' = 'paperclip.workspace-reconstruction.v1'`,
-        sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-      ),
-    ),
-  )!;
-}
-
-function executionBlockerRowCandidateSql() {
-  return or(unreconciledNativeExportRowCandidateSql(), effectiveReconciliationHoldPredicate())!;
-}
-
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
 export function executionBlockerPredicate() {
   return and(
@@ -366,36 +323,6 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
  * reconciliation cause here, and its same-run resume is what settles it.
  * Strictly true or false, because callers negate it.
  */
-function isOwnNativeResume(action: BlockerAction, resumingNativeRunId: string | null | undefined): boolean {
-  if (!resumingNativeRunId) return false;
-  return (
-    action.status === "active" &&
-    action.wakePolicy?.kind === "resume_native_run" &&
-    action.wakePolicy?.runId === resumingNativeRunId &&
-    action.evidence.runId === resumingNativeRunId
-  );
-}
-
-function classifyCandidateAction(action: BlockerAction) {
-  const isExportCause = NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET.has(action.cause);
-  const isLegacyReconciliation = action.cause === "legacy_execution_requires_reconciliation";
-  const hasUnsafeArchive = action.evidence.workspaceRestoreFailure === "restore_unsafe_archive";
-  const workspaceRestoreRecovery = action.evidence.workspaceRestoreRecovery as { schema?: unknown } | null | undefined;
-  const hasLegacyRestoreSchema = workspaceRestoreRecovery?.schema === LEGACY_WORKSPACE_RECOVERY_SCHEMA;
-  const needsRestoreReleaseCheck = hasLegacyRestoreSchema && !hasUnsafeArchive;
-  const needsLegacyNonRestoreExclusions = isLegacyReconciliation && !hasUnsafeArchive && !hasLegacyRestoreSchema;
-  const needsLegacyShutdownExclusion = isLegacyReconciliation && !hasUnsafeArchive && workspaceRestoreRecovery == null;
-  return {
-    isExportCause,
-    isLegacyReconciliation,
-    isRestoreHold: isExportCause || hasUnsafeArchive || hasLegacyRestoreSchema,
-    needsRestoreReleaseCheck,
-    needsLegacyNonRestoreExclusions,
-    needsLegacyShutdownExclusion,
-    needsSqlVerification: isExportCause || isLegacyReconciliation || needsRestoreReleaseCheck,
-  };
-}
-
 const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET: ReadonlySet<string> = new Set(
   NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES,
 );
@@ -726,39 +653,6 @@ export async function listExecutionBlockersForIssues(
       if (entry.meta.needsSqlVerification) toVerify.push(entry);
     }
 
-    const verifyCandidateActions = () => {
-      if (!toVerify.length) return Promise.resolve([] as Array<{ id: string }>);
-      const predicates: (SQL | undefined)[] = [
-        eq(issueRecoveryActions.companyId, companyId),
-        toVerify.length === 1
-          ? eq(issueRecoveryActions.id, toVerify[0]!.action.id)
-          : inArray(issueRecoveryActions.id, toVerify.map((entry) => entry.action.id)),
-      ];
-      if (toVerify.some((e) => e.meta.isLegacyReconciliation)) {
-        predicates.push(not(conversationRecoveryActionPredicate()!));
-      }
-      if (toVerify.some((e) => e.meta.needsLegacyNonRestoreExclusions)) {
-        predicates.push(
-          not(preDispatchExecutionWaitRecoveryActionPredicate()),
-          not(neverStartedDispatchCancellationExclusionSql()),
-        );
-      }
-      if (toVerify.some((e) => e.meta.needsLegacyShutdownExclusion)) {
-        predicates.push(not(legacyShutdownBeforeDispatchExclusionSql()));
-      }
-      const anyExport = toVerify.some((e) => e.meta.isExportCause);
-      const allExport = toVerify.every((e) => e.meta.isExportCause);
-      if (anyExport) {
-        predicates.push(allExport
-          ? unreconciledNativeExportPredicate()
-          : or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()));
-      }
-      if (toVerify.some((e) => e.meta.needsRestoreReleaseCheck)) {
-        predicates.push(not(restoreHoldReleasedForCurrentOwnerPredicate()));
-      }
-      return db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(...predicates));
-    };
-
     const resetPairs = uniqueIds.flatMap((id) => {
       const commentId = options?.conversationResetCommentIds?.get(id);
       return conversationByIssue.get(id)?.conversationAgentId && commentId ? [{ issueId: id, commentId }] : [];
@@ -770,7 +664,7 @@ export async function listExecutionBlockersForIssues(
     });
 
     const [verifiedRows, resetComments, boundaryComments] = await Promise.all([
-      verifyCandidateActions(),
+      verifyCandidateRecoveryActions(db, companyId, toVerify, restoreHoldReleasedForCurrentOwnerPredicate),
       resetPairs.length ? db.select({ id: issueComments.id, issueId: issueComments.issueId, authorUserId: issueComments.authorUserId, deletedAt: issueComments.deletedAt, body: issueComments.body })
         .from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, [...new Set(resetPairs.map((p) => p.issueId))]), inArray(issueComments.id, [...new Set(resetPairs.map((p) => p.commentId))]))) : [],
       boundaryPairs.length ? db.select({ id: issueComments.id, issueId: issueComments.issueId, createdAt: issueComments.createdAt })
