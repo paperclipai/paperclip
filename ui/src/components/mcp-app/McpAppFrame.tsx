@@ -76,8 +76,6 @@ export function McpAppFrame({
   const [generation, setGeneration] = useState(0);
   const srcDoc = useMemo(() => mcpAppDocument(resource.html, resource.csp), [resource.html, resource.csp]);
   const policy = useMemo(() => buildMcpAppCsp(resource.csp), [resource.csp]);
-  // Set when the frame host reports the view's document written and loaded.
-  const documentWritten = useRef(false);
   // A refetch of the same view hands over new object identities. The host reads
   // the latest values through refs, so it lives exactly as long as its document.
   const latest = useRef({ callTool, toolInput, toolResult, displayMode, onRequestDisplayMode, proposeMessage, updateModelContext });
@@ -138,14 +136,11 @@ export function McpAppFrame({
     let loads = 0;
     let navigatedAway = false;
     // An srcdoc frame loads once with the view's document. A frame host loads
-    // itself and then the view's document; only loads after the host reports
-    // the view written can mean the frame left it.
-    const viaFrameHost = usesSandboxedFrameHost();
-    documentWritten.current = false;
+    // itself, then the view's document; any later load means the frame left it.
+    const expectedLoads = usesSandboxedFrameHost() ? 2 : 1;
     const onLoad = () => {
-      if (viaFrameHost && !documentWritten.current) return;
       loads += 1;
-      if (loads > (viaFrameHost ? 0 : 1) && !navigatedAway) {
+      if (loads > expectedLoads && !navigatedAway) {
         navigatedAway = true;
         host.teardown("The view left its document");
         setGeneration((value) => value + 1);
@@ -199,7 +194,6 @@ export function McpAppFrame({
       title={title}
       html={srcDoc}
       policy={policy}
-      onDocumentWritten={() => { documentWritten.current = true; }}
       referrerPolicy="no-referrer"
       allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'"
       data-testid="mcp-app-frame"

@@ -143,14 +143,15 @@ describe("McpAppFrame", () => {
       expect(post).toHaveBeenCalledTimes(1);
       expect(post.mock.calls[0]![0]).toMatchObject({ type: "paperclip:sandboxed-frame-document", html: expect.stringContaining("<p>cards</p>") });
 
-      // The host's own load and the written document's load keep the channel.
+      // The host's own load and the written document's load keep the channel,
+      // however late the document finishes loading its resources.
       await act(async () => {
-        iframe.dispatchEvent(new Event("load"));
         iframe.dispatchEvent(new Event("load"));
         fromView(iframe, { type: "paperclip:sandboxed-frame-written" });
         fromView(iframe, { jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
         fromView(iframe, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "RefreshMeetingCards", arguments: {} } });
         await new Promise((resolve) => setTimeout(resolve, 0));
+        iframe.dispatchEvent(new Event("load"));
       });
       expect(callTool).toHaveBeenCalledTimes(1);
       expect(frame(container)).toBe(iframe);

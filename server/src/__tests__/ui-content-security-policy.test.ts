@@ -59,7 +59,7 @@ describe("board UI Content-Security-Policy", () => {
 
   it("adds the browser error-reporting origin without its key", () => {
     const policy = directives(buildUiContentSecurityPolicy(SHELL, { nonce: "n", sentryDsn: "https://public@o1.ingest.example.io/42" }));
-    expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://o1.ingest.example.io"]);
+    expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://registry.npmjs.org", "https://o1.ingest.example.io"]);
   });
 
   it("accepts operator sources for known directives only", () => {
@@ -75,7 +75,7 @@ describe("board UI Content-Security-Policy", () => {
     });
     expect(invalid).toEqual(["frame-ancestors *", "img-src 'unsafe-inline'", "x"]);
     const policy = directives(buildUiContentSecurityPolicy(SHELL, { nonce: "n", extraSources: extra }));
-    expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://api.example.com", "wss://rt.example.com"]);
+    expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://registry.npmjs.org", "https://api.example.com", "wss://rt.example.com"]);
   });
 
   it("publishes the nonce to the app in the document head", () => {

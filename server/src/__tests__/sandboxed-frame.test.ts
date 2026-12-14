@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
+import { ADAPTER_PARSER_WORKER_BOOTSTRAP, ADAPTER_PARSER_WORKER_PATH } from "@paperclipai/shared/adapter-parser-worker";
 import { ANNOUNCEMENT_ANIMATION_CSP, buildMcpAppCsp, normalizeSandboxedFramePolicy, sandboxedFrameUrl } from "@paperclipai/shared";
 import { SANDBOXED_FRAME_BOOTSTRAP, sandboxedFrameHostPolicy, sandboxedFrameRoutes } from "../routes/sandboxed-frame.js";
 
@@ -52,5 +53,13 @@ describe("sandboxed frame host", () => {
       expect((await request(app).get(sandboxedFrameUrl(policy))).status, policy).toBe(400);
     }
     expect((await request(app).get("/_paperclip/sandboxed-frame")).status).toBe(400);
+  });
+
+  it("serves the adapter parser Worker under its own policy: evaluation only, no loads or network", async () => {
+    const response = await request(app).get(ADAPTER_PARSER_WORKER_PATH);
+    expect(response.status).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/javascript");
+    expect(response.headers["content-security-policy"]).toBe("default-src 'none'; script-src 'unsafe-eval'");
+    expect(response.text).toBe(ADAPTER_PARSER_WORKER_BOOTSTRAP);
   });
 });

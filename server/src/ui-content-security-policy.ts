@@ -128,7 +128,8 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
     directive("img-src", "'self'", "data:", "blob:", "https:"),
     directive("font-src", "'self'", "data:"),
     directive("media-src", "'self'", "data:", "blob:"),
-    directive("connect-src", "'self'", "wss:", sentryOrigin, ...(options.devConnectSources ?? [])),
+    // registry.npmjs.org: the adapter manager reads public package versions.
+    directive("connect-src", "'self'", "wss:", "https://registry.npmjs.org", sentryOrigin, ...(options.devConnectSources ?? [])),
     directive("frame-src", "'self'", BROWSER_USE_LIVE_VIEW_ORIGIN),
     directive("worker-src", "'self'", "blob:"),
     "manifest-src 'self'",
