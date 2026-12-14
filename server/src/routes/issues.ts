@@ -10523,10 +10523,10 @@ export function issueRoutes(
       createdFrom,
       rawStalledDependencies,
     ] = await Promise.all([
-      timing.time("project_goal", () =>
+      timing.time("project_goal", async () =>
         typeof svc.getIssueProjectAndGoal === "function"
-          ? svc.getIssueProjectAndGoal(issue)
-          : resolveIssueProjectAndGoal(issue, { workspaceProvider: false }),
+          ? await svc.getIssueProjectAndGoal(issue)
+          : await resolveIssueProjectAndGoal(issue, { workspaceProvider: false }),
       ),
       timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
       timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false, issue })),

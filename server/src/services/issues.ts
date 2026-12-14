@@ -55,13 +55,14 @@ import {
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
-import { executionWorkspaceService, readExecutionWorkspaceConfig } from "./execution-workspaces.js";
-import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
-import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import {
-  selectConfiguredRuntimeServiceRows,
-  selectCurrentRuntimeServiceRows,
-} from "./workspace-runtime-read-model.js";
+  executionWorkspaceService,
+  selectEffectiveRuntimeServicesForExecutionWorkspace,
+  toExecutionWorkspace,
+  toExecutionWorkspaceRuntimeService,
+} from "./execution-workspaces.js";
+import { deriveProjectCodebase, toProjectWorkspace } from "./projects.js";
+import { selectCurrentRuntimeServiceRows } from "./workspace-runtime-read-model.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
@@ -193,7 +194,6 @@ import type {
   IssueWatchdogSummary,
   LabelFilterExpr,
   LowTrustBoundary,
-  ProjectCodebase,
   ProjectExecutionWorkspacePolicy,
   ProjectGoalRef,
   ProjectManagedByPlugin,
@@ -16186,25 +16186,6 @@ export function issueService(db: Db) {
       const toDate = (value: string | Date): Date => (value instanceof Date ? value : new Date(value));
       const toNullableDate = (value: string | Date | null | undefined): Date | null =>
         value == null ? null : toDate(value);
-      const normalizeCwd = (value: unknown): string | null => {
-        if (typeof value !== "string") return null;
-        const trimmed = value.trim();
-        if (!trimmed || trimmed === "/__paperclip_repo_only__") return null;
-        return trimmed;
-      };
-      const deriveRepoName = (repoUrl: string | null): string | null => {
-        if (!repoUrl) return null;
-        const trimmed = repoUrl.trim();
-        if (!trimmed) return null;
-        try {
-          const parsed = new URL(trimmed);
-          const cleanedPath = parsed.pathname.replace(/\/+$/, "");
-          const repoName = cleanedPath.split("/").filter(Boolean).pop()?.replace(/\.git$/i, "") ?? "";
-          return repoName || null;
-        } catch {
-          return null;
-        }
-      };
       type GoalJsonRow = {
         id: string;
         company_id: string;
@@ -16410,49 +16391,36 @@ export function issueService(db: Db) {
 
       const projectGoalRefs: ProjectGoalRef[] = Array.isArray(record?.project_goals) ? record.project_goals : [];
       const workspaceRows = Array.isArray(record?.project_workspaces) ? record.project_workspaces : [];
-      const workspaces: ProjectWorkspace[] = workspaceRows.map((ws) => ({
-        id: ws.id,
-        companyId: ws.company_id,
-        projectId: ws.project_id,
-        name: ws.name,
-        sourceType: ws.source_type as ProjectWorkspace["sourceType"],
-        cwd: normalizeCwd(ws.cwd),
-        repoUrl: ws.repo_url ?? null,
-        repoRef: ws.repo_ref ?? null,
-        defaultRef: ws.default_ref ?? ws.repo_ref ?? null,
-        visibility: ws.visibility as ProjectWorkspace["visibility"],
-        setupCommand: ws.setup_command ?? null,
-        cleanupCommand: ws.cleanup_command ?? null,
-        remoteProvider: ws.remote_provider ?? null,
-        remoteWorkspaceRef: ws.remote_workspace_ref ?? null,
-        sharedWorkspaceKey: ws.shared_workspace_key ?? null,
-        metadata: ws.metadata ?? null,
-        runtimeConfig: readProjectWorkspaceRuntimeConfig(ws.metadata ?? null),
-        isPrimary: ws.is_primary,
-        runtimeServices: [],
-        createdAt: toDate(ws.created_at),
-        updatedAt: toDate(ws.updated_at),
-      }));
+      const workspaces: ProjectWorkspace[] = workspaceRows.map((ws) =>
+        toProjectWorkspace({
+          id: ws.id,
+          companyId: ws.company_id,
+          projectId: ws.project_id,
+          name: ws.name,
+          sourceType: ws.source_type,
+          cwd: ws.cwd,
+          repoUrl: ws.repo_url,
+          repoRef: ws.repo_ref,
+          defaultRef: ws.default_ref,
+          visibility: ws.visibility,
+          setupCommand: ws.setup_command,
+          cleanupCommand: ws.cleanup_command,
+          remoteProvider: ws.remote_provider,
+          remoteWorkspaceRef: ws.remote_workspace_ref,
+          sharedWorkspaceKey: ws.shared_workspace_key,
+          metadata: ws.metadata,
+          isPrimary: ws.is_primary,
+          createdAt: toDate(ws.created_at),
+          updatedAt: toDate(ws.updated_at),
+        }),
+      );
       const primaryWorkspace = workspaces.find((ws) => ws.isPrimary) ?? workspaces[0] ?? null;
-      const repoUrl = primaryWorkspace?.repoUrl ?? null;
-      const repoName = deriveRepoName(repoUrl);
-      const localFolder = primaryWorkspace?.cwd ?? null;
-      const managedFolder = resolveManagedProjectWorkspaceDir({
+      const codebase = deriveProjectCodebase({
         companyId: proj.company_id,
         projectId: proj.id,
-        repoName,
+        primaryWorkspace,
+        fallbackWorkspaces: workspaces,
       });
-      const codebase: ProjectCodebase = {
-        workspaceId: primaryWorkspace?.id ?? null,
-        repoUrl,
-        repoRef: primaryWorkspace?.repoRef ?? null,
-        defaultRef: primaryWorkspace?.defaultRef ?? null,
-        repoName,
-        localFolder,
-        managedFolder,
-        effectiveLocalFolder: localFolder ?? managedFolder,
-        origin: localFolder ? "local_folder" : "managed_checkout",
-      };
       const managedRow = record?.managed_by_plugin ?? null;
       const managedByPlugin: ProjectManagedByPlugin | null = managedRow
         ? {
@@ -16688,91 +16656,21 @@ export function issueService(db: Db) {
         updatedAt: toDate(row.updated_at),
       });
 
-      const execRows = selectCurrentRuntimeServiceRows(
-        (Array.isArray(record?.exec_runtime_services) ? record.exec_runtime_services : []).map(mapRuntimeRow),
-      );
-      const projRows = selectCurrentRuntimeServiceRows(
-        (Array.isArray(record?.proj_runtime_services) ? record.proj_runtime_services : []).map(mapRuntimeRow),
-      );
-      const rawMetadata = ew.metadata ?? null;
-      const executionConfig = readExecutionWorkspaceConfig(rawMetadata);
-      const usesInherited = ew.mode === "shared_workspace" && Boolean(ew.project_workspace_id) && !executionConfig?.workspaceRuntime;
-      let effectiveRows: Array<typeof workspaceRuntimeServices.$inferSelect & { configIndex?: number | null }>;
-      if (!usesInherited) {
-        const workspaceRuntime = executionConfig?.workspaceRuntime ?? null;
-        effectiveRows = workspaceRuntime
-          ? selectConfiguredRuntimeServiceRows(execRows, workspaceRuntime, {
-              fallbackScopeTypes: ["execution_workspace"],
-            })
-          : execRows;
-      } else {
-        const workspaceRuntime = readProjectWorkspaceRuntimeConfig(record?.project_workspace_metadata ?? null)?.workspaceRuntime ?? null;
-        const effectiveProj = selectConfiguredRuntimeServiceRows(projRows, workspaceRuntime);
-        const executionScoped = selectConfiguredRuntimeServiceRows(
-          execRows.filter((entry) => entry.scopeType !== "project_workspace"),
-          workspaceRuntime,
-        );
-        effectiveRows = [...effectiveProj, ...executionScoped].sort(
-          (left, right) =>
-            (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
-            (right.configIndex ?? Number.MAX_SAFE_INTEGER),
-        );
-      }
-
-      const runtimeServices: WorkspaceRuntimeService[] = effectiveRows.map((row) => ({
-        id: row.id,
-        companyId: row.companyId,
-        projectId: row.projectId ?? null,
-        projectWorkspaceId: row.projectWorkspaceId ?? null,
-        executionWorkspaceId: row.executionWorkspaceId ?? null,
-        issueId: row.issueId ?? null,
-        scopeType: row.scopeType as WorkspaceRuntimeService["scopeType"],
-        scopeId: row.scopeId ?? null,
-        serviceName: row.serviceName,
-        status: row.status as WorkspaceRuntimeService["status"],
-        lifecycle: row.lifecycle as WorkspaceRuntimeService["lifecycle"],
-        reuseKey: row.reuseKey ?? null,
-        command: row.command ?? null,
-        cwd: row.cwd ?? null,
-        port: row.port ?? null,
-        url: row.url ?? null,
-        provider: row.provider as WorkspaceRuntimeService["provider"],
-        providerRef: row.providerRef ?? null,
-        ownerAgentId: row.ownerAgentId ?? null,
-        startedByRunId: row.startedByRunId ?? null,
-        lastUsedAt: row.lastUsedAt,
-        startedAt: row.startedAt,
-        stoppedAt: row.stoppedAt ?? null,
-        stopPolicy: (row.stopPolicy as Record<string, unknown> | null) ?? null,
-        healthStatus: row.healthStatus as WorkspaceRuntimeService["healthStatus"],
-        exposure: (row.exposure as WorkspaceRuntimeService["exposure"]) ?? null,
-        configIndex: row.configIndex ?? null,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      }));
-
-      let metadata = rawMetadata;
-      if (metadata?.workspaceProviderPreparationPlacement !== undefined) {
-        metadata = { ...metadata };
-        delete metadata.workspaceProviderPreparationPlacement;
-      }
-
-      return {
+      const workspaceRow: typeof executionWorkspaces.$inferSelect = {
         id: ew.id,
         companyId: ew.company_id,
         projectId: ew.project_id ?? null,
         projectWorkspaceId: ew.project_workspace_id ?? null,
         sourceIssueId: ew.source_issue_id ?? null,
-        mode: ew.mode as ExecutionWorkspace["mode"],
-        strategyType: ew.strategy_type as ExecutionWorkspace["strategyType"],
+        mode: ew.mode,
+        strategyType: ew.strategy_type,
         name: ew.name,
-        status: ew.status as ExecutionWorkspace["status"],
-        deliveryState: "unknown",
+        status: ew.status,
         cwd: ew.cwd ?? null,
         repoUrl: ew.repo_url ?? null,
         baseRef: ew.base_ref ?? null,
         branchName: ew.branch_name ?? null,
-        providerType: ew.provider_type as ExecutionWorkspace["providerType"],
+        providerType: ew.provider_type,
         providerRef: ew.provider_ref ?? null,
         derivedFromExecutionWorkspaceId: ew.derived_from_execution_workspace_id ?? null,
         lastUsedAt: toDate(ew.last_used_at),
@@ -16780,12 +16678,27 @@ export function issueService(db: Db) {
         closedAt: toNullableDate(ew.closed_at),
         cleanupEligibleAt: toNullableDate(ew.cleanup_eligible_at),
         cleanupReason: ew.cleanup_reason ?? null,
-        config: executionConfig,
-        metadata,
-        runtimeServices,
+        metadata: ew.metadata ?? null,
         createdAt: toDate(ew.created_at),
         updatedAt: toDate(ew.updated_at),
       };
+
+      const execRows = selectCurrentRuntimeServiceRows(
+        (Array.isArray(record?.exec_runtime_services) ? record.exec_runtime_services : []).map(mapRuntimeRow),
+      );
+      const projRows = selectCurrentRuntimeServiceRows(
+        (Array.isArray(record?.proj_runtime_services) ? record.proj_runtime_services : []).map(mapRuntimeRow),
+      );
+      const effectiveRows = selectEffectiveRuntimeServicesForExecutionWorkspace(
+        workspaceRow,
+        execRows,
+        projRows,
+        record?.project_workspace_metadata ?? null,
+      );
+      return toExecutionWorkspace(
+        workspaceRow,
+        effectiveRows.map(toExecutionWorkspaceRuntimeService),
+      );
     },
 
     assertReassignmentStorageCompatible: (

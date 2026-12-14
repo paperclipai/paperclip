@@ -1272,6 +1272,12 @@ function toRuntimeService(
   };
 }
 
+export function toExecutionWorkspaceRuntimeService(
+  row: WorkspaceRuntimeServiceRow & { configIndex?: number | null },
+): WorkspaceRuntimeService {
+  return toRuntimeService(row);
+}
+
 function toExecutionWorkspace(
   row: ExecutionWorkspaceRow,
   runtimeServices: WorkspaceRuntimeService[] = [],
@@ -1389,6 +1395,41 @@ function noActiveRuntimeServicesForWorkspaceCondition(row: ExecutionWorkspaceRow
   return sql`not exists (select 1 from ${workspaceRuntimeServices} where ${activeServiceConditions})`;
 }
 
+export function selectEffectiveRuntimeServicesForExecutionWorkspace(
+  row: ExecutionWorkspaceRow,
+  executionRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
+  projectRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
+  projectWorkspaceMetadata: Record<string, unknown> | null,
+): Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }> {
+  if (!usesInheritedProjectRuntimeServices(row)) {
+    const workspaceRuntime = readExecutionWorkspaceConfig(
+      (row.metadata as Record<string, unknown> | null) ?? null,
+    )?.workspaceRuntime ?? null;
+    return workspaceRuntime
+      ? selectConfiguredRuntimeServiceRows(executionRuntimeServiceRows, workspaceRuntime, {
+          fallbackScopeTypes: ["execution_workspace"],
+        })
+      : executionRuntimeServiceRows;
+  }
+
+  const workspaceRuntime = readProjectWorkspaceRuntimeConfig(projectWorkspaceMetadata)?.workspaceRuntime ?? null;
+  const effectiveProjectRows = selectConfiguredRuntimeServiceRows(
+    projectRuntimeServiceRows,
+    workspaceRuntime,
+  );
+  const executionScopedRows = selectConfiguredRuntimeServiceRows(
+    executionRuntimeServiceRows.filter(
+      (runtimeService) => runtimeService.scopeType !== "project_workspace",
+    ),
+    workspaceRuntime,
+  );
+  return [...effectiveProjectRows, ...executionScopedRows].sort(
+    (left, right) =>
+      (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
+      (right.configIndex ?? Number.MAX_SAFE_INTEGER),
+  );
+}
+
 async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   db: RuntimeServiceReadDb,
   companyId: string,
@@ -1425,59 +1466,23 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
           )
       : Promise.resolve([]),
   ]);
-  const projectRuntimeConfigByWorkspaceId = new Map(
+  const projectWorkspaceMetadataById = new Map(
     projectWorkspaceRows.map((row) => [
       row.id,
-      readProjectWorkspaceRuntimeConfig((row.metadata as Record<string, unknown> | null) ?? null)?.workspaceRuntime
-        ?? null,
-    ]),
-  );
-  const effectiveProjectRuntimeServices = new Map(
-    uniqueProjectWorkspaceIds.map((projectWorkspaceId) => [
-      projectWorkspaceId,
-      selectConfiguredRuntimeServiceRows(
-        projectRuntimeServices.get(projectWorkspaceId) ?? [],
-        projectRuntimeConfigByWorkspaceId.get(projectWorkspaceId) ?? null,
-      ),
+      (row.metadata as Record<string, unknown> | null) ?? null,
     ]),
   );
 
   return new Map(
-    rows.map((row) => {
-      if (!usesInheritedProjectRuntimeServices(row)) {
-        const runtimeServiceRows = executionRuntimeServices.get(row.id) ?? [];
-        const workspaceRuntime = readExecutionWorkspaceConfig(
-          (row.metadata as Record<string, unknown> | null) ?? null,
-        )?.workspaceRuntime ?? null;
-        return [
-          row.id,
-          workspaceRuntime
-            ? selectConfiguredRuntimeServiceRows(runtimeServiceRows, workspaceRuntime, {
-                // Runtime rows created before shared services defaulted to project-workspace
-                // scope remain valid for configs owned directly by an execution workspace.
-                fallbackScopeTypes: ["execution_workspace"],
-              })
-            : runtimeServiceRows,
-        ] as const;
-      }
-
-      const workspaceRuntime = projectRuntimeConfigByWorkspaceId.get(row.projectWorkspaceId!) ?? null;
-      const executionScopedRows = selectConfiguredRuntimeServiceRows(
-        (executionRuntimeServices.get(row.id) ?? []).filter(
-          (runtimeService) => runtimeService.scopeType !== "project_workspace",
-        ),
-        workspaceRuntime,
-      );
-      const effectiveRows = [
-        ...(effectiveProjectRuntimeServices.get(row.projectWorkspaceId!) ?? []),
-        ...executionScopedRows,
-      ].sort(
-        (left, right) =>
-          (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
-          (right.configIndex ?? Number.MAX_SAFE_INTEGER),
-      );
-      return [row.id, effectiveRows] as const;
-    }),
+    rows.map((row) => [
+      row.id,
+      selectEffectiveRuntimeServicesForExecutionWorkspace(
+        row,
+        executionRuntimeServices.get(row.id) ?? [],
+        row.projectWorkspaceId ? (projectRuntimeServices.get(row.projectWorkspaceId) ?? []) : [],
+        row.projectWorkspaceId ? (projectWorkspaceMetadataById.get(row.projectWorkspaceId) ?? null) : null,
+      ),
+    ] as const),
   );
 }
 
