@@ -77,6 +77,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableConferenceRoomChat: z.boolean().default(false),
   enableClassicTaskInterface: z.boolean().default(false),
   enableLegacyComposerSubmit: z.boolean().default(false),
+  enableReplySuggestions: z.boolean().default(false),
   enableIssuePlanDecompositions: z.boolean().default(false),
   enableExperimentalFileViewer: z.boolean().default(false),
   enableExternalObjects: z.boolean().default(false),
