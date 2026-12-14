@@ -1,6 +1,6 @@
 {
-  "id": "13f00657-e1bf-401e-a98f-6cd9dfc32aa4",
-  "prevId": "db5b1fb9-9997-4bb3-b642-354deff06bd3",
+  "id": "cafb7061-5962-45b9-9fb5-3519b4a05405",
+  "prevId": "1c43c6de-4740-4878-a62a-fb0516a74e76",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -31133,6 +31133,76 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "environment_leases_legacy_shutdown_pending_idx": {
+          "name": "environment_leases_legacy_shutdown_pending_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"metadata\"->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_live_status_id_idx": {
+          "name": "environment_leases_live_status_id_idx",
+          "columns": [
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"status\" not in ('released', 'expired', 'failed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_retained_orphan_candidate_idx": {
+          "name": "environment_leases_retained_orphan_candidate_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"cleanup_status\" = 'success'\n        and \"environment_leases\".\"heartbeat_run_id\" is not null\n        and \"environment_leases\".\"provider\" is not null\n        and \"environment_leases\".\"provider_lease_id\" is not null\n        and ((\"environment_leases\".\"status\" = 'released' and \"environment_leases\".\"lease_policy\" = 'ephemeral'\n          and \"environment_leases\".\"metadata\" ? 'orphanedRunLeaseRecovery'\n          and \"environment_leases\".\"metadata\" ? 'sandboxStopAndRetainReceipt')\n        or (\"environment_leases\".\"lease_policy\" = 'reuse_by_environment' and \"environment_leases\".\"status\" in ('released', 'failed')\n          and \"environment_leases\".\"metadata\"#>>'{remoteExecutionTermination,state}' = 'stopped')\n        or (\"environment_leases\".\"status\" = 'retained' and \"environment_leases\".\"lease_policy\" = 'reuse_by_environment'\n          and \"environment_leases\".\"execution_workspace_id\" is not null))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_orphan_login_idx": {
+          "name": "environment_leases_orphan_login_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"environment_leases\".\"status\" = 'active' or \"environment_leases\".\"cleanup_status\" = 'failed')\n        and \"environment_leases\".\"environment_id\" is not null\n        and \"environment_leases\".\"provider_lease_id\" is not null\n        and jsonb_typeof(\"environment_leases\".\"metadata\"->'adapterLoginSessionId') = 'string'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -33168,6 +33238,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "execution_workspaces_abandoned_epochs_idx": {
+          "name": "execution_workspaces_abandoned_epochs_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"execution_workspaces\".\"metadata\" ? 'remoteWorkspaceAbandonedEpochs'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -39112,6 +39204,38 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_runs_native_workspace_sync_prepared_idx": {
+          "name": "heartbeat_runs_native_workspace_sync_prepared_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runner_profile_json\"->'nativeWorkspaceSync'->>'state' = 'prepared'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_remote_workspace_prepared_idx": {
+          "name": "heartbeat_runs_remote_workspace_prepared_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"runner_profile_json\"->'remoteWorkspace'->>'state' = 'prepared'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -43919,6 +44043,66 @@
           ],
           "isUnique": false,
           "where": "\"issue_recovery_actions\".\"cause\" IN ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted') OR (\"issue_recovery_actions\".\"evidence\" ->> 'workspaceRestoreFailure') = 'restore_unsafe_archive' OR ((\"issue_recovery_actions\".\"evidence\" -> 'workspaceRestoreRecovery') ->> 'schema') = 'paperclip.workspace-restore-recovery.v1'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_held_fresh_continuation_idx": {
+          "name": "issue_recovery_actions_held_fresh_continuation_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"evidence\"->'executionReconciliation' is null and \"issue_recovery_actions\".\"evidence\"->'freshContinuation' is null and \"issue_recovery_actions\".\"owner_user_id\" is null and (\"issue_recovery_actions\".\"status\" in ('active', 'escalated') or \"issue_recovery_actions\".\"evidence\"->'automaticRecovery'->>'replay' = 'blocked' or \"issue_recovery_actions\".\"evidence\"#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_legacy_reconciliation_hold_idx": {
+          "name": "issue_recovery_actions_legacy_reconciliation_hold_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"cause\" = 'legacy_execution_requires_reconciliation' and not (\"issue_recovery_actions\".\"evidence\" ? 'systemRecovery') and (\"issue_recovery_actions\".\"status\" in ('active', 'escalated') or \"issue_recovery_actions\".\"evidence\"->'automaticRecovery'->>'replay' = 'blocked')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_pending_continuation_delivery_idx": {
+          "name": "issue_recovery_actions_pending_continuation_delivery_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"status\" = 'resolved' and \"issue_recovery_actions\".\"evidence\"->>'continuationDelivery' = 'pending'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -52295,6 +52479,104 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.plugin_availability_notifications": {
+      "name": "plugin_availability_notifications",
+      "schema": "",
+      "columns": {
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "delivery_key": {
+          "name": "delivery_key",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "plugin_name": {
+          "name": "plugin_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "email": {
+          "name": "email",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sent_at": {
+          "name": "sent_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "plugin_availability_notifications_company_sent_idx": {
+          "name": "plugin_availability_notifications_company_sent_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "sent_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "plugin_availability_notifications_issue_id_issues_id_fk": {
+          "name": "plugin_availability_notifications_issue_id_issues_id_fk",
+          "tableFrom": "plugin_availability_notifications",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "issue_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "plugin_availability_notifications_company_id_companies_id_fk": {
+          "name": "plugin_availability_notifications_company_id_companies_id_fk",
+          "tableFrom": "plugin_availability_notifications",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
