@@ -213,19 +213,19 @@ async function loadAncestorIssueRows(
   const rows = (await db.execute(sql`
     WITH RECURSIVE ancestors AS (
       SELECT "issues"."id" AS id, "issues"."parent_id" AS parent_id, "issues"."identifier" AS identifier,
-             "issues"."title" AS title, "issues"."updated_at" AS updated_at, ARRAY["issues"."id"] AS path
+             "issues"."title" AS title, "issues"."updated_at" AS updated_at
       FROM "issues"
       WHERE "issues"."company_id" = ${companyId}::uuid
         AND "issues"."id" = ANY(string_to_array(${seedIssueIds.join(",")}, ',')::uuid[])
         ${readClause}
-      UNION ALL
+      UNION
       SELECT "issues"."id" AS id, "issues"."parent_id" AS parent_id, "issues"."identifier" AS identifier,
-             "issues"."title" AS title, "issues"."updated_at" AS updated_at, ancestors.path || "issues"."id" AS path
+             "issues"."title" AS title, "issues"."updated_at" AS updated_at
       FROM "issues"
       INNER JOIN ancestors ON "issues"."id" = ancestors.parent_id AND "issues"."company_id" = ${companyId}::uuid
-      WHERE ancestors.parent_id IS NOT NULL AND NOT ("issues"."id" = ANY(ancestors.path)) ${readClause}
+      WHERE ancestors.parent_id IS NOT NULL ${readClause}
     )
-    SELECT DISTINCT ON (id) id, parent_id, identifier, title, updated_at FROM ancestors
+    SELECT id, parent_id, identifier, title, updated_at FROM ancestors
   `)) as unknown as Array<{
     id: string;
     parent_id: string | null;

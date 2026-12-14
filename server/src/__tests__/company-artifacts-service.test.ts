@@ -1,4 +1,3 @@
-import { Readable } from "node:stream";
 import express from "express";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
@@ -23,10 +22,13 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import {
+  createArtifactsTestStorageService as createStorageService,
+  seedArtifactPreviewTreeFixture,
+} from "./helpers/company-artifacts-fixtures.js";
 import { errorHandler } from "../middleware/index.js";
 import { companyRoutes } from "../routes/companies.js";
 import { companyArtifactsService } from "../services/company-artifacts.js";
-import type { StorageService } from "../storage/types.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -35,25 +37,6 @@ if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping embedded Postgres company artifacts tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
   );
-}
-
-function createStorageService(files: Record<string, Buffer> = {}): StorageService {
-  return {
-    provider: "local_disk",
-    putFile: vi.fn(),
-    getObject: vi.fn(async (_companyId, objectKey, options) => {
-      const body = files[objectKey] ?? Buffer.alloc(0);
-      const range = options?.range;
-      const ranged = range ? body.subarray(range.start, range.end + 1) : body;
-      return {
-        stream: Readable.from(ranged),
-        contentType: "text/plain",
-        contentLength: ranged.length,
-      };
-    }),
-    headObject: vi.fn(),
-    deleteObject: vi.fn(),
-  };
 }
 
 describeEmbeddedPostgres("companyArtifactsService", () => {
@@ -946,143 +929,25 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
   });
 
   it("hydrates text attachment and document previews only for returned pages across ungrouped, task, and parent_task modes", async () => {
-    const companyId = "31111111-1111-4111-8111-111111111111";
-    const agentId = "32222222-2222-4222-8222-222222222222";
-    const projectId = "33333333-3333-4333-8333-333333333333";
-
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Paperclip",
-      issuePrefix: "PAP",
-      requireBoardApprovalForNewAgents: false,
-    });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer" });
-    await db.insert(projects).values({ id: projectId, companyId, name: "Core", status: "in_progress" });
-
-    const rootCount = 15;
-    const baseMs = Date.parse("2026-03-01T00:00:00.000Z");
-    const files: Record<string, Buffer> = {};
-    const issueRows: Array<typeof issues.$inferInsert> = [];
-    const assetRows: Array<typeof assets.$inferInsert> = [];
-    const attachmentRows: Array<typeof issueAttachments.$inferInsert> = [];
-    const docRows: Array<typeof documents.$inferInsert> = [];
-    const issueDocRows: Array<typeof issueDocuments.$inferInsert> = [];
-    const rootIds: string[] = [];
-    const grandchildIds: string[] = [];
-
-    for (let i = 0; i < rootCount; i += 1) {
-      const hex = String(i + 1).padStart(4, "0");
-      const rootId = `40000000-0000-4000-8000-00000000${hex}`;
-      const childId = `41000000-0000-4000-8000-00000000${hex}`;
-      const grandchildId = `42000000-0000-4000-8000-00000000${hex}`;
-      rootIds.push(rootId);
-      grandchildIds.push(grandchildId);
-
-      issueRows.push(
-        {
-          id: rootId,
-          companyId,
-          projectId,
-          identifier: `PAP-${i * 3 + 1}`,
-          title: `Root ${i + 1}`,
-          status: "done",
-          priority: "medium",
-        },
-        {
-          id: childId,
-          companyId,
-          projectId,
-          parentId: rootId,
-          identifier: `PAP-${i * 3 + 2}`,
-          title: `Child ${i + 1}`,
-          status: "done",
-          priority: "medium",
-        },
-        {
-          id: grandchildId,
-          companyId,
-          projectId,
-          parentId: childId,
-          identifier: `PAP-${i * 3 + 3}`,
-          title: `Grandchild ${i + 1}`,
-          status: "done",
-          priority: "medium",
-        },
-      );
-
-      const assetId = `43000000-0000-4000-8000-00000000${hex}`;
-      const attachmentId = `44000000-0000-4000-8000-00000000${hex}`;
-      const objectKey = `tree-note-${i + 1}.txt`;
-      files[objectKey] = Buffer.from(`Text body for tree ${i + 1}`);
-      assetRows.push({
-        id: assetId,
-        companyId,
-        provider: "local_disk",
-        objectKey,
-        contentType: "text/plain",
-        byteSize: files[objectKey]!.length,
-        sha256: `sha-tree-${i + 1}`,
-        originalFilename: objectKey,
-        createdByAgentId: agentId,
-      });
-      attachmentRows.push({
-        id: attachmentId,
-        companyId,
-        issueId: grandchildId,
-        assetId,
-        updatedAt: new Date(baseMs + i * 120_000),
-      });
-
-      const docId = `45000000-0000-4000-8000-00000000${hex}`;
-      docRows.push({
-        id: docId,
-        companyId,
-        title: `Doc ${i + 1}`,
-        latestBody: `# Report ${i + 1}\n\nSummary body for document ${i + 1}.`,
-        createdByAgentId: agentId,
-        updatedAt: new Date(baseMs + i * 120_000 + 60_000),
-      });
-      issueDocRows.push({
-        companyId,
-        issueId: childId,
-        documentId: docId,
-        key: `report-${i + 1}`,
-        updatedAt: new Date(baseMs + i * 120_000 + 60_000),
-      });
-    }
-
-    await db.insert(issues).values(issueRows);
-    await db.insert(assets).values(assetRows);
-    await db.insert(issueAttachments).values(attachmentRows);
-    await db.insert(documents).values(docRows);
-    await db.insert(issueDocuments).values(issueDocRows);
-
+    const { companyId, files, rootIds, grandchildIds } = await seedArtifactPreviewTreeFixture(db);
     const storage = createStorageService(files);
     const svc = companyArtifactsService(db, storage);
 
     const ungrouped = await svc.list(companyId, { limit: 3 });
     expect(ungrouped.artifacts).toHaveLength(3);
     expect(ungrouped.nextCursor).toEqual(expect.any(String));
-    const ungroupedTextCount = ungrouped.artifacts.filter((artifact) => artifact.source === "attachment").length;
-    expect(storage.getObject).toHaveBeenCalledTimes(ungroupedTextCount);
-    expect(ungrouped.artifacts.find((artifact) => artifact.source === "document")?.previewText)
-      .toBe("Report 15 Summary body for document 15.");
-    expect(ungrouped.artifacts.find((artifact) => artifact.source === "attachment")?.previewText)
-      .toBe("Text body for tree 15");
+    expect(storage.getObject).toHaveBeenCalledTimes(ungrouped.artifacts.filter((a) => a.source === "attachment").length);
+    expect(ungrouped.artifacts.find((a) => a.source === "document")?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(ungrouped.artifacts.find((a) => a.source === "attachment")?.previewText).toBe("Text body for tree 15");
 
     vi.mocked(storage.getObject).mockClear();
     const byTask = await svc.list(companyId, { groupBy: "task", limit: 2 });
     expect(byTask.artifacts).toEqual([]);
     expect(byTask.groups).toHaveLength(2);
     expect(byTask.nextCursor).toEqual(expect.any(String));
-    const taskPreviewTextCount = (byTask.groups ?? [])
-      .flatMap((group) => group.previewArtifacts)
-      .filter((artifact) => artifact.source === "attachment").length;
-    expect(storage.getObject).toHaveBeenCalledTimes(taskPreviewTextCount);
-    expect(byTask.groups?.[0]?.previewArtifacts[0]?.previewText)
-      .toBe("Report 15 Summary body for document 15.");
-    expect(byTask.groups?.[1]?.previewArtifacts[0]?.previewText)
-      .toBe("Text body for tree 15");
+    expect(storage.getObject).toHaveBeenCalledTimes((byTask.groups ?? []).flatMap((g) => g.previewArtifacts).filter((a) => a.source === "attachment").length);
+    expect(byTask.groups?.[0]?.previewArtifacts[0]?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(byTask.groups?.[1]?.previewArtifacts[0]?.previewText).toBe("Text body for tree 15");
 
     vi.mocked(storage.getObject).mockClear();
     const byParent = await svc.list(companyId, { groupBy: "parent_task", limit: 2 });
@@ -1094,29 +959,14 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
       count: group.count,
       previews: group.previewArtifacts.map((artifact) => artifact.previewText),
     }))).toEqual([
-      {
-        id: rootIds[14],
-        count: 2,
-        previews: ["Report 15 Summary body for document 15.", "Text body for tree 15"],
-      },
-      {
-        id: rootIds[13],
-        count: 2,
-        previews: ["Report 14 Summary body for document 14.", "Text body for tree 14"],
-      },
+      { id: rootIds[14], count: 2, previews: ["Report 15 Summary body for document 15.", "Text body for tree 15"] },
+      { id: rootIds[13], count: 2, previews: ["Report 14 Summary body for document 14.", "Text body for tree 14"] },
     ]);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
 
     vi.mocked(storage.getObject).mockClear();
-    const selectedParent = await svc.list(companyId, {
-      groupBy: "parent_task",
-      groupIssueId: grandchildIds[14],
-      limit: 1,
-    });
-    expect(selectedParent.selectedGroup).toMatchObject({
-      id: `parent_task:${rootIds[14]}`,
-      count: 2,
-    });
+    const selectedParent = await svc.list(companyId, { groupBy: "parent_task", groupIssueId: grandchildIds[14], limit: 1 });
+    expect(selectedParent.selectedGroup).toMatchObject({ id: `parent_task:${rootIds[14]}`, count: 2 });
     expect(selectedParent.artifacts).toHaveLength(1);
     expect(selectedParent.artifacts[0]?.previewText).toBe("Report 15 Summary body for document 15.");
     expect(selectedParent.selectedGroup?.previewArtifacts[1]?.previewText).toBe("Text body for tree 15");
