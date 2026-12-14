@@ -2,7 +2,7 @@ import {
   ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
   ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
   TASK_RETRY_WAKE_REASON,
-} from "../../modules/wake-queue/index.js";
+} from "../../lib/wake-reasons.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 
 export { ISSUE_CONTINUATION_NEEDED_WAKE_REASON };
