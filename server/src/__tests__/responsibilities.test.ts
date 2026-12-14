@@ -31,7 +31,11 @@ import {
   routines,
   routineTriggers,
 } from "@paperclipai/db";
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import {
+  ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+  RESPONSIBILITY_LOOSE_LIST_LIMIT,
+  RESPONSIBILITY_LOOSE_TASK_LIMIT,
+} from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { responsibilityAreaRoutes } from "../routes/responsibility-areas.js";
@@ -1397,11 +1401,13 @@ describeEmbeddedPostgres("responsibility routes", () => {
         status: "in_progress",
         targetDate: isoDaysFromNow(-3),
       }).returning();
-      await db.insert(projects).values({
-        companyId: company.id,
-        name: "Loose Project",
-        status: "in_progress",
-      });
+      await db.insert(projects).values(
+        Array.from({ length: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2 }, (_, idx) => ({
+          companyId: company.id,
+          name: `Loose Project ${String(idx).padStart(2, "0")}`,
+          status: "in_progress",
+        })),
+      );
       const [sharedTask] = await db.insert(issues).values({
         companyId: company.id,
         title: "Shared blocked task",
@@ -1417,12 +1423,14 @@ describeEmbeddedPostgres("responsibility routes", () => {
         priority: "medium",
         updatedAt: new Date(Date.now() + 10_000),
       }).returning();
-      await db.insert(issues).values({
-        companyId: company.id,
-        title: "Loose open task",
-        status: "todo",
-        priority: "medium",
-      });
+      await db.insert(issues).values(
+        Array.from({ length: RESPONSIBILITY_LOOSE_TASK_LIMIT + 2 }, (_, idx) => ({
+          companyId: company.id,
+          title: `Loose open task ${idx}`,
+          status: "todo",
+          priority: "medium",
+        })),
+      );
       const [sharedRoutine] = await db.insert(routines).values({
         companyId: company.id,
         title: "Daily check",
@@ -1430,6 +1438,14 @@ describeEmbeddedPostgres("responsibility routes", () => {
         assigneeAgentId: agentA.id,
         projectId: sharedProject!.id,
       }).returning();
+      await db.insert(routines).values(
+        Array.from({ length: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2 }, (_, idx) => ({
+          companyId: company.id,
+          title: `Loose routine ${String(idx).padStart(2, "0")}`,
+          status: "active",
+          assigneeAgentId: agentA.id,
+        })),
+      );
       await db.insert(routineRuns).values({
         companyId: company.id,
         routineId: sharedRoutine!.id,
@@ -1474,10 +1490,13 @@ describeEmbeddedPostgres("responsibility routes", () => {
         lateProjects: 1,
       });
       expect(overview.body.loose).toMatchObject({
-        projectCount: 1,
-        openTaskCount: 1,
-        routineCount: 0,
+        projectCount: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2,
+        openTaskCount: RESPONSIBILITY_LOOSE_TASK_LIMIT + 2,
+        routineCount: RESPONSIBILITY_LOOSE_LIST_LIMIT + 2,
       });
+      expect(overview.body.loose.projects).toHaveLength(RESPONSIBILITY_LOOSE_LIST_LIMIT);
+      expect(overview.body.loose.tasks).toHaveLength(RESPONSIBILITY_LOOSE_TASK_LIMIT);
+      expect(overview.body.loose.routines).toHaveLength(RESPONSIBILITY_LOOSE_LIST_LIMIT);
       const firstRollup = (overview.body.responsibilities as Array<{ id: string; rollup: { workSummary: Array<{ kind: string; refId: string | null }> } }>)
         .find((item) => item.id === first.id)?.rollup;
       const blockedOrder = firstRollup?.workSummary.filter((s) => s.kind === "task_blocked").map((s) => s.refId);
