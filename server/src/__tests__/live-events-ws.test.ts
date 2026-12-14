@@ -185,6 +185,22 @@ describe("setupLiveEventsWebSocketServer", () => {
     expect(resolveCloudActor).not.toHaveBeenCalled();
   });
 
+  it("keeps a query-string credential out of upgrade socket error logs", async () => {
+    const server = new EventEmitter();
+    setupLiveEventsWebSocketServer(server as never, {} as never, { deploymentMode: "authenticated" });
+    const socket = new FakeUpgradeSocket();
+
+    server.emit("upgrade", createUpgradeRequest({ url: "/api/companies/company-1/events/ws?token=pk_secret_key" }), socket as unknown as Duplex, Buffer.alloc(0));
+    socket.emitSocketError(new Error("read ECONNRESET"));
+    await flushPromises();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/api/companies/company-1/events/ws" }),
+      "live websocket upgrade socket error",
+    );
+    expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain("pk_secret_key");
+  });
+
   it("authorizes a cloud-proxied browser for a company in its membership scope", async () => {
     const server = new EventEmitter();
     const resolveSessionFromHeaders = vi.fn(async () => null);
