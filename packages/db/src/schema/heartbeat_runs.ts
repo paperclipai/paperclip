@@ -343,5 +343,9 @@ export const heartbeatRuns = pgTable(
         sql`${table.runtimeMode} = 'legacy' AND ${table.status} = 'cancelled' AND (${table.resultJson} ->> 'queuedCommentInterruptQueueId') IS NOT NULL`,
       )
       .concurrently(),
+    nativeQuestionCancellationIdx: index("heartbeat_runs_native_question_cancellation_idx")
+      .on(table.id, table.companyId)
+      .where(sql`${table.contextSnapshot} -> 'nativeQuestionCancellation' IS NOT NULL AND ${table.status} IN ('queued', 'running', 'scheduled_retry', 'failed')`)
+      .concurrently(),
   }),
 );
