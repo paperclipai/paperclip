@@ -182,7 +182,8 @@ describe("assigned MCP runner tools", () => {
     const assigned = await createAssignedMcpTools({ ...f, delivery: "on_demand" });
     const call = (name: string) => assigned.execute({ tool: callName, arguments: { name, arguments: {} } });
     const pending = { data: { status: "received", receipt: null } };
-    const published = { data: { status: "processed", receipt: { summaryUrl: "https://example.invalid/review" } } };
+    const data = { status: "processed", receipt: { summaryUrl: "https://example.invalid/review" } };
+    const published = { content: JSON.stringify(data), data };
     f.executeTool.mockResolvedValueOnce({ status: "completed", result: pending });
     await expect(call(submit.name)).resolves.toEqual(pending);
     f.executeTool.mockResolvedValueOnce({ status: "completed", result: published });

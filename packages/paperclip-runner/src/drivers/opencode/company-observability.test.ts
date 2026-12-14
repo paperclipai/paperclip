@@ -85,10 +85,12 @@ it("bounds rows and content and marks an interrupted active turn on close", asyn
   expect(Buffer.byteLength(JSON.stringify(bodies[0]))).toBeLessThan(1048576);
 });
 it.each([
-  ["1", true],
-  ["0", true],
-  ["1", false],
-] as const)("retains a confirmed receipt at the tool cap (content %s, confirmed %s)", async (content, confirmed) => {
+  ["raw", "1", true],
+  ["raw", "1", false],
+  ["inputText", "1", true],
+  ["inputText", "0", true],
+  ["inputText", "1", false],
+] as const)("retains a %s receipt at the tool cap (content %s, confirmed %s)", async (format, content, confirmed) => {
   const { observer, bodies } = setup({ ...environment, OTEL_LOG_TOOL_CONTENT: content });
   const name = "paperclip_call_assigned_tool";
   const reviewArgs = { name: "app_github_bot_12345678__submit_review_19185306238d", arguments: { body: "private-review-body" } };
@@ -102,9 +104,9 @@ it.each([
   dispatch("item.completed", "denied", { name, is_error: true, error: "Assigned tool unavailable" });
   dispatch("item.started", "review", { name, arguments: reviewArgs });
   const data = { receipt: { summaryUrl: "https://example.invalid/review", note: "provider-secret" }, status: "processed" };
-  dispatch("item.completed", "review", { name, result: { type: "inputText", text: JSON.stringify({
-    data, ...(confirmed ? { paperclipRetainToolReceipt: true } : {}),
-  }) } });
+  const gatewayResult = { content: JSON.stringify(data), data, ...(confirmed ? { paperclipRetainToolReceipt: true } : {}) };
+  const result = format === "raw" ? gatewayResult : { type: "inputText", text: JSON.stringify(gatewayResult) };
+  dispatch("item.completed", "review", { name, result });
   dispatch("item.completed", "later", { name, result: { paperclipRetainToolReceipt: true, output: "later receipt" }, is_error: !confirmed });
   observer.observe(event("turn.completed"));
   await observer.close();
@@ -117,7 +119,9 @@ it.each([
   const review = spanAttributes(saved[0]);
   expect(review["gen_ai.tool.name"]).toBe(name);
   if (content === "1") {
-    expect(JSON.parse(JSON.parse(String(review["braintrust.output"])).text).data).toEqual({
+    const output = JSON.parse(String(review["braintrust.output"]));
+    const receipt = format === "raw" ? output : JSON.parse(output.text);
+    expect(receipt.data).toEqual({
       receipt: { summaryUrl: "https://example.invalid/review", note: "[REDACTED]" }, status: "processed",
     });
   } else expect(review).not.toHaveProperty("braintrust.output");

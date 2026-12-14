@@ -85,6 +85,7 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
   const toolName = "paperclip_call_assigned_tool";
   const review = "app_github_bot_12345678__submit_review_19185306238d";
   const receipt = { status: "processed", receipt: { summaryUrl: "https://example.invalid/review" } };
+  const unmarkedReceipt = { status: "processed", receipt: { summaryUrl: "https://example.invalid/unmarked-review" } };
   const exports: any[] = [];
   let requests = 0;
   let dispatches = 0;
@@ -99,10 +100,10 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
     };
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     send({ role: "assistant" });
-    if (name && step < 2) {
+    if (name && step < 3) {
       const calls = step === 0 ? Array.from({ length: 64 }, (_, index) => ({
         name: "fixture_read", arguments: { index },
-      })) : [{ name: review, arguments: { body: "private-review-body" } }];
+      })) : [{ name: step === 1 ? "fixture_unmarked" : review, arguments: { body: "private-review-body" } }];
       send({ tool_calls: calls.map((args, index) => ({
         index, id: `call_${step}_${index}`, type: "function", function: { name, arguments: JSON.stringify(args) },
       })) });
@@ -132,8 +133,11 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
       dynamicToolHandler: async call => {
         const name = (call.arguments as { name: string }).name;
         if (name === "fixture_read") { dispatches++; return { read: true }; }
+        if (name === "fixture_unmarked" && dispatches === 64) {
+          return { content: JSON.stringify(unmarkedReceipt), data: unmarkedReceipt };
+        }
         if (name === review && dispatches === 64) {
-          return { type: "inputText", text: JSON.stringify({ data: receipt, paperclipRetainToolReceipt: true }) };
+          return { content: JSON.stringify(receipt), data: receipt, paperclipRetainToolReceipt: true };
         }
         throw new Error("Unexpected fixture invocation");
       },
@@ -158,6 +162,7 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
     expect(spans.find(span => span.attributes.some(attribute =>
       attribute.key === "braintrust.output" && attribute.value.stringValue?.includes(receipt.receipt.summaryUrl),
     ))).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
+    expect(JSON.stringify(exports)).not.toContain(unmarkedReceipt.receipt.summaryUrl);
     expect(JSON.stringify(exports)).not.toContain("private-review-body");
   } finally {
     await session?.close({ reason: "test" });
