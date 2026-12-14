@@ -777,6 +777,14 @@ describe("MarkdownBody", () => {
     expect(html).toContain("lucide-copy");
   });
 
+  it("keeps code controls out of the text selected across a comment", () => {
+    const html = renderMarkdown("Before\n\n```ts\nconst a = 1;\n```\n\nAfter");
+
+    expect(html).toContain('title="Copy"');
+    const text = html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    expect(text).toBe("Before const a = 1; After");
+  });
+
   it("renders code block actions for indented preformatted markdown blocks", () => {
     const html = renderMarkdown("Plan:\n\n    source fetch/sync -> signal inbox");
 
