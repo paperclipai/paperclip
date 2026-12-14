@@ -9,7 +9,7 @@ import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { verifyExistingBundledSkillRelease, verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
+import { verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
 import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
 import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-boundary.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -113,7 +113,6 @@ import type {
   CompanySkillVersionSummary,
   CompanySkillVersionCreateRequest,
   CompanySkillVersionFileInventoryEntry,
-  Folder,
   IssueAttachment,
   IssueDocument,
 } from "@paperclipai/shared";
@@ -133,7 +132,7 @@ import { issueDocumentSelect, mapIssueDocumentRow } from "./documents.js";
 import { toIssueWorkProduct } from "./work-products.js";
 import { projectService } from "./projects.js";
 import { normalizePortablePath } from "./portable-path.js";
-import { folderService, normalizeFolderSlug } from "./folders.js";
+import { folderService } from "./folders.js";
 import {
   copyCatalogSkillFile,
   getCatalogPackageMetadata,
@@ -496,39 +495,8 @@ function isMissingPathError(error: unknown): boolean {
 }
 
 function selectCompanySkillListColumns() {
-  return {
-    id: companySkills.id,
-    companyId: companySkills.companyId,
-    folderId: companySkills.folderId,
-    key: companySkills.key,
-    slug: companySkills.slug,
-    name: companySkills.name,
-    description: companySkills.description,
-    sourceType: companySkills.sourceType,
-    sourceLocator: companySkills.sourceLocator,
-    sourceRef: companySkills.sourceRef,
-    trustLevel: companySkills.trustLevel,
-    compatibility: companySkills.compatibility,
-    fileInventory: companySkills.fileInventory,
-    iconUrl: companySkills.iconUrl,
-    color: companySkills.color,
-    tagline: companySkills.tagline,
-    authorName: companySkills.authorName,
-    homepageUrl: companySkills.homepageUrl,
-    categories: companySkills.categories,
-    accessSourceId: companySkills.accessSourceId,
-    sharingScope: companySkills.sharingScope,
-    publicShareToken: companySkills.publicShareToken,
-    forkedFromSkillId: companySkills.forkedFromSkillId,
-    forkedFromCompanyId: companySkills.forkedFromCompanyId,
-    starCount: companySkills.starCount,
-    installCount: companySkills.installCount,
-    forkCount: companySkills.forkCount,
-    currentVersionId: companySkills.currentVersionId,
-    metadata: companySkills.metadata,
-    createdAt: companySkills.createdAt,
-    updatedAt: companySkills.updatedAt,
-  };
+  const { markdown: _markdown, ...listColumns } = selectCompanySkillColumns();
+  return listColumns;
 }
 
 function buildSkillReferenceIndex(skills: SkillReferenceTarget[]): SkillReferenceIndex {
@@ -578,70 +546,19 @@ function resolveDesiredSkillKeysIndexed(
   return Array.from(resolved);
 }
 
-function descendantFolderIdsFromViews(views: Folder[], folderId: string, includeSubtree: boolean): Set<string> {
-  if (!views.some((folder) => folder.id === folderId)) {
-    throw notFound("Skill folder not found");
-  }
-  if (!includeSubtree) return new Set([folderId]);
-  const children = new Map<string, string[]>();
-  for (const folder of views) {
-    if (!folder.parentId) continue;
-    const list = children.get(folder.parentId);
-    if (list) list.push(folder.id);
-    else children.set(folder.parentId, [folder.id]);
-  }
-  const result = new Set([folderId]);
-  const queue = [folderId];
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    for (const childId of children.get(current) ?? []) {
-      if (result.has(childId)) throw unprocessable("Folder hierarchy contains a cycle");
-      result.add(childId);
-      queue.push(childId);
-    }
-  }
-  return result;
-}
-
-function bundledFoldersNeedReconciliation(
+function bundledFolderAssignments(
   skills: Array<{ key: string; folderId: string | null; sourceKind: string | null }>,
-  folderViews: Folder[],
-): boolean {
-  const bundledRoot = folderViews.find((folder) => folder.systemKey === "bundled") ?? null;
-  const bySystemKey = new Map<string, Folder>();
-  const parentIds = new Set<string>();
-  for (const folder of folderViews) {
-    if (folder.systemKey && !bySystemKey.has(folder.systemKey)) {
-      bySystemKey.set(folder.systemKey, folder);
-    }
-    if (folder.parentId) parentIds.add(folder.parentId);
-  }
-  const retainedSystemKeys = new Set<string>();
+): { usedFolderIds: Set<string>; assignments: Array<{ folderId: string | null; categoryLabel: string }> } {
   const usedFolderIds = new Set<string>();
+  const assignments: Array<{ folderId: string | null; categoryLabel: string }> = [];
   for (const skill of skills) {
     if (skill.folderId) usedFolderIds.add(skill.folderId);
     const category = paperclipBundledFolderCategory(skill.key, { sourceKind: skill.sourceKind });
-    if (!category) continue;
-    if (!bundledRoot) return true;
-    const label = bundledFolderLabel(category).trim();
-    const systemKey = `bundled:${normalizeFolderSlug(label)}`;
-    retainedSystemKeys.add(systemKey);
-    const target = bySystemKey.get(systemKey);
-    if (!target || target.name !== label || skill.folderId !== target.id) return true;
-  }
-  if (!bundledRoot) return false;
-  for (const folder of folderViews) {
-    if (
-      folder.parentId === bundledRoot.id
-      && folder.systemKey?.startsWith("bundled:")
-      && !retainedSystemKeys.has(folder.systemKey)
-      && !usedFolderIds.has(folder.id)
-      && !parentIds.has(folder.id)
-    ) {
-      return true;
+    if (category) {
+      assignments.push({ folderId: skill.folderId, categoryLabel: bundledFolderLabel(category) });
     }
   }
-  return false;
+  return { usedFolderIds, assignments };
 }
 
 function hasExternalLocalPathSkills(
@@ -3498,8 +3415,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     });
     const missing = releases.filter((release) => !verifiedIds.has(release.id));
     if (missing.length === 0) return;
-    const paperclipSkill = await getById(companyId, paperclipSkillId);
-    if (!paperclipSkill) return;
+    const [paperclipSkillRow] = await db
+      .select(selectCompanySkillColumns())
+      .from(companySkills)
+      .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, paperclipSkillId)))
+      .limit(1);
+    if (!paperclipSkillRow) return;
+    const paperclipSkill = toCompanySkill(paperclipSkillRow);
     for (const release of missing) {
       const releasedAt = new Date(release.releasedAt);
       if (Number.isNaN(releasedAt.getTime())) {
@@ -3548,7 +3470,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     );
   }
 
-  async function reconcileLocalPathSkillSources(companyId: string, skillId?: string) {
+  async function reconcileLocalPathSkillSources(companyId: string, skillId?: string): Promise<boolean> {
+    let mutated = false;
     const rows = await db
       .select({
         id: companySkills.id,
@@ -3598,6 +3521,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
               updatedAt: new Date(),
             })
             .where(eq(companySkills.id, skill.id));
+          mutated = true;
         }
         continue;
       }
@@ -3613,6 +3537,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
             .update(companySkills)
             .set({ metadata, updatedAt: new Date() })
             .where(eq(companySkills.id, skill.id));
+          mutated = true;
         }
         continue;
       }
@@ -3625,7 +3550,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           await tx.delete(companySkills).where(eq(companySkills.id, skill.id));
         });
       });
+      mutated = true;
     }
+    return mutated;
   }
 
   async function ensureSkillInventoryCurrent(companyId: string) {
@@ -3675,7 +3602,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await measureRunPhase("skills.inventory.releases", () =>
         ensureBundledSkillReleases(companyId, bundledResult.paperclipSkillId, releaseSnapshots));
       await measureRunPhase("skills.inventory.folders", async () => {
-        if (bundledResult.mutated || bundledFoldersNeedReconciliation(inventoryRows, folderViews)) {
+        const folderCheck = bundledFolderAssignments(inventoryRows);
+        if (bundledResult.mutated || folderSvc.bundledCategoriesNeedReconciliation(folderViews, folderCheck.usedFolderIds, folderCheck.assignments)) {
           await reconcilePaperclipSkillFolders(companyId);
         }
       });
@@ -3731,18 +3659,19 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const existingKeysWithVersion = new Map(
       inventorySummary.map((row) => [row.key, { id: row.id, currentVersionId: row.currentVersionId }]),
     );
-    const needsInventoryRepair =
+    const folderCheck = bundledFolderAssignments(inventorySummary);
+    const needsStructuralRepair =
       allSkillRows.length === 0
       || templates.some((template) => !existingKeysWithVersion.get(template.key)?.currentVersionId)
-      || bundledFoldersNeedReconciliation(inventorySummary, initialFolderViews)
-      || hasExternalLocalPathSkills(inventorySummary);
+      || folderSvc.bundledCategoriesNeedReconciliation(initialFolderViews, folderCheck.usedFolderIds, folderCheck.assignments);
+    const needsLocalSourceReconcile = !needsStructuralRepair && hasExternalLocalPathSkills(inventorySummary);
 
     let effectiveSkillRows = allSkillRows;
     let folderViews = initialFolderViews;
     let releasesVerified = false;
     let preloadedLastEditors: Map<string, CompanySkillLastEditor | null> | null = null;
 
-    if (needsInventoryRepair) {
+    if (needsStructuralRepair) {
       await ensureSkillInventoryCurrent(companyId);
       releasesVerified = true;
       [effectiveSkillRows, folderViews] = await Promise.all([
@@ -3753,6 +3682,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           .orderBy(asc(companySkills.name), asc(companySkills.key)),
         folderSvc.listViews(companyId, "skill"),
       ]);
+    } else if (needsLocalSourceReconcile) {
+      const localMutated = await reconcileLocalPathSkillSources(companyId);
+      if (localMutated) {
+        effectiveSkillRows = await db
+          .select(selectCompanySkillListColumns())
+          .from(companySkills)
+          .where(eq(companySkills.companyId, companyId))
+          .orderBy(asc(companySkills.name), asc(companySkills.key));
+      }
     }
 
     const allowedSourceIdSet = visibleSourceIds === null ? null : new Set(visibleSourceIds);
@@ -3767,7 +3705,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       folderPath: skill.folderId ? folderPaths.get(skill.folderId) ?? null : null,
     }));
     const selectedFolderIds = query.folderId
-      ? descendantFolderIdsFromViews(folderViews, query.folderId, Boolean(query.includeSubtree))
+      ? folderSvc.descendantIdsFromViews(folderViews, query.folderId, Boolean(query.includeSubtree))
       : null;
 
     const skillIndex = buildSkillReferenceIndex(rows);
@@ -3830,10 +3768,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         wantLastEditor ? listLastEditorsBySkillId(db, companyId, items.map((item) => item.id)) : Promise.resolve(null),
       ]);
       if (verifiedReleaseIds.size < releaseSnapshots.length) {
-        await ensureSkillInventoryCurrent(companyId);
-        return list(companyId, query);
+        await ensureBundledSkillReleases(companyId, paperclipSkillId, releaseSnapshots);
+        preloadedLastEditors = wantLastEditor ? await listLastEditorsBySkillId(db, companyId, items.map((item) => item.id)) : null;
+      } else {
+        preloadedLastEditors = lastEditors;
       }
-      preloadedLastEditors = lastEditors;
     }
 
     if (wantLastEditor) {

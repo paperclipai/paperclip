@@ -14,34 +14,17 @@ export async function verifyExistingBundledSkillRelease(input: {
   expectedInventoryHash: string;
   validateInventory: (version: Version) => void | Promise<void>;
 }): Promise<boolean> {
-  const scope = and(eq(companySkillVersions.companyId, input.companyId),
-    eq(companySkillVersions.companySkillId, input.skillId), eq(companySkillVersions.releaseId, input.releaseId));
-  const [current] = await input.db.select({ id: companySkillVersions.id, inventorySha256 })
-    .from(companySkillVersions).where(scope).limit(1);
-  if (!current) return false;
-  let verified = verifiedInventories.get(input.db);
-  if (!verified) {
-    verified = new Map();
-    verifiedInventories.set(input.db, verified);
-  }
-  const previous = verified.get(current.id);
-  if (previous?.inventorySha256 === current.inventorySha256
-    && previous.expectedInventoryHash === input.expectedInventoryHash) {
-    verified.delete(current.id);
-    verified.set(current.id, previous);
-    return true;
-  }
-  const [version] = await input.db.select({ ...getTableColumns(companySkillVersions), inventorySha256 })
-    .from(companySkillVersions).where(scope).limit(1);
-  if (!version) return false;
-  await input.validateInventory(version);
-  verified.delete(version.id);
-  verified.set(version.id, { inventorySha256: version.inventorySha256, expectedInventoryHash: input.expectedInventoryHash });
-  while (verified.size > 64) {
-    const oldest = verified.keys().next().value;
-    if (oldest !== undefined) verified.delete(oldest);
-  }
-  return true;
+  const verified = await verifyExistingBundledSkillReleases({
+    db: input.db,
+    companyId: input.companyId,
+    skillId: input.skillId,
+    releases: [{
+      releaseId: input.releaseId,
+      expectedInventoryHash: input.expectedInventoryHash,
+      validateInventory: input.validateInventory,
+    }],
+  });
+  return verified.has(input.releaseId);
 }
 
 export async function verifyExistingBundledSkillReleases(input: {
