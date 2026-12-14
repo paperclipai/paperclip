@@ -12,6 +12,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
+import { visibleIssueCondition } from "../issue-visibility.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 
@@ -86,10 +87,22 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
   );
 }
 
-type DurableWaitingFacts = {
+export type DurableWaitingFacts = {
   hasBlocker: boolean;
   hasPendingInteraction: boolean;
   hasPendingApproval: boolean;
+};
+
+export type ActiveRecoveryReadinessTarget = {
+  actionId: string;
+  companyId: string;
+  issueId: string;
+};
+
+export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
+  actionId: string;
+  hasOpenChild: boolean;
+  hasNewSourcePath: boolean;
 };
 
 function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts: DurableWaitingFacts) {
@@ -106,6 +119,95 @@ function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts
             : facts.hasPendingApproval
               ? "approval"
               : null;
+}
+
+export function resolveDispositionRepairDurableWaitingState(
+  issue: DispositionRepairIssue,
+  facts: DurableWaitingFacts,
+): Pick<DispositionRepairSourceState, "hasDurableWaitingPath" | "durablePathReason"> {
+  const durablePathReason = dispositionRepairDurablePathReason(issue, facts);
+  return { hasDurableWaitingPath: durablePathReason !== null, durablePathReason };
+}
+
+export async function readActiveRecoveryReadinessBatch(
+  db: Db,
+  targets: readonly ActiveRecoveryReadinessTarget[],
+): Promise<Map<string, ActiveRecoveryReadinessFacts>> {
+  const byActionId = new Map<string, ActiveRecoveryReadinessFacts>();
+  if (targets.length === 0) return byActionId;
+
+  const actionIds = targets.map((target) => target.actionId);
+  const companyIds = targets.map((target) => target.companyId);
+  const issueIds = targets.map((target) => target.issueId);
+
+  const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`select
+    target.action_id as "actionId",
+    exists (
+      select 1 from ${issueRelations}
+      inner join ${issues} on ${issues.companyId} = ${issueRelations.companyId}
+        and ${issues.id} = ${issueRelations.issueId}
+      where ${issueRelations.companyId} = target.company_id
+        and ${issueRelations.relatedIssueId} = target.issue_id
+        and ${issueRelations.type} = 'blocks'
+        and ${issues.status} not in ('done', 'cancelled')
+        and ${issues.hiddenAt} is null
+    ) as "hasBlocker",
+    exists (
+      select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = target.company_id
+        and ${issueThreadInteractions.issueId} = target.issue_id
+        and ${issueThreadInteractions.status} = 'pending'
+    ) as "hasPendingInteraction",
+    exists (
+      select 1 from ${issueApprovals}
+      inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+        and ${issueApprovals.companyId} = ${approvals.companyId}
+      where ${issueApprovals.companyId} = target.company_id
+        and ${approvals.companyId} = target.company_id
+        and ${issueApprovals.issueId} = target.issue_id
+        and ${approvals.status} in ('pending', 'revision_requested')
+    ) as "hasPendingApproval",
+    exists (
+      select 1 from ${issues}
+      where ${issues.companyId} = target.company_id
+        and ${issues.parentId} = target.issue_id
+        and ${visibleIssueCondition()}
+        and ${issues.status} not in ('done', 'cancelled')
+    ) as "hasOpenChild",
+    (
+      exists (
+        select 1 from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = target.company_id
+          and ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = target.issue_id::text
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> target.action_id::text
+      )
+      or exists (
+        select 1 from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = target.company_id
+          and ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')
+          and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
+          and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+      )
+      or exists (
+        select 1 from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = target.company_id
+          and ${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')
+          and (${agentWakeupRequests.payload} ->> 'issueId') is null
+          and (${agentWakeupRequests.payload} ->> 'taskId') = target.issue_id::text
+          and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+      )
+    ) as "hasNewSourcePath"
+  from unnest(
+    ${sql.param(actionIds)}::uuid[],
+    ${sql.param(companyIds)}::uuid[],
+    ${sql.param(issueIds)}::uuid[]
+  ) as target(action_id, company_id, issue_id)`);
+
+  for (const row of rows) {
+    byActionId.set(row.actionId, row);
+  }
+  return byActionId;
 }
 
 /** Current wait facts for recovery resolution, without collecting retry fingerprints. */
@@ -134,8 +236,7 @@ export async function readDispositionRepairDurableWaitingState(
         and ${approvals.companyId} = ${issue.companyId}
         and ${issueApprovals.issueId} = ${issue.id}
         and ${approvals.status} in ('pending', 'revision_requested')) as "hasPendingApproval"`);
-  const durablePathReason = dispositionRepairDurablePathReason(issue, facts!);
-  return { hasDurableWaitingPath: durablePathReason !== null, durablePathReason };
+  return resolveDispositionRepairDurableWaitingState(issue, facts!);
 }
 
 export async function collectDispositionRepairSourceState(
