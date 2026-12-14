@@ -452,6 +452,7 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
   // Projects
   "projects.list": "projects.read",
   "projects.get": "projects.read",
+  "projects.getRoutingIdentity": "projects.read",
   "projects.getInstanceSecrets": "projects.instance-secrets",
   "projects.readSnapshots": "projects.instance-secrets",
   "projects.resolveGitCredential": "projects.git-credentials",
@@ -507,6 +508,7 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
   // Agents
   "agents.list": "agents.read",
   "agents.get": "agents.read",
+  "agents.getRoutingIdentity": "agents.read",
   "agents.getRuntime": "agents.lifecycle.manage",
   "agents.getRuntimeIdentity": "agents.lifecycle.manage",
   "agents.pause": "agents.pause",
@@ -893,6 +895,11 @@ export function createHostClientHandlers(
     "projects.get": gated("projects.get", async (params) => {
       return services.projects.get(params);
     }),
+    "projects.getRoutingIdentity": gated("projects.getRoutingIdentity", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("projects.getRoutingIdentity", params, context);
+      const project = await services.projects.get({ projectId: params.projectId, companyId });
+      return project && { id: project.id, companyId: project.companyId, leadAgentId: project.leadAgentId };
+    }),
     "projects.listWorkspaces": gated("projects.listWorkspaces", async (params) => {
       return services.projects.listWorkspaces(params);
     }),
@@ -1051,6 +1058,11 @@ export function createHostClientHandlers(
     }),
     "agents.get": gated("agents.get", async (params) => {
       return services.agents.get(params);
+    }),
+    "agents.getRoutingIdentity": gated("agents.getRoutingIdentity", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("agents.getRoutingIdentity", params, context);
+      const agent = await services.agents.get({ agentId: params.agentId, companyId });
+      return agent && { id: agent.id, companyId: agent.companyId, reportsTo: agent.reportsTo };
     }),
     "agents.pause": gated("agents.pause", async (params) => {
       return services.agents.pause(params);

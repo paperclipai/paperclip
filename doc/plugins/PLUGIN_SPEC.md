@@ -834,6 +834,13 @@ Required SDK clients:
 
 Plugins that need filesystem, git, terminal, or process operations handle those directly using standard Node APIs or libraries. The host provides project workspace metadata through `ctx.projects` so plugins can resolve workspace paths, but the host does not proxy low-level OS operations.
 
+Plugins that route work can use `ctx.agents.getRoutingIdentity(agentId, companyId)`
+for `{ id, companyId, reportsTo }` and
+`ctx.projects.getRoutingIdentity(projectId, companyId)` for
+`{ id, companyId, leadAgentId }`. These reads use the same read capabilities
+and company checks as their corresponding `get` methods. They return `null`
+for an absent or out-of-company record.
+
 ## 14.1 Issue Orchestration APIs
 
 Trusted orchestration plugins can create and update Paperclip issues through `ctx.issues` instead of importing server internals. The public issue contract includes parent/project/goal links, board or agent assignees, blocker IDs, labels, billing code, request depth, execution workspace inheritance, and plugin origin metadata.
