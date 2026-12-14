@@ -4,7 +4,6 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
-import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -14420,31 +14419,6 @@ export function issueService(db: Db) {
         return row.comment;
       });
       return enrichIssueComments(comments, { knownGenuineUserIds });
-    },
-
-    listAntigravitySwarmCommentMarkers: async (companyId: string, issueId: string) => {
-      const rows = await db
-        .select({
-          actorId: activityLog.actorId,
-          commentId: sql<string | null>`${activityLog.details} ->> 'commentId'`,
-        })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, companyId),
-            eq(activityLog.entityType, "issue"),
-            eq(activityLog.entityId, issueId),
-            eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
-            eq(activityLog.actorType, "user"),
-          ),
-        );
-      const markers = new Set<string>();
-      for (const row of rows) {
-        if (row.commentId) {
-          markers.add(`${row.actorId}\0${row.commentId}`);
-        }
-      }
-      return markers;
     },
 
     /**

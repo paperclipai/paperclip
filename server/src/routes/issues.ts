@@ -97,7 +97,7 @@ import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
-import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
+import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
 import {
   activityLog,
   agentWakeupRequests,
@@ -423,7 +423,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -4084,6 +4084,14 @@ export function issueRoutes(
   function getIssueById(req: Request, id: string) {
     if (req.method !== "GET") return svc.getById(id);
     return memoizeIssueRead(req, id, () => svc.getById(id));
+  }
+
+  function getIssueReadAccessContext(req: Request, id: string) {
+    if (typeof svc.getReadAccessContextById !== "function") {
+      return getIssueById(req, id);
+    }
+    if (req.method !== "GET") return svc.getReadAccessContextById(id);
+    return memoizeIssueReadAccessContext(req, id, () => svc.getReadAccessContextById(id));
   }
 
   const issueDetailEtag = privateJsonEtag();
@@ -8330,7 +8338,11 @@ export function issueRoutes(
   async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
-      if (req.method === "GET" && /^\/issues\/[^/]+\/comments\/?$/.test(req.path)) {
+      if (
+        req.method === "GET"
+        && /^\/issues\/[^/]+\/comments\/?$/.test(req.path)
+        && typeof svc.getReadAccessContextById === "function"
+      ) {
         const context = await memoizeIssueReadAccessContext(
           req,
           identifier,
@@ -18718,7 +18730,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      memoizeIssueReadAccessContext(req, id, () => svc.getReadAccessContextById(id)),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
@@ -18743,26 +18755,22 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
-    const [comments, swarmMarkers, redactionValues] = await Promise.all([
+    const [comments, swarmMarkers] = await Promise.all([
       svc.listComments(issue.id, {
         companyId: issue.companyId,
         afterCommentId,
         order,
         limit,
       }),
-      svc.listAntigravitySwarmCommentMarkers(issue.companyId, issue.id),
-      runRedactions.redactionValuesForIssue(issue.companyId, issue.id),
+      loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
-    const markedComments = swarmMarkers.size === 0
-      ? comments
-      : comments.map((comment) =>
-          comment.authorUserId
-          && !comment.authorAgentId
-          && swarmMarkers.has(`${comment.authorUserId}\0${comment.id}`)
-            ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND }
-            : comment,
-        );
-    res.json(redactRegisteredSecretValues(markedComments, redactionValues));
+    res.json(
+      await runRedactions.redactForIssue(
+        issue.companyId,
+        issue.id,
+        applyAntigravitySwarmMarkers(comments, swarmMarkers),
+      ),
+    );
   });
 
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */

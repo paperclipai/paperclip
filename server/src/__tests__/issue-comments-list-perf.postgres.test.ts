@@ -333,6 +333,14 @@ describe.skipIf(!support.supported)("GET /api/issues/:id/comments fast path", ()
     expect(byUuidRes.body).toEqual(byIdentifierRes.body);
     expect(captured.length).toBeLessThanOrEqual(6);
 
+    await db.execute(sql`
+      insert into issue_comments (company_id, issue_id, author_type, author_agent_id, body, created_at)
+      select ${companyId}::uuid, ${targetIssueId}::uuid, 'agent', ${agentId}::uuid, 'Older target comment ' || n,
+        '2026-05-01T00:00:00Z'::timestamptz + n * interval '1 second'
+      from generate_series(1, 150) n
+    `);
+    await db.execute(sql`analyze issue_comments`);
+
     captured.length = 0;
     capture = true;
     const paginatedRes = await request(app).get(
@@ -343,6 +351,16 @@ describe.skipIf(!support.supported)("GET /api/issues/:id/comments fast path", ()
     expect(paginatedRes.status).toBe(200);
     expect(paginatedRes.body.map((c: any) => c.id)).toEqual([otherUserComment!.id, agentComment!.id]);
     expect(captured.length).toBeLessThanOrEqual(6);
+    expect(captured.some((entry) => /comment_anchor/i.test(entry.query))).toBe(true);
+    for (const entry of captured) {
+      const plan = await explainGeneric(entry.query, entry.parameters);
+      expect(plan.seqScans.has("activity_log")).toBe(false);
+      expect(plan.seqScans.has("heartbeat_runs")).toBe(false);
+      expect(plan.seqScans.has("issue_comments")).toBe(false);
+      expect(plan.rowsByRelation.get("activity_log") ?? 0).toBeLessThanOrEqual(50);
+      expect(plan.rowsByRelation.get("heartbeat_runs") ?? 0).toBeLessThanOrEqual(50);
+      expect(plan.rowsByRelation.get("issue_comments") ?? 0).toBeLessThanOrEqual(200);
+    }
 
     const invalidCursorRes = await request(app).get(`/api/issues/${targetIdentifier}/comments?after=not-a-uuid`);
     expect(invalidCursorRes.status).toBe(200);
