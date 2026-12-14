@@ -1,4 +1,5 @@
 import { readProcessStartedAt } from "./hot-restart.js";
+import { processStartsDefinitelyDiffer } from "./controller-process-identity.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
@@ -36,8 +37,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
   for (const coordinator of abandoned) {
     if (!coordinator.controllerPid || absent(coordinator.controllerPid)) continue;
     const observed = await readProcessStartedAt(coordinator.controllerPid).catch(() => null);
-    if (!observed || !coordinator.controllerProcessStartedAt ||
-        new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) return "native_controller_alive";
+    if (!processStartsDefinitelyDiffer(coordinator.controllerProcessStartedAt, observed)) return "native_controller_alive";
   }
   for (const run of runs) {
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
@@ -51,7 +51,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     let groupAlive = Boolean(run.processGroupId && !absent(-run.processGroupId));
     if (processAlive && run.processStartedAt) {
       const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) {
+      if (processStartsDefinitelyDiffer(run.processStartedAt, observed)) {
         processAlive = false;
         if (run.processGroupId === run.processPid) groupAlive = false;
       }

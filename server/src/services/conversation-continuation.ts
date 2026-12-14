@@ -5,6 +5,7 @@ import { unionAll } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readProcessStartedAt } from "./hot-restart.js";
+import { processStartsDefinitelyDiffer } from "./controller-process-identity.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -224,7 +225,7 @@ async function evaluateConversationOwnershipCandidates(
         // A recycled PID cannot keep an old task blocked. An unreadable identity
         // stays conservative; the original process may still own execution.
         const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-        if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
+        if (processStartsDefinitelyDiffer(run.processStartedAt, observed)) pidAlive = false;
       }
       const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
       if (pidAlive || groupAlive || run.activeLease) {
