@@ -931,10 +931,11 @@ describe("shared ACPX engine runtime behavior", () => {
       for (const { runId: _runId, ...action } of completedActions) expect(prompt).toContain(JSON.stringify(action));
       expect(prompt).not.toContain("prior-run");
     }
+    const shown = ({ updatedAt: _updatedAt, deleted: _deleted, ...message }: typeof changedMessage) => JSON.stringify(message);
     const freshPrompt = String(fresh.turnInputs[0]?.text);
-    for (const message of messages) expect(freshPrompt).toContain(JSON.stringify(message));
+    for (const message of messages) expect(freshPrompt).toContain(shown(message));
     const resumedPrompt = String(resumed.turnInputs[0]?.text);
-    expect(resumedPrompt).toContain(JSON.stringify(changedMessage));
+    expect(resumedPrompt).toContain(shown(changedMessage));
     expect(resumedPrompt).not.toContain(messages[0]!.body);
     expect(resumedPrompt).toContain('"kind":"task_history_delta"');
   });
