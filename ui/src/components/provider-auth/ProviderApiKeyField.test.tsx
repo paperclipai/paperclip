@@ -3,14 +3,14 @@
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OnboardingApiKeyField } from "./OnboardingApiKeyField";
+import { ProviderApiKeyField } from "./ProviderApiKeyField";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const ALL_SOURCES = new Set(["claude_local", "codex_local", "grok_local"]);
 
-describe("OnboardingApiKeyField", () => {
+describe("ProviderApiKeyField", () => {
   let root: Root | null = null;
   let container: HTMLDivElement | null = null;
 
@@ -21,11 +21,11 @@ describe("OnboardingApiKeyField", () => {
     container = null;
   });
 
-  function render(props: Parameters<typeof OnboardingApiKeyField>[0]) {
+  function render(props: Parameters<typeof ProviderApiKeyField>[0]) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    flushSync(() => root!.render(<OnboardingApiKeyField {...props} />));
+    flushSync(() => root!.render(<ProviderApiKeyField {...props} />));
   }
 
   it("offers a 1-click provider switch when an Anthropic key is pasted into OpenAI", () => {
@@ -58,7 +58,9 @@ describe("OnboardingApiKeyField", () => {
       availableAdapterTypes: new Set(["claude_local", "codex_local"]),
     });
 
-    expect(container!.textContent).toContain("That looks like an xAI API key. xAI is not available on this instance.");
+    expect(container!.textContent).toContain(
+      "That looks like an xAI API key. xAI is not available on this instance.",
+    );
     expect(container!.querySelector("button")).toBeNull();
   });
 
@@ -90,7 +92,9 @@ describe("OnboardingApiKeyField", () => {
       availableAdapterTypes: new Set(["codex_local", "grok_local"]),
     });
 
-    expect(container!.textContent).toContain("That looks like an Anthropic API key. Anthropic is not available on this instance.");
+    expect(container!.textContent).toContain(
+      "That looks like an Anthropic API key. Anthropic is not available on this instance.",
+    );
     expect(container!.querySelector("button")).toBeNull();
     expect(onSwitchProvider).not.toHaveBeenCalled();
   });
