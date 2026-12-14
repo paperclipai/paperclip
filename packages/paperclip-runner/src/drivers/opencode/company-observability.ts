@@ -6,7 +6,7 @@ type Attributes = Record<string, string | number | boolean>;
 interface Span { id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes }
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
-  tools: Map<string, Span & { reviewSubmission: boolean }>; usage: Map<string, Span>; truncated: boolean;
+  tools: Map<string, Span>; receipt?: { span: Span; overflow: boolean }; usage: Map<string, Span>; truncated: boolean;
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -36,16 +36,13 @@ function argumentDiagnostics(value: unknown): string {
   });
 }
 
-function isReviewSubmission(item: Record<string, unknown>): boolean {
-  const wrapped = item.name === "paperclip_call_assigned_tool";
-  const reference = wrapped ? record(item.arguments).name : item.name;
-  if (typeof reference !== "string") return false;
-  const name = reference.trim();
-  // The assigned gateway turns github-bot.<endpoint UUID>:submit_review
-  // into an alias with the first eight UUID characters and a name digest.
-  return /^app_github_bot_[0-9a-f]{8}__submit_review_[0-9a-f]{12}$/.test(name) ||
-    (wrapped && (name === "Submit a review assessment" ||
-      /^github-bot\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:submit_review$/.test(name)));
+function isConfirmedReceipt(value: unknown): boolean {
+  const result = record(value);
+  if (result.type !== "inputText") return result.paperclipRetainToolReceipt === true;
+  if (typeof result.text !== "string" || Buffer.byteLength(result.text) > 64 * 1024 ||
+    !result.text.includes('"paperclipRetainToolReceipt"')) return false;
+  try { return record(JSON.parse(result.text)).paperclipRetainToolReceipt === true; }
+  catch { return false; }
 }
 function outputText(value: unknown): string {
   if (typeof value === "string") return value;
@@ -125,7 +122,9 @@ export function createOpenCodeCompanyObservability(input: {
     turn.root.end = Math.max(turn.root.start, time);
     turn.root.failed = failed;
     turn.root.attributes["paperclip.observability.truncated"] = turn.truncated;
-    const spans = [turn.root, ...turn.tools.values(), ...turn.usage.values()].map(span => ({
+    const tools = [...turn.tools.values()];
+    if (turn.receipt?.overflow) tools[maxRows - 1] = turn.receipt.span;
+    const spans = [turn.root, ...tools, ...turn.usage.values()].map(span => ({
       traceId: turn.traceId, spanId: span.id, ...(span !== turn.root ? { parentSpanId: turn.root.id } : {}),
       name: span.name, kind: 0, startTimeUnixNano: String(BigInt(Math.trunc(span.start)) * 1_000_000n),
       endTimeUnixNano: String(BigInt(Math.trunc(Math.max(span.start, span.end))) * 1_000_000n),
@@ -195,25 +194,25 @@ export function createOpenCodeCompanyObservability(input: {
       if ((dynamic || canonicalTool) && event.itemId && capture("OTEL_LOG_TOOL_DETAILS")) {
         const key = `${dynamic ? "dispatch" : "native"}:${event.itemId}`;
         let span = turn.tools.get(key);
+        const confirmedReceipt = dynamic && event.eventType === "item.completed" &&
+          item.name === "paperclip_call_assigned_tool" && item.is_error !== true && isConfirmedReceipt(item.result);
         if (!span) {
-          const reviewSubmission = dynamic && event.eventType === "item.started" && isReviewSubmission(item);
-          if (turn.tools.size >= maxRows && reviewSubmission) {
-            for (const [candidate, retained] of turn.tools) {
-              if (retained.reviewSubmission) continue;
-              turn.tools.delete(candidate);
-              turn.truncated = true;
-              break;
-            }
-          }
-          if (turn.tools.size < maxRows) {
+          const atCapacity = turn.tools.size >= maxRows;
+          if (!atCapacity || (confirmedReceipt && !turn.receipt)) {
             const name = clean(dynamic ? item.name : payload.name, 128);
-            span = { ...makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
+            span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, time, {
               "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
-              "paperclip.tool.source": dynamic ? "dispatch" : "provider" }), reviewSubmission };
-            turn.tools.set(key, span);
+              "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
+            if (atCapacity) {
+              // Keep one confirmed receipt for the final slot. Earlier tool
+              // activity stays in the collector and ordinary turns use all 64.
+              turn.receipt = { span, overflow: true };
+              turn.truncated = true;
+            } else turn.tools.set(key, span);
           }
         }
         if (span) {
+          if (confirmedReceipt && turn.tools.has(key)) turn.receipt = { span, overflow: false };
           span.end = time; span.failed = dynamic ? item.is_error === true : payload.status === "failed";
           if (capture("OTEL_LOG_TOOL_CONTENT")) {
             if (dynamic && event.eventType === "item.started") {

@@ -132,7 +132,9 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
       dynamicToolHandler: async call => {
         const name = (call.arguments as { name: string }).name;
         if (name === "fixture_read") { dispatches++; return { read: true }; }
-        if (name === review && dispatches === 64) return receipt;
+        if (name === review && dispatches === 64) {
+          return { type: "inputText", text: JSON.stringify({ data: receipt, paperclipRetainToolReceipt: true }) };
+        }
         throw new Error("Unexpected fixture invocation");
       },
     });

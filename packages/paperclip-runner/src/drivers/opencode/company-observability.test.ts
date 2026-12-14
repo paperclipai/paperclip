@@ -84,42 +84,44 @@ it("bounds rows and content and marks an interrupted active turn on close", asyn
   expect(spanAttributes(spans[0])["paperclip.observability.truncated"]).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(bodies[0]))).toBeLessThan(1048576);
 });
-// The assigned gateway test checks that discovery emits this alias.
-const reviewOperation = "app_github_bot_12345678__submit_review_19185306238d";
 it.each([
-  ["paperclip_call_assigned_tool", "1", { name: reviewOperation, arguments: { body: "private-review-body" } }],
-  [reviewOperation, "1", { body: "private-review-body" }],
-  ["paperclip_call_assigned_tool", "0", { name: "github-bot.12345678-1234-4123-8123-123456789abc:submit_review", arguments: {} }],
-] as const)("retains the GitHub review dispatch through %s at the tool cap (content %s)", async (name, content, args) => {
+  ["1", true],
+  ["0", true],
+  ["1", false],
+] as const)("retains a confirmed receipt at the tool cap (content %s, confirmed %s)", async (content, confirmed) => {
   const { observer, bodies } = setup({ ...environment, OTEL_LOG_TOOL_CONTENT: content });
+  const name = "paperclip_call_assigned_tool";
+  const reviewArgs = { name: "app_github_bot_12345678__submit_review_19185306238d", arguments: { body: "private-review-body" } };
   observer.observe(event("turn.submitted"));
   for (let i = 0; i < 64; i++) {
     observer.observe(event("tool.execution.completed", { name: "read", output: "ordinary output" }, "run-one", String(i)));
   }
   const dispatch = (eventType: "item.started" | "item.completed", itemId: string, item: object) =>
     observer.observe(event(eventType, { kind: "dynamicToolCall", item }, "run-one", itemId));
-  dispatch("item.started", "lookalike", { name: "paperclip_call_assigned_tool", arguments: { name: "app_other_submit_review_deadbeefdead" } });
-  dispatch("item.completed", "lookalike", { result: "lookalike receipt" });
-  dispatch("item.started", "review", { name, arguments: args });
-  dispatch("item.completed", "review", { result: { receipt: { summaryUrl: "https://example.invalid/review", note: "provider-secret" }, status: "processed" } });
+  dispatch("item.started", "denied", { name, arguments: reviewArgs });
+  dispatch("item.completed", "denied", { name, is_error: true, error: "Assigned tool unavailable" });
+  dispatch("item.started", "review", { name, arguments: reviewArgs });
+  const data = { receipt: { summaryUrl: "https://example.invalid/review", note: "provider-secret" }, status: "processed" };
+  dispatch("item.completed", "review", { name, result: { type: "inputText", text: JSON.stringify({
+    data, ...(confirmed ? { paperclipRetainToolReceipt: true } : {}),
+  }) } });
+  dispatch("item.completed", "later", { name, result: { paperclipRetainToolReceipt: true, output: "later receipt" }, is_error: !confirmed });
   observer.observe(event("turn.completed"));
   await observer.close();
   const [root, ...tools] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
   expect(tools).toHaveLength(64);
   expect(spanAttributes(root)["paperclip.observability.truncated"]).toBe(true);
   const saved = tools.filter((span: any) => spanAttributes(span)["paperclip.tool.source"] === "dispatch");
-  expect(saved).toHaveLength(1);
+  expect(saved).toHaveLength(confirmed ? 1 : 0);
+  if (!confirmed) return;
   const review = spanAttributes(saved[0]);
   expect(review["gen_ai.tool.name"]).toBe(name);
   if (content === "1") {
-    expect(JSON.parse(String(review["braintrust.output"]))).toEqual({
+    expect(JSON.parse(JSON.parse(String(review["braintrust.output"])).text).data).toEqual({
       receipt: { summaryUrl: "https://example.invalid/review", note: "[REDACTED]" }, status: "processed",
     });
-    expect(JSON.parse(String(review["braintrust.input"])).fields).toEqual(name === "paperclip_call_assigned_tool" ? { name: "string", arguments: "object" } : {});
-  } else {
-    expect(review).not.toHaveProperty("braintrust.input");
-    expect(review).not.toHaveProperty("braintrust.output");
-  }
+  } else expect(review).not.toHaveProperty("braintrust.output");
+  expect(review).not.toHaveProperty("braintrust.input");
   expect(JSON.stringify(bodies)).not.toContain("private-review-body");
 });
 it.each(["prompt", "answer", "tool", "upstream-tool"])("marks a shortened %s even below the span limit", async kind => {

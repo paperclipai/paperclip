@@ -1496,6 +1496,7 @@ class OpenCodeHarnessSession implements HarnessSession {
             type: "tool_result",
             id: call.callId,
             tool_use_id: call.callId,
+            name: tool,
             result,
           },
         },
