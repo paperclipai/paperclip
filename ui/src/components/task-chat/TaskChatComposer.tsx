@@ -912,13 +912,15 @@ export function TaskChatComposer({
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
   const editorReadOnly = disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly));
+  // A pause replaces the whole composer (see the early return below), including the stop control.
+  const pauseHidesComposer = Boolean(pause && (!conversationMode || queuedEdit));
   const dictation = useSpeechDictation({
     onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
   });
   const cancelDictation = dictation.cancel;
   useEffect(() => {
-    if (editorReadOnly) cancelDictation();
-  }, [cancelDictation, editorReadOnly]);
+    if (editorReadOnly || pauseHidesComposer) cancelDictation();
+  }, [cancelDictation, editorReadOnly, pauseHidesComposer]);
 
   async function submit() {
     if (disabled || (pause && !canResetPausedConversation)) return;
@@ -1354,7 +1356,7 @@ export function TaskChatComposer({
     });
   };
 
-  if (pause && (!conversationMode || queuedEdit)) {
+  if (pause && pauseHidesComposer) {
     return <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />;
   }
 
