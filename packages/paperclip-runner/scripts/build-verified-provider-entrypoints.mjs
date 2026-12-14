@@ -49,8 +49,6 @@ export async function withVerifiedProviderBuildLock(task, lockPath = resolve(pac
       if (!observedDirectory) continue;
       const observedOwner = await readOwner();
       if (observedOwner === null) {
-        // A process can stop after creating the directory but before writing
-        // its owner. Give a live acquisition time to finish before recovering it.
         stale = Date.now() - observedDirectory.mtimeMs > 30_000;
       } else {
         let owner;
@@ -74,9 +72,6 @@ export async function withVerifiedProviderBuildLock(task, lockPath = resolve(pac
         }
       }
       if (stale) {
-        // Waiting processes may have observed the same dead owner. Recheck
-        // both the directory identity and owner token before removing it, so a
-        // waiter cannot delete a replacement lock acquired by another build.
         await removeIfOwned(observedOwner, observedDirectory);
         continue;
       }

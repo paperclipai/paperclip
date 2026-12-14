@@ -16,9 +16,6 @@ export function createPaperclipHttpServer(
   };
   const server = createServer(options.httpOptions ?? {}, listener);
   if (prefix) {
-    // Keep the application listener registered directly on the server. Besides
-    // preserving Express metadata for diagnostics and test harnesses, the
-    // prepended listener still strips the prefix before Express handles it.
     server.prependListener("request", stripPrefix);
     server.prependListener("upgrade", stripPrefix);
   }

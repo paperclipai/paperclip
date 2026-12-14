@@ -143,9 +143,6 @@ export async function registerRunnerPrpAuthority(input: {
     });
   }
   return {
-    // The local listener strips the deployment prefix before dispatch. Internal
-    // Runner connections must include it too, or a prefix such as /api would
-    // strip the route's own /api segment.
     connectUrl: `${loopbackOrigin}${withDeploymentBasePath(`${CONNECT_PATH_PREFIX}${input.runId}`, deploymentPrefix)}`,
     release: async () => {
       if (registrations.get(input.runId)?.generation === generation) {

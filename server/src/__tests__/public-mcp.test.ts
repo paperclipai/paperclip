@@ -18,7 +18,7 @@ import { activityLog, mcpEventAdmissions, mcpEventDeliveries, mcpEventSubscripti
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT, McpOAuthError } from "../services/public-mcp/oauth.js";
 import { McpApiError, createMcpApiDispatch, createPublicMcpExecutor, publicMcpCapabilities } from "../services/public-mcp/capabilities.js";
-import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
+import { publicMcpIngressRoutes, publicMcpManagementRoutes, publicMcpStatusRoutes } from "../routes/public-mcp.js";
 import { authorizationService } from "../services/authorization.js";
 import { issueRoutes } from "../routes/issues.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
@@ -55,7 +55,43 @@ describe("public MCP configuration", () => {
     expect(publicMcpConfig({ PAPERCLIP_PUBLIC_URL: "http://localhost:3100" })?.resource).toBe("http://localhost:3100/mcp/paperclip");
     expect(publicMcpConfig({}, "https://paperclip.example")?.origin).toBe("https://paperclip.example");
     expect(publicMcpConfig({ PAPERCLIP_PUBLIC_MCP_ENABLED: "true" })).toBeNull();
+    expect(publicMcpConfig({ PAPERCLIP_PUBLIC_MCP_ENABLED: "false", PAPERCLIP_PUBLIC_URL: "https://paperclip.example" })?.origin)
+      .toBe("https://paperclip.example");
     expect(publicMcpCapabilities.map((c) => c.name)).not.toEqual(expect.arrayContaining(["run_tool", "call_api"]));
+  });
+
+  it("accepts a public URL with the configured deployment path and rejects a different path", () => {
+    const config = publicMcpConfig({
+      PAPERCLIP_BASE_PATH: "/paperclip",
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.example/paperclip",
+    });
+    expect(config).toMatchObject({
+      origin: "https://paperclip.example",
+      resource: "https://paperclip.example/paperclip/mcp/paperclip",
+    });
+    expect(() => publicMcpConfig({
+      PAPERCLIP_BASE_PATH: "/paperclip",
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.example/other",
+    })).toThrow();
+  });
+});
+
+describe("public MCP status route", () => {
+  it("reports disabled when Public MCP is not configured", async () => {
+    const app = express();
+    app.use(publicMcpStatusRoutes(null));
+    const response = await request(app).get("/mcp/status").expect(200);
+    expect(response.body).toEqual({ enabled: false });
+    expect(response.headers["cache-control"]).toBe("no-store");
+  });
+
+  it("reports enabled when Public MCP is configured", async () => {
+    const oauth = {} as NonNullable<ReturnType<typeof createPublicMcpOAuth>>;
+    const app = express();
+    app.use(publicMcpStatusRoutes(oauth));
+    const response = await request(app).get("/mcp/status").expect(200);
+    expect(response.body).toEqual({ enabled: true });
+    expect(response.headers["cache-control"]).toBe("no-store");
   });
 });
 

@@ -212,6 +212,15 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
   return router;
 }
 
+export function publicMcpStatusRoutes(oauth: PublicMcpOAuth | null) {
+  const router = Router();
+  router.get("/mcp/status", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ enabled: oauth !== null });
+  });
+  return router;
+}
+
 export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: PublicMcpOAuth) {
   const router = Router();
   const requestOAuth = async (id: string, dotOnly = false) => {

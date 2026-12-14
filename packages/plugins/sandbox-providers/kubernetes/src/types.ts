@@ -55,18 +55,6 @@ export const kubernetesProviderConfigSchema = z
      */
     adapters: adapterRegistrySchema.optional(),
 
-    /**
-     * The sandbox backend to use.
-     *
-     * - `"sandbox-cr"` (default) — uses the kubernetes-sigs/agent-sandbox
-     *   Sandbox CRD (agents.x-k8s.io). Creates a long-lived pod that
-     *   paperclip-server can exec into for multi-command adapter-install workflows.
-     *   Requires the agent-sandbox controller to be installed in the cluster.
-     *
-     * - `"job"` — uses batch/v1 Job (stable fallback). One-shot entrypoint; does
-     *   NOT support multi-command exec. Use this for clusters without agent-sandbox
-     *   installed, or when you need stable (non-alpha) k8s APIs.
-     */
     backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
     sandboxApiVersion: z.enum(SANDBOX_API_VERSIONS).optional(),
   })

@@ -26,8 +26,9 @@ disable discovery, sign-in, tools or event delivery. To stop an individual
 assistant, revoke its connection. OpenAI Dot, Grok Bot and Muse agent connections
 keep their own experimental settings.
 
-The URL must be an origin without a path, credentials, query or fragment. HTTP
-is allowed only for localhost/loopback development. Use authenticated deployment with real user accounts and company
+The URL may be an origin or include the exact `PAPERCLIP_BASE_PATH`. Do not add
+credentials, a query or a fragment. HTTP is allowed only for localhost/loopback
+development. Use authenticated deployment with real user accounts and company
 memberships; local implicit board authority and agent/board API keys cannot
 approve user OAuth connections. Configure `TRUST_PROXY` correctly at your edge.
 

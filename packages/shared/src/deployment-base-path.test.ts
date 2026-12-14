@@ -18,19 +18,19 @@ describe("deployment base path", () => {
     expect(withDeploymentBasePath("https://example.com/path", "/paperclip")).toBe("https://example.com/path");
     expect(withDeploymentBasePath("#details", "/paperclip")).toBe("#details");
   });
-});
 
-it("normalizes deployment prefixes and rejects malformed paths", () => {
-  expect(normalizeDeploymentBasePath(undefined)).toBe("");
-  expect(normalizeDeploymentBasePath("/")).toBe("");
-  expect(normalizeDeploymentBasePath(" /tools/paperclip/ ")).toBe("/tools/paperclip");
-  for (const invalid of ["//x", "x", "/a/../b", "/a//b", "/a?x"]) {
-    expect(() => normalizeDeploymentBasePath(invalid)).toThrow("PAPERCLIP_BASE_PATH");
-  }
-});
+  it("normalizes deployment prefixes and rejects malformed paths", () => {
+    expect(normalizeDeploymentBasePath(undefined)).toBe("");
+    expect(normalizeDeploymentBasePath("/")).toBe("");
+    expect(normalizeDeploymentBasePath(" /tools/paperclip/ ")).toBe("/tools/paperclip");
+    for (const invalid of ["//x", "x", "/a/../b", "/a//b", "/a?x"]) {
+      expect(() => normalizeDeploymentBasePath(invalid)).toThrow("PAPERCLIP_BASE_PATH");
+    }
+  });
 
-it("normalizes the exact deployment path without dropping its query", () => {
-  expect(stripDeploymentBasePath("/paperclip", "/paperclip")).toBe("/");
-  expect(stripDeploymentBasePath("/paperclip?x=1", "/paperclip")).toBe("/?x=1");
-  expect(stripDeploymentBasePath("/paperclips/api", "/paperclip")).toBe("/paperclips/api");
+  it("normalizes the exact deployment path without dropping its query", () => {
+    expect(stripDeploymentBasePath("/paperclip", "/paperclip")).toBe("/");
+    expect(stripDeploymentBasePath("/paperclip?x=1", "/paperclip")).toBe("/?x=1");
+    expect(stripDeploymentBasePath("/paperclips/api", "/paperclip")).toBe("/paperclips/api");
+  });
 });

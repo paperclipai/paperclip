@@ -158,8 +158,6 @@ export async function issueWorkspaceLoginHandoff(input: {
   const readinessResult = await probe({
     // Probe the origin the user will actually be sent to, so a stale row or a
     // reassigned port is caught before a ticket exists rather than after.
-    // The runtime origin points to a separate workspace service. It does not
-    // inherit the control plane's deployment path.
     healthUrl: new URL("/api/health", origin).toString(),
     identity,
     handoffSubject: boardIdentity,

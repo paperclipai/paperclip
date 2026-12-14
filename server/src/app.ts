@@ -52,7 +52,7 @@ import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
 import { createMcpApiDispatch, createPublicMcpExecutor } from "./services/public-mcp/capabilities.js";
 import { createPublicMcpEvents, type PublicMcpEvents } from "./services/public-mcp/events.js";
-import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/public-mcp.js";
+import { publicMcpIngressRoutes, publicMcpManagementRoutes, publicMcpStatusRoutes } from "./routes/public-mcp.js";
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
@@ -817,10 +817,7 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
   api.use(boardMutationGuard(opts.authPublicBaseUrl));
-  api.get("/mcp/status", (_req, res) => {
-    res.setHeader("Cache-Control", "no-store");
-    res.json({ enabled: publicMcpOAuth !== null });
-  });
+  api.use(publicMcpStatusRoutes(publicMcpOAuth));
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());

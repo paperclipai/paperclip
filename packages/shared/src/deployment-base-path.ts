@@ -7,7 +7,6 @@ export function normalizeDeploymentBasePath(value: string | undefined): string {
   return prefix;
 }
 
-// The input is an application-relative path, before the deployment prefix.
 export function withDeploymentBasePath(path: string, prefix: string): string {
   if (!prefix || !path.startsWith("/") || /^\/[\\/]/.test(path)) return path;
   return prefix + path;
