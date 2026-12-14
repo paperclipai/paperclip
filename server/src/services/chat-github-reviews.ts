@@ -1,5 +1,6 @@
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
+import { githubPublicationActionKey, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
 import { stageReceiptReactionRemovals } from "./chat-receipt-reactions.js";
@@ -427,9 +428,30 @@ export function githubChatReviewService(
       },
     );
   }
+  async function canCorrectPublishedAssessment(
+    source: Awaited<ReturnType<typeof scope>>,
+    pull: Pull,
+  ) {
+    if (source.delivery.normalizedEvent.githubAutomatic || pull.state !== "open") {
+      return false;
+    }
+    return Boolean(
+      await publishedGitHubAssessmentForHead(db, {
+        companyId: source.endpoint.companyId,
+        endpointId: source.endpoint.id,
+        repositoryId: source.repositoryId,
+        pullNumber: source.number,
+        headSha: pull.head.sha,
+        issueId: source.issue.id,
+        excludeRunId: source.run.id,
+      }),
+    );
+  }
+
   async function reviewForHead(
     source: Awaited<ReturnType<typeof scope>>,
     pull: Pull,
+    preservePublishedCheck = false,
   ) {
     const [prior] = await db
       .select()
@@ -462,7 +484,7 @@ export function githubChatReviewService(
           .returning();
       });
       if (claimed) return claimed;
-      return reviewForHead(source, pull);
+      return reviewForHead(source, pull, preservePublishedCheck);
     }
     const manual = source.delivery.normalizedEvent.githubManual as
       | {
@@ -509,8 +531,10 @@ export function githubChatReviewService(
       ...(automatic ? automatic.context : {}),
     };
     const [review] = await db.transaction(async tx => {
-      await notifyGitHubReviewChecks(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
-        repositoryId: source.repositoryId, number: source.number });
+      if (!preservePublishedCheck) {
+        await notifyGitHubReviewChecks(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+          repositoryId: source.repositoryId, number: source.number });
+      }
       return tx
         .insert(chatGitHubReviews)
         .values({
@@ -533,12 +557,14 @@ export function githubChatReviewService(
         .returning();
     });
     if (review) {
-      await githubReviewCheckService(db, fetchImpl).enqueue(
-        source.endpoint,
-        context,
-        true,
-        "authorized_manual_request",
-      );
+      if (!preservePublishedCheck) {
+        await githubReviewCheckService(db, fetchImpl).enqueue(
+          source.endpoint,
+          context,
+          true,
+          "authorized_manual_request",
+        );
+      }
       return review;
     }
     const [existing] = await db
@@ -555,6 +581,7 @@ export function githubChatReviewService(
       );
     return existing!;
   }
+
   async function stage(
     source: Awaited<ReturnType<typeof scope>>,
     operation: string,
@@ -566,7 +593,7 @@ export function githubChatReviewService(
     writer: Db | Parameters<Parameters<Db["transaction"]>[0]>[0] = db,
   ): Promise<string> {
     if (writer === db) return db.transaction(tx => stage(source, operation, payload, key, invocationId, toolName, parameters, tx));
-    const actionKey = `github_publication:${source.issue.id}:${operation}:${hash(key)}`;
+    const actionKey = githubPublicationActionKey(source.issue.id, operation, key);
     await notifyChatResponseAvailability(writer, { companyId: source.endpoint.companyId, issueId: source.issue.id });
     await notifyDeliveryWork(writer, DELIVERY_QUEUES.chatGitHubPublications);
     const values = {
@@ -751,6 +778,7 @@ export function githubChatReviewService(
           reviewPolicy: configuration?.policy ?? source.policy,
           configurationRevision:
             configuration?.revision ?? source.config.revision,
+          canCorrectPublishedAssessment: await canCorrectPublishedAssessment(source, pull),
           previousAssessment: previous
             ? {
                 reviewedCommit: previous.headSha,
@@ -874,7 +902,8 @@ export function githubChatReviewService(
           "The PR head changed. Read current metadata before starting a review.",
           { reasonCode: "github_review_head_changed" },
         );
-      const review = await reviewForHead(source, pull);
+      const preservePublishedCheck = await canCorrectPublishedAssessment(source, pull);
+      const review = await reviewForHead(source, pull, preservePublishedCheck);
       return {
         reviewId: review.id,
         reviewedCommit: review.headSha,
@@ -883,7 +912,12 @@ export function githubChatReviewService(
       };
     }
     if (name === "submit_review") {
-      const review = await tracePreflight("review", () => reviewForHead(source, pull));
+      const review = await tracePreflight("review", async () => {
+        // A correction can be submitted directly. Keep the prior check visible
+        // until the corrected assessment has passed validation and can publish.
+        const preservePublishedCheck = await canCorrectPublishedAssessment(source, pull);
+        return reviewForHead(source, pull, preservePublishedCheck);
+      });
       const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
         ...review.policySnapshot,
         ignoredPaths: [
