@@ -39,6 +39,19 @@ describe("notifyCloudOfPrimaryCompanyLifecycleChange", () => {
     expect(headers.get("x-paperclip-cloud-stack-id")).toBe(STACK_ID);
   });
 
+  it("also presents this workspace's own server credential when Cloud issued one", async () => {
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    await notifyCloudOfPrimaryCompanyLifecycleChange(PRIMARY_ID, {
+      env: { ...CLOUD_ENV, PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "stack-credential-test" } as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    const [, init] = fetchImpl.mock.calls[0]! as unknown as [string, RequestInit];
+    const headers = new Headers(init.headers);
+    expect(headers.get("authorization")).toBe("Bearer tenant-token-test");
+    expect(headers.get("x-paperclip-cloud-tenant-stack-token")).toBe("stack-credential-test");
+    expect(headers.get("x-paperclip-cloud-stack-id")).toBe(STACK_ID);
+  });
+
   it("is a silent no-op for non-primary companies and incomplete cloud metadata", async () => {
     const fetchImpl = vi.fn();
     await notifyCloudOfPrimaryCompanyLifecycleChange("some-other-company", {

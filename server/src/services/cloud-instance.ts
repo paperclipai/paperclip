@@ -74,8 +74,39 @@ export function isCloudManagedInstance(
 ): boolean {
   return (
     normalizeOptionalEnvValue(env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN) !== null ||
+    normalizeOptionalEnvValue(env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN) !== null ||
     env.PAPERCLIP_MANAGED_CONFIG !== undefined
   );
+}
+
+/** Header carrying the shared tenant server token (`PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN`). */
+export const CLOUD_TENANT_SERVER_TOKEN_HEADER = "x-paperclip-cloud-tenant-token";
+/**
+ * Header carrying this instance's per-workspace server credential
+ * (`PAPERCLIP_CLOUD_TENANT_STACK_TOKEN`). Unlike the shared token, Paperclip
+ * Cloud issues a distinct value to each workspace, so it only ever vouches
+ * for requests about this workspace.
+ */
+export const CLOUD_TENANT_STACK_TOKEN_HEADER = "x-paperclip-cloud-tenant-stack-token";
+
+/**
+ * Credential headers for this instance's server-to-server calls to Paperclip
+ * Cloud, or null when none is configured. Both values are presented when both
+ * are configured so the call authenticates against Cloud deployments that
+ * only know one of them; Cloud checks the per-workspace value against the
+ * `x-paperclip-cloud-stack-id` the caller sends.
+ */
+export function cloudTenantServerCallHeaders(
+  env: CloudInstanceEnv = process.env,
+): Record<string, string> | null {
+  const sharedToken = normalizeOptionalEnvValue(env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
+  const stackToken = normalizeOptionalEnvValue(env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN);
+  const bearer = sharedToken ?? stackToken;
+  if (!bearer) return null;
+  return {
+    authorization: `Bearer ${bearer}`,
+    ...(stackToken ? { [CLOUD_TENANT_STACK_TOKEN_HEADER]: stackToken } : {}),
+  };
 }
 
 export function isCloudStagingInstance(env: CloudInstanceEnv = process.env): boolean {

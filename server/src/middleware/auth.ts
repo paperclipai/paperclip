@@ -60,7 +60,12 @@ import {
 import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
-import { cloudTenantPrimaryCompanyId, isCloudManagedInstance } from "../services/cloud-instance.js";
+import {
+  CLOUD_TENANT_SERVER_TOKEN_HEADER,
+  CLOUD_TENANT_STACK_TOKEN_HEADER,
+  cloudTenantPrimaryCompanyId,
+  isCloudManagedInstance,
+} from "../services/cloud-instance.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -671,19 +676,40 @@ export async function resolveCloudTenantActor(
     retryIdempotentDatabaseOperation(() => resolveCloudTenantActorOnce(db, req)));
 }
 
+/**
+ * Whether the request carries a server credential Paperclip Cloud issued to
+ * this instance. Either credential authenticates: the per-workspace one on
+ * its own header (issued per workspace, so it cannot vouch for another), or
+ * the shared one. Accepting both lets Cloud roll the per-workspace credential
+ * out, and later retire the shared value (by replacing it with this
+ * workspace's own value), without a window where proxied requests fail.
+ */
+function cloudTenantCredentialPresented(req: CloudActorHeaderSource): boolean {
+  const matches = (header: string, expected: string | undefined) => {
+    const configured = expected?.trim();
+    const presented = req.header(header)?.trim();
+    return !!configured && !!presented && constantTimeStringEqual(presented, configured);
+  };
+  return matches(CLOUD_TENANT_STACK_TOKEN_HEADER, process.env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN)
+    || matches(CLOUD_TENANT_SERVER_TOKEN_HEADER, process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
+}
+
 async function resolveCloudTenantActorOnce(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  const expectedToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!expectedToken) return null;
-
-  const token = req.header("x-paperclip-cloud-tenant-token")?.trim();
-  if (!token || !constantTimeStringEqual(token, expectedToken)) return null;
+  if (!cloudTenantCredentialPresented(req)) return null;
 
   const userId = requiredCloudHeader(req, "x-paperclip-cloud-user-id");
   const userEmail = requiredCloudHeader(req, "x-paperclip-cloud-user-email").toLowerCase();
   const stackId = requiredCloudHeader(req, "x-paperclip-cloud-stack-id");
+  // Trusted headers only ever describe this workspace. A credential that is
+  // valid here never authenticates a request that names another workspace.
+  const configuredStackId = process.env.PAPERCLIP_CLOUD_STACK_ID?.trim();
+  if (configuredStackId && stackId !== configuredStackId) {
+    logger.warn("Rejected Cloud trusted headers for a different workspace");
+    return null;
+  }
   const stackRole = stackMembershipRole(req.header("x-paperclip-cloud-stack-role"));
   const userName = req.header("x-paperclip-cloud-user-name")?.trim() || userEmail;
   const paperclipCompanyId = req.header("x-paperclip-cloud-paperclip-company-id")?.trim();

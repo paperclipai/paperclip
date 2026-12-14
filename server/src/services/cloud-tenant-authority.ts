@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
-import { getCloudStackContext } from "./cloud-instance.js";
+import { cloudTenantServerCallHeaders, getCloudStackContext } from "./cloud-instance.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 /** Shared by authenticated request admission and delayed work admission. */
@@ -21,17 +21,21 @@ const portfolioSchema = z.object({ stacks: z.array(z.object({
 })).max(1_000) });
 
 type CloudOwnerIdentity = { userId: string; origin: string; stackId: string; stackSlug: string; tokenFingerprint: string };
+
+function currentCallHeaders(): Record<string, string> | null {
+  return cloudTenantServerCallHeaders(process.env);
+}
 export type CurrentCloudOwnerAuthority = Readonly<CloudOwnerIdentity & { role: "owner" | "admin" | "member" | "support" | "viewer"; checkedAtMs: number }>;
 
 function currentIdentity(userId: string): CloudOwnerIdentity | null {
   const context = getCloudStackContext();
-  const token = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!userId || !context?.cloudOrigin || !context.stackId || !context.stackSlug || !token) return null;
+  const callHeaders = currentCallHeaders();
+  if (!userId || !context?.cloudOrigin || !context.stackId || !context.stackSlug || !callHeaders) return null;
   try {
     const origin = new URL(context.cloudOrigin);
     if (!["https:", "http:"].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash || origin.pathname !== "/") return null;
     return { userId, origin: origin.origin, stackId: context.stackId, stackSlug: context.stackSlug,
-      tokenFingerprint: createHash("sha256").update(token).digest("hex") };
+      tokenFingerprint: createHash("sha256").update(JSON.stringify(callHeaders)).digest("hex") };
   } catch { return null; }
 }
 
@@ -42,7 +46,7 @@ export async function loadCurrentCloudOwnerAuthority(userId: string): Promise<Cu
   try {
     const response = await fetch(new URL("/v1/tenant/portfolio", identity.origin), {
       method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10_000),
-      headers: { accept: "application/json", authorization: `Bearer ${process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN!.trim()}`,
+      headers: { accept: "application/json", ...currentCallHeaders(),
         "x-paperclip-cloud-user-id": userId, "x-paperclip-cloud-stack-id": identity.stackId },
     });
     if (!response.ok) return null;
