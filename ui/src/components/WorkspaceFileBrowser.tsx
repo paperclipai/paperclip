@@ -483,6 +483,7 @@ export interface WorkspaceFileBrowserProps {
   /** Seed the search field (e.g. from a URL-backed deep link). */
   initialQuery?: string | null;
   initialFolderPath?: string | null;
+  initialWorkspace?: WorkspaceFileSelector;
   initialProjectId?: string | null;
   initialWorkspaceId?: string | null;
   autoFocusSearch?: boolean;
@@ -502,6 +503,7 @@ export function WorkspaceFileBrowser({
   onBrowseStateChange,
   initialQuery,
   initialFolderPath,
+  initialWorkspace = "auto",
   initialProjectId,
   initialWorkspaceId,
   autoFocusSearch = true,
@@ -515,7 +517,7 @@ export function WorkspaceFileBrowser({
   const { visible: pageVisible } = usePageVisibility();
   const source: BrowserSource =
     initialProjectId && initialWorkspaceId ? "other" : "current";
-  const workspace: WorkspaceFileSelector = "auto";
+  const workspace = initialWorkspace;
   const selectedParentPath = useMemo(() => parentFolderPath(selectedPath), [selectedPath]);
   const effectiveInitialFolderPath = useMemo(() => {
     if (typeof initialFolderPath !== "undefined") return initialFolderPath;
