@@ -99,6 +99,12 @@ RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm
 FROM deps AS prod-deps
 RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
   && pnpm install --frozen-lockfile --prod --offline
+# Each workspace package's own node_modules (its links into the root store and
+# its .bin shims) comes from this install too, so no link in the production
+# image points at a dev-only package that is not there.
+RUN mkdir /package-modules \
+  && find . -path ./node_modules -prune -o -name node_modules -type d -prune -print \
+    | while read -r dir; do mkdir -p "/package-modules/${dir%/node_modules}" && cp -a "$dir" "/package-modules/$dir"; done
 
 # Runner image (`--target runner-artifacts`).
 #
@@ -422,11 +428,17 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # pushes or pulls them again. The build stage writes nothing under the root
 # node_modules, so the rest of /app is copied without it.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
+COPY --chown=node:node --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --chown=node:node --from=prod-deps /package-modules/ /app/
+COPY --chown=node:node --from=runner-artifacts /runner-package/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 # Managed plugin workers start with tsx's loader from server/node_modules
 # (server/src/services/bundled-plugin-runtime.ts). Fail the build if the
 # production-only install no longer provides it.
 RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
+# A link to a package the production install left out breaks module
+# resolution and Cloud package qualification (cloudBundledPackageDigest).
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
 
 # Large provider binaries and their stable transport archives first, linked so
 # neither layer depends on the per-commit /app layer above; then the small
@@ -589,3 +601,5 @@ COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/p
 # both a CommonJS `require.resolve` and an ECMAScript `import` — an entry
 # on `NODE_PATH` would satisfy only the first and silently fail the second.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi

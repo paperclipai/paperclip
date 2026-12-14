@@ -45,6 +45,11 @@ it("copies installed dependencies as their own linked layer, before the per-comm
   // A copy of all of /app from the build stage would put the build stage's
   // full install back into the image, in the per-commit layer.
   expect(copies[app]).toContain("--exclude=node_modules");
+  // Per-package node_modules from the build stage link to dev-only packages
+  // that the production install leaves out; they come from prod-deps instead.
+  expect(copies[app]).toContain("--exclude=**/node_modules");
+  const packageModules = copies.findIndex((line) => line.includes("--from=prod-deps") && line.includes("/package-modules/"));
+  expect(packageModules, "per-package node_modules must come from prod-deps").toBeGreaterThan(app);
 });
 
 it("ships runtime dependencies only, never the build and test tooling", () => {
@@ -66,6 +71,20 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
   expect(copiesFrom(production, "deps")).toEqual([]);
   const rootModules = instructions(production, "COPY").filter((line) => / \/app\/node_modules(\/)? /.test(`${line} `));
   expect(rootModules.every((line) => line.includes("--from=prod-deps"))).toBe(true);
+});
+
+it("fails the image build when any link under /app dangles", () => {
+  // cloudBundledPackageDigest() follows every link of a bundled plugin, so a
+  // single dangling link makes Cloud package qualification fail.
+  for (const stage of ["production", "cloud"]) {
+    const body = stageBody(stage);
+    expect(body, `${stage} must check for dangling links`).toContain("find /app -xtype l");
+    // The check must run after every copy into /app.
+    const appCopies = [...body.matchAll(/^COPY .* (\/app\S*)$/gm)].map((match) => match.index ?? 0);
+    expect(appCopies.length).toBeGreaterThan(0);
+    expect(body.indexOf("find /app -xtype l")).toBeGreaterThan(Math.max(...appCopies));
+  }
+  expect(stageBody("prod-deps")).toContain("/package-modules");
 });
 
 it("checks that the managed plugin runtime loader resolves from the production install", () => {
