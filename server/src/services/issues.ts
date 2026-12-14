@@ -2339,6 +2339,7 @@ const ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS = new Set([
   "actorUserId",
   "executionWorkspaceInheritanceMode",
   "skipExecutionWorkspaceInheritance",
+  "assertCanReuseIssue",
 ]);
 
 function normalizeAcceptedPlanDecompositionFingerprintChild(
@@ -11354,7 +11355,9 @@ export function issueService(db: Db) {
             }))];
             blockerPatch = {
               blockedByIssueIds,
-              ...(blockedByIssueIds.length === 0 && nextChildInput.status === "blocked"
+              ...(blockedByIssueIds.length === 0 &&
+              nextChildInput.status === "blocked" &&
+              !nextChildInput.unblockDescriptor
                 ? { status: "todo" as const }
                 : {}),
             };
