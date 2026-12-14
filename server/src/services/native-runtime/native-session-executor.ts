@@ -15668,10 +15668,13 @@ async function runRunnerDirectorySync(
   await (options ? syncFn(operations, options) : syncFn(operations));
 }
 
+const CHECKPOINT_ARCHIVE_BYTES_PREFIX = "__PAPERCLIP_ARCHIVE_BYTES__=";
+
 function parsePositiveByteCount(stdout: string): number | null {
-  const trimmed = stdout.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const bytes = Number(trimmed);
+  const markerMatches = [...stdout.matchAll(/__PAPERCLIP_ARCHIVE_BYTES__=(\d+)/g)];
+  const raw = markerMatches.at(-1)?.[1] ?? (/^\d+$/.test(stdout.trim()) ? stdout.trim() : null);
+  if (!raw) return null;
+  const bytes = Number(raw);
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
 }
 
@@ -16265,6 +16268,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     let snapshotPath: string | null = null;
     let providerExclude: string[] | null = null;
     let syncBytes: number | null = null;
+    let snapshotStdoutNonEmpty = false;
     if (excluded.length > 0) {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
@@ -16282,7 +16286,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
           `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
-            `wc -c < '${escapedArchive}'; ` +
+            `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
             `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
@@ -16304,13 +16308,14 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       } else {
         syncSourcePath = snapshotPath;
         syncBytes = parsePositiveByteCount(snapshotResult.stdout);
+        snapshotStdoutNonEmpty = snapshotResult.stdout.trim().length > 0;
       }
     }
     try {
-      // Snapshot tar scripts emit archive size via wc -c on stdout; du -sk is
-      // reserved for unexcluded dirs or disk-full provider exclusion fallback so
-      // mocked snapshot tests with empty stdout keep their exact execute count.
-      if (syncBytes === null && (excluded.length === 0 || providerExclude !== null)) {
+      // Snapshot tar scripts emit a delimited archive size marker on stdout;
+      // fall back to du -sk when no snapshot ran, disk-full fell back to provider
+      // exclusions, or non-empty provider output omitted the marker.
+      if (syncBytes === null && (excluded.length === 0 || providerExclude !== null || snapshotStdoutNonEmpty)) {
         syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
       }
       const syncOptions = resolveSandboxSyncOptions(syncBytes, CHECKPOINT_SYNC_MS_PER_MIB);
