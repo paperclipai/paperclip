@@ -151,6 +151,11 @@ function processMayBeAlive(pid: number): boolean {
 
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_CONVERSATION_ADAPTER_SET: ReadonlySet<string> = new Set(LOCAL_CONVERSATION_ADAPTER_TYPES);
+
+export function isLocalConversationAdapter(adapterType: string): boolean {
+  return LOCAL_CONVERSATION_ADAPTER_SET.has(adapterType);
+}
+
 const localConversationAdaptersSql = sql.join(
   LOCAL_CONVERSATION_ADAPTER_TYPES.map(adapterType => sql.raw(`'${adapterType}'`)),
   sql`, `,

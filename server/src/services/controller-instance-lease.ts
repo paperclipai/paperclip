@@ -252,17 +252,19 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
  * epoch) and its records are gone. A boot that held work exits before this point.
  */
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
-  options: { readOnly?: boolean } = {}): Promise<ControllerInstanceState | null> {
+  options: { readOnly?: boolean; stoppedGraceMs?: number } = {}): Promise<ControllerInstanceState | null> {
   const [row] = await db.select({
     fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
     stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
+    stoppedWithinGrace: sql<boolean>`coalesce(${controllerInstances.stoppedAt}
+      > now() - ${`${options.stoppedGraceMs ?? 0} milliseconds`}::interval, false)`,
     live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
     pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
       ${touchedAt?.toISOString() ?? null}::timestamptz + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
       < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
   }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
   if (!row) return null;
-  if (row.stopped) return "stopped";
+  if (row.stopped) return row.stoppedWithinGrace ? "grace" : "stopped";
   if (row.fenced) return "fenced";
   if (row.live) return "live";
   if (!touchedAt) return "expired";
