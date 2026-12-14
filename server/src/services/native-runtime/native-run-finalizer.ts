@@ -48,7 +48,7 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -966,7 +966,57 @@ async function materializeCommittedReviewResponse(db: Db, runId: string) {
   }
 }
 
-async function acceptedResponseDigestMatches(
+export function distinctIndexedRunEventSourcesSql(runId: string) {
+  return sql`with recursive distinct_sources as (
+    (
+      select source_instance_id, 1 as depth
+      from heartbeat_run_events
+      where run_id = ${runId}::uuid
+        and source_instance_id is not null
+        and source_seq is not null
+      order by source_instance_id asc
+      limit 1
+    )
+    union all
+    select next_source.source_instance_id, ds.depth + 1
+    from distinct_sources ds
+    cross join lateral (
+      select e.source_instance_id
+      from heartbeat_run_events e
+      where e.run_id = ${runId}::uuid
+        and e.source_instance_id is not null
+        and e.source_seq is not null
+        and e.source_instance_id > ds.source_instance_id
+      order by e.source_instance_id asc
+      limit 1
+    ) next_source
+    where ds.depth < 17
+  )
+  select source_instance_id from distinct_sources`;
+}
+
+export function confirmControlPlaneRunEventSourceQuery(
+  db: Db,
+  input: { companyId: string; runId: string; sourceInstanceId: string },
+) {
+  return db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, input.companyId),
+        eq(heartbeatRunEvents.runId, input.runId),
+        eq(heartbeatRunEvents.sourceInstanceId, input.sourceInstanceId),
+        isNotNull(heartbeatRunEvents.sourceInstanceId),
+        isNotNull(heartbeatRunEvents.sourceSeq),
+        sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'control_plane'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.sourceSeq))
+    .limit(1);
+}
+
+export async function acceptedResponseDigestMatches(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect,
     "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" |
@@ -984,15 +1034,42 @@ async function acceptedResponseDigestMatches(
     completionContractSha256: run.completionContractSha256,
     canonicalSha256: accepted.canonicalSha256,
   });
-  // The durable coordinator stores this canonical shape directly. The older
-  // ControlPlanePort also hashes its exact binding, which must be rebuilt from
-  // persisted run identity and the actual authenticated control-plane journal.
   if (
     `sha256:${nativeSha256(canonical)}` === accepted.canonicalSha256 &&
     `sha256:${fingerprint}` === accepted.serverFingerprint
   )
     return true;
   if (accepted.serverFingerprint !== fingerprint) return false;
+  const matchesSource = (sourceInstanceId: unknown) =>
+    typeof sourceInstanceId === "string" &&
+    nativeSha256({
+      binding: {
+        companyId: run.companyId,
+        issueId: run.nativeIssueId,
+        runId: run.id,
+        agentId: run.agentId,
+        sessionId: run.nativeSessionId,
+        completionContractId: run.completionContractId,
+        completionContractSha256: run.completionContractSha256,
+        sourceInstanceId: run.runnerInstanceId,
+        controlPlaneSourceInstanceId: sourceInstanceId,
+      },
+      ...canonical,
+    }) === accepted.canonicalSha256;
+  if (typeof db.execute === "function") {
+    const indexedRows = await db.execute(distinctIndexedRunEventSourcesSql(run.id));
+    if (indexedRows.length > 0 && indexedRows.length <= 16) {
+      const matched = indexedRows.find((row) => matchesSource(row.source_instance_id));
+      if (matched && typeof matched.source_instance_id === "string") {
+        const [confirmed] = await confirmControlPlaneRunEventSourceQuery(db, {
+          companyId: run.companyId,
+          runId: run.id,
+          sourceInstanceId: matched.source_instance_id,
+        });
+        if (confirmed) return true;
+      }
+    }
+  }
   const sources = await db
     .selectDistinct({ sourceInstanceId: heartbeatRunEvents.sourceInstanceId })
     .from(heartbeatRunEvents)
@@ -1005,24 +1082,7 @@ async function acceptedResponseDigestMatches(
     )
     .limit(17);
   if (sources.length > 16) return false;
-  return sources.some(
-    ({ sourceInstanceId }) =>
-      typeof sourceInstanceId === "string" &&
-      nativeSha256({
-        binding: {
-          companyId: run.companyId,
-          issueId: run.nativeIssueId,
-          runId: run.id,
-          agentId: run.agentId,
-          sessionId: run.nativeSessionId,
-          completionContractId: run.completionContractId,
-          completionContractSha256: run.completionContractSha256,
-          sourceInstanceId: run.runnerInstanceId,
-          controlPlaneSourceInstanceId: sourceInstanceId,
-        },
-        ...canonical,
-      }) === accepted.canonicalSha256,
-  );
+  return sources.some(({ sourceInstanceId }) => matchesSource(sourceInstanceId));
 }
 
 async function hasLaterAppliedStatusDecision(db: Db, input: {
@@ -1396,16 +1456,6 @@ async function recoverCommittedNativeChatResponseInScope(
         terminal.turnTerminalState !== "completed" ||
         terminal.reportedWorkDisposition !== "yielded"
       ) return false;
-      await authorizeCommittedChatResponse(db, tx, {
-        ...input,
-        agentId: run.agentId,
-        resultId: accepted.id,
-      });
-      if (
-        (await resolveChatRunPresentationAuthorizationReason(tx, input)) !==
-        CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
-      )
-        return false;
       const resolved = resolveHeartbeatRunResponse({
         resultJson: {
           nativeResult: result,
@@ -1418,6 +1468,16 @@ async function recoverCommittedNativeChatResponseInScope(
       });
       if (!resolved.text || resolved.decision.commentAction !== "create")
         return false;
+      if (
+        (await resolveChatRunPresentationAuthorizationReason(tx, input)) !==
+        CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
+      )
+        return false;
+      await authorizeCommittedChatResponse(db, tx, {
+        ...input,
+        agentId: run.agentId,
+        resultId: accepted.id,
+      });
       await notifyChatRunMilestones(tx, input);
       const comment = await issueService(db).addComment(
         input.issueId,

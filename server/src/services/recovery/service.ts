@@ -27,7 +27,7 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
+import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
@@ -2454,16 +2454,21 @@ export function recoveryService(
     });
   }
 
-  // The onboarding first task (origin `onboarding_first_task`) is created with
-  // its greeting pre-seeded and *no* assignment wake on purpose: the product
-  // contract is that nothing runs until the user types. Until a user-authored
-  // comment exists on it, the issue is intentionally idle rather than stranded.
-  async function isOnboardingFirstTaskAwaitingUser(
+  // Untouched onboarding first tasks and pre-speech voice conversations are
+  // deliberately created without an assignment wake: nothing runs until the
+  // user types or speaks. Until a user-authored comment exists, the issue is
+  // intentionally idle rather than stranded.
+  async function isAwaitingFirstUserInput(
     issue: RecoveryIssue,
   ) {
-    if (issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND) return false;
+    if (
+      issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
+      issue.originKind !== "chat_channel"
+    ) {
+      return false;
+    }
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
-      ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
+      ${awaitingFirstUserInputSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
   }
 
@@ -5920,8 +5925,12 @@ export function recoveryService(
           // user comment exists (that comment wakes the assignee through the
           // normal comment path, and only then may recovery treat a lost wake
           // as stranded).
-          if (await isOnboardingFirstTaskAwaitingUser(issue)) {
-            result.onboardingFirstTaskExempted += 1;
+          if (await isAwaitingFirstUserInput(issue)) {
+            if (issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND) {
+              result.onboardingFirstTaskExempted += 1;
+            } else {
+              result.skipped += 1;
+            }
             continue;
           }
 

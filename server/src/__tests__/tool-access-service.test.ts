@@ -15106,6 +15106,35 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
   });
 
+  it("answers a REST connector token the provider refuses with 422, so it is not reported as a server crash", async () => {
+    for (const upstreamStatus of [401, 403]) {
+      const company = await createCompany(db);
+      const service = createTestToolAccessService(db);
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: upstreamStatus }));
+      await expect(service.connectGalleryApp(company.id, {
+        galleryKey: "vercel",
+        credentialValues: { "credentials.authorization": "vercel-rejected-token" },
+        configValues: { teamId: "team_fixture" },
+      })).rejects.toMatchObject({
+        status: 422,
+        message: "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect.",
+        details: { code: "connector_credential_rejected" },
+      });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("keeps a REST connector provider outage as a gateway failure", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 503 }));
+    await expect(service.connectGalleryApp(company.id, {
+      galleryKey: "vercel",
+      credentialValues: { "credentials.authorization": "vercel-fixture-token" },
+      configValues: { teamId: "team_fixture" },
+    })).rejects.toMatchObject({ status: 502 });
+  });
+
   it("vaults Cognee environment credentials and verifies Cloud access before exposing its reviewed tools", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
