@@ -1694,19 +1694,20 @@ export function secretService(db: Db | DbTransaction) {
       ])) {
         throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
       }
+      const trustPreloaded = secret.provider === "local_encrypted" && !secret.providerConfigId;
       await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
       const binding = await assertBindingContext(
         companyId,
         secret.id,
         bindingContext,
-        preloaded?.bindingLoaded ? { loaded: true, binding: preloaded.binding ?? null } : undefined,
+        trustPreloaded && preloaded?.bindingLoaded ? { loaded: true, binding: preloaded.binding ?? null } : undefined,
       );
       if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
       const versionRow = joinedVersionLoaded
         ? joinedVersion
-        : preloaded?.versionLoaded
+        : trustPreloaded && preloaded?.versionLoaded
           ? (preloaded.version?.version === resolvedVersion ? preloaded.version : null)
-          : preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
+          : trustPreloaded && preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
             ? preloaded.version
             : await getSecretVersion(secret.id, resolvedVersion);
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
@@ -4007,19 +4008,22 @@ export function secretService(db: Db | DbTransaction) {
           eq(companySecrets.scope, "instance"), scope.agentId !== undefined ? eq(companySecrets.ownerAgentId, scope.agentId) : eq(companySecrets.ownerProjectId, scope.projectId),
           eq(companySecrets.ownerPluginId, scope.pluginId), ne(companySecrets.status, "deleted")));
       const values: Record<string, string> = Object.create(null);
+      const allLocal = rows.every((row) => row.secret.provider === "local_encrypted" && !row.secret.providerConfigId);
       const accessEventBatch: SecretAccessEventInsert[] = [];
       try {
         for (const row of rows) {
           const resolved = await resolveSecretValueInternal(scope.companyId, row.secret.id, "latest", {
             instanceOwner: scope, accessContext: { consumerType: "plugin_worker", consumerId: scope.pluginId,
               actorType: "plugin", actorId: scope.pluginId, pluginId: scope.pluginId },
-          }, false, {
-            secret: row.secret,
-            secretLoaded: true,
-            version: row.version,
-            versionLoaded: true,
-            accessEventBatch,
-          });
+          }, false, allLocal
+            ? {
+                secret: row.secret,
+                secretLoaded: true,
+                version: row.version,
+                versionLoaded: true,
+                accessEventBatch,
+              }
+            : { accessEventBatch });
           values[row.secret.name] = resolved.value;
         }
       } finally {
@@ -4315,6 +4319,13 @@ export function secretService(db: Db | DbTransaction) {
       : [];
     const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
 
+    const hasRemoteProvider = [...secretRows, ...userSecretRows].some(
+      (row) => row.provider !== "local_encrypted" || Boolean(row.providerConfigId),
+    );
+    if (hasRemoteProvider) {
+      return null;
+    }
+
     return {
       secretsById,
       bindingsByKey,
@@ -4538,6 +4549,7 @@ export function secretService(db: Db | DbTransaction) {
           )
           .where(and(eq(companySecrets.companyId, companyId),
             eq(companySecrets.scope, "instance"), ne(companySecrets.status, "deleted")));
+        const allLocal = rows.every((row) => row.secret.provider === "local_encrypted" && !row.secret.providerConfigId);
         const accessEventBatch: SecretAccessEventInsert[] = [];
         try {
           for (const row of rows) {
@@ -4548,13 +4560,15 @@ export function secretService(db: Db | DbTransaction) {
                 : { projectId: row.secret.ownerProjectId!, pluginId: row.secret.ownerPluginId },
               accessContext: { consumerType: "system", consumerId: DEVICE_LOGIN_SECRET_CHECK_CONSUMER_ID,
                 actorType: "system", actorId: null },
-            }, false, {
-              secret: row.secret,
-              secretLoaded: true,
-              version: row.version,
-              versionLoaded: true,
-              accessEventBatch,
-            });
+            }, false, allLocal
+              ? {
+                  secret: row.secret,
+                  secretLoaded: true,
+                  version: row.version,
+                  versionLoaded: true,
+                  accessEventBatch,
+                }
+              : { accessEventBatch });
             if (resolved.value === accountHomeDir) return true;
           }
           return false;
