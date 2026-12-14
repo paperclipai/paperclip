@@ -1,6 +1,6 @@
 {
   "inputs": {
-    "package.json": "5f4045880078af2a234f06ed8aab432a490a1219",
+    "package.json": "05658ba4eb6d2e0a73179a5b2e6a25f471079a59",
     "packages/plugins/sdk/package.json": "b7a4936e2803fd0d3b32dd7f17fc1ea86609ead0",
     "packages/plugins/sdk/src/bundlers.ts": "883bf3d9f2bd42877cfc0c3707cd882a6f6248d0",
     "packages/plugins/sdk/src/define-plugin.ts": "a99e07ce77ef72fcf1df1347346aacb8ba12e284",
