@@ -1,7 +1,7 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
 import { and, eq, exists, isNull, sql, type Placeholder } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -61,10 +61,10 @@ import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
 import {
-  CLOUD_TENANT_SERVER_TOKEN_HEADER,
-  CLOUD_TENANT_STACK_TOKEN_HEADER,
   cloudTenantPrimaryCompanyId,
+  cloudTenantStackIdAccepted,
   isCloudManagedInstance,
+  presentedCloudTenantCredential,
 } from "../services/cloud-instance.js";
 
 function hashToken(token: string) {
@@ -676,38 +676,18 @@ export async function resolveCloudTenantActor(
     retryIdempotentDatabaseOperation(() => resolveCloudTenantActorOnce(db, req)));
 }
 
-/**
- * Whether the request carries a server credential Paperclip Cloud issued to
- * this instance. Either credential authenticates: the per-workspace one on
- * its own header (issued per workspace, so it cannot vouch for another), or
- * the shared one. Accepting both lets Cloud roll the per-workspace credential
- * out, and later retire the shared value (by replacing it with this
- * workspace's own value), without a window where proxied requests fail.
- */
-function cloudTenantCredentialPresented(req: CloudActorHeaderSource): boolean {
-  const matches = (header: string, expected: string | undefined) => {
-    const configured = expected?.trim();
-    const presented = req.header(header)?.trim();
-    return !!configured && !!presented && constantTimeStringEqual(presented, configured);
-  };
-  return matches(CLOUD_TENANT_STACK_TOKEN_HEADER, process.env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN)
-    || matches(CLOUD_TENANT_SERVER_TOKEN_HEADER, process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
-}
-
 async function resolveCloudTenantActorOnce(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  if (!cloudTenantCredentialPresented(req)) return null;
+  const credential = presentedCloudTenantCredential((name) => req.header(name));
+  if (!credential) return null;
 
   const userId = requiredCloudHeader(req, "x-paperclip-cloud-user-id");
   const userEmail = requiredCloudHeader(req, "x-paperclip-cloud-user-email").toLowerCase();
   const stackId = requiredCloudHeader(req, "x-paperclip-cloud-stack-id");
-  // Trusted headers only ever describe this workspace. A credential that is
-  // valid here never authenticates a request that names another workspace.
-  const configuredStackId = process.env.PAPERCLIP_CLOUD_STACK_ID?.trim();
-  if (configuredStackId && stackId !== configuredStackId) {
-    logger.warn("Rejected Cloud trusted headers for a different workspace");
+  if (!cloudTenantStackIdAccepted(credential, stackId)) {
+    logger.warn("Rejected Cloud trusted headers that do not name this workspace");
     return null;
   }
   const stackRole = stackMembershipRole(req.header("x-paperclip-cloud-stack-role"));
@@ -948,12 +928,6 @@ function stackMembershipRole(value: string | undefined): "owner" | "admin" | "me
     return value;
   }
   throw new Error("Invalid trusted Cloud tenant stack role");
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
 function cloudTenantCompanyId(stackId: string): string {

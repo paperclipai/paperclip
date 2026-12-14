@@ -457,7 +457,7 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
       expect(actor?.userId).toBe("user-stack-credential");
     });
 
-    it("refuses another workspace's credential", async () => {
+    it("accepts only the credential issued to this workspace", async () => {
       const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
         "x-paperclip-cloud-tenant-token": undefined,
         "x-paperclip-cloud-tenant-stack-token": "stack-xyz-credential",
@@ -465,7 +465,7 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
       expect(actor).toBeNull();
     });
 
-    it("refuses a stack-id header that names another workspace, even with a valid credential", async () => {
+    it("pins the stack-id header to this workspace for either credential", async () => {
       const { db, insertedTables } = createFakeDb();
       const viaStackCredential = await resolveCloudTenantActor(db, fakeReq(stackHeaders({
         "x-paperclip-cloud-tenant-stack-token": "stack-abc-credential",
@@ -477,6 +477,15 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
       expect(viaStackCredential).toBeNull();
       expect(viaSharedToken).toBeNull();
       expect(insertedTables).toHaveLength(0);
+    });
+
+    it("requires a configured workspace id before accepting the per-workspace credential", async () => {
+      delete process.env.PAPERCLIP_CLOUD_STACK_ID;
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-token": undefined,
+        "x-paperclip-cloud-tenant-stack-token": "stack-abc-credential",
+      })));
+      expect(actor).toBeNull();
     });
 
     it("never treats the shared token as a per-workspace credential", async () => {

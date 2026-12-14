@@ -50,6 +50,7 @@ describe("notifyCloudOfPrimaryCompanyLifecycleChange", () => {
     expect(headers.get("authorization")).toBe("Bearer tenant-token-test");
     expect(headers.get("x-paperclip-cloud-tenant-stack-token")).toBe("stack-credential-test");
     expect(headers.get("x-paperclip-cloud-stack-id")).toBe(STACK_ID);
+    expect(init.redirect).toBe("error");
   });
 
   it("is a silent no-op for non-primary companies and incomplete cloud metadata", async () => {

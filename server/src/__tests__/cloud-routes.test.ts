@@ -113,6 +113,7 @@ describe("GET /api/cloud/stacks", () => {
     expect(response.headers["set-cookie"]).toBeUndefined();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(new Headers(fetchImpl.mock.calls[0]![1]!.headers).has("cookie")).toBe(false);
+    expect(fetchImpl.mock.calls[0]![1]!.redirect).toBe("error");
     expect(json).not.toHaveBeenCalled();
     expect(capture).toHaveBeenCalledWith(expect.any(CloudPortfolioError));
     const error = capture.mock.calls[0]![0] as CloudPortfolioError;

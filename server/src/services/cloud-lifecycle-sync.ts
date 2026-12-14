@@ -76,6 +76,8 @@ export async function notifyCloudOfPrimaryCompanyLifecycleChange(
     try {
       const response = await fetchImpl(url, {
         method: "POST",
+        // Never carry the server credentials to a redirect target.
+        redirect: "error",
         headers: {
           ...callHeaders,
           "x-paperclip-cloud-stack-id": context.stackId,

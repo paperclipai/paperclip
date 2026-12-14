@@ -119,6 +119,8 @@ export function cloudRoutes(opts: {
         try {
           upstream = await fetchImpl(portfolioUrl, {
             method: "GET",
+            // Never carry the server credentials to a redirect target.
+            redirect: "error",
             headers: {
               accept: "application/json",
               ...tenantCallHeaders,
