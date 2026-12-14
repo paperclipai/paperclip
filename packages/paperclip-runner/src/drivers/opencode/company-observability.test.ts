@@ -286,3 +286,22 @@ it("keeps tool output with the stop wording as an ordinary result without a stop
   expect(span.status.code).toBe(1);
   expect(spanAttributes(span)["paperclip.tool.outcome"]).toBeUndefined();
 });
+
+it.each(["turn.cancelled", "turn.interrupted"] as const)(
+  "records explicit provider stops and unsettled tools at %s",
+  async (terminal) => {
+    const { observer, bodies } = setup();
+    observer.observe(event("turn.submitted"));
+    for (const status of ["cancelled", "interrupted", "failed"]) {
+      observer.observe(event("tool.execution.completed", { name: status, status }, "run-one", status));
+    }
+    observer.observe(event("tool.execution.started", { name: "pending" }, "run-one", "pending"));
+    observer.observe(event(terminal));
+    await observer.close();
+
+    const spans = bodies[0].resourceSpans[0].scopeSpans[0].spans.slice(1);
+    expect(spans.map((span: any) => [span.status.code, spanAttributes(span)["paperclip.tool.outcome"]])).toEqual([
+      [0, "cancelled"], [0, "cancelled"], [2, undefined], [0, "cancelled"],
+    ]);
+  },
+);
