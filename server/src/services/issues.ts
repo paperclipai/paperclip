@@ -7318,19 +7318,78 @@ export function issueService(db: Db) {
     return enriched;
   }
 
-  async function enrichIssueComments(rows: Array<typeof issueComments.$inferSelect>) {
+  async function getIssueReadAccessContextByUuid(id: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        identifier: issues.identifier,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+        status: issues.status,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        responsibleUserId: issues.responsibleUserId,
+      })
+      .from(issues)
+      .where(eq(issues.id, id))
+      .then((rows) => rows[0] ?? null));
+  }
+
+  async function getIssueReadAccessContextByIdentifier(identifier: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        identifier: issues.identifier,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+        status: issues.status,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        responsibleUserId: issues.responsibleUserId,
+      })
+      .from(issues)
+      .where(eq(issues.identifier, identifier.toUpperCase()))
+      .then((rows) => rows[0] ?? null));
+  }
+
+  async function enrichIssueComments(
+    rows: Array<typeof issueComments.$inferSelect>,
+    options?: { knownGenuineUserIds?: ReadonlySet<string> },
+  ) {
     if (rows.length === 0) return [];
-    const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
+    const [
+      { censorUsernameInLogs },
+      projectedComments,
+      attributedComments,
+      fastResponseComments,
+    ] = await Promise.all([
       instanceSettings.getGeneral(),
       projectHistoricalRunComments(rows),
+      enrichCommentsWithDerivedAgentAttribution(rows, options?.knownGenuineUserIds),
+      enrichCommentsWithFastResponseSource(rows),
     ]);
-    const attributedComments =
-      await enrichCommentsWithDerivedAgentAttribution(projectedComments);
-    const enrichedComments =
-      await enrichCommentsWithFastResponseSource(attributedComments);
-    return enrichedComments.map((comment) =>
-      redactIssueComment(comment, censorUsernameInLogs),
-    );
+    return rows.map((row, index) => {
+      const projected = projectedComments[index] ?? row;
+      const attributed = attributedComments[index] ?? row;
+      const fastResponse = fastResponseComments[index];
+      const merged = {
+        ...row,
+        body: projected.body,
+        derivedAuthorAgentId: attributed.derivedAuthorAgentId,
+        derivedCreatedByRunId: attributed.derivedCreatedByRunId,
+        derivedAuthorSource: attributed.derivedAuthorSource,
+        ...(fastResponse && "fastResponseSourceCommentId" in fastResponse
+          ? { fastResponseSourceCommentId: fastResponse.fastResponseSourceCommentId }
+          : {}),
+      };
+      return redactIssueComment(merged, censorUsernameInLogs);
+    });
   }
 
   async function projectHistoricalRunComments<
@@ -7625,9 +7684,7 @@ export function issueService(db: Db) {
       derivedAuthorAgentId?: string | null;
       createdAt: Date | string;
     },
-  >(comments: readonly T[]) {
-    // Candidates: a non-human author, no stored agent, and not already resolved
-    // by a previous read / the backfill migration.
+  >(comments: readonly T[], knownGenuineUserIds?: ReadonlySet<string>) {
     const preliminary = comments.filter(
       (comment) =>
         !comment.authorAgentId &&
@@ -7640,31 +7697,28 @@ export function issueService(db: Db) {
     const issueId = comments[0]?.issueId ?? null;
     if (!companyId || !issueId) return comments;
 
-    // Guard: never reattribute a comment whose author maps to a genuine user
-    // profile. Only the non-human sentinels agents post under (e.g.
-    // `local-board`) are eligible — even though `local-board` is itself a row in
-    // the `user` table, so a plain "exists in user table" check would wrongly
-    // exclude every mis-attributed agent comment.
-    const nonSentinelAuthorUserIds = [
-      ...new Set(
-        preliminary
-          .map((comment) => comment.authorUserId)
-          .filter(
-            (id): id is string =>
-              !!id && !NON_HUMAN_SENTINEL_AUTHOR_USER_IDS.has(id),
-          ),
-      ),
-    ];
-    const genuineUserIds = nonSentinelAuthorUserIds.length
-      ? new Set(
-          (
-            await db
-              .select({ id: authUsers.id })
-              .from(authUsers)
-              .where(inArray(authUsers.id, nonSentinelAuthorUserIds))
-          ).map((row) => row.id),
-        )
-      : new Set<string>();
+    const genuineUserIds = knownGenuineUserIds ?? await (async () => {
+      const nonSentinelAuthorUserIds = [
+        ...new Set(
+          preliminary
+            .map((comment) => comment.authorUserId)
+            .filter(
+              (id): id is string =>
+                !!id && !NON_HUMAN_SENTINEL_AUTHOR_USER_IDS.has(id),
+            ),
+        ),
+      ];
+      return nonSentinelAuthorUserIds.length
+        ? new Set(
+            (
+              await db
+                .select({ id: authUsers.id })
+                .from(authUsers)
+                .where(inArray(authUsers.id, nonSentinelAuthorUserIds))
+            ).map((row) => row.id),
+          )
+        : new Set<string>();
+    })();
     // `preliminary` already guarantees a truthy `authorUserId`, so only the two
     // "not a genuine user" arms are live: the explicit non-human sentinel, or an
     // author id absent from the `user` table.
@@ -9675,6 +9729,18 @@ export function issueService(db: Db) {
         return null;
       }
       return getIssueByUuid(id);
+    },
+
+    getReadAccessContextById: async (raw: string) => {
+      const id = raw.trim();
+      const identifier = normalizeIssueReferenceIdentifier(id);
+      if (identifier) {
+        return getIssueReadAccessContextByIdentifier(identifier);
+      }
+      if (!isUuidLike(id)) {
+        return null;
+      }
+      return getIssueReadAccessContextByUuid(id);
     },
 
     getByIdForUpdate: async (id: string, dbOrTx: any) => {
@@ -14265,66 +14331,94 @@ export function issueService(db: Db) {
           ? Math.min(Math.floor(opts.limit), MAX_ISSUE_COMMENT_PAGE_LIMIT)
           : null;
 
+      if (afterCommentId && !isUuidLike(afterCommentId)) return [];
+
       const conditions = [eq(issueComments.issueId, issueId)];
       if (opts?.companyId) conditions.push(eq(issueComments.companyId, opts.companyId));
       if (opts?.humanOnly) conditions.push(or(
         eq(issueComments.authorType, "user"),
         and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
       )!);
-      if (afterCommentId) {
-        // Guard: reject non-UUID cursors before hitting the DB to avoid Postgres type errors.
-        if (!isUuidLike(afterCommentId)) return [];
-        const anchor = await db
-          .select({
-            id: issueComments.id,
-            createdAt: issueComments.createdAt,
-          })
-          .from(issueComments)
-          .where(
-            and(
-              eq(issueComments.issueId, issueId),
-              eq(issueComments.id, afterCommentId),
-            ),
-          )
-          .then((rows) => rows[0] ?? null);
 
-        if (!anchor) return [];
-        const anchorCreatedAt =
-          anchor.createdAt instanceof Date
-            ? anchor.createdAt
-            : new Date(String(anchor.createdAt));
-        conditions.push(
-          order === "asc"
-            ? or(
-                gt(issueComments.createdAt, anchorCreatedAt),
-                and(
-                  eq(issueComments.createdAt, anchorCreatedAt),
-                  gt(issueComments.id, anchor.id),
-                ),
-              )!
-            : or(
-                lt(issueComments.createdAt, anchorCreatedAt),
-                and(
-                  eq(issueComments.createdAt, anchorCreatedAt),
-                  lt(issueComments.id, anchor.id),
-                ),
-              )!,
+      const selection = {
+        comment: issueComments,
+        authorUserExists: sql<boolean>`${authUsers.id} is not null`,
+      };
+
+      let rows: Array<{
+        comment: typeof issueComments.$inferSelect;
+        authorUserExists: boolean;
+      }>;
+
+      if (afterCommentId) {
+        const anchorCte = db.$with("comment_anchor").as(
+          db
+            .select({
+              anchorId: issueComments.id,
+              anchorCreatedAt: issueComments.createdAt,
+            })
+            .from(issueComments)
+            .where(
+              and(
+                eq(issueComments.id, afterCommentId),
+                eq(issueComments.issueId, issueId),
+                ...(opts?.companyId ? [eq(issueComments.companyId, opts.companyId)] : []),
+              ),
+            ),
         );
+        const joinCondition = order === "asc"
+          ? or(
+              gt(issueComments.createdAt, anchorCte.anchorCreatedAt),
+              and(
+                eq(issueComments.createdAt, anchorCte.anchorCreatedAt),
+                gt(issueComments.id, anchorCte.anchorId),
+              ),
+            )!
+          : or(
+              lt(issueComments.createdAt, anchorCte.anchorCreatedAt),
+              and(
+                eq(issueComments.createdAt, anchorCte.anchorCreatedAt),
+                lt(issueComments.id, anchorCte.anchorId),
+              ),
+            )!;
+        const query = db
+          .with(anchorCte)
+          .select(selection)
+          .from(issueComments)
+          .innerJoin(anchorCte, joinCondition)
+          .leftJoin(authUsers, eq(authUsers.id, issueComments.authorUserId))
+          .where(and(...conditions))
+          .orderBy(
+            order === "asc"
+              ? asc(issueComments.createdAt)
+              : desc(issueComments.createdAt),
+            order === "asc" ? asc(issueComments.id) : desc(issueComments.id),
+          );
+        rows = limit ? await query.limit(limit) : await query;
+      } else {
+        const query = db
+          .select(selection)
+          .from(issueComments)
+          .leftJoin(authUsers, eq(authUsers.id, issueComments.authorUserId))
+          .where(and(...conditions))
+          .orderBy(
+            order === "asc"
+              ? asc(issueComments.createdAt)
+              : desc(issueComments.createdAt),
+            order === "asc" ? asc(issueComments.id) : desc(issueComments.id),
+          );
+        rows = limit ? await query.limit(limit) : await query;
       }
 
-      const query = db
-        .select()
-        .from(issueComments)
-        .where(and(...conditions))
-        .orderBy(
-          order === "asc"
-            ? asc(issueComments.createdAt)
-            : desc(issueComments.createdAt),
-          order === "asc" ? asc(issueComments.id) : desc(issueComments.id),
-        );
-
-      const comments = limit ? await query.limit(limit) : await query;
-      return enrichIssueComments(comments);
+      if (rows.length === 0) return [];
+      const knownGenuineUserIds = new Set<string>();
+      const comments = rows.map((row) => {
+        if (row.authorUserExists && row.comment.authorUserId) {
+          knownGenuineUserIds.add(row.comment.authorUserId);
+        }
+        return row.comment;
+      });
+      return enrichIssueComments(comments, { knownGenuineUserIds });
     },
 
     /**
