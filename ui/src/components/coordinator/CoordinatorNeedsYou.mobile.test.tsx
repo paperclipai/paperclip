@@ -91,8 +91,8 @@ vi.mock("@/components/DecisionResolver", () => ({
   DecisionResolver: () => null,
 }));
 vi.mock("@/components/AttentionInteractionResolver", () => ({
-  AttentionInteractionResolver: ({ artifactRow }: { artifactRow?: ReactNode }) => (
-    <div data-testid="interaction-resolver">{artifactRow}</div>
+  AttentionInteractionResolver: ({ artifactRow, footerSlot }: { artifactRow?: ReactNode; footerSlot?: ReactNode }) => (
+    <div data-testid="interaction-resolver">{artifactRow}{footerSlot}</div>
   ),
 }));
 vi.mock("@/components/AttentionQueueRow", () => ({
@@ -161,6 +161,34 @@ describe("CoordinatorNeedsYou mobile review sheet", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
   }
+
+  it.each([
+    ["/DEMO/issues/DEMO-1#interaction-request-1", "company-1", "/DEMO/issues/DEMO-1#interaction-request-1"],
+    ["/DEMO/issues/DEMO-1#interaction-other", "company-1", "/DEMO/issues/DEMO-1"],
+    ["/DEMO/issues/DEMO-1#plan", "company-1", "/DEMO/issues/DEMO-1"],
+    ["/OTHER/issues/OTHER-1#interaction-request-1", "company-1", "/DEMO/issues/DEMO-1"],
+    ["/DEMO/issues/DEMO-1#interaction-request-1", "company-2", "/DEMO/issues/DEMO-1"],
+    ["//example.test/DEMO/issues/DEMO-1#interaction-request-1", "company-1", "/DEMO/issues/DEMO-1"],
+    [null, "company-1", "/DEMO/issues/DEMO-1"],
+  ])("uses the task button destination for %s and %s", async (href, companyId, destination) => {
+    fixture.items = [{
+      id: "request-row",
+      sourceKind: "issue_thread_interaction",
+      inlineResolvable: true,
+      subject: { id: "request-1", kind: "interaction", companyId, title: "Confirm the choice", href,
+        metadata: { kind: "request_confirmation", issueId: "issue-1" } },
+      relatedIssue: { id: "issue-1", companyId: "company-1", identifier: "DEMO-1", title: "Source task", href: "/DEMO/issues/DEMO-1" },
+      project: null,
+      originAgentName: null,
+      activityAt: new Date("2026-08-02T14:00:00Z").toISOString(),
+      audience: { kind: "user", userId: "reviewer", reason: "addressee" },
+    } as unknown as AttentionItem];
+    await renderInbox();
+    const button = container.querySelector<HTMLButtonElement>("[data-attention-task-link]");
+    expect(button?.textContent).toContain("DEMO-1");
+    await act(async () => button!.click());
+    expect(fixture.navigate).toHaveBeenCalledExactlyOnceWith(destination);
+  });
 
   it("opens approval details inside a mobile Sheet instead of disabling onViewDetails", async () => {
     fixture.items = [
