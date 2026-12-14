@@ -981,7 +981,6 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
   });
 
   it("keeps a saved project_primary strategy on a reused workspace", () => {
-    // Only the saved strategy fires: the realization was a clone, not a copy.
     const config = resolveHostExecutionWorkspaceConfig({
       controllerOnly: false,
       fresh: false,
@@ -1000,7 +999,6 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
   it("keeps project_primary for a reused workspace realized as copy", async () => {
     const nonGitCopyCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pc-copy-ws-"));
     try {
-      // Only the copy realization fires: the saved strategy is not project_primary.
       const config = resolveHostExecutionWorkspaceConfig({
         controllerOnly: false,
         fresh: false,
