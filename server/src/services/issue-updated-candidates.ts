@@ -83,6 +83,7 @@ async function fetchUpdatedDeltaCandidates(
     pageWindow: number;
     includeComments?: boolean;
     includeLogs?: boolean;
+    inclusiveCutoff?: boolean;
   },
 ): Promise<RankedCandidateRow[]> {
   const {
@@ -94,9 +95,17 @@ async function fetchUpdatedDeltaCandidates(
     pageWindow,
     includeComments = true,
     includeLogs = true,
+    inclusiveCutoff = false,
   } = params;
 
   if (!includeComments && !includeLogs) return [];
+
+  const commentCutoffCond = inclusiveCutoff
+    ? sql`${issueComments.createdAt} >= ${tCutoffIso}::timestamptz`
+    : sql`${issueComments.createdAt} > ${tCutoffIso}::timestamptz`;
+  const logCutoffCond = inclusiveCutoff
+    ? sql`${activityLog.createdAt} >= ${tCutoffIso}::timestamptz`
+    : sql`${activityLog.createdAt} > ${tCutoffIso}::timestamptz`;
 
   if (includeComments && !includeLogs) {
     const extraMatched = toArray<CandidateRowRaw>(
@@ -108,7 +117,7 @@ async function fetchUpdatedDeltaCandidates(
               MAX(${issueComments.createdAt}) AS latest_comment_at
             FROM ${issueComments}
             WHERE ${issueComments.companyId} = ${companyId}
-              AND ${issueComments.createdAt} > ${tCutoffIso}::timestamptz
+              AND ${commentCutoffCond}
             GROUP BY ${issueComments.issueId}
           ),
           extra_ranked AS MATERIALIZED (
@@ -179,7 +188,7 @@ async function fetchUpdatedDeltaCandidates(
               MAX(${activityLog.createdAt}) AS latest_log_at
             FROM ${activityLog}
             WHERE ${canonicalLogFilter}
-              AND ${activityLog.createdAt} > ${tCutoffIso}::timestamptz
+              AND ${logCutoffCond}
             GROUP BY ${activityLog.entityId}
           ),
           recent_log_uuids AS MATERIALIZED (
@@ -253,7 +262,7 @@ async function fetchUpdatedDeltaCandidates(
             MAX(${issueComments.createdAt}) AS latest_comment_at
           FROM ${issueComments}
           WHERE ${issueComments.companyId} = ${companyId}
-            AND ${issueComments.createdAt} > ${tCutoffIso}::timestamptz
+            AND ${commentCutoffCond}
           GROUP BY ${issueComments.issueId}
         ),
         recent_log_issues AS MATERIALIZED (
@@ -262,7 +271,7 @@ async function fetchUpdatedDeltaCandidates(
             MAX(${activityLog.createdAt}) AS latest_log_at
           FROM ${activityLog}
           WHERE ${canonicalLogFilter}
-            AND ${activityLog.createdAt} > ${tCutoffIso}::timestamptz
+            AND ${logCutoffCond}
           GROUP BY ${activityLog.entityId}
         ),
         recent_log_uuids AS MATERIALIZED (
@@ -953,6 +962,7 @@ export async function selectPriorityCandidatePage(
       pageWindow: boundaryNeeded,
       includeComments: !commentsComplete,
       includeLogs: !logsComplete,
+      inclusiveCutoff: boundaryKth.canonicalAtUs > tCutoffRow.canonicalAtUs,
     });
     for (const row of deltaRows) {
       if (seenIds.has(row.id)) continue;

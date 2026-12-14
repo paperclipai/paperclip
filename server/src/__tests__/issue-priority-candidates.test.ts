@@ -400,4 +400,123 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
     expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(oracle.slice(0, 1))));
     expect(issueA!.id).not.toBe(paged[0]!.id);
   });
+
+  it("preserves tied winners when verification raises the fallback cutoff above the seed cutoff", async () => {
+    const companyId = randomUUID();
+    const userId = `prio-tie-raise-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Raised Cutoff Tie Co",
+      issuePrefix: "RCTE",
+    });
+
+    const atHour = (hour: number) => new Date(Date.UTC(2026, 9, 1, hour, 0));
+    const [issueA, issueB, issueC, lowNoise] = await ctx.db.insert(issues).values([
+      {
+        companyId,
+        title: "High A seed",
+        status: "todo",
+        priority: "high",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(10),
+      },
+      {
+        companyId,
+        title: "High B tied winner",
+        status: "todo",
+        priority: "high",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(9),
+      },
+      {
+        companyId,
+        title: "High C older updatedAt",
+        status: "todo",
+        priority: "high",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(8),
+      },
+      {
+        companyId,
+        title: "Low noise",
+        status: "todo",
+        priority: "low",
+        visibility: "open",
+        createdByUserId: userId,
+        createdAt: atHour(0),
+        updatedAt: atHour(7),
+      },
+    ]).returning();
+
+    await ctx.db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: issueC!.id,
+        authorUserId: userId,
+        body: "comment at 12:00",
+        createdAt: atHour(12),
+      },
+      {
+        companyId,
+        issueId: issueB!.id,
+        authorUserId: userId,
+        body: "comment at 11:00",
+        createdAt: atHour(11),
+      },
+    ]);
+
+    await ctx.db.insert(activityLog).values({
+      companyId,
+      entityType: "issue",
+      entityId: issueB!.id,
+      actorType: "user",
+      actorId: userId,
+      action: "issue.updated",
+      createdAt: atHour(12),
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO activity_log (
+        id, company_id, actor_type, actor_id, action, entity_type, entity_id, created_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'user',
+        ${userId},
+        'issue.updated',
+        'issue',
+        ${lowNoise!.id},
+        TIMESTAMP WITH TIME ZONE '2026-10-01T13:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 550) AS g
+    `);
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board",
+      source: "cloud_tenant",
+      userId,
+      authorizingUserId: userId,
+      isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+    const filters: IssueFilters = {
+      readCondition,
+      listProjection: "index",
+      includeRoutineExecutions: true,
+    };
+
+    const oracle = await svc.list(companyId, filters);
+    const paged = await svc.list(companyId, { ...filters, limit: 1, offset: 0 });
+    expect(paged.map((r) => r.id)).toEqual([issueB!.id]);
+    expect(paged.map((r) => r.id)).toEqual(oracle.slice(0, 1).map((r) => r.id));
+    expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(oracle.slice(0, 1))));
+    expect(issueA!.id).not.toBe(paged[0]!.id);
+    expect(issueC!.id).not.toBe(paged[0]!.id);
+  });
 });
