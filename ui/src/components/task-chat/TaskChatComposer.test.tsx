@@ -510,6 +510,20 @@ beforeEach(() => {
       expect(creation.onChange).toHaveBeenLastCalledWith("Add dark mode to settings");
     });
 
+    it("stops listening when a pause replaces the composer", () => {
+      const props = { onAdd: vi.fn(), workMode: "standard" as const, draftKey: "dictation-pause" };
+      renderComposer(props);
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      render(<TaskChatComposer {...props} pause={{ scope: "leaf" }} />);
+      expect(dictateButton()).toBeNull();
+      expect(recognition.abort).toHaveBeenCalledOnce();
+      recognition.say("late words", true);
+      render(<TaskChatComposer {...props} />);
+      expect(editable().textContent).toBe("");
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+    });
+
     it("stops on a second click and shows a denied-microphone message", () => {
       renderComposer({ onAdd: vi.fn(), workMode: "standard" });
       flushSync(() => dictateButton()!.click());
