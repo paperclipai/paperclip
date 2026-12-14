@@ -1597,6 +1597,17 @@ export function TaskChatComposer({
             />
           </div>
 
+          {/* The rich editor draws the preview inline with CSS. If it fell back to a
+              plain textarea, CSS cannot draw there, so this line shows it instead. */}
+          {dictationPreview ? (
+            <p
+              className="paperclip-dictation-fallback truncate px-1 text-sm text-muted-foreground"
+              aria-hidden
+              data-testid="task-chat-composer-dictation-fallback"
+            >
+              {dictation.interimText}
+            </p>
+          ) : null}
           {/* The preview is drawn with CSS, which assistive technology does not read. */}
           <p className="sr-only" aria-live="polite">{dictation.listening ? dictation.interimText : ""}</p>
           {dictation.error ? (

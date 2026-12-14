@@ -2660,6 +2660,11 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   visibility: hidden;
 }
 
+/* The inline preview above replaces the composer's fallback preview line. */
+.paperclip-dictation-preview:has(.paperclip-mdxeditor-content) ~ .paperclip-dictation-fallback {
+  display: none;
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
