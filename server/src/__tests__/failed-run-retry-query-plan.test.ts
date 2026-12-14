@@ -9,16 +9,20 @@ import {
   nativeRunResults,
   type Db,
 } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
 import { admittedInboundWakeupBatchSql } from "../services/chat-channels/failed-run-retry.js";
 import {
   acceptedResponseDigestMatches,
+  confirmControlPlaneRunEventSourceQuery,
   distinctIndexedRunEventSourcesSql,
 } from "../services/native-runtime/native-run-finalizer.js";
 
 type ExplainNode = Record<string, unknown>;
+
+const pgDialect = new PgDialect();
 
 function collectPlanStats(root: ExplainNode) {
   const scans: string[] = [];
@@ -51,6 +55,11 @@ function sha256Json(value: unknown): string {
   return createHash("sha256").update(stableJson(value)).digest("hex");
 }
 
+function sqlLiteral(param: unknown, pgType: string): string {
+  if (typeof param === "number") return String(param);
+  return `'${String(param).replaceAll("'", "''")}'::${pgType}`;
+}
+
 describe("failed-run-retry and committed-response query plans", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
@@ -69,15 +78,15 @@ describe("failed-run-retry and committed-response query plans", () => {
     await temporary?.cleanup();
   });
 
-  async function explainGeneric(
+  async function explainGenericCompiled(
     name: string,
-    querySql: string,
+    compiled: { sql: string; params: unknown[] },
     argTypes: string[],
-    argLiterals: string[],
   ) {
+    const argLiterals = compiled.params.map((param, index) => sqlLiteral(param, argTypes[index]!));
     return db.$client.begin(async (tx) => {
       await tx.unsafe("SET LOCAL plan_cache_mode = 'force_generic_plan'");
-      await tx.unsafe(`PREPARE ${name} (${argTypes.join(", ")}) AS ${querySql}`);
+      await tx.unsafe(`PREPARE ${name} (${argTypes.join(", ")}) AS ${compiled.sql}`);
       const [row] = await tx.unsafe(
         `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ${name} (${argLiterals.join(", ")})`,
       );
@@ -85,6 +94,10 @@ describe("failed-run-retry and committed-response query plans", () => {
       const plan = (row!["QUERY PLAN"] as Array<{ Plan: ExplainNode }>)[0]!.Plan;
       return collectPlanStats(plan);
     });
+  }
+
+  function compileSql(query: SQL) {
+    return pgDialect.sqlToQuery(query);
   }
 
   it("uses heartbeat_run_events_run_source_seq_uq skip-scan for acceptedResponseDigestMatches and preserves fallback parity", async () => {
@@ -130,64 +143,34 @@ describe("failed-run-retry and committed-response query plans", () => {
     );
     await db.$client.unsafe("analyze heartbeat_run_events");
 
-    const beforeStats = await explainGeneric(
+    const beforeStats = await explainGenericCompiled(
       "before_distinct_cp_sources",
-      `select distinct "source_instance_id" from "heartbeat_run_events"
-       where "company_id" = $1 and "run_id" = $2
-         and "payload"->'prpEvent'->>'sourceKind' = 'control_plane'
-       limit 17`,
+      {
+        sql: `select distinct "source_instance_id" from "heartbeat_run_events"
+              where "company_id" = $1 and "run_id" = $2
+                and "payload"->'prpEvent'->>'sourceKind' = 'control_plane'
+              limit 17`,
+        params: [f.companyId, runId],
+      },
       ["uuid", "uuid"],
-      [`'${f.companyId}'::uuid`, `'${runId}'::uuid`],
     );
 
-    const afterSql = distinctIndexedRunEventSourcesSql(runId);
-    const builtAfter = db.execute(afterSql);
-    void builtAfter;
-    const afterStats = await explainGeneric(
+    const compiledSkipScan = compileSql(distinctIndexedRunEventSourcesSql(runId));
+    const afterStats = await explainGenericCompiled(
       "after_skip_scan_sources",
-      `with recursive distinct_sources as (
-        (
-          select source_instance_id, 1 as depth
-          from heartbeat_run_events
-          where run_id = $1::uuid
-            and source_instance_id is not null
-            and source_seq is not null
-          order by source_instance_id asc
-          limit 1
-        )
-        union all
-        select next_source.source_instance_id, ds.depth + 1
-        from distinct_sources ds
-        cross join lateral (
-          select e.source_instance_id
-          from heartbeat_run_events e
-          where e.run_id = $1::uuid
-            and e.source_instance_id is not null
-            and e.source_seq is not null
-            and e.source_instance_id > ds.source_instance_id
-          order by e.source_instance_id asc
-          limit 1
-        ) next_source
-        where ds.depth < 17
-      )
-      select source_instance_id from distinct_sources`,
-      ["uuid"],
-      [`'${runId}'::uuid`],
+      compiledSkipScan,
+      compiledSkipScan.params.map(() => "uuid"),
     );
 
-    const confirmStats = await explainGeneric(
+    const compiledConfirm = confirmControlPlaneRunEventSourceQuery(db, {
+      companyId: f.companyId,
+      runId,
+      sourceInstanceId: controlPlaneId,
+    }).toSQL();
+    const confirmStats = await explainGenericCompiled(
       "after_confirm_cp_source",
-      `select id from heartbeat_run_events
-       where company_id = $1::uuid
-         and run_id = $2::uuid
-         and source_instance_id = $3::text
-         and source_instance_id is not null
-         and source_seq is not null
-         and payload->'prpEvent'->>'sourceKind' = 'control_plane'
-       order by source_seq asc
-       limit 1`,
-      ["uuid", "uuid", "text"],
-      [`'${f.companyId}'::uuid`, `'${runId}'::uuid`, `'${controlPlaneId}'::text`],
+      compiledConfirm,
+      ["uuid", "uuid", "text", "int"],
     );
 
     expect(
@@ -422,15 +405,14 @@ describe("failed-run-retry and committed-response query plans", () => {
        limit 51`,
       [f.companyId, f.agentId, failedRunId, ownerWakeId, ownerWakeId],
     );
-    const afterRows = await db.execute(
-      admittedInboundWakeupBatchSql({
-        companyId: f.companyId,
-        agentId: f.agentId,
-        issueId: f.issueId,
-        failedRunId,
-        wakeupRequestId: ownerWakeId,
-      }),
-    );
+    const batchSql = admittedInboundWakeupBatchSql({
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+      failedRunId,
+      wakeupRequestId: ownerWakeId,
+    });
+    const afterRows = await db.execute(batchSql);
 
     const normalize = (rows: Array<Record<string, unknown>>) =>
       rows
@@ -439,65 +421,26 @@ describe("failed-run-retry and committed-response query plans", () => {
     expect(normalize(afterRows)).toEqual(normalize(beforeRows));
     expect(afterRows).toHaveLength(3);
 
-    const beforeStats = await explainGeneric(
+    const beforeStats = await explainGenericCompiled(
       "before_admitted_batch",
-      `select source.id, source.payload->>'commentId' as comment_id
-       from agent_wakeup_requests receipt join chat_actions source on source.id = receipt.id
-       where receipt.company_id = $1::uuid and receipt.agent_id = $2::uuid
-         and (receipt.run_id = $3::uuid or receipt.id = $4::uuid
-           or receipt.payload->>'coalescedIntoWakeupRequestId' = $5)
-         and source.company_id = $1::uuid and source.kind = 'inbound_wakeup'
-       limit 51`,
+      {
+        sql: `select source.id, source.payload->>'commentId' as comment_id
+              from agent_wakeup_requests receipt join chat_actions source on source.id = receipt.id
+              where receipt.company_id = $1::uuid and receipt.agent_id = $2::uuid
+                and (receipt.run_id = $3::uuid or receipt.id = $4::uuid
+                  or receipt.payload->>'coalescedIntoWakeupRequestId' = $5)
+                and source.company_id = $1::uuid and source.kind = 'inbound_wakeup'
+              limit 51`,
+        params: [f.companyId, f.agentId, failedRunId, ownerWakeId, ownerWakeId],
+      },
       ["uuid", "uuid", "uuid", "uuid", "text"],
-      [
-        `'${f.companyId}'::uuid`,
-        `'${f.agentId}'::uuid`,
-        `'${failedRunId}'::uuid`,
-        `'${ownerWakeId}'::uuid`,
-        `'${ownerWakeId}'::text`,
-      ],
     );
-    const afterStats = await explainGeneric(
+
+    const compiledBatch = compileSql(batchSql);
+    const afterStats = await explainGenericCompiled(
       "after_admitted_batch",
-      `select id, comment_id from (
-        select source.id, source.payload->>'commentId' as comment_id
-        from agent_wakeup_requests receipt
-        join chat_actions source on source.id = receipt.id
-        where receipt.company_id = $1::uuid
-          and receipt.agent_id = $2::uuid
-          and receipt.run_id = $3::uuid
-          and receipt.run_id is not null
-          and source.company_id = $1::uuid
-          and source.kind = 'inbound_wakeup'
-        union
-        select source.id, source.payload->>'commentId' as comment_id
-        from agent_wakeup_requests receipt
-        join chat_actions source on source.id = receipt.id
-        where receipt.company_id = $1::uuid
-          and receipt.agent_id = $2::uuid
-          and receipt.id = $4::uuid
-          and source.company_id = $1::uuid
-          and source.kind = 'inbound_wakeup'
-        union
-        select source.id, source.payload->>'commentId' as comment_id
-        from chat_actions source
-        join agent_wakeup_requests receipt on receipt.id = source.id
-        where source.company_id = $1::uuid
-          and source.payload->>'issueId' = $5::text
-          and source.kind = 'inbound_wakeup'
-          and receipt.company_id = $1::uuid
-          and receipt.agent_id = $2::uuid
-          and receipt.payload->>'coalescedIntoWakeupRequestId' = $6::text
-      ) admitted limit 51`,
-      ["uuid", "uuid", "uuid", "uuid", "text", "text"],
-      [
-        `'${f.companyId}'::uuid`,
-        `'${f.agentId}'::uuid`,
-        `'${failedRunId}'::uuid`,
-        `'${ownerWakeId}'::uuid`,
-        `'${f.issueId}'::text`,
-        `'${ownerWakeId}'::text`,
-      ],
+      compiledBatch,
+      compiledBatch.params.map(() => "text"),
     );
 
     expect(afterStats.scans.some((scan) => scan.includes("Seq Scan"))).toBe(false);

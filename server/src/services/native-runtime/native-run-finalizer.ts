@@ -995,6 +995,27 @@ export function distinctIndexedRunEventSourcesSql(runId: string) {
   select source_instance_id from distinct_sources`;
 }
 
+export function confirmControlPlaneRunEventSourceQuery(
+  db: Db,
+  input: { companyId: string; runId: string; sourceInstanceId: string },
+) {
+  return db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, input.companyId),
+        eq(heartbeatRunEvents.runId, input.runId),
+        eq(heartbeatRunEvents.sourceInstanceId, input.sourceInstanceId),
+        isNotNull(heartbeatRunEvents.sourceInstanceId),
+        isNotNull(heartbeatRunEvents.sourceSeq),
+        sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'control_plane'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.sourceSeq))
+    .limit(1);
+}
+
 export async function acceptedResponseDigestMatches(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect,
@@ -1040,21 +1061,11 @@ export async function acceptedResponseDigestMatches(
     if (indexedRows.length > 0 && indexedRows.length <= 16) {
       const matched = indexedRows.find((row) => matchesSource(row.source_instance_id));
       if (matched && typeof matched.source_instance_id === "string") {
-        const [confirmed] = await db
-          .select({ id: heartbeatRunEvents.id })
-          .from(heartbeatRunEvents)
-          .where(
-            and(
-              eq(heartbeatRunEvents.companyId, run.companyId),
-              eq(heartbeatRunEvents.runId, run.id),
-              eq(heartbeatRunEvents.sourceInstanceId, matched.source_instance_id),
-              isNotNull(heartbeatRunEvents.sourceInstanceId),
-              isNotNull(heartbeatRunEvents.sourceSeq),
-              sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'control_plane'`,
-            ),
-          )
-          .orderBy(asc(heartbeatRunEvents.sourceSeq))
-          .limit(1);
+        const [confirmed] = await confirmControlPlaneRunEventSourceQuery(db, {
+          companyId: run.companyId,
+          runId: run.id,
+          sourceInstanceId: matched.source_instance_id,
+        });
         if (confirmed) return true;
       }
     }
