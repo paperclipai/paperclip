@@ -4,3 +4,9 @@ packages:
 # The SDK ships generated protobuf code; its optional install script is not needed.
 allowBuilds:
   protobufjs: false
+
+# Patched floors for transitive dependencies whose parents pin an older
+# release. Keep in sync with package.json#pnpm.overrides, which pnpm 9 reads.
+overrides:
+  "tar@<8.0.2": "8.1.7"
+  "ws@>=8.0.0 <9.0.0": "8.23.1"
