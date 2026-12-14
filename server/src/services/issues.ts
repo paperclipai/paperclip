@@ -7261,6 +7261,64 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   return Boolean(issue);
 }
 
+export function issueStalledDependenciesQuery(companyId: string, issueId: string): SQL {
+  return sql`
+    with dep_children as (
+      select i.id as issue_id
+      from ${issues} i
+      where i.company_id = ${companyId}::uuid
+        and i.parent_id = ${issueId}::uuid
+        and i.hidden_at is null
+    ),
+    dep_blockers as (
+      select distinct r.issue_id as issue_id
+      from ${issueRelations} r
+      where r.company_id = ${companyId}::uuid
+        and r.type = 'blocks'
+        and r.related_issue_id = ${issueId}::uuid
+    ),
+    deps as (
+      select issue_id, 'child'::text as relation from dep_children
+      union all
+      select b.issue_id, 'blocker'::text as relation
+      from dep_blockers b
+      where not exists (select 1 from dep_children c where c.issue_id = b.issue_id)
+    )
+    select
+      ira.id as action_id,
+      ira.kind,
+      ira.cause,
+      ira.status,
+      ira.owner_type,
+      ira.next_action,
+      i.id as issue_id,
+      i.identifier,
+      i.title,
+      i.status as issue_status,
+      deps.relation
+    from deps
+    inner join ${issueRecoveryActions} ira
+      on ira.company_id = ${companyId}::uuid
+      and ira.source_issue_id = deps.issue_id
+    inner join ${issues} i
+      on i.id = ira.source_issue_id
+      and i.company_id = ira.company_id
+    where i.status not in ('done', 'cancelled')
+      and (
+        (ira.status in ('active', 'escalated') and (ira.owner_type = 'board' or ira.status = 'escalated'))
+        or (ira.status = 'resolved' and ira.outcome = 'blocked' and ira.owner_type = 'board' and i.status = 'blocked')
+      )
+      and not exists (
+        select 1 from ${issueRecoveryActions} newer
+        where newer.company_id = ira.company_id
+          and newer.source_issue_id = ira.source_issue_id
+          and newer.created_at > ira.created_at
+      )
+    order by ira.id
+    limit 50
+  `;
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -16465,61 +16523,7 @@ export function issueService(db: Db) {
         title: string;
         issue_status: string;
         relation: "child" | "blocker";
-      }>(sql`
-        with dep_children as (
-          select i.id as issue_id
-          from ${issues} i
-          where i.company_id = ${companyId}::uuid
-            and i.parent_id = ${issueId}::uuid
-            and i.hidden_at is null
-        ),
-        dep_blockers as (
-          select distinct r.issue_id as issue_id
-          from ${issueRelations} r
-          where r.company_id = ${companyId}::uuid
-            and r.type = 'blocks'
-            and r.related_issue_id = ${issueId}::uuid
-        ),
-        deps as (
-          select issue_id, 'child'::text as relation from dep_children
-          union all
-          select b.issue_id, 'blocker'::text as relation
-          from dep_blockers b
-          where not exists (select 1 from dep_children c where c.issue_id = b.issue_id)
-        )
-        select
-          ira.id as action_id,
-          ira.kind,
-          ira.cause,
-          ira.status,
-          ira.owner_type,
-          ira.next_action,
-          i.id as issue_id,
-          i.identifier,
-          i.title,
-          i.status as issue_status,
-          deps.relation
-        from deps
-        inner join ${issueRecoveryActions} ira
-          on ira.company_id = ${companyId}::uuid
-          and ira.source_issue_id = deps.issue_id
-        inner join ${issues} i
-          on i.id = ira.source_issue_id
-          and i.company_id = ira.company_id
-        where i.status not in ('done', 'cancelled')
-          and (
-            (ira.status in ('active', 'escalated') and (ira.owner_type = 'board' or ira.status = 'escalated'))
-            or (ira.status = 'resolved' and ira.outcome = 'blocked' and ira.owner_type = 'board' and i.status = 'blocked')
-          )
-          and not exists (
-            select 1 from ${issueRecoveryActions} newer
-            where newer.company_id = ira.company_id
-              and newer.source_issue_id = ira.source_issue_id
-              and newer.created_at > ira.created_at
-          )
-        order by ira.id
-        limit 50
-      `);
+      }>(issueStalledDependenciesQuery(companyId, issueId));
       return rows.map((row) => ({
         stalledIssueId: row.issue_id,
         stalledIssueIdentifier: row.identifier ?? null,

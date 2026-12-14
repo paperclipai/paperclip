@@ -10575,11 +10575,13 @@ export function issueRoutes(
     for (const entry of rawStalledDependencies) edgeIssueIdSet.add(entry.stalledIssueId);
     for (const item of referenceSummary.outbound) edgeIssueIdSet.add(item.issue.id);
     for (const item of referenceSummary.inbound) edgeIssueIdSet.add(item.issue.id);
+    const expandedRelationEdgeIds = new Set<string>();
     const pendingRelationEdges = [...relations.blockedBy, ...relations.blocks];
     while (pendingRelationEdges.length > 0) {
       const edge = pendingRelationEdges.pop()!;
-      if (edgeIssueIdSet.has(edge.id)) continue;
       edgeIssueIdSet.add(edge.id);
+      if (expandedRelationEdgeIds.has(edge.id)) continue;
+      expandedRelationEdgeIds.add(edge.id);
       if (edge.terminalBlockers) pendingRelationEdges.push(...edge.terminalBlockers);
     }
     const edgeIssueIds = [...edgeIssueIdSet];

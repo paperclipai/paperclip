@@ -16,7 +16,7 @@ import {
 import { boardSessionApp, seedBoardRouteFixture } from "./helpers/route-census-fixture.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 import { createStatementCensus, formatStatementCensus } from "./helpers/statement-census.js";
-import { issueService } from "../services/issues.js";
+import { issueService, issueStalledDependenciesQuery } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
 import { goalService } from "../services/goals.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
@@ -271,66 +271,45 @@ describeEmbeddedPostgres("GET /api/issues/:id remaining phases performance and p
     }
   }, 60_000);
 
+  it("keeps readable terminal blockers unlocked when a direct blocker overlaps with stalled dependencies", async () => {
+    const fixture = await seedRealisticIssue();
+    const [terminalBlocker] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId: fixture.companyId,
+        title: "Root terminal blocker",
+        status: "todo",
+        createdByUserId: fixture.userId,
+      })
+      .returning();
+    await ctx.db.insert(issueRelations).values({
+      companyId: fixture.companyId,
+      issueId: terminalBlocker!.id,
+      relatedIssueId: fixture.blocker.id,
+      type: "blocks",
+    });
+    const app = boardSessionApp(ctx.db, () => fixture.userId);
+    const response = await request(app).get(`/api/issues/${fixture.issue.id}`).expect(200);
+    const directBlocker = response.body.blockedBy.find(
+      (entry: { id: string }) => entry.id === fixture.blocker.id,
+    );
+    expect(directBlocker).toBeDefined();
+    expect(directBlocker.locked).toBeUndefined();
+    const nested = directBlocker.terminalBlockers?.find(
+      (entry: { id: string }) => entry.id === terminalBlocker!.id,
+    );
+    expect(nested).toBeDefined();
+    expect(nested.locked).toBeUndefined();
+    expect(nested.title).toBe("Root terminal blocker");
+  }, 60_000);
+
   it("uses indexed plans under force_generic_plan without sequential scans on issues", async () => {
     const fixture = await seedRealisticIssue();
     const explainLines = await ctx.db.transaction(async (tx) => {
       await tx.execute(sql`set local plan_cache_mode = force_generic_plan`);
-      const planRows = await tx.execute<{ "QUERY PLAN": string }>(sql`
-        explain (analyze, buffers)
-        with dep_children as (
-          select i.id as issue_id
-          from issues i
-          where i.company_id = ${fixture.companyId}::uuid
-            and i.parent_id = ${fixture.issue.id}::uuid
-            and i.hidden_at is null
-        ),
-        dep_blockers as (
-          select distinct r.issue_id as issue_id
-          from issue_relations r
-          where r.company_id = ${fixture.companyId}::uuid
-            and r.type = 'blocks'
-            and r.related_issue_id = ${fixture.issue.id}::uuid
-        ),
-        deps as (
-          select issue_id, 'child'::text as relation from dep_children
-          union all
-          select b.issue_id, 'blocker'::text as relation
-          from dep_blockers b
-          where not exists (select 1 from dep_children c where c.issue_id = b.issue_id)
-        )
-        select
-          ira.id as action_id,
-          ira.kind,
-          ira.cause,
-          ira.status,
-          ira.owner_type,
-          ira.next_action,
-          i.id as issue_id,
-          i.identifier,
-          i.title,
-          i.status as issue_status,
-          deps.relation
-        from deps
-        inner join issue_recovery_actions ira
-          on ira.company_id = ${fixture.companyId}::uuid
-          and ira.source_issue_id = deps.issue_id
-        inner join issues i
-          on i.id = ira.source_issue_id
-          and i.company_id = ira.company_id
-        where i.status not in ('done', 'cancelled')
-          and (
-            (ira.status in ('active', 'escalated') and (ira.owner_type = 'board' or ira.status = 'escalated'))
-            or (ira.status = 'resolved' and ira.outcome = 'blocked' and ira.owner_type = 'board' and i.status = 'blocked')
-          )
-          and not exists (
-            select 1 from issue_recovery_actions newer
-            where newer.company_id = ira.company_id
-              and newer.source_issue_id = ira.source_issue_id
-              and newer.created_at > ira.created_at
-          )
-        order by ira.id
-        limit 50
-      `);
+      const planRows = await tx.execute<{ "QUERY PLAN": string }>(
+        sql`explain (analyze, buffers) ${issueStalledDependenciesQuery(fixture.companyId, fixture.issue.id)}`,
+      );
       return planRows.map((row) => row["QUERY PLAN"]).join("\n");
     });
 
