@@ -253,6 +253,46 @@ test("the side conversation loads bounded history and opens files for the source
   await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
 });
 
+test("a side conversation can retry loading a linked message outside its recent window", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Linked message retry" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, {
+    data: { title, description: "The task description contains the initial instruction." },
+  }).then(read);
+  const main = await create("Main task");
+  const source = await create("Related task");
+  const post = (id: string, body: string) => request.post(`/api/issues/${id}/comments`, { data: { body } }).then(read);
+  const linked = await post(source.id, "Linked historical message.");
+  for (let index = 0; index < 4; index++) await post(source.id, `Newer message ${index}`);
+  await post(source.id, "Recent message stays visible.");
+  const anchor = `comment-${linked.id}`;
+  await post(main.id, `[Open linked message](/${company.issuePrefix}/issues/${source.identifier}#${anchor})`);
+
+  const sourceEndpoint = `/api/issues/${source.id}`;
+  const recent = await read(await request.get(`${sourceEndpoint}/recent-comments`));
+  expect(recent.comments).not.toContainEqual(expect.objectContaining({ id: linked.id }));
+  const linkedEndpoint = (url: URL) => url.pathname === `${sourceEndpoint}/comments/${linked.id}`;
+  await page.route(linkedEndpoint, route => route.fulfill({
+    status: 409,
+    json: { error: "The linked message is temporarily unavailable." },
+  }));
+
+  await page.goto(`/${company.issuePrefix}/issues/${main.identifier}`);
+  const failedRead = page.waitForResponse(response => linkedEndpoint(new URL(response.url())) && response.status() === 409);
+  await page.locator(`a[href$="#${anchor}"]`).filter({ hasText: "Open linked message" }).first().click();
+  await failedRead;
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  const alert = side.getByRole("alert").filter({ hasText: "The linked message is temporarily unavailable." });
+  await expect(alert).toBeVisible({ timeout: 12_000 });
+  await expect(side.getByText("Recent message stays visible.", { exact: true })).toBeVisible();
+  await expect(side.getByText("Linked historical message.", { exact: true })).toHaveCount(0);
+
+  await page.unroute(linkedEndpoint);
+  await alert.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(side.getByText("Linked historical message.", { exact: true })).toBeVisible();
+  await expect(alert).toHaveCount(0);
+});
+
 test("a related folder and its files stay in the sidebar and use the source workspace", async ({ page, request }) => {
   await page.setViewportSize({ width: 1440, height: 960 });
   const company = await read(await request.post("/api/companies", { data: { name: "Related folder scope" } }));

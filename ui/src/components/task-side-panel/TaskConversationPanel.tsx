@@ -87,14 +87,17 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     () => mergeWindowComments(recentComments, ...(earlier.data?.pages.map(page => page.comments) ?? [])),
     [recentComments, earlier.data],
   );
+  const needsLinkedComment = Boolean(commentId && comments.data && !visibleComments.some(comment => comment.id === commentId));
   const linkedComment = useQuery({
     queryKey: [...queryKeys.issues.comments(id), "comment", commentId],
     queryFn: ({ signal }) => issuesApi.getComment(id, commentId!, { signal }),
-    enabled: Boolean(commentId && comments.data && !visibleComments.some(comment => comment.id === commentId)),
+    enabled: needsLinkedComment,
   });
+  const linkedCommentError = needsLinkedComment ? linkedComment.error : null;
+  const linkedMessage = needsLinkedComment && !isReadDenied(linkedCommentError) ? linkedComment.data : undefined;
   const history = useMemo(
-    () => linkedComment.data ? mergeWindowComments(visibleComments, [linkedComment.data]) : visibleComments,
-    [visibleComments, linkedComment.data],
+    () => linkedMessage ? mergeWindowComments(visibleComments, [linkedMessage]) : visibleComments,
+    [visibleComments, linkedMessage],
   );
   const hasEarlier = earlier.data ? earlier.hasNextPage : comments.data?.hasMore;
   const historyError = earlier.error ? describeError(earlier.error, { action: "load earlier messages" }) : null;
@@ -186,9 +189,13 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   ] as const;
   const denials = reads.map(([key, query]) => isReadDenied(query.error) ? query.error : deniedReads.get(hashKey(key)));
   const accessDenied = denials.find(Boolean);
-  const failedReads = reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []);
-  const readFailure = accessDenied ?? failedReads[0]?.error;
-  const readError = readFailure ? describeError(readFailure, { action: "load task conversation" }) : null;
+  const failedConversationReads = reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []);
+  const failedReads = linkedCommentError ? [...failedConversationReads, linkedComment] : failedConversationReads;
+  const conversationError = accessDenied ?? failedConversationReads[0]?.error;
+  const readFailure = conversationError ?? linkedCommentError;
+  const readError = readFailure
+    ? describeError(readFailure, { action: conversationError ? "load task conversation" : "load linked message" })
+    : null;
   const consumed = useRef<number | undefined>(undefined);
 
   useEffect(() => {
