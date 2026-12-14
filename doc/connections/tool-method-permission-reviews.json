@@ -3376,6 +3376,27 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
       "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+    },
+    {
+      "app": "soldy",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "soldy:workspace",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "soldy:workspace grants access to one user-selected workspace. Agents can read templates, materials, models and task results, request quotes, upload media and save products and avatars. Four creation tools spend credits and delete_quick_task removes a terminal task. offline_access enables refresh. Soldy does not offer separate read and write scopes on this endpoint.",
+      "evidence": [
+        "https://github.com/solgers/soldy-mcp",
+        "https://github.com/solgers/soldy-mcp/tree/main/server/tools",
+        "https://mcp.soldy.ai/.well-known/oauth-protected-resource/mcp",
+        "https://api.soldy.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-14",
+      "liveProof": "not-run",
+      "evidenceLimit": "Checked the public challenge, resource metadata and issuer metadata. Classified the workspace-bound tool list using local SDK discovery. Paperclip sign-in, runtime permissions, refresh and revocation remain unverified."
     }
   ]
 }
