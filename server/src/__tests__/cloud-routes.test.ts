@@ -499,3 +499,57 @@ describe("GET /api/cloud/stacks", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+describe("GET /api/cloud/stacks credential handling", () => {
+  async function listen(handler: Parameters<typeof createServer>[0]) {
+    const server = createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { server, origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  }
+
+  it("refuses a redirect, so the workspace credential never reaches another origin", async () => {
+    const reachedOther: string[] = [];
+    const other = await listen((req, res) => {
+      reachedOther.push(String(req.headers["x-paperclip-cloud-tenant-stack-token"] ?? "none"));
+      res.end("{}");
+    });
+    const cloud = await listen((_req, res) => {
+      res.writeHead(307, { location: `${other.origin}/v1/tenant/portfolio` });
+      res.end();
+    });
+    vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const response = await request(createApp({
+        fetchImpl: fetch,
+        runtimeEnv: {
+          PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "workspace-credential",
+          PAPERCLIP_CLOUD_STACK_ID: "stack-current",
+          PAPERCLIP_CLOUD_API_ORIGIN: cloud.origin,
+        },
+      })).get("/api/cloud/stacks");
+      expect(response.status).toBe(502);
+      expect(reachedOther).toEqual([]);
+    } finally {
+      other.server.close();
+      cloud.server.close();
+    }
+  });
+
+  it("authenticates with the workspace credential alone", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ stacks: [] }));
+    const response = await request(createApp({
+      fetchImpl,
+      runtimeEnv: {
+        PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "workspace-credential",
+        PAPERCLIP_CLOUD_STACK_ID: "stack-current",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      },
+    })).get("/api/cloud/stacks");
+    expect(response.status).toBe(200);
+    const headers = new Headers(fetchImpl.mock.calls[0]![1]!.headers);
+    expect(headers.get("authorization")).toBe("Bearer workspace-credential");
+    expect(headers.get("x-paperclip-cloud-tenant-stack-token")).toBe("workspace-credential");
+    expect(headers.get("x-paperclip-cloud-stack-id")).toBe("stack-current");
+  });
+});
