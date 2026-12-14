@@ -1943,33 +1943,46 @@ export function createHeartbeatRunState(db: Db) {
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         }
 
-        const pagedQuery = db
-          .select({
-            id: heartbeatRuns.id,
-            createdAt: heartbeatRuns.createdAt,
-          })
-          .from(heartbeatRuns)
-          .where(scopeWhere)
-          .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-          .limit(boundedLimit);
-        const pagedRuns = db.$with("paged_runs").as(
-          offset ? pagedQuery.offset(offset) : pagedQuery,
-        );
-        return await db
-          .with(pagedRuns)
+        if (typeof db.$with === "function" && typeof db.with === "function") {
+          const pagedQuery = db
+            .select({
+              id: heartbeatRuns.id,
+              createdAt: heartbeatRuns.createdAt,
+            })
+            .from(heartbeatRuns)
+            .where(scopeWhere)
+            .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+            .limit(boundedLimit);
+          const pagedRuns = db.$with("paged_runs").as(
+            offset ? pagedQuery.offset(offset) : pagedQuery,
+          );
+          return await db
+            .with(pagedRuns)
+            .select(selectColumns)
+            .from(pagedRuns)
+            .innerJoin(
+              heartbeatRuns,
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.id, pagedRuns.id),
+              ),
+            )
+            .leftJoin(heartbeatRunListContextRecord, sql`true`)
+            .leftJoin(heartbeatRunListUsageRecord, sql`true`)
+            .leftJoin(resultRecord, sql`true`)
+            .orderBy(desc(pagedRuns.createdAt), desc(pagedRuns.id));
+        }
+
+        const query = db
           .select(selectColumns)
-          .from(pagedRuns)
-          .innerJoin(
-            heartbeatRuns,
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              eq(heartbeatRuns.id, pagedRuns.id),
-            ),
-          )
+          .from(heartbeatRuns)
           .leftJoin(heartbeatRunListContextRecord, sql`true`)
           .leftJoin(heartbeatRunListUsageRecord, sql`true`)
           .leftJoin(resultRecord, sql`true`)
-          .orderBy(desc(pagedRuns.createdAt), desc(pagedRuns.id));
+          .where(scopeWhere)
+          .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+        const limited = query.limit(boundedLimit);
+        return offset ? await limited.offset(offset) : await limited;
       });
       return rows.map((row) => {
         const hasContextSecretRedactions = "contextSecretRedactions" in row;
