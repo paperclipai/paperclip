@@ -487,7 +487,10 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         if (prop === "execute") {
           return async (...args: Parameters<typeof target.execute>) => {
             const res = await target.execute(...args);
-            bucketExecCalls += 1;
+            const rows = Array.isArray(res) ? res : Array.from(res as Iterable<unknown>);
+            if (rows.some((row) => (row as { id?: string } | null)?.id === critFresh)) {
+              bucketExecCalls += 1;
+            }
             // After the critical bucket's atomic query finishes, move `critFresh` into `high`.
             if (!downgraded && bucketExecCalls === 1) {
               downgraded = true;
@@ -2032,5 +2035,158 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(JSON.parse(JSON.stringify(priorityBoundaryPage))).toEqual(
       JSON.parse(JSON.stringify(megaPriorityReference.slice(10, 30))),
     );
+  });
+
+  it("handles priority buckets between 1500 and 3000 rows in a single adaptive query with exact parity and indexed generic plans", async () => {
+    const companyId = randomUUID();
+    const userId = `adaptive-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Adaptive Priority",
+      issuePrefix: `A${companyId.slice(0, 6).toUpperCase()}`,
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (
+        id, company_id, title, status, priority, scope, visibility,
+        created_by_user_id, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'High #' || g,
+        CASE WHEN g <= 1800 THEN 'todo' ELSE 'done' END,
+        CASE WHEN g <= 20 THEN 'critical' WHEN g <= 1820 THEN 'high' ELSE 'medium' END,
+        'board',
+        'open',
+        ${userId},
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute'),
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute')
+      FROM generate_series(1, 2200) AS g
+    `);
+
+    const oldestHighRows = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(eq(issues.companyId, companyId))
+      .orderBy(issues.updatedAt)
+      .limit(50);
+    const boostedByCommentId = oldestHighRows[25]!.id;
+    const boostedByLogId = oldestHighRows[26]!.id;
+    const notBoostedByReadId = oldestHighRows[27]!.id;
+
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: boostedByCommentId,
+      authorUserId: userId,
+      authorType: "user",
+      body: "recent boost comment",
+      createdAt: new Date("2026-10-03T12:00:00Z"),
+    });
+    await ctx.db.insert(activityLog).values([
+      {
+        companyId,
+        entityType: "issue",
+        entityId: boostedByLogId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.updated",
+        createdAt: new Date("2026-10-03T11:00:00Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: notBoostedByReadId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.read_marked",
+        createdAt: new Date("2026-10-03T13:00:00Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: "not-a-valid-uuid",
+        actorType: "user",
+        actorId: userId,
+        action: "issue.updated",
+        createdAt: new Date("2026-10-03T14:00:00Z"),
+      },
+    ]);
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board",
+      source: "cloud_tenant",
+      userId,
+      authorizingUserId: userId,
+      isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+    const activeFilters: IssueFilters = {
+      readCondition,
+      status: "todo",
+      listProjection: "index",
+      includeRoutineExecutions: true,
+    };
+
+    const fullActive = await svc.list(companyId, activeFilters);
+
+    const uncapped = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, { ...activeFilters, limit: 100, offset: 0 }),
+    );
+    expect(uncapped.result.map((r) => r.id)).toEqual(fullActive.slice(0, 100).map((r) => r.id));
+    expect(JSON.parse(JSON.stringify(uncapped.result))).toEqual(JSON.parse(JSON.stringify(fullActive.slice(0, 100))));
+    expect(uncapped.result.map((r) => r.id)).toContain(boostedByCommentId);
+    expect(uncapped.result.map((r) => r.id)).toContain(boostedByLogId);
+    expect(uncapped.result.map((r) => r.id)).not.toContain(notBoostedByReadId);
+    expect(uncapped.queries.some((q) => q.query.includes("recent_log_issues AS MATERIALIZED"))).toBe(false);
+
+    const noiseIssueId = oldestHighRows[40]!.id;
+    await ctx.db.execute(sql`
+      INSERT INTO issue_comments (
+        id, company_id, issue_id, author_user_id, author_type, body, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${noiseIssueId}::uuid,
+        ${userId},
+        'user',
+        'noise-' || g,
+        TIMESTAMP WITH TIME ZONE '2026-10-03T00:00:00Z' + (g * interval '1 second'),
+        TIMESTAMP WITH TIME ZONE '2026-10-03T00:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 2600) AS g
+    `);
+    await ctx.db.execute(sql`ANALYZE issues`);
+    await ctx.db.execute(sql`ANALYZE issue_comments`);
+    await ctx.db.execute(sql`ANALYZE activity_log`);
+
+    const fullActiveAfterNoise = await svc.list(companyId, activeFilters);
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const capped = await captureClientQueries(planDb, () =>
+        issueService(planDb).list(companyId, { ...activeFilters, limit: 100, offset: 0 }),
+      );
+      expect(capped.result.map((r) => r.id)).toEqual(fullActiveAfterNoise.slice(0, 100).map((r) => r.id));
+      expect(JSON.parse(JSON.stringify(capped.result))).toEqual(JSON.parse(JSON.stringify(fullActiveAfterNoise.slice(0, 100))));
+      expect(capped.queries.some((q) => q.query.includes("recent_log_issues AS MATERIALIZED"))).toBe(false);
+
+      const narrowQuery = capped.queries.find(
+        (q) => q.query.includes("recent_company_comments AS MATERIALIZED") && q.params.includes("high"),
+      );
+      expect(narrowQuery).toBeDefined();
+      const nodes = await explainGenericPlan(planDb, narrowQuery!);
+      expect(
+        nodes.some((n) => n.index === "issue_comments_company_created_at_idx" && (n.loops ?? 0) > 0),
+        `nodes: ${JSON.stringify(nodes)}`,
+      ).toBe(true);
+      expect(
+        nodes.some((n) => n.index === "activity_log_company_issue_created_idx" && (n.loops ?? 0) > 0),
+        `nodes: ${JSON.stringify(nodes)}`,
+      ).toBe(true);
+      expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_comments")).toBe(false);
+      expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "activity_log")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 });
