@@ -45,6 +45,9 @@ export async function wakeConnectionIntentAfterResolution(
       interactionKind: "connection_intent",
       interactionStatus: input.status,
       mutation: "interaction",
+      // Wake classification reads the payload on stored rows, where the
+      // context snapshot may be absent, so the AI-repair marker lives here too.
+      ...(repairsProviderAuthentication ? { repairsProviderAuthentication: true } : {}),
     },
     idempotencyKey: `connection-intent:${input.loaded.interaction.id}:${input.status}`,
     requestedByActorType: input.actorType ?? "user",

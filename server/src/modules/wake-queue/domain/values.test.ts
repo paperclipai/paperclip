@@ -14,7 +14,6 @@ describe("isPersonRecoveryWakeup", () => {
       "manualUserWake",
       "taskRetry",
       "recoveryActionId",
-      "interactionId",
       "approvalId",
       "resumeIntent",
       "interruptedRunId",
@@ -30,6 +29,68 @@ describe("isPersonRecoveryWakeup", () => {
           payload: { [DEFERRED_WAKE_CONTEXT_KEY]: { [marker]: "value" } },
         }),
       ).toBe(true);
+    }
+  });
+
+  it("admits an accepted provider-auth connection repair as person-requested recovery", () => {
+    const payload = {
+      interactionId: "interaction-1",
+      interactionKind: "connection_intent",
+      interactionStatus: "accepted",
+      repairsProviderAuthentication: true,
+    };
+    expect(isPersonRecoveryWakeup({ requestedByActorType: "user", payload })).toBe(true);
+    expect(
+      isPersonRecoveryWakeup({
+        requestedByActorType: "user",
+        payload: { [DEFERRED_WAKE_CONTEXT_KEY]: payload },
+      }),
+    ).toBe(true);
+  });
+
+  it("admits stored wakes whose deferred context carries the fresh-session repair marker", () => {
+    expect(
+      isPersonRecoveryWakeup({
+        requestedByActorType: "user",
+        payload: {
+          interactionId: "interaction-1",
+          interactionKind: "connection_intent",
+          interactionStatus: "accepted",
+          [DEFERRED_WAKE_CONTEXT_KEY]: { forceFreshSession: true },
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it("refuses an accepted connection intent that does not repair provider authentication", () => {
+    for (const payload of [
+      {
+        interactionId: "interaction-1",
+        interactionKind: "connection_intent",
+        interactionStatus: "accepted",
+      },
+      {
+        interactionId: "interaction-1",
+        interactionKind: "connection_intent",
+        interactionStatus: "accepted",
+        [DEFERRED_WAKE_CONTEXT_KEY]: { refreshTools: true },
+      },
+    ]) {
+      expect(
+        isPersonRecoveryWakeup({ requestedByActorType: "user", reason: "issue_commented", payload }),
+      ).toBe(false);
+    }
+  });
+
+  it("refuses interaction receipts that are not an accepted connection repair", () => {
+    for (const payload of [
+      { interactionId: "interaction-1" },
+      { interactionId: "interaction-1", interactionKind: "request_confirmation", interactionStatus: "accepted" },
+      { interactionId: "interaction-1", interactionKind: "connection_intent", interactionStatus: "rejected" },
+    ]) {
+      expect(
+        isPersonRecoveryWakeup({ requestedByActorType: "user", reason: "issue_commented", payload }),
+      ).toBe(false);
     }
   });
 

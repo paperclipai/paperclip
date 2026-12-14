@@ -17,7 +17,7 @@ import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
-  vi.fn(async () => ({
+  vi.fn(async (_context: { runId: string }) => ({
     exitCode: 0,
     signal: null,
     timedOut: false,

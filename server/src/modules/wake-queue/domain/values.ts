@@ -3,8 +3,6 @@
 // application and adapter layers both need these, so they live here once
 // instead of twice.
 
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
-
 export function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
@@ -24,47 +22,14 @@ export function isWorkspaceValidationFailedRun(run: { errorCode: string | null }
   return run.errorCode === WORKSPACE_VALIDATION_FAILURE_CODE;
 }
 
-export const RETRY_FAILED_RUN_WAKE_REASON = "retry_failed_run";
-export const TASK_RETRY_WAKE_REASON = "task_retry";
-export const ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON = "issue_recovery_action_restored";
-export const ISSUE_CONTINUATION_NEEDED_WAKE_REASON = "issue_continuation_needed";
-
-export const PERSON_RECOVERY_WAKE_REASONS = new Set([
+export {
+  ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
+  PERSON_RECOVERY_WAKE_REASONS,
   RETRY_FAILED_RUN_WAKE_REASON,
   TASK_RETRY_WAKE_REASON,
-  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
-]);
-
-const PERSON_RECOVERY_WAKE_MARKERS = [
-  "manualUserWake",
-  "taskRetry",
-  "recoveryActionId",
-  "interactionId",
-  "approvalId",
-  "resumeIntent",
-  "interruptedRunId",
-  "taskRetryRequestId",
-  "failedRunId",
-] as const;
-
-export function isPersonRecoveryWakeup(request: {
-  requestedByActorType?: string | null;
-  reason?: string | null;
-  payload?: Record<string, unknown> | null;
-}): boolean {
-  if (request.requestedByActorType !== "user") return false;
-  const payload = parseObject(request.payload);
-  const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
-  if (payload.slackBoardComment === true || context.slackBoardComment === true) {
-    return false;
-  }
-  return (
-    PERSON_RECOVERY_WAKE_REASONS.has(request.reason ?? "") ||
-    PERSON_RECOVERY_WAKE_MARKERS.some(
-      (key) => payload[key] != null || context[key] != null,
-    )
-  );
-}
+  isPersonRecoveryWakeup,
+} from "../../../lib/wake-reasons.js";
 
 export function isConfigurationIncompleteFailedRun(run: { errorCode: string | null }): boolean {
   return run.errorCode === CONFIGURATION_INCOMPLETE_FAILURE_CODE || run.errorCode === "model_not_found" ||
