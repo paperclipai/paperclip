@@ -24,7 +24,6 @@ describe("DeferredOverlay", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    // React logs caught render errors to console.error; silence the expected noise.
     consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   });
 

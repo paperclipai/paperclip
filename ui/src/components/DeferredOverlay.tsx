@@ -27,7 +27,6 @@ class OverlayErrorBoundary extends Component<DeferredOverlayProps, { failed: boo
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   componentDidCatch(error: Error, info: ErrorInfo) {
-    // The component stack names the overlay and the failing component.
     captureBrowserException(error, { boundary: "overlay", componentStack: info.componentStack });
   }
   render() {
