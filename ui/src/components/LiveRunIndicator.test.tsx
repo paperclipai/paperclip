@@ -2,8 +2,7 @@
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { LiveRunIndicator } from "./Agents";
-import { LiveRunIndicator as ProductionLiveRunIndicator } from "./Agents.production";
+import { LiveRunIndicator } from "./LiveRunIndicator";
 
 vi.mock("@/lib/router", () => ({
   Link: ({
@@ -19,23 +18,18 @@ vi.mock("@/lib/router", () => ({
       {children}
     </a>
   ),
-  useLocation: () => ({ pathname: "/agents/all", search: "", hash: "" }),
-  useNavigate: () => vi.fn(),
-  useParams: () => ({}),
 }));
 
-describe.each([
-  ["Agents", LiveRunIndicator],
-  ["Agents.production", ProductionLiveRunIndicator],
-])("%s LiveRunIndicator", (_label, Indicator) => {
+describe("LiveRunIndicator", () => {
   it("prevents the live badge and count from wrapping", () => {
     const container = document.createElement("div");
     container.innerHTML = renderToStaticMarkup(
-      <Indicator agentRef="agent-1" runId="run-1" liveCount={15} />,
+      <LiveRunIndicator agentRef="agent-1" runId="run-1" liveCount={15} />,
     );
 
     const link = container.querySelector("a");
     expect(link).not.toBeNull();
+    expect(link?.getAttribute("href")).toBe("/agents/agent-1/runs/run-1");
     expect(link?.classList.contains("inline-flex")).toBe(true);
     expect(link?.classList.contains("shrink-0")).toBe(true);
     expect(link?.classList.contains("whitespace-nowrap")).toBe(true);
@@ -46,6 +40,18 @@ describe.each([
 
     expect(label?.tagName).toBe("SPAN");
     expect(label?.textContent).toBe("Live (15)");
+    expect(label?.classList.contains("whitespace-nowrap")).toBe(true);
+  });
+
+  it("omits the count suffix for a single live run", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(
+      <LiveRunIndicator agentRef="agent-1" runId="run-1" liveCount={1} />,
+    );
+
+    const link = container.querySelector("a");
+    const [, label] = Array.from(link?.children ?? []);
+    expect(label?.textContent).toBe("Live");
     expect(label?.classList.contains("whitespace-nowrap")).toBe(true);
   });
 });
