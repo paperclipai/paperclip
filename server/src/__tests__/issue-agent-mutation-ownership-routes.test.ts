@@ -1974,6 +1974,41 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("applies the reuse access check to accepted-plan children that match an existing issue", async () => {
+    const existingChildId = "99999999-9999-4999-8999-999999999999";
+    mockAccessService.decide.mockImplementation(async (input: { action: string; resource?: { issueId?: string | null } }) => {
+      const allowed = input.action === "tasks:assign"
+        ? input.resource?.issueId !== existingChildId
+        : ["issue:comment", "issue:read", "issue:mutate", "company_scope:read", "project:read"].includes(input.action);
+      return {
+        allowed,
+        action: input.action,
+        reason: allowed ? "allow_explicit_grant" : "deny_missing_grant",
+        explanation: allowed ? "Allowed by test default." : "Missing permission.",
+      };
+    });
+    mockIssueService.decomposeAcceptedPlan.mockImplementation(async (_sourceIssueId: string, input: Record<string, unknown>) => {
+      const [child] = input.children as Array<{ assertCanReuseIssue?: (issue: unknown) => Promise<void> }>;
+      await child?.assertCanReuseIssue?.(makeIssue({ id: existingChildId, parentId: issueId, assigneeAgentId: peerAgentId }));
+      return { decomposition: { id: "decomposition-1", status: "completed", childIssueIds: [existingChildId] }, childIssueIds: [existingChildId], newlyCreatedIssues: [] };
+    });
+    const app = await createApp(ownerActor());
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/accepted-plan-decompositions`)
+      .send({
+        acceptedPlanRevisionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        children: [{ title: "Existing child title", idempotencyKey: "plan-1:child-1" }],
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(JSON.stringify(res.body)).not.toContain(existingChildId);
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:assign",
+      resource: expect.objectContaining({ issueId: existingChildId, assigneeAgentId: peerAgentId }),
+    }));
+  });
+
   it("rejects retired issue assignee profile overrides", async () => {
     const app = await createApp(boardActor());
 
