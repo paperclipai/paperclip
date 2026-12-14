@@ -8,6 +8,7 @@ import { authApi } from "@/api/auth";
 import { boardAccessQueryOptions } from "@/api/board-access-query";
 import { useBootstrapQuery } from "@/api/bootstrap-query";
 import { healthApi } from "@/api/health";
+import { errorStatus } from "@/api/errors";
 import { isTemporaryApiError } from "@/api/response";
 import { useConnectivityStore } from "@/lib/connectivity";
 import { reconnectDelayFor, retryWhileTransient } from "@/lib/query-client";
@@ -76,7 +77,7 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   const location = useLocation();
   const queryClient = useQueryClient();
   const connectivity = useConnectivityStore();
-  const [hasOpenedBoard, setHasOpenedBoard] = useState(false);
+  const [openedFor, setOpenedFor] = useState<string | null>();
   // The board cannot open without these checks, so transient failures retry
   // until they succeed (never a 401/403). During an outage the retries pause
   // and the connectivity store's single probe loop decides when to resume.
@@ -141,8 +142,15 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   ];
   const isServerStarting = healthQuery.data?.status === "starting";
   // A background outage must not unmount editors and discard drafts. Cached
-  // access is only retained for transport failures; 401/403 still fail closed.
-  const blockingError = activeQueries.find((query) => query.error && !isTemporaryApiError(query.error))?.error;
+  // access is kept for transport failures, and for a 500 on the session
+  // refresh of the account that already opened the board. 401/403/404 and
+  // any other failure still fail closed.
+  const userId = sessionQuery.data?.user.id ?? null;
+  const blockingError = activeQueries.find((query) => {
+    if (!query.error || isTemporaryApiError(query.error)) return false;
+    return !(query === sessionQuery && userId && openedFor === userId &&
+      errorStatus(query.error) === 500);
+  })?.error;
   // Nothing cached yet and the check is retrying a transient failure, or is
   // paused because the connectivity store has confirmed an outage.
   const isWaitingForConnection = activeQueries.some((query) => query.data === undefined
@@ -156,9 +164,9 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   const canAccessBoard = !isLoading && !blockingError && !isBootstrapPending
     && (!isAuthenticatedMode || !!sessionQuery.data) && hasBoardAccess;
   useEffect(() => {
-    if (!canAccessBoard) setHasOpenedBoard(false);
-    else if (healthQuery.data?.status === "ok") setHasOpenedBoard(true);
-  }, [canAccessBoard, healthQuery.data?.status]);
+    if (!canAccessBoard) setOpenedFor(undefined);
+    else if (healthQuery.data?.status === "ok") setOpenedFor(userId);
+  }, [canAccessBoard, healthQuery.data?.status, userId]);
   // A restarting server answers health with `starting`. Hand that to the
   // connectivity store so the app-level banner shows and its probe loop
   // refreshes everything once health reports `ok`.
@@ -166,7 +174,7 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     if (isServerStarting) connectivity.reportServerStarting();
   }, [isServerStarting, connectivity]);
 
-  if (blockingError || isWaitingForConnection || (isServerStarting && !hasOpenedBoard)) {
+  if (blockingError || isWaitingForConnection || (isServerStarting && openedFor === undefined)) {
     return (
       <CloudAccessError
         temporary={!blockingError}

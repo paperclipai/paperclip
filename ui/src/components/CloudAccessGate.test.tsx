@@ -286,6 +286,49 @@ describe("CloudAccessGate restart recovery", () => {
     unsubscribe();
   });
 
+  it("keeps the mounted board on a failed session refresh and recovers in place", async () => {
+    await render();
+    const editor = container.querySelector("textarea")!;
+    expect(editor).not.toBeNull();
+    editor.value = "Unsaved text";
+    failingPath = "/api/auth/get-session";
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await flushReact();
+    expect(client.getQueryState(queryKeys.auth.session)?.status).toBe("error");
+    expect(container.querySelector("textarea")).toBe(editor);
+    failingPath = null;
+    await client.refetchQueries({ queryKey: queryKeys.auth.session });
+    await flushReact();
+    expect(container.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("Unsaved text");
+  });
+
+  it.each([403, 404])("closes the board on session refusal %i", async (status) => {
+    await render();
+    failingPath = "/api/auth/get-session";
+    failure = () => Response.json({ error: "Unavailable" }, { status });
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await flushReact();
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("does not open the board on an initial session error", async () => {
+    failingPath = "/api/auth/get-session";
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+    await render();
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("does not ignore a server error on the board access check", async () => {
+    await render();
+    failingPath = "/api/cli-auth/me";
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+    await client.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess });
+    await flushReact();
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
   it("fails closed for access denials even with cached access, and does not poll", async () => {
     await render();
     failingPath = "/api/cli-auth/me";
