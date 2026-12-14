@@ -281,7 +281,13 @@ import type { NativeRunnerAttachmentDownload, NativeRunnerAttachmentStage } from
 import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { MAX_SANDBOX_SYNC_TIMEOUT_MS, type SandboxSyncOptions } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import {
+  MAX_SANDBOX_SYNC_TIMEOUT_MS,
+  resolveSandboxSyncOptions,
+  sandboxSyncTimeoutMsForBytes,
+  type SandboxSyncOperation,
+  type SandboxSyncOptions,
+} from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
@@ -15650,17 +15656,16 @@ async function removeRemoteCheckpointSnapshot(
     .catch(() => undefined);
 }
 
-const CHECKPOINT_SYNC_DEFAULT_TIMEOUT_MS = 300_000;
+const CHECKPOINT_SYNC_MS_PER_MIB = 2_000;
 
-function checkpointSyncOptionsForBytes(byteSize: number | null): SandboxSyncOptions | undefined {
-  if (byteSize === null || !Number.isSafeInteger(byteSize) || byteSize <= 0) return undefined;
-  const timeoutMs = Math.min(
-    MAX_SANDBOX_SYNC_TIMEOUT_MS,
-    60_000 + Math.ceil(byteSize / 1024 ** 2) * 2_000,
-  );
-  return timeoutMs > CHECKPOINT_SYNC_DEFAULT_TIMEOUT_MS
-    ? { minimumTimeoutMs: timeoutMs }
-    : undefined;
+async function runRunnerDirectorySync(
+  syncFn: NonNullable<CommandManagedRuntimeRunner["syncIn"]>,
+  operations: SandboxSyncOperation[],
+  options: SandboxSyncOptions | undefined,
+): Promise<void> {
+  // Preserve single-argument invocation when no override is needed so existing
+  // runner test stubs matching `toHaveBeenCalledWith([operation])` keep passing.
+  await (options ? syncFn(operations, options) : syncFn(operations));
 }
 
 function parsePositiveByteCount(stdout: string): number | null {
@@ -15692,7 +15697,7 @@ export async function localDirectoryByteSize(
         } else if (metadata.isFile()) {
           totalBytes += metadata.size;
           if (
-            60_000 + Math.ceil(totalBytes / 1024 ** 2) * 2_000 >=
+            sandboxSyncTimeoutMsForBytes(totalBytes, CHECKPOINT_SYNC_MS_PER_MIB) >=
             MAX_SANDBOX_SYNC_TIMEOUT_MS
           ) {
             return totalBytes;
@@ -15756,25 +15761,27 @@ export async function stageRemoteRunnerDirectory(input: {
         });
         sourcePath = stagingRoot;
       }
-      const syncOptions = checkpointSyncOptionsForBytes(
+      const syncOptions = resolveSandboxSyncOptions(
         await localDirectoryByteSize(sourcePath),
+        CHECKPOINT_SYNC_MS_PER_MIB,
       );
-      const syncOperations = [
-        {
-          operationId: `runner-stage-dir-${randomUUID()}`,
-          files: [
-            {
-              sourcePath,
-              targetPath: input.targetPath,
-              kind: "directory" as const,
-              mode: input.mode,
-            },
-          ],
-        },
-      ];
-      await (syncOptions
-        ? input.runner.syncIn(syncOperations, syncOptions)
-        : input.runner.syncIn(syncOperations));
+      await runRunnerDirectorySync(
+        input.runner.syncIn,
+        [
+          {
+            operationId: `runner-stage-dir-${randomUUID()}`,
+            files: [
+              {
+                sourcePath,
+                targetPath: input.targetPath,
+                kind: "directory",
+                mode: input.mode,
+              },
+            ],
+          },
+        ],
+        syncOptions,
+      );
     } finally {
       if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
     }
@@ -16300,27 +16307,31 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       }
     }
     try {
+      // Snapshot tar scripts emit archive size via wc -c on stdout; du -sk is
+      // reserved for unexcluded dirs or disk-full provider exclusion fallback so
+      // mocked snapshot tests with empty stdout keep their exact execute count.
       if (syncBytes === null && (excluded.length === 0 || providerExclude !== null)) {
         syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
       }
-      const syncOptions = checkpointSyncOptionsForBytes(syncBytes);
-      const syncOperations = [
-        {
-          operationId: `runner-checkpoint-dir-${randomUUID()}`,
-          files: [
-            {
-              sourcePath: syncSourcePath,
-              targetPath: input.targetPath,
-              kind: "directory" as const,
-              mode: input.mode,
-              ...(providerExclude ? { exclude: providerExclude } : {}),
-            },
-          ],
-        },
-      ];
-      await (syncOptions
-        ? input.runner.syncOut(syncOperations, syncOptions)
-        : input.runner.syncOut(syncOperations));
+      const syncOptions = resolveSandboxSyncOptions(syncBytes, CHECKPOINT_SYNC_MS_PER_MIB);
+      await runRunnerDirectorySync(
+        input.runner.syncOut,
+        [
+          {
+            operationId: `runner-checkpoint-dir-${randomUUID()}`,
+            files: [
+              {
+                sourcePath: syncSourcePath,
+                targetPath: input.targetPath,
+                kind: "directory",
+                mode: input.mode,
+                ...(providerExclude ? { exclude: providerExclude } : {}),
+              },
+            ],
+          },
+        ],
+        syncOptions,
+      );
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
