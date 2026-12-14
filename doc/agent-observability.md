@@ -46,7 +46,9 @@ request. These are separate observations, not correlated calls. The
 Tool spans stopped during a turn carry `paperclip.tool.outcome=cancelled` and
 OTLP status UNSET. This includes a controller stop reply and its provider echo,
 an explicit provider cancellation, and tool spans still open when the turn
-is cancelled. Braintrust can filter these spans with
+is cancelled. OpenCode echoes an internal receipt in tool metadata to match
+concurrent calls without inspecting their output. The receipt stays out of the
+trace export. Braintrust can filter these spans with
 `metadata."paperclip.tool.outcome" = 'cancelled'`. Tool failures still use OTLP
 ERROR. Cancellation remains visible with tool details enabled and tool content
 disabled.

@@ -241,10 +241,18 @@ it.each([true, false])("exports stopped dispatch and provider spans with tool co
     event(phase, { kind: "dynamicToolCall", item }, "run-one", id);
   observer.observe(event("turn.submitted"));
   observer.observe(dispatch("item.started", "stopped", { name }));
-  observer.observe(dispatch("item.completed", "stopped", { result: courtesy }), "cancelled");
+  observer.observe(dispatch("item.completed", "stopped", { result: courtesy }), { source: "dispatch", receipt: "stop-one" });
+  observer.observe(dispatch("item.started", "stopped-two", { name }));
+  observer.observe(dispatch("item.completed", "stopped-two", { result: courtesy }), { source: "dispatch", receipt: "stop-two" });
+  observer.observe(event("tool.execution.completed", {
+    name, status: "completed", output: "second provider result",
+  }, "run-one", "provider-stopped-two"), { source: "provider", receipt: "stop-two" });
   observer.observe(event("tool.execution.completed", {
     name, status: "completed", output: JSON.stringify(courtesy),
-  }, "run-one", "provider-stopped"));
+  }, "run-one", "provider-other"), { source: "provider", receipt: "unknown" });
+  observer.observe(event("tool.execution.completed", {
+    name, status: "completed", output: "different provider serialization",
+  }, "run-one", "provider-stopped"), { source: "provider", receipt: "stop-one" });
   observer.observe(event("tool.execution.started", { name }, "run-one", "pending"));
   observer.observe(event("tool.execution.completed", {
     name, status: "failed", output: "upstream failure",
@@ -256,9 +264,12 @@ it.each([true, false])("exports stopped dispatch and provider spans with tool co
 
   const spans = bodies[0].resourceSpans[0].scopeSpans[0].spans.slice(1);
   expect(spans.map((span: any) => [span.status.code, spanAttributes(span)["paperclip.tool.outcome"]])).toEqual([
-    [0, "cancelled"], [0, "cancelled"], [0, "cancelled"], [2, undefined], [1, undefined],
+    [0, "cancelled"], [0, "cancelled"], [0, "cancelled"], [1, undefined],
+    [0, "cancelled"], [0, "cancelled"], [2, undefined], [1, undefined],
   ]);
   expect(spanAttributes(spans[0])["braintrust.output"]).toBe(capture ? JSON.stringify(courtesy) : undefined);
+  expect(JSON.stringify(bodies)).not.toContain("stop-one");
+  expect(JSON.stringify(bodies)).not.toContain("stop-two");
 });
 
 it("keeps tool output with the stop wording as an ordinary result without a stop receipt", async () => {

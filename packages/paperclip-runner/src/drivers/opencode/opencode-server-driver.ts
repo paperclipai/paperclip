@@ -30,7 +30,7 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
-import { OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
 import {
   type OpenCodeProviderTrafficEvidence,
   type OpenCodeProviderTrafficMeter,
@@ -1469,7 +1469,9 @@ class OpenCodeHarnessSession implements HarnessSession {
           kind: "dynamicToolCall",
           item: { type: "tool_result", id: call.callId, tool_use_id: call.callId,
             is_error: true, error: error instanceof Error ? error.message : String(error) },
-        }, { turnId, itemId: call.callId });
+        }, { turnId, itemId: call.callId }, error instanceof OpenCodeStoppedToolError
+          ? { toolStop: { source: "dispatch" } }
+          : undefined);
         throw error;
       } finally {
         if (settle) {
@@ -1503,9 +1505,9 @@ class OpenCodeHarnessSession implements HarnessSession {
           },
         },
         { turnId, itemId: call.callId },
-        stopped ? { stoppedTool: true } : undefined,
+        stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : undefined,
       );
-      return result;
+      return response;
     } catch (error) {
       this.#emit(
         "item.completed",
@@ -2249,11 +2251,12 @@ class OpenCodeHarnessSession implements HarnessSession {
       // commentary messages and later acknowledgement-only messages.
       this.#semanticResultProviderMessageId = messageId;
     }
+    const receipt = record(record(part.state).metadata)[OPEN_CODE_STOP_RECEIPT];
     for (const canonical of canonicalProviderEventsFromOpenCodePart(part)) {
       this.#emit(canonical.eventType, canonical.payload, {
         turnId,
         itemId: canonical.itemId,
-      });
+      }, typeof receipt === "string" ? { toolStop: { source: "provider", receipt } } : undefined);
     }
     if (
       ["tool", "tool-call", "tool_call"].includes(partType) &&
@@ -2585,7 +2588,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-    options?: { bypassTerminalTurnGate?: boolean; stoppedTool?: true },
+    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop },
   ): void {
     if (
       !options?.bypassTerminalTurnGate &&
@@ -2640,7 +2643,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (this.#activeTraceFrameId !== null) {
       this.#activeTraceEmittedEventIds.push(event.sourceEventId);
     }
-    this.#companyObservability?.observe(event, options?.stoppedTool ? "cancelled" : undefined);
+    this.#companyObservability?.observe(event, options?.toolStop);
     this.#transcript.push(structuredClone(event));
     this.#events.push(event);
   }

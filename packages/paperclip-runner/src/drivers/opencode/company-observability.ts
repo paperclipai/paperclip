@@ -1,17 +1,17 @@
 import { randomBytes } from "node:crypto";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { redactObservabilityDiagnostic } from "../agent-observability.js";
+import type { OpenCodeToolStop } from "./stopped-tool-result.js";
 
 type Attributes = Record<string, string | number | boolean>;
 interface Span {
   id: string; name: string; start: number; end: number; failed: boolean; attributes: Attributes;
   settled?: boolean;
   cancelled?: boolean;
-  stopReply?: string;
 }
 interface Turn {
   runId: string; turnId: string; traceId: string; root: Span;
-  tools: Map<string, Span>; usage: Map<string, Span>; truncated: boolean;
+  tools: Map<string, Span>; usage: Map<string, Span>; stopReceipts: Set<string>; truncated: boolean;
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -161,7 +161,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent, dispatchOutcome?: "cancelled") {
+    observe(event: PrpEvent, stop?: OpenCodeToolStop) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -169,7 +169,7 @@ export function createOpenCodeCompanyObservability(input: {
         if (current) finish(true, time);
         current = { runId: event.runId, turnId: event.turnId, traceId: randomBytes(16).toString("hex"),
           root: makeSpan("paperclip.opencode.turn", time, { "gen_ai.operation.name": "invoke_agent", "gen_ai.request.model": input.model }),
-          tools: new Map(), usage: new Map(), truncated: false };
+          tools: new Map(), usage: new Map(), stopReceipts: new Set(), truncated: false };
         if (capture("OTEL_LOG_USER_PROMPTS")) {
           const request = requestText(record(event.payload).text);
           current.root.attributes["braintrust.input"] = clean(request.text);
@@ -187,6 +187,8 @@ export function createOpenCodeCompanyObservability(input: {
       const item = record(payload.item);
       const canonicalTool = event.eventType.startsWith("tool.execution.");
       if ((dynamic || canonicalTool) && event.itemId && capture("OTEL_LOG_TOOL_DETAILS")) {
+        if (dynamic && stop?.source === "dispatch" && stop.receipt && turn.stopReceipts.size < maxRows)
+          turn.stopReceipts.add(stop.receipt);
         const key = `${dynamic ? "dispatch" : "native"}:${event.itemId}`;
         let span = turn.tools.get(key);
         if (!span && turn.tools.size < maxRows) {
@@ -203,21 +205,11 @@ export function createOpenCodeCompanyObservability(input: {
             span.settled = true;
             span.failed = dynamic ? item.is_error === true : payload.status === "failed";
           }
-          if (dispatchOutcome === "cancelled") {
+          if (dynamic && stop?.source === "dispatch") {
             span.cancelled = true;
-            span.stopReply = outputText(item.result);
           } else if (!dynamic && settled && !span.cancelled) {
-            // OpenCode can report the courtesy reply as a successful MCP tool
-            // result. Require a matching stop receipt from this turn's controller.
-            const name = span.attributes["gen_ai.tool.name"];
-            const stoppedDispatch = payload.status === "completed" && typeof payload.output === "string"
-              ? [...turn.tools.values()].find(candidate =>
-                  candidate.stopReply === payload.output
-                  && (candidate.attributes["gen_ai.tool.name"] === name
-                    || `paperclip_${candidate.attributes["gen_ai.tool.name"]}` === name))
-              : undefined;
-            if (stoppedDispatch) delete stoppedDispatch.stopReply;
-            span.cancelled = Boolean(stoppedDispatch) || payload.status === "cancelled" || payload.status === "interrupted";
+            const stoppedDispatch = stop?.source === "provider" && turn.stopReceipts.delete(stop.receipt);
+            span.cancelled = stoppedDispatch || payload.status === "cancelled" || payload.status === "interrupted";
           }
           if (capture("OTEL_LOG_TOOL_CONTENT")) {
             if (dynamic && event.eventType === "item.started") {
