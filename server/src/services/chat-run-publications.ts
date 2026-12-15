@@ -130,8 +130,8 @@ export async function githubLatestTaskResponseUrl(
   )).where(and(
     eq(chatActions.companyId, input.companyId),
     eq(chatActions.endpointId, input.endpointId),
-    eq(chatActions.kind, "github_review_publication"),
-    eq(chatActions.status, "processed"),
+    sql`${chatActions.kind} = 'github_review_publication'`,
+    sql`${chatActions.status} = 'processed'`,
     sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
     sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
     sql`${chatActions.payload}->'session'->>'agentId' = (select ${chatEndpoints.assignedAgentId}::text from ${chatEndpoints}
@@ -175,7 +175,7 @@ export async function githubRunReplyState(
     .where(and(
       eq(chatActions.companyId, input.companyId),
       eq(chatActions.endpointId, input.endpointId),
-      eq(chatActions.kind, "github_review_publication"),
+      sql`${chatActions.kind} = 'github_review_publication'`,
       sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
       sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
       sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
