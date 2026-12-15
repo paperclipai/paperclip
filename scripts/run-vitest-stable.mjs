@@ -822,8 +822,9 @@ const selectionProjects =
     : options.group === generalWorkspacesAGroupName ? generalWorkspacesAProjects
       : options.group === generalWorkspacesBGroupName ? generalWorkspacesBProjects
         : options.group === generalWorkspacesCGroupName ? generalWorkspacesCProjects : [];
-const selection = process.env.PAPERCLIP_CI_TEST_SELECTION
-  ? selectedShard(loadSelection(), options, selectionProjects) : null;
+const selectionManifest = process.env.PAPERCLIP_CI_TEST_SELECTION ? loadSelection() : null;
+const selection = selectionManifest
+  ? selectedShard(selectionManifest, options, selectionProjects) : null;
 if (selection?.["@paperclipai/server"]) {
   const owned = new Set(
     options.mode === serializedModeName
@@ -836,9 +837,10 @@ if (selection?.["@paperclipai/server"]) {
     if (!owned.has(file)) fail(`Selected test belongs to another server lane: ${file}`);
   }
 }
+const manifestRetainedNightlySuites = new Set(selectionManifest?.retainedNightlySuites ?? []);
 if (selection && activeNightlyOnlySuites.size > 0) {
   for (const [project, files] of Object.entries(selection)) {
-    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file));
+    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file) || manifestRetainedNightlySuites.has(file));
   }
 }
 if (selection && options.dryRun) {

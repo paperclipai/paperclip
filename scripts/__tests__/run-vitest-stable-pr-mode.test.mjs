@@ -211,6 +211,26 @@ test("nightly-only suites manifest excludes listed suites only in PR mode and re
     );
     assert.deepEqual(prSelected.selection["@paperclipai/server"], [sampleKeptGeneralSuite], "selected PR run must drop nightly-only suite");
 
+    // When the selection planner explicitly retains a directly related nightly suite
+    // (even via deeper graph edges than the runner's depth-2 fallback walk), execution
+    // must honor manifest.retainedNightlySuites and not drop it.
+    const retainedSelectionFile = path.join(directory, "selection-manifest-retained.json");
+    const retainedManifest = {
+      ...selManifest,
+      retainedNightlySuites: [sampleGeneralSuite],
+    };
+    writeFileSync(retainedSelectionFile, JSON.stringify(retainedManifest));
+    const retainedHash = selectionHash(retainedManifest);
+    const prSelectedRetained = dryRunJson(
+      ["--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1"],
+      { ...prEnv, PAPERCLIP_CI_TEST_SELECTION: retainedSelectionFile, PAPERCLIP_CI_SELECTION_HASH: retainedHash },
+    );
+    assert.deepEqual(
+      prSelectedRetained.selection["@paperclipai/server"],
+      [sampleGeneralSuite, sampleKeptGeneralSuite],
+      "selected PR run must preserve nightly-only suites explicitly retained by the planner manifest",
+    );
+
     const fullSelected = dryRunJson(
       ["--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1"],
       { ...prEnv, PAPERCLIP_CI_FULL: "1", PAPERCLIP_CI_TEST_SELECTION: selectionFile, PAPERCLIP_CI_SELECTION_HASH: selHash },
