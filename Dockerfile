@@ -115,9 +115,12 @@ RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm
 # the version the build used. Build and test tooling (Storybook, Vite, Vitest,
 # TypeScript, ...) stays in the `build` stage. pnpm cannot prune a workspace
 # install in place, so the full install's node_modules trees go first.
+#
+# The UI's own packages are left out. The server only serves the bundle that
+# the `build` stage wrote to ui/dist, so nothing at runtime loads them.
 FROM deps AS prod-deps
 RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
-  && pnpm install --frozen-lockfile --prod --offline
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
 # Each workspace package's own node_modules (its links into the root store and
 # its .bin shims) comes from this install too, so no link in the production
 # image points at a dev-only package that is not there.
