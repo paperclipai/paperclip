@@ -1,3 +1,4 @@
+import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { logger } from "../middleware/logger.js";
 import { managedSkillContent } from "../services/managed-skill-content.js";
 import type { SkillContentPublication } from "../services/managed-skill-content.js";
@@ -755,6 +756,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     assertCompanyAccess(req, companyId);
+    assertNotSupportSession(req.actor);
     const query = companySkillTestRunListQuerySchema.parse({
       inputId: firstQueryString(req.query.inputId),
     });
@@ -766,6 +768,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const skillId = req.params.skillId as string;
     const runId = req.params.runId as string;
     assertCompanyAccess(req, companyId);
+    assertNotSupportSession(req.actor);
     const result = await svc.getTestRunDetail(companyId, skillId, runId);
     if (!result) {
       res.status(404).json({ error: "Test run not found" });

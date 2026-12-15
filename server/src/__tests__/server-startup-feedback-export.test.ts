@@ -422,7 +422,8 @@ vi.mock("../services/skill-source-sync.js", () => ({
     reconciliationSnapshot: () => ({ revision: "startup-skills:1", reconciled: true }) }),
 }));
 
-vi.mock("../services/native-runtime/native-session-executor.js", () => ({
+vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>(),
   verifyStoppedNativeSessionForReplacement: vi.fn(async () => null),
 }));
 
