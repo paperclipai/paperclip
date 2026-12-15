@@ -1,3 +1,4 @@
+import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
@@ -1840,6 +1841,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         for (const recovery of recoveryRows) {
+          const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
           const isProviderLimit = recovery.cause === "native_provider_usage_limit";
@@ -1867,7 +1869,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               kind: "recovery_action",
               id: recovery.id,
               companyId,
-              title: recovery.nextAction,
+              title: shownNextAction,
               identifier: null,
               status: recovery.status,
               href: recoveryIssue ? issueHref(prefix, recoveryIssue) : sourceIssue ? issueHref(prefix, sourceIssue) : null,
@@ -1899,7 +1901,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(recovery.updatedAt),
             relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
             ...issueContext(sourceIssue),
-            detail: genericDetail(recovery.nextAction, []),
+            detail: genericDetail(shownNextAction, []),
           }), {
             issueId: recovery.sourceIssueId,
             ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
@@ -2135,7 +2137,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             : null);
         }
 
-        for (const run of survivingFailedRows) {
+        const hiddenRuns = await runsHiddenFromSupportSession(readDb, options.actor, companyId, survivingFailedRows.map((run) => run.id));
+        for (const row of survivingFailedRows) {
+          const run = hiddenRuns.has(row.id) ? { ...row, error: null, exhaustionMessage: null } : row;
           const issueId = run.boundTaskId ?? readRunIssueId(run.contextSnapshot);
           const scheduledLimit = scheduledByRun.get(run.id);
           const issue = issueId ? getExecutionIssue(issueId) : null;
@@ -2278,6 +2282,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
         for (const agent of erroredAgents) {
+          const shownError = withoutAgentErrorForSupportSession(options.actor, agent).errorReason;
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;
           const dedupKey = `agent_error:${agent.id}`;
@@ -2292,7 +2297,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               identifier: null,
               status: agent.status,
               href: `/${prefix}/agents/${agent.id}`,
-              metadata: { role: agent.role, errorReason: agent.errorReason },
+              metadata: { role: agent.role, errorReason: shownError },
             },
             whyNow: "Agent is in error status and needs operator action or dismissal.",
             // PAP-749 Rule 7: the fix happens on the agent page; hiding the alert
@@ -2312,7 +2317,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             detail: {
               kind: "agent_error",
               agentName: agent.name,
-              failureReasonExcerpt: excerpt(agent.errorReason),
+              failureReasonExcerpt: excerpt(shownError),
               images: [],
             },
           }), { issueId: null, companyScoped: true }, {

@@ -14,6 +14,12 @@ import * as heartbeatServices from "../services/heartbeat.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return { ...actual, runsThatUsedGoogleWorkspace: async (_db: unknown, _companyId: string, ids: string[]) => new Set(ids.filter((id) => googleRunIds.has(id))) };
+});
+
 describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
   const ctx = useEmbeddedPostgres("inbox-mine-routes-");
 
@@ -157,6 +163,30 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const legacy = await request(app).get(`/api/companies/${f.companyId}/heartbeat-runs`)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     expect(snapshot.failureRuns).toEqual(legacy.body);
+  });
+
+  it("hides a failed Google run's content from a support session, even while the owner reads the same inbox", async () => {
+    const f = await seed("Support inbox");
+    const agent = await addAgent(f.companyId);
+    const task = await addTask(f.companyId, f.userId, { status: "blocked", assigneeAgentId: agent.id });
+    const [run] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: agent.id, issueId: task.id, status: "failed",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: task.id }, error: "Reply to the bank failed" }).returning();
+    googleRunIds.add(run!.id);
+    const owner = { ...f.actor, source: "cloud_tenant" } as Express.Request["actor"];
+    const app = express();
+    app.use((req, _res, next) => { req.actor = req.header("x-support") ? { ...owner, supportSession: true } : owner; next(); });
+    app.use("/api", issueRoutes(ctx.db, {} as never));
+    app.use(errorHandler);
+    const read = (support: boolean) => {
+      const pending = request(app).get(`/api/companies/${f.companyId}/inbox/mine`);
+      return support ? pending.set("x-support", "1") : pending;
+    };
+    try {
+      const [full, shown] = await Promise.all([read(false), read(true)]);
+      expect(JSON.stringify(full.body.failureRuns)).toContain("Reply to the bank");
+      expect(shown.body.failureRuns).toEqual([expect.objectContaining({ id: run!.id, redacted: true })]);
+      expect(JSON.stringify(shown.body.failureRuns)).not.toContain("Reply to the bank");
+    } finally { googleRunIds.clear(); }
   });
 
   it("limits an agent's Mine read to tasks the agent may open", async () => {
