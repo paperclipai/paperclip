@@ -316,8 +316,8 @@ describe("createLeaderGatedPluginJobScheduler", () => {
     expect(inner.triggerJob).not.toHaveBeenCalled();
   });
 
-  it("gates coordinator-registered runs and stays quiet on followers without retry loops", async () => {
-    let leader = false;
+  it("gates coordinator-registered runs, retains retries on lock_contended, and stays quiet on followers", async () => {
+    let guardState: "leader" | "follower" | "contended" = "contended";
     let registeredSpec: any;
     const deliveryCoordinator = {
       register: vi.fn((_queue: string, spec: any) => {
@@ -353,7 +353,12 @@ describe("createLeaderGatedPluginJobScheduler", () => {
     const leaderGuard: PluginJobLeaderGuard = {
       withSingletonLeadership: vi.fn(async (_scope, fn, opts) => {
         expect(opts?.requireElectedLeader).toBe(true);
-        if (!leader) return { acquired: false as const, reason: "peer_is_leader" };
+        if (guardState === "contended") {
+          return { acquired: false as const, reason: "lock_contended" };
+        }
+        if (guardState === "follower") {
+          return { acquired: false as const, reason: "peer_is_leader" };
+        }
         const value = await fn();
         return { acquired: true as const, value };
       }),
@@ -365,14 +370,22 @@ describe("createLeaderGatedPluginJobScheduler", () => {
     });
     await gated.start(deliveryCoordinator);
 
+    // Temporary lock_contended MUST preserve hasPending and nextRunAt so the
+    // elected leader retries once contention clears.
+    await registeredSpec.run(new AbortController().signal);
+    expect(innerRun).not.toHaveBeenCalled();
+    expect(await registeredSpec.hasPending()).toBe(true);
+    expect(registeredSpec.nextRunAt()).not.toBeNull();
+
     // Follower run skips innerRun and suppresses hasPending/nextRunAt so it stays quiet.
+    guardState = "follower";
     await registeredSpec.run(new AbortController().signal);
     expect(innerRun).not.toHaveBeenCalled();
     expect(await registeredSpec.hasPending()).toBe(false);
     expect(registeredSpec.nextRunAt()).toBeNull();
 
     // After promotion + registerPlugin wake, leader runs innerRun normally.
-    leader = true;
+    guardState = "leader";
     await gated.registerPlugin("p-1");
     await registeredSpec.run(new AbortController().signal);
     expect(innerRun).toHaveBeenCalledTimes(1);

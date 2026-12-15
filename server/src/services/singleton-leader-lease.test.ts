@@ -20,10 +20,7 @@ import {
   selectSingletonLeaderBootId,
   singletonLeaderAdvisoryLockKey,
 } from "./singleton-leader-lease.js";
-import {
-  createLeaderGatedPluginJobScheduler,
-  createPluginJobCoordinator,
-} from "./plugin-job-coordinator.js";
+import { createPluginJobCoordinator } from "./plugin-job-coordinator.js";
 import { createPluginJobScheduler } from "./plugin-job-scheduler.js";
 import { pluginJobStore } from "./plugin-job-store.js";
 import type { PluginLifecycleManager } from "./plugin-lifecycle.js";
@@ -206,13 +203,8 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
   });
 
   afterAll(async () => {
-    await Promise.all([
-      workerDbA?.$client.end({ timeout: 1 }).catch(() => {}),
-      workerDbB?.$client.end({ timeout: 1 }).catch(() => {}),
-      db?.$client.end({ timeout: 1 }).catch(() => {}),
-    ]);
     await temporary?.cleanup();
-  });
+  }, 60_000);
 
   async function insertControllerInstance(input: {
     bootId?: string;
@@ -220,6 +212,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     expiredMsAgo?: number;
     stopped?: boolean;
     fenced?: boolean;
+    dispatching?: boolean;
     epoch?: number;
   } = {}): Promise<string> {
     const bootId = input.bootId ?? `boot-${randomUUID()}`;
@@ -234,6 +227,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       leaseExpiresAt,
       stoppedAt: input.stopped ? sql`now()` : null,
       fencedAt: input.fenced ? sql`now()` : null,
+      dispatchingAt: input.dispatching ? sql`now()` : null,
       ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
     });
     return bootId;
@@ -441,10 +435,44 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
   });
 
   it("excludes web processes from winning leadership in both election queries", async () => {
-    const webBoot = await insertControllerInstance({ liveForMs: 90_000, epoch: 1 });
-    const workerBoot = await insertControllerInstance({ liveForMs: 90_000, epoch: 2 });
+    // 0. Pre-migration schema (no process_role column): a non-dispatching web row
+    // (dispatching_at is null) with lower epoch MUST NOT win over a dispatching worker!
+    const webBoot = await insertControllerInstance({
+      liveForMs: 90_000,
+      epoch: 1,
+      dispatching: false,
+    });
+    const workerBoot = await insertControllerInstance({
+      liveForMs: 90_000,
+      epoch: 2,
+      dispatching: true,
+    });
 
-    // 1. Explicit excludeBootIds works even without a process_role column.
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
+        strategy: "lowest_epoch",
+      }),
+    ).toBe(workerBoot);
+    const workerPreMigration = createSingletonLeaderElector(workerDbB, {
+      bootId: workerBoot,
+      strategy: "lowest_epoch",
+    });
+    expect(
+      await workerPreMigration.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+    ).toMatchObject({
+      isLeader: true,
+      leaderBootId: workerBoot,
+      reason: "elected_live_leader",
+      liveCandidateCount: 1,
+    });
+
+    // Clear dispatching_at to also test explicit excludeBootIds + post-migration process_role.
+    await db
+      .update(controllerInstances)
+      .set({ dispatchingAt: null })
+      .where(eq(controllerInstances.bootId, workerBoot));
+
+    // 1. Explicit excludeBootIds works even without dispatching_at or process_role.
     expect(
       await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
         strategy: "lowest_epoch",
@@ -765,46 +793,106 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
         register: () => ({ ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} }),
       }) as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
 
-    // Real PluginJobScheduler instances wrapped with createLeaderGatedPluginJobScheduler.
-    const webScheduler = createLeaderGatedPluginJobScheduler(
-      createPluginJobScheduler({
-        db: workerDbA,
-        jobStore: jobStoreA,
-        workerManager: webWorker.manager,
-      }),
-      { processRole: "web" },
-    );
-    const followerScheduler = createLeaderGatedPluginJobScheduler(
-      createPluginJobScheduler({
-        db: workerDbB,
-        jobStore: jobStoreB,
-        workerManager: followerWorker.manager,
-      }),
-      { processRole: "worker", leaderGuard: followerElector },
-    );
-    const leaderScheduler = createLeaderGatedPluginJobScheduler(
-      createPluginJobScheduler({
-        db: workerDbA,
-        jobStore: jobStoreA,
-        workerManager: leaderWorker.manager,
-      }),
-      { processRole: "worker", leaderGuard: leaderElector },
-    );
+    // Real PluginJobScheduler instances configured directly via PluginJobCoordinator
+    // (proving excluded processes do not run jobs even without an outer wrapper).
+    const makeStubLifecycle = () =>
+      ({
+        on: vi.fn(),
+        off: vi.fn(),
+      }) as unknown as PluginLifecycleManager;
+
+    const webScheduler = createPluginJobScheduler({
+      db: workerDbA,
+      jobStore: jobStoreA,
+      workerManager: webWorker.manager,
+    });
+    const followerScheduler = createPluginJobScheduler({
+      db: workerDbB,
+      jobStore: jobStoreB,
+      workerManager: followerWorker.manager,
+    });
+    const leaderScheduler = createPluginJobScheduler({
+      db: workerDbA,
+      jobStore: jobStoreA,
+      workerManager: leaderWorker.manager,
+    });
+
+    createPluginJobCoordinator({
+      db: workerDbA,
+      lifecycle: makeStubLifecycle(),
+      scheduler: webScheduler,
+      jobStore: jobStoreA,
+      processRole: "web",
+    });
+    createPluginJobCoordinator({
+      db: workerDbB,
+      lifecycle: makeStubLifecycle(),
+      scheduler: followerScheduler,
+      jobStore: jobStoreB,
+      processRole: "worker",
+      leaderGuard: followerElector,
+    });
+    createPluginJobCoordinator({
+      db: workerDbA,
+      lifecycle: makeStubLifecycle(),
+      scheduler: leaderScheduler,
+      jobStore: jobStoreA,
+      processRole: "worker",
+      leaderGuard: leaderElector,
+    });
+
+    let leaderRegisteredSpec: any = null;
+    const captureLeaderCoordinator = {
+      register: (_queue: string, spec: any) => {
+        leaderRegisteredSpec = spec;
+        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+      },
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+
+    let followerRegisteredSpec: any = null;
+    const captureFollowerCoordinator = {
+      register: (_queue: string, spec: any) => {
+        followerRegisteredSpec = spec;
+        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+      },
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
 
     await webScheduler.start(makeStubDeliveryCoordinator());
-    await followerScheduler.start(makeStubDeliveryCoordinator());
-    await leaderScheduler.start(makeStubDeliveryCoordinator());
+    await followerScheduler.start(captureFollowerCoordinator);
+    await leaderScheduler.start(captureLeaderCoordinator);
 
     try {
       // 1. Even with running local workers and empty `unregistered` sets, web and follower
-      // dispatch ZERO jobs when ticked directly.
+      // dispatch ZERO jobs and follower stays quiet (nextRunAt === null).
       await webScheduler.tick();
-      await followerScheduler.tick();
+      await followerRegisteredSpec.run(new AbortController().signal);
       expect(webWorker.call).not.toHaveBeenCalled();
       expect(followerWorker.call).not.toHaveBeenCalled();
+      expect(followerRegisteredSpec.nextRunAt()).toBeNull();
       expect(await db.select().from(pluginJobRuns)).toHaveLength(0);
 
-      // 2. Leader tick dispatches exactly one job and records one succeeded run.
+      // 2. Temporary lock_contended on the elected leader MUST retain a retry deadline
+      // rather than stopping future job ticks forever.
+      const lockHeld = deferred<void>();
+      const releaseContender = deferred<void>();
+      const contender = leaderElector.withSingletonLeadership(
+        scope,
+        async () => {
+          lockHeld.resolve();
+          await releaseContender.promise;
+        },
+        { requireElectedLeader: false },
+      );
+      await lockHeld.promise;
+
+      await leaderRegisteredSpec.run(new AbortController().signal);
+      expect(leaderWorker.call).not.toHaveBeenCalled();
+      expect(leaderRegisteredSpec.nextRunAt()).not.toBeNull();
+
+      releaseContender.resolve();
+      await contender;
+
+      // 3. Once contention clears, leader tick dispatches exactly one job and succeeds.
       await leaderScheduler.tick();
       await leaderScheduler.stop();
       expect(leaderWorker.call).toHaveBeenCalledTimes(1);
@@ -812,7 +900,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       expect(runsAfterLeader).toHaveLength(1);
       expect(runsAfterLeader[0]?.status).toBe("succeeded");
 
-      // 3. Leader stops -> make job due again -> follower takes over and dispatches cleanly!
+      // 4. Leader stops -> make job due again -> follower takes over and dispatches cleanly!
       await db
         .update(controllerInstances)
         .set({ stoppedAt: sql`now()` })
@@ -836,5 +924,137 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
 
     expect(await countHeldAdvisoryLocks()).toBe(0);
     expect(await countOpenTransactionsForWorkers()).toBe(0);
+  });
+
+  it("lets a demoted worker finish retrying its own pendingSettlements without dispatching new jobs", async () => {
+    const bootA = await insertControllerInstance({ liveForMs: 90_000, epoch: 10 });
+    const bootB = await insertControllerInstance({ liveForMs: 90_000, epoch: 20 });
+    const scope = SINGLETON_LEADER_SCOPES.pluginScheduledJobs;
+
+    const leaderElector = createSingletonLeaderElector(workerDbA, {
+      bootId: bootA,
+      strategy: "lowest_epoch",
+    });
+
+    const pluginId = randomUUID();
+    const manifestJson = {
+      id: "acme.pending-settlement-cron",
+      apiVersion: 1 as const,
+      version: "1.0.0",
+      displayName: "Pending Settlement Cron",
+      description: "Verifies settlement retries survive leadership loss",
+      author: "Acme",
+      categories: ["automation" as const],
+      capabilities: ["jobs.schedule" as const],
+      entrypoints: { worker: "./dist/worker.js" },
+      jobs: [{ jobKey: "settle-me", displayName: "Settle Me", schedule: "0 * * * *" }],
+    };
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey: manifestJson.id,
+      packageName: "acme-pending-settlement-cron",
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson,
+      status: "ready",
+    });
+
+    const storeA = pluginJobStore(workerDbA);
+    await storeA.syncJobDeclarations(pluginId, manifestJson.jobs);
+    await db
+      .update(pluginJobs)
+      .set({ nextRunAt: sql`now() - interval '1 minute'` })
+      .where(eq(pluginJobs.pluginId, pluginId));
+
+    const jobStarted = deferred<void>();
+    const finishJob = deferred<void>();
+    const workerCall = vi.fn(async () => {
+      jobStarted.resolve();
+      await finishJob.promise;
+      return { ok: true };
+    });
+    const workerManager = {
+      isRunning: vi.fn(() => true),
+      getWorker: vi.fn(() => null),
+      call: workerCall,
+    } as unknown as PluginWorkerManager;
+
+    // Intercept the scheduler's DB client to fail ONLY the first settlement
+    // transaction (leaving the finished run in `pendingSettlements`).
+    let failedSettlementOnce = false;
+    let interceptSettlement = false;
+    const flakeyDb = new Proxy(workerDbA, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            if (interceptSettlement && !failedSettlementOnce) {
+              failedSettlementOnce = true;
+              throw new Error("transient settlement persistence error");
+            }
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const settlementWake = vi.fn();
+    const scheduler = createPluginJobScheduler({
+      db: flakeyDb,
+      jobStore: storeA,
+      workerManager,
+      leaderGuard: leaderElector,
+      leaderScope: scope,
+      processRole: "worker",
+    });
+
+    await scheduler.start({
+      register: () => ({ ready: Promise.resolve(), wake: settlementWake, stop: async () => {} }),
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>);
+
+    try {
+      // 1. bootA is leader and dispatches the due job.
+      await scheduler.tick();
+      await jobStarted.promise;
+      expect(workerCall).toHaveBeenCalledTimes(1);
+
+      // 2. Leadership moves away from bootA (bootA is stopped -> bootB is now leader)
+      // while the job is running, AND the first settlement attempt fails transiently.
+      await db
+        .update(controllerInstances)
+        .set({ stoppedAt: sql`now()` })
+        .where(eq(controllerInstances.bootId, bootA));
+      expect(await resolveSingletonLeaderBootId(db, scope, { strategy: "lowest_epoch" })).toBe(bootB);
+
+      interceptSettlement = true;
+      finishJob.resolve();
+      // Wait deterministically for the failed settlement wake to fire.
+      await vi.waitFor(() => {
+        expect(failedSettlementOnce).toBe(true);
+        expect(settlementWake).toHaveBeenCalled();
+      });
+
+      const runsBeforeRetry = await db.select().from(pluginJobRuns);
+      expect(runsBeforeRetry).toHaveLength(1);
+      expect(runsBeforeRetry[0]?.status).toBe("running");
+
+      // 3. Make the job due again and tick the demoted scheduler: it MUST settle
+      // its in-memory finished run to 'succeeded' WITHOUT dispatching a new run!
+      await db
+        .update(pluginJobs)
+        .set({ nextRunAt: sql`now() - interval '1 minute'` })
+        .where(eq(pluginJobs.pluginId, pluginId));
+
+      await scheduler.tick();
+
+      const runsAfterRetry = await db.select().from(pluginJobRuns);
+      expect(runsAfterRetry).toHaveLength(1);
+      expect(runsAfterRetry[0]?.status).toBe("succeeded");
+      expect(workerCall).toHaveBeenCalledTimes(1);
+    } finally {
+      await scheduler.stop().catch(() => {});
+    }
   });
 });

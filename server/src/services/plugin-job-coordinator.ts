@@ -118,16 +118,27 @@ export function createLeaderGatedPluginJobScheduler(
   });
   const log = logger.child({ service: "plugin-job-scheduler-gate" });
   let suppressedAsNonLeader = false;
+  const hasNativeDispatchGuard = typeof scheduler.setDispatchGuard === "function";
+
+  if (hasNativeDispatchGuard && (leaderGuard || !dutyTopology.shouldRun)) {
+    scheduler.setDispatchGuard!({
+      processRole,
+      leaderGuard,
+      leaderScope,
+    });
+  }
+
+  type GuardedTickOutcome = "ran" | "contended" | "suppressed_non_leader";
 
   async function runGuardedTick(
     run: () => Promise<unknown>,
-  ): Promise<boolean> {
+  ): Promise<GuardedTickOutcome> {
     if (!dutyTopology.shouldRun) {
-      return false;
+      return "suppressed_non_leader";
     }
     if (!leaderGuard) {
       await run();
-      return true;
+      return "ran";
     }
     const guarded = await leaderGuard.withSingletonLeadership(
       leaderScope,
@@ -137,13 +148,20 @@ export function createLeaderGatedPluginJobScheduler(
       { requireElectedLeader: true },
     );
     if (!guarded.acquired) {
+      if (guarded.reason === "lock_contended") {
+        log.debug(
+          { leaderScope, reason: guarded.reason },
+          "deferring scheduled plugin job tick due to temporary lock contention",
+        );
+        return "contended";
+      }
       log.debug(
         { leaderScope, reason: guarded.reason },
         "skipping scheduled plugin job tick on non-leader process",
       );
-      return false;
+      return "suppressed_non_leader";
     }
-    return true;
+    return "ran";
   }
 
   return {
@@ -155,16 +173,18 @@ export function createLeaderGatedPluginJobScheduler(
         );
         return;
       }
-      if (!leaderGuard) {
+      if (!leaderGuard || hasNativeDispatchGuard) {
+        // Real `createPluginJobScheduler` enforces `dispatchGuard` inside
+        // `refresh()`, so local `pendingSettlements` always finish settling on
+        // demoted workers while only new job dispatches require leadership.
         await scheduler.start(coordinator);
         return;
       }
 
-      // Proxy the delivery coordinator's `register()` so the real scheduler's
-      // deadline worker invokes `tick` exclusively under singleton leadership.
-      // When skipped on a non-leader worker, suppress `hasPending`/`nextRunAt`
-      // until a wake or leadership change so followers stay 100% quiet and
-      // never spin in a retry loop.
+      // Fallback wrapper for custom/mock `PluginJobScheduler` implementations
+      // without `setDispatchGuard`: gate `spec.run` under singleton leadership,
+      // preserve retry scheduling on temporary `lock_contended`, and suppress
+      // `hasPending`/`nextRunAt` only when another worker owns leadership.
       const gatedCoordinator = new Proxy(coordinator, {
         get(target, prop, receiver) {
           if (prop === "register") {
@@ -175,8 +195,8 @@ export function createLeaderGatedPluginJobScheduler(
               target.register(queue, {
                 ...spec,
                 run: async (signal) => {
-                  const ran = await runGuardedTick(() => spec.run(signal));
-                  suppressedAsNonLeader = !ran;
+                  const outcome = await runGuardedTick(() => spec.run(signal));
+                  suppressedAsNonLeader = outcome === "suppressed_non_leader";
                 },
                 hasPending: async () =>
                   suppressedAsNonLeader ? false : spec.hasPending(),
@@ -221,8 +241,17 @@ export function createLeaderGatedPluginJobScheduler(
     },
 
     async tick(signal) {
+      if (!dutyTopology.shouldRun) return;
       suppressedAsNonLeader = false;
+      if (hasNativeDispatchGuard) {
+        await scheduler.tick(signal);
+        return;
+      }
       await runGuardedTick(() => scheduler.tick(signal));
+    },
+
+    setDispatchGuard(guard) {
+      scheduler.setDispatchGuard?.(guard);
     },
 
     diagnostics() {
@@ -344,6 +373,17 @@ export function createPluginJobCoordinator(
   const registry = options.getPluginById ? null : pluginRegistryService(db);
   const getPluginById =
     options.getPluginById ?? ((pluginId: string) => registry!.getById(pluginId));
+
+  // Automatically configure the real scheduler's dispatch guard whenever a
+  // leaderGuard or non-runnable processRole is supplied so excluded processes
+  // never dispatch scheduled jobs even without an explicit wrapper.
+  if (leaderGuard || !dutyTopology.shouldRun) {
+    scheduler.setDispatchGuard?.({
+      processRole,
+      leaderGuard,
+      leaderScope,
+    });
+  }
 
   // Track loaded plugins and local scheduler registrations for failover/demotion
   // and to prevent stale async `plugin.loaded` handlers from registering a

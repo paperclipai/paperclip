@@ -306,8 +306,11 @@ interface ControllerCandidateRow {
   stopped: boolean;
   fenced: boolean;
   live: boolean;
-  roleEligible: boolean;
+  processRole: string | null;
+  dispatching: boolean;
 }
+
+const PROCESS_ROLE_TEXT_SQL = sql<string | null>`lower(nullif(trim(to_jsonb(controller_instances)->>'process_role'), ''))`;
 
 async function queryOwnAndLiveCandidates(
   db: Pick<Db, "select">,
@@ -320,7 +323,8 @@ async function queryOwnAndLiveCandidates(
       stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
       fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
       live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
-      roleEligible: SINGLETON_ELIGIBLE_ROLE_SQL.mapWith(Boolean),
+      processRole: PROCESS_ROLE_TEXT_SQL,
+      dispatching: sql<boolean>`${controllerInstances.dispatchingAt} is not null`,
     })
     .from(controllerInstances)
     .where(
@@ -337,6 +341,40 @@ async function queryOwnAndLiveCandidates(
     .orderBy(asc(controllerInstances.epoch), asc(controllerInstances.bootId));
 }
 
+function isRowRoleEligible(row: Pick<ControllerCandidateRow, "processRole">): boolean {
+  return row.processRole !== "web";
+}
+
+/**
+ * Selects singleton-eligible live candidates consistently across both election
+ * queries (`resolveSingletonLeaderBootId` and `evaluateLeadership`).
+ *
+ * 1. Any row explicitly tagged `process_role = 'web'` is excluded.
+ * 2. When `process_role` is absent on all live rows (pre-migration schema) and
+ *    at least one live row is actively dispatching (`dispatching_at is not null`),
+ *    non-dispatching rows (`dispatching_at is null`, such as `web` processes that
+ *    never run `run-start-handover`) are excluded so a live `web` row cannot win
+ *    leadership over active workers.
+ * 3. Optional caller-supplied `eligibleBootIds` / `excludeBootIds` filters apply.
+ */
+function selectEligibleLiveCandidates(
+  rows: readonly Pick<ControllerCandidateRow, "bootId" | "epoch" | "processRole" | "dispatching">[],
+  eligibleBootIds?: readonly string[],
+  excludeBootIds?: readonly string[],
+): SingletonLeaderCandidate[] {
+  const nonWeb = rows.filter((row) => isRowRoleEligible(row));
+  const hasExplicitRoles = rows.some((row) => row.processRole !== null);
+  const narrowed =
+    !hasExplicitRoles && nonWeb.some((row) => row.dispatching)
+      ? nonWeb.filter((row) => row.dispatching)
+      : nonWeb;
+  return filterEligibleCandidates(
+    narrowed.map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) })),
+    eligibleBootIds,
+    excludeBootIds,
+  );
+}
+
 function evaluateRows(
   rows: readonly ControllerCandidateRow[],
   bootId: string,
@@ -347,18 +385,16 @@ function evaluateRows(
   excludeBootIds?: readonly string[],
 ): SingletonLeadershipEvaluation {
   const ownRow = rows.find((row) => row.bootId === bootId);
-  const rawLiveCandidates: SingletonLeaderCandidate[] = rows
-    .filter((row) => !row.stopped && !row.fenced && row.live && row.roleEligible)
-    .map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) }));
-  const liveCandidates = filterEligibleCandidates(
-    rawLiveCandidates,
+  const liveRows = rows.filter((row) => !row.stopped && !row.fenced && row.live);
+  const liveCandidates = selectEligibleLiveCandidates(
+    liveRows,
     eligibleBootIds,
     excludeBootIds,
   );
   const elected = selectSingletonLeaderBootId(liveCandidates, normalizedScope, strategy);
 
   const ownFilteredOut =
-    (ownRow && !ownRow.roleEligible)
+    (ownRow !== undefined && !isRowRoleEligible(ownRow))
     || (eligibleBootIds !== undefined && !eligibleBootIds.includes(bootId))
     || (excludeBootIds !== undefined && excludeBootIds.includes(bootId));
 
@@ -435,7 +471,9 @@ function evaluateRows(
 /**
  * Deterministic live-leader query over live, singleton-eligible
  * `controller_instances` rows (`stopped_at is null and fenced_at is null and
- * lease_expires_at > now()` and `process_role <> 'web'`).
+ * lease_expires_at > now()`, excluding `process_role = 'web'` and, when
+ * `process_role` is absent and dispatching workers exist, excluding
+ * non-dispatching rows).
  *
  * Returns the elected `bootId` or `null` when no live eligible controller
  * instances exist. Issues a single read query on demand with zero background
@@ -451,6 +489,8 @@ export async function resolveSingletonLeaderBootId(
     .select({
       bootId: controllerInstances.bootId,
       epoch: controllerInstances.epoch,
+      processRole: PROCESS_ROLE_TEXT_SQL,
+      dispatching: sql<boolean>`${controllerInstances.dispatchingAt} is not null`,
     })
     .from(controllerInstances)
     .where(
@@ -463,8 +503,8 @@ export async function resolveSingletonLeaderBootId(
     )
     .orderBy(asc(controllerInstances.epoch), asc(controllerInstances.bootId));
 
-  const eligible = filterEligibleCandidates(
-    rows.map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) })),
+  const eligible = selectEligibleLiveCandidates(
+    rows,
     options.eligibleBootIds,
     options.excludeBootIds,
   );
