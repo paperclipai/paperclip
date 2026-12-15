@@ -20,6 +20,24 @@
       ]
     },
     {
+      "slug": "abstractapi",
+      "provider": "Abstract API",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/abstractapi.png"
+    },
+    {
+      "slug": "activepieces",
+      "provider": "Activepieces",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/activepieces.svg"
+    },
+    {
+      "slug": "aftership",
+      "provider": "AfterShip",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/aftership.png"
+    },
+    {
       "slug": "agentmail",
       "provider": "AgentMail",
       "catalogVisible": true,
@@ -134,6 +152,12 @@
       "darkAsset": "/brands/apps/basecamp-dark.svg"
     },
     {
+      "slug": "baserow",
+      "provider": "Baserow",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/baserow.png"
+    },
+    {
       "slug": "bedrock",
       "provider": "Amazon Bedrock",
       "catalogVisible": true,
@@ -170,6 +194,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/braintrust.png",
       "darkAsset": "/brands/apps/braintrust-dark.png"
+    },
+    {
+      "slug": "brandfetch",
+      "provider": "Brandfetch",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/brandfetch.png"
     },
     {
       "slug": "brevo",
@@ -410,6 +440,12 @@
       "localAsset": "/brands/apps/courier.png"
     },
     {
+      "slug": "cron-job-org",
+      "provider": "cron-job.org",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/cron-job-org.svg"
+    },
+    {
       "slug": "crowdin",
       "provider": "Crowdin",
       "catalogVisible": true,
@@ -546,6 +582,12 @@
       "localAsset": "/brands/apps/exa.svg"
     },
     {
+      "slug": "exchangerate-api",
+      "provider": "ExchangeRate-API",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/exchangerate-api.svg"
+    },
+    {
       "slug": "executor",
       "provider": "Executor",
       "catalogVisible": true,
@@ -627,6 +669,12 @@
       "localAsset": "/brands/apps/gauge.png"
     },
     {
+      "slug": "giphy",
+      "provider": "GIPHY",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/giphy.png"
+    },
+    {
       "slug": "github",
       "provider": "GitHub",
       "catalogVisible": true,
@@ -652,6 +700,12 @@
       "provider": "Gmail",
       "catalogVisible": true,
       "localAsset": "/brands/apps/gmail.svg"
+    },
+    {
+      "slug": "gnews",
+      "provider": "GNews",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/gnews.png"
     },
     {
       "slug": "google",
@@ -780,6 +834,12 @@
       "localAsset": "/brands/apps/hashnode.svg"
     },
     {
+      "slug": "healthchecks",
+      "provider": "Healthchecks.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/healthchecks.png"
+    },
+    {
       "slug": "honcho",
       "provider": "Honcho",
       "catalogVisible": true,
@@ -851,6 +911,18 @@
       "sourceUrl": "https://github.com/instatushq.png?size=256"
     },
     {
+      "slug": "ipgeolocation",
+      "provider": "IPGeolocation",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ipgeolocation.png"
+    },
+    {
+      "slug": "ipinfo",
+      "provider": "IPinfo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ipinfo.png"
+    },
+    {
       "slug": "jam-dev",
       "provider": "Jam.dev",
       "catalogVisible": true,
@@ -859,6 +931,12 @@
       "aliases": [
         "jam"
       ]
+    },
+    {
+      "slug": "jina",
+      "provider": "Jina AI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/jina.png"
     },
     {
       "slug": "jira",
@@ -1015,6 +1093,12 @@
       "localAsset": "/brands/apps/api-key-generic.svg"
     },
     {
+      "slug": "microlink",
+      "provider": "Microlink",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/microlink.png"
+    },
+    {
       "slug": "microsoft-teams",
       "provider": "Microsoft Teams",
       "catalogVisible": true,
@@ -1075,6 +1159,12 @@
       "localAsset": "/brands/apps/new-relic.png"
     },
     {
+      "slug": "newsdata-io",
+      "provider": "NewsData.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/newsdata-io.png"
+    },
+    {
       "slug": "ngrok",
       "provider": "ngrok",
       "catalogVisible": true,
@@ -1086,6 +1176,12 @@
       "provider": "Nhost",
       "catalogVisible": true,
       "localAsset": "/brands/apps/nhost.svg"
+    },
+    {
+      "slug": "nocodb",
+      "provider": "NocoDB",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/nocodb.png"
     },
     {
       "slug": "notion",
@@ -1118,6 +1214,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/onesignal.png",
       "darkAsset": "/brands/apps/onesignal-dark.png"
+    },
+    {
+      "slug": "open-library",
+      "provider": "Open Library",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/open-library.png"
     },
     {
       "slug": "openai",
@@ -1184,6 +1286,12 @@
       "localAsset": "/brands/apps/pdf4me.png"
     },
     {
+      "slug": "peopledatalabs",
+      "provider": "People Data Labs",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/peopledatalabs.png"
+    },
+    {
       "slug": "pinecone",
       "provider": "Pinecone",
       "catalogVisible": true,
@@ -1207,6 +1315,12 @@
       "provider": "Plausible",
       "catalogVisible": true,
       "localAsset": "/brands/apps/plausible.png"
+    },
+    {
+      "slug": "polygon-io",
+      "provider": "Polygon.io",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/polygon-io.png"
     },
     {
       "slug": "posthog",
@@ -1242,6 +1356,13 @@
       "darkAsset": "/brands/apps/prismic-dark.svg"
     },
     {
+      "slug": "prospeo",
+      "provider": "Prospeo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/prospeo.png",
+      "sourceUrl": "https://prospeo.io/favicon/apple-touch-icon.png"
+    },
+    {
       "slug": "pubmed",
       "provider": "PubMed",
       "catalogVisible": true,
@@ -1266,6 +1387,13 @@
       "catalogVisible": false,
       "localAsset": "/brands/apps/razorpay.svg",
       "darkAsset": "/brands/apps/razorpay-dark.svg"
+    },
+    {
+      "slug": "rebrandly",
+      "provider": "Rebrandly",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/rebrandly.png",
+      "sourceUrl": "https://app.rebrandly.com/apple-touch-icon.png"
     },
     {
       "slug": "refiner",
@@ -1307,6 +1435,12 @@
       "localAsset": "/brands/apps/retool.svg"
     },
     {
+      "slug": "rocket-reach",
+      "provider": "RocketReach",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/rocket-reach.png"
+    },
+    {
       "slug": "rollbar",
       "provider": "Rollbar",
       "catalogVisible": true,
@@ -1338,6 +1472,19 @@
       "localAsset": "/brands/apps/savvycal.png"
     },
     {
+      "slug": "scrapingbee",
+      "provider": "ScrapingBee",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/scrapingbee.png",
+      "sourceUrl": "https://github.com/scrapingbee.png?size=256"
+    },
+    {
+      "slug": "screenshotone",
+      "provider": "ScreenshotOne",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/screenshotone.png"
+    },
+    {
       "slug": "sec-edgar",
       "provider": "SEC EDGAR",
       "catalogVisible": true,
@@ -1356,6 +1503,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/sentry.svg",
       "darkAsset": "/brands/apps/sentry-dark.svg"
+    },
+    {
+      "slug": "serper",
+      "provider": "Serper",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/serper.png",
+      "sourceUrl": "https://serper.dev/android-chrome-512x512.png"
     },
     {
       "slug": "shippo",
@@ -1480,6 +1634,13 @@
       "localAsset": "/brands/apps/survey-monkey.png"
     },
     {
+      "slug": "survicate",
+      "provider": "Survicate",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/survicate.png",
+      "darkAsset": "/brands/apps/survicate-dark.png"
+    },
+    {
       "slug": "svix",
       "provider": "Svix",
       "catalogVisible": true,
@@ -1537,6 +1698,19 @@
       "localAsset": "/brands/apps/ticktick.svg"
     },
     {
+      "slug": "tinyurl",
+      "provider": "TinyURL",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tinyurl.png"
+    },
+    {
+      "slug": "tmdb",
+      "provider": "TMDB",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tmdb.svg",
+      "sourceUrl": "https://cdn.simpleicons.org/themoviedatabase/01B4E4"
+    },
+    {
       "slug": "todoist",
       "provider": "Todoist",
       "catalogVisible": true,
@@ -1580,6 +1754,12 @@
       "localAsset": "/brands/apps/twenty.png"
     },
     {
+      "slug": "typebot",
+      "provider": "Typebot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/typebot.svg"
+    },
+    {
       "slug": "typeform",
       "provider": "Typeform",
       "catalogVisible": true,
@@ -1587,10 +1767,23 @@
       "darkAsset": "/brands/apps/typeform-dark.svg"
     },
     {
+      "slug": "typefully",
+      "provider": "Typefully",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/typefully.png"
+    },
+    {
       "slug": "unikraft",
       "provider": "Unikraft",
       "catalogVisible": true,
       "localAsset": "/brands/apps/unikraft.svg"
+    },
+    {
+      "slug": "unsplash",
+      "provider": "Unsplash",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/unsplash.png",
+      "darkAsset": "/brands/apps/unsplash-dark.png"
     },
     {
       "slug": "upstash",
@@ -1613,10 +1806,23 @@
       "darkAsset": "/brands/apps/vercel-dark.svg"
     },
     {
+      "slug": "vimeo",
+      "provider": "Vimeo",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/vimeo.png",
+      "sourceUrl": "https://i.vimeocdn.com/favicon/main_touch.png"
+    },
+    {
       "slug": "visualping",
       "provider": "Visualping",
       "catalogVisible": true,
       "localAsset": "/brands/apps/visualping.png"
+    },
+    {
+      "slug": "weatherapi",
+      "provider": "WeatherAPI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/weatherapi.svg"
     },
     {
       "slug": "weaviate",
