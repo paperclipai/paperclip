@@ -74,6 +74,10 @@ describe("parseAcpxBootstrapTimingSpans", () => {
           { name: "acpx.spawn", startOffsetMs: 100, durationMs: 120 },
           { name: "acpx.initialize", startOffsetMs: 220, durationMs: 130 },
           { name: "acpx.session_open", startOffsetMs: 350, durationMs: 150 },
+          { name: "acpx.ensure_session", startOffsetMs: 200, durationMs: 300 },
+          { name: "acpx.config_admission", startOffsetMs: 500, durationMs: 20 },
+          { name: "acpx.plan_mode", startOffsetMs: 520, durationMs: 15 },
+          { name: "acpx.lifetime_ownership", startOffsetMs: 535, durationMs: 5 },
           { name: "acpx.unknown_secret_span", startOffsetMs: 0, durationMs: 10 },
           { name: "acpx.spawn", startOffsetMs: -5, durationMs: 10 },
         ],
@@ -86,13 +90,17 @@ describe("parseAcpxBootstrapTimingSpans", () => {
       "acpx.spawn",
       "acpx.initialize",
       "acpx.session_open",
+      "acpx.ensure_session",
+      "acpx.config_admission",
+      "acpx.plan_mode",
+      "acpx.lifetime_ownership",
     ]);
     for (const span of spans) {
       expect(span.parentName).toBe("runner.session.bootstrap");
       await trace.record(span);
     }
     const recorded = events.filter(event => event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE);
-    expect(recorded).toHaveLength(4);
+    expect(recorded).toHaveLength(8);
     expect(recorded[1]?.payload).toMatchObject({
       span: "acpx.spawn",
       startOffsetMs: 400,
