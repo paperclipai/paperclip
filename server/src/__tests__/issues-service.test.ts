@@ -3671,6 +3671,73 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     expect(checkedOut?.assigneeAgentId).toBe(agentId);
   });
 
+  it("rejects personal private project assignment when a concurrent assignment changed responsibility", async () => {
+    const companyId = randomUUID();
+    const creatorUserId = randomUUID();
+    const firstAssignerUserId = randomUUID();
+    const secondAssignerUserId = randomUUID();
+    const firstAgentId = randomUUID();
+    const secondAgentId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(agents).values([
+      {
+        id: firstAgentId,
+        companyId,
+        name: "Worker One",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: secondAgentId,
+        companyId,
+        name: "Worker Two",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+    const [personalProject] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Private Personal Project",
+        visibility: "private",
+      })
+      .returning();
+
+    const unassigned = await svc.create(companyId, {
+      title: "Concurrent private assignment task",
+      status: "todo",
+      createdByUserId: creatorUserId,
+    });
+
+    await svc.update(unassigned.id, {
+      assigneeAgentId: firstAgentId,
+      actorUserId: firstAssignerUserId,
+    });
+
+    await expect(
+      svc.update(unassigned.id, {
+        projectId: personalProject!.id,
+        assigneeAgentId: secondAgentId,
+        actorUserId: secondAssignerUserId,
+        expectedPersonalProjectResponsibleUserId: secondAssignerUserId,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const latest = await svc.getById(unassigned.id);
+    expect(latest?.projectId).toBeNull();
+    expect(latest?.responsibleUserId).toBe(firstAssignerUserId);
+    expect(latest?.assigneeAgentId).toBe(firstAgentId);
+  });
+
   it("does not stamp the assignee default environment onto new issues", async () => {
     const companyId = randomUUID();
     const projectId = randomUUID();

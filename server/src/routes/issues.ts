@@ -16689,6 +16689,7 @@ export function issueRoutes(
         updateFields.assigneeUserId === undefined
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
+      let expectedPersonalProjectResponsibleUserId: string | undefined;
       if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
@@ -16713,6 +16714,7 @@ export function issueRoutes(
         const personalProject = await db.transaction((tx) =>
           ensurePersonalPrivateProject(tx, existing.companyId, responsibleUserId));
         updateFields.projectId = personalProject.id;
+        expectedPersonalProjectResponsibleUserId = responsibleUserId;
         if (!(await validateSelectedProject(personalProject.id))) {
           return;
         }
@@ -17100,6 +17102,9 @@ export function issueRoutes(
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
+        ...(expectedPersonalProjectResponsibleUserId !== undefined
+          ? { expectedPersonalProjectResponsibleUserId }
+          : {}),
       };
       const shouldCollectCompletionPublication =
         actor.actorType === "user" &&

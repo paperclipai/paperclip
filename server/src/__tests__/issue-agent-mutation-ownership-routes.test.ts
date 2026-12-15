@@ -1871,6 +1871,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect.objectContaining({
         projectId: personalProjectId,
         workflowControlledAssignment: true,
+        expectedPersonalProjectResponsibleUserId: "original-creator",
       }),
       expect.anything(),
     );
