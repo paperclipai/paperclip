@@ -63,6 +63,7 @@ import {
   execute as cursorCloudExecute,
   getConfigSchema as getCursorCloudConfigSchema,
   sessionCodec as cursorCloudSessionCodec,
+  startsNoHostProcess as cursorCloudStartsNoHostProcess,
   testEnvironment as cursorCloudTestEnvironment,
 } from "@paperclipai/adapter-cursor-cloud/server";
 import { agentConfigurationDoc as cursorCloudAgentConfigurationDoc } from "@paperclipai/adapter-cursor-cloud";
@@ -120,6 +121,7 @@ import {
 } from "@paperclipai/adapter-opencode-local";
 import {
   execute as openclawGatewayExecute,
+  startsNoHostProcess as openclawGatewayStartsNoHostProcess,
   testEnvironment as openclawGatewayTestEnvironment,
 } from "@paperclipai/adapter-openclaw-gateway/server";
 import {
@@ -854,6 +856,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
 
 const cursorCloudAdapter: ServerAdapterModule = {
   type: "cursor_cloud",
+  startsNoHostProcess: cursorCloudStartsNoHostProcess,
   runtimeToolDelivery: "invocation_context",
   execute: cursorCloudExecute,
   testEnvironment: cursorCloudTestEnvironment,
@@ -961,6 +964,7 @@ const hermesLocalAdapter: ServerAdapterModule = {
 
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
+  startsNoHostProcess: openclawGatewayStartsNoHostProcess,
   runtimeToolDelivery: "invocation_context",
   execute: openclawGatewayExecute,
   testEnvironment: openclawGatewayTestEnvironment,
@@ -1014,6 +1018,7 @@ const piLocalAdapter: ServerAdapterModule = {
 
 const headlessAdapter: ServerAdapterModule = {
   type: "headless",
+  startsNoHostProcess: true,
   runtimeToolDelivery: "invocation_context",
   execute: async (ctx) => {
     ctx.onDispatch?.();
@@ -1036,6 +1041,10 @@ Pull-only headless identity. Headless agents pull tasks and subscribe to board e
 };
 
 const adaptersByType = new Map<string, ServerAdapterModule>();
+
+// The adapter modules this server ships. Only these can declare
+// `startsNoHostProcess`; a plugin that sets the flag on its own module is ignored.
+const shippedAdapters = new WeakSet<ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
 // original builtin so it can be restored when the override is deactivated.
@@ -1067,10 +1076,21 @@ function registerBuiltInAdapters() {
     headlessAdapter,
   ]) {
     adaptersByType.set(adapter.type, adapter);
+    shippedAdapters.add(adapter);
   }
 }
 
 registerBuiltInAdapters();
+
+/**
+ * Whether a run of this adapter only makes outbound calls, so it needs no
+ * remote execution target on an instance that keeps agents in a managed sandbox.
+ * Unknown adapters, and every adapter that does not declare it, return false.
+ */
+export function adapterStartsNoHostProcess(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
+}
 
 // ---------------------------------------------------------------------------
 // Load external adapter plugins (e.g. droid_local)

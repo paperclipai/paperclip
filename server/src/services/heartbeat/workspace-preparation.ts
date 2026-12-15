@@ -85,6 +85,7 @@ import {
 } from "../execution-workspace-policy.js";
 import { evaluateExecutionAllowlist, isHostExecutionTargetDeniedByPolicy } from "../execution-allowlist.js";
 import { unprocessable } from "../../errors.js";
+import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import type { Db, agents } from "@paperclipai/db";
 import type {
   Environment,
@@ -1898,7 +1899,8 @@ async function prepareHeartbeatWorkspaceLocked(
   // Managed-sandbox backstop: refuse an adapter that fell back to host execution
   // (a non-remote target) when the instance policy denies local execution, so no
   // adapter choice runs the agent on Core's own host.
-  if (isHostExecutionTargetDeniedByPolicy({ policy: executionPolicy, controllerOnly, executionTargetKind: executionTarget?.kind })) {
+  if (isHostExecutionTargetDeniedByPolicy({ policy: executionPolicy, controllerOnly,
+    startsNoHostProcess: adapterStartsNoHostProcess(agent.adapterType), executionTargetKind: executionTarget?.kind })) {
     throw unprocessable(
       "Instance execution policy forbids local execution (managed sandbox only), but this agent's adapter resolved to host execution. Use an adapter that runs in the platform-managed sandbox.",
       { code: "managed_sandbox_requires_remote_execution_target" },

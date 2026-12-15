@@ -7,6 +7,7 @@ import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRev
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
 
 const ENTRY_FILE_DEFAULT = "AGENTS.md";
 const MODE_KEY = "instructionsBundleMode";
@@ -334,6 +335,41 @@ export function agentInstructionsBundleMode(agent: AgentLike): BundleMode | null
     return "external";
   }
   return state.mode;
+}
+
+/**
+ * The instructions settings a run may use. An instance that keeps agents in a
+ * managed sandbox reads instructions only from the agent's managed storage, so
+ * a saved path anywhere else is left out. Other instances get the config unchanged.
+ */
+export async function permittedInstructionsConfig(
+  agent: AgentLike,
+  config: Record<string, unknown>,
+): Promise<{ config: Record<string, unknown>; omitted: boolean }> {
+  const configured = [config[FILE_KEY], config[ROOT_KEY]].map(asString).filter((value): value is string => Boolean(value));
+  if (configured.length === 0 || !(await hostCommandsRestricted())) return { config, omitted: false };
+  const root = resolveManagedInstructionsRoot(agent);
+  const realRoot = await fs.realpath(root).catch(() => root);
+  const inside = (base: string, candidate: string) => {
+    const relative = path.relative(base, candidate);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  };
+  const managed = async (candidate: string) => {
+    if (!path.isAbsolute(candidate) || !inside(root, path.resolve(candidate))) return false;
+    const real = await fs.realpath(candidate).catch(() => null);
+    return real === null || inside(realRoot, real);
+  };
+  if ((await Promise.all(configured.map(managed))).every(Boolean)) return { config, omitted: false };
+  const next = { ...config };
+  const state = deriveBundleState({ ...agent, adapterConfig: config });
+  const entry = path.resolve(root, state.entryFile);
+  // A managed bundle saved by an earlier host names that host's folder. Its
+  // files live in this agent's managed storage now.
+  if (agentInstructionsBundleMode({ ...agent, adapterConfig: config }) === "managed" && await managed(entry)) {
+    return { config: { ...next, [ROOT_KEY]: root, [FILE_KEY]: entry }, omitted: false };
+  }
+  for (const key of [MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY]) delete next[key];
+  return { config: next, omitted: true };
 }
 
 async function recoverManagedBundleState(agent: AgentLike, state: BundleState): Promise<BundleState> {

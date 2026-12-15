@@ -14,6 +14,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
+import { permittedInstructionsConfig } from "../agent-instructions.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
@@ -135,10 +136,16 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   if (agent.adapterType === "paperclip_runner" && selectedEnvironmentForConfig?.driver === "ssh" && !persistedNativeExecutionInput) {
     sshRunnerHomeMode = useSshHostAuth && supportsPaperclipRunnerPreconfiguredHome(agent.adapterConfig, { companyId: agent.companyId }) ? "preconfigured" : "isolated";
   }
+  const instructionsConfig = await permittedInstructionsConfig(agent, input.config.sourceWorkspaceConfig);
+  if (instructionsConfig.omitted) {
+    await input.services.appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
+      message: "This agent's instructions are saved outside Paperclip's managed storage, so this run did not load them. Save them in the agent's Instructions tab.",
+      payload: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } });
+  }
   const sourceWorkspaceConfig = agent.adapterType === "paperclip_runner"
-    ? { ...input.config.sourceWorkspaceConfig,
+    ? { ...instructionsConfig.config,
         homeMode: bindHeartbeatRunnerHomeMode({ ...parseObject(agent.adapterConfig), ...(sshRunnerHomeMode ? { homeMode: sshRunnerHomeMode } : {}) }, persistedNativeExecutionInput).homeMode }
-    : input.config.sourceWorkspaceConfig;
+    : instructionsConfig.config;
   const preconfiguredHome = agent.adapterType === "paperclip_runner" && sourceWorkspaceConfig.homeMode === "preconfigured";
   if (preconfiguredHome && pinnedSkillTest) {
     throw new ConfigurationIncompleteFailure("Skill tests require an isolated Runner home to deliver the saved version.", {

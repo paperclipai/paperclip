@@ -146,14 +146,18 @@ export function evaluateExecutionAllowlist(
  *
  * Controller-only runs (Dot / provider-API placements) legitimately run a
  * host-side controller that drives remote work and carry no user command on the
- * host, so they are exempt. A remote target (sandbox or ssh) is always allowed.
+ * host, so they are exempt. So are adapters that declare they start no host
+ * process (for example `http` and the gateways): they only make outbound calls.
+ * A remote target (sandbox or ssh) is always allowed.
  */
 export function isHostExecutionTargetDeniedByPolicy(input: {
   policy: ExecutionPolicy | null | undefined;
   controllerOnly: boolean;
+  /** From the adapter registry. Omitted or false means the adapter may start a host process. */
+  startsNoHostProcess?: boolean;
   executionTargetKind: string | null | undefined;
 }): boolean {
-  if (input.controllerOnly) return false;
+  if (input.controllerOnly || input.startsNoHostProcess === true) return false;
   if (!isLocalExecutionDenied(input.policy)) return false;
   return input.executionTargetKind !== "remote";
 }

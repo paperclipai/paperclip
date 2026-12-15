@@ -3,6 +3,7 @@ export {
   listAdapterModels,
   refreshAdapterModels,
   listServerAdapters,
+  adapterStartsNoHostProcess,
   findServerAdapter,
   findActiveServerAdapter,
   detectAdapterModel,

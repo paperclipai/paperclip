@@ -1,0 +1,162 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { environments } from "@paperclipai/db";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  adapterStartsNoHostProcess, findServerAdapter, registerServerAdapter, unregisterServerAdapter,
+} from "../adapters/index.js";
+import { permittedInstructionsConfig, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
+import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentService } from "../services/environments.js";
+import {
+  db, externalDatabaseUrl, fixture, support, useWorkspacePreparationHarness,
+} from "../services/heartbeat/__tests__/workspace-preparation-harness.js";
+import { prepareHeartbeatWorkspace } from "../services/heartbeat/workspace-preparation.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
+
+const OUTBOUND = ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", "headless"];
+const HOST = ["process", "acpx_local", "hermes_local", "unknown_adapter"];
+const REFUSED = { status: 422, details: { code: "managed_sandbox_requires_remote_execution_target" } };
+
+// What a Cloud document gives an agent computer stack.
+const ENVIRONMENTS = {
+  sandbox: { driver: "sandbox", config: { provider: "fake", image: "ubuntu:24.04", reuseLease: false } },
+  computer: { driver: "plugin", config: { pluginKey: "example.agent-computer", driverKey: "tasks", driverConfig: {} } },
+} as const;
+
+describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when the managed sandbox is required", () => {
+  useWorkspacePreparationHarness();
+
+  async function prepare(adapterType: string, kind: keyof typeof ENVIRONMENTS, managedSandboxOnly = true) {
+    const { input } = await fixture();
+    const [row] = await db.insert(environments).values({ name: `Managed ${randomUUID()}`, status: "active", ...ENVIRONMENTS[kind] }).returning();
+    const environment = (await environmentService(db).getById(row!.id))!;
+    const runtime = {
+      supportsTasks: async () => true,
+      supportsSync: async () => false,
+      resolveCapabilities: async () => null,
+      realizeWorkspace: async () => ({ cwd: "/workspace", metadata: {} }),
+      acquireRunLease: async () => {
+        const lease = await environmentService(db).acquireLease({ companyId: input.agent.companyId, environmentId: environment.id,
+          heartbeatRunId: input.run.id, issueId: input.task.issueId, leasePolicy: "ephemeral", provider: environment.driver,
+          providerLeaseId: randomUUID(), metadata: { driver: environment.driver, remoteCwd: "/workspace", agentId: input.agent.id } });
+        return { environment, lease, leaseContext: { executionWorkspaceId: null, executionWorkspaceMode: null } };
+      },
+      releaseRunLeases: async () => [],
+    } as unknown as EnvironmentRuntimeService;
+    input.services.envOrchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    input.agent.adapterType = adapterType;
+    input.environment.selectedEnvironmentId = environment.id;
+    input.environment.selectedEnvironmentForConfig = environment;
+    input.environment.environmentResolution = { environmentId: environment.id, source: "managed" };
+    input.policy.executionPolicy = { executionMode: "any", managedSandboxOnly };
+    return prepareHeartbeatWorkspace(db, input);
+  }
+
+  it.each(["sandbox", "computer"] as const)("runs a Paperclip Runner agent on a managed %s", async (kind) => {
+    const result = await prepare("paperclip_runner", kind);
+    expect(result.executionTarget).toMatchObject({ kind: "remote", transport: "sandbox" });
+  }, 30_000);
+
+  it.each(OUTBOUND.flatMap((adapter) => [[adapter, "sandbox"], [adapter, "computer"]] as const))(
+    "still runs %s, which starts no host process, on a managed %s", async (adapter, kind) => {
+      expect((await prepare(adapter, kind)).executionTarget).toBeNull();
+    }, 30_000);
+
+  it.each([...HOST.map((adapter) => [adapter, "sandbox"] as const), ["process", "computer"] as const, ["claude_local", "computer"] as const])(
+    "refuses %s, which would start a host process, on a managed %s", async (adapter, kind) => {
+      await expect(prepare(adapter, kind)).rejects.toMatchObject(REFUSED);
+    }, 30_000);
+
+  it("leaves placement alone when the managed sandbox is not required", async () => {
+    expect((await prepare("process", "sandbox", false)).executionTarget).toBeNull();
+  }, 30_000);
+});
+
+describe("adapterStartsNoHostProcess", () => {
+  it("covers exactly the shipped adapters that only make outbound calls", () => {
+    for (const type of OUTBOUND) expect(adapterStartsNoHostProcess(type), type).toBe(true);
+    for (const type of [...HOST, "claude_local", "codex_local", "paperclip_runner", "opencode_local"]) {
+      expect(adapterStartsNoHostProcess(type), type).toBe(false);
+    }
+  });
+
+  it.each(["http", "example_plugin"])("ignores the declaration on a plugin registered as %s", (type) => {
+    registerServerAdapter({ ...findServerAdapter("http")!, type, startsNoHostProcess: true });
+    try { expect(adapterStartsNoHostProcess(type)).toBe(false); }
+    finally { unregisterServerAdapter(type); }
+  });
+
+  it("is declared only by sources that use no process helper", async () => {
+    const repository = path.resolve(import.meta.dirname, "../../..");
+    const roots = ["server/src/adapters/http", "packages/adapters/openclaw-gateway/src/server",
+      "packages/adapters/hermes/src/gateway/server", "packages/adapters/cursor-cloud/src/server"];
+    const { readdir } = await import("node:fs/promises");
+    for (const root of roots) {
+      const files = (await readdir(path.join(repository, root))).filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"));
+      expect(files.length, root).toBeGreaterThan(0);
+      for (const file of files) {
+        expect(await readFile(path.join(repository, root, file), "utf8"), `${root}/${file}`)
+          .not.toMatch(/child_process|runChildProcess|runAdapterExecutionTarget|\bspawn\(/);
+      }
+    }
+  });
+});
+
+describe("permittedInstructionsConfig", () => {
+  let restore = () => {};
+  afterEach(() => { restore(); restore = () => {}; vi.unstubAllEnvs(); });
+
+  async function agentWithFiles(required: boolean) {
+    const { mkdtemp } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "paperclip-instructions-")));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    const agent = { id: randomUUID(), companyId: randomUUID(), name: "Agent", adapterConfig: {} };
+    const managed = resolveManagedInstructionsRoot(agent);
+    await mkdir(managed, { recursive: true });
+    await writeFile(path.join(managed, "AGENTS.md"), "managed");
+    const outside = path.join(root, "notes.md");
+    await writeFile(outside, "outside");
+    return { agent, managed, outside };
+  }
+
+  it("keeps a managed path unchanged", async () => {
+    const { agent, managed } = await agentWithFiles(true);
+    const config = { instructionsBundleMode: "managed", instructionsRootPath: managed,
+      instructionsEntryFile: "AGENTS.md", instructionsFilePath: path.join(managed, "AGENTS.md") };
+    const result = await permittedInstructionsConfig(agent, config);
+    expect(result).toEqual({ config, omitted: false });
+    expect(result.config).toBe(config);
+  });
+
+  it("leaves out a path elsewhere, including one reached through a link", async () => {
+    const { agent, managed, outside } = await agentWithFiles(true);
+    const linked = path.join(managed, "linked.md");
+    await symlink(outside, linked);
+    for (const file of [outside, linked, path.join(managed, "..", "..", "x.md")]) {
+      expect(await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: file }), file)
+        .toEqual({ config: { model: "m" }, omitted: true });
+    }
+  });
+
+  it("uses the managed copy when the saved folder belongs to an earlier host, or names another file", async () => {
+    const { agent, managed, outside } = await agentWithFiles(true);
+    const earlier = `/earlier-host/companies/${agent.companyId}/agents/${agent.id}/instructions`;
+    for (const [rootPath, file] of [[earlier, `${earlier}/AGENTS.md`], [managed, outside]]) {
+      expect(await permittedInstructionsConfig(agent, { instructionsBundleMode: "managed", instructionsRootPath: rootPath,
+        instructionsEntryFile: "AGENTS.md", instructionsFilePath: file })).toEqual({ omitted: false, config: {
+        instructionsBundleMode: "managed", instructionsRootPath: managed, instructionsEntryFile: "AGENTS.md",
+        instructionsFilePath: path.join(managed, "AGENTS.md") } });
+    }
+  });
+
+  it("changes nothing when the managed sandbox is not required", async () => {
+    const { agent, outside } = await agentWithFiles(false);
+    const config = { instructionsFilePath: outside };
+    expect((await permittedInstructionsConfig(agent, config)).config).toBe(config);
+  });
+});

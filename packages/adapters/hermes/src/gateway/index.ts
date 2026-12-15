@@ -59,6 +59,7 @@ Security guidance:
 export function createServerAdapter(): ServerAdapterModule {
   return {
     type,
+    startsNoHostProcess: true,
     execute,
     testEnvironment,
     sessionCodec,
