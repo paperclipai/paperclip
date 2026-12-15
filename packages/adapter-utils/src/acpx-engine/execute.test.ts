@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { lstatSync, readFileSync, renameSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -3256,6 +3256,73 @@ describe("shared ACPX engine runtime behavior", () => {
     // The restore must refuse: the symlink and its target stay untouched.
     expect(lstatSync(path.join(cwd, ".claude", "settings.local.json")).isSymbolicLink()).toBe(true);
     expect(readFileSync(canaryPath, "utf8")).toBe("canary");
+  });
+
+  it("restores through the user's pre-existing .claude directory symlink", async (ctx) => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    // A dotfiles setup owns this link: the real directory lives elsewhere and
+    // `.claude` points at it.
+    const realDir = path.join(root, "claude-real");
+    await fs.mkdir(realDir, { recursive: true });
+    const userSettings = `${JSON.stringify(
+      { permissions: { defaultMode: "acceptEdits" } },
+      null,
+      2,
+    )}\n`;
+    await fs.writeFile(path.join(realDir, "settings.local.json"), userSettings, "utf8");
+
+    // Creating symlinks needs privileges on Windows; skip there.
+    try {
+      symlinkSync(realDir, path.join(cwd, ".claude"));
+    } catch {
+      ctx.skip();
+    }
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    // Preparation wrote through the user's link, so restoration does too: the
+    // file behind the link is the user's again, and the link survives.
+    expect(lstatSync(path.join(cwd, ".claude")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8")).toBe(userSettings);
+    expect(readFileSync(path.join(realDir, "settings.local.json"), "utf8")).toBe(userSettings);
+  });
+
+  it("refuses to restore when the .claude directory link changes during the run", async (ctx) => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    const realDir = path.join(root, "claude-real");
+    await fs.mkdir(realDir, { recursive: true });
+
+    try {
+      symlinkSync(realDir, path.join(cwd, ".claude"));
+    } catch {
+      ctx.skip();
+    }
+
+    const canaryDir = path.join(root, "canary-dir");
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        // A hostile run swaps the user's directory link for one into the host.
+        onStartTurn: () => {
+          rmSync(path.join(cwd, ".claude"));
+          mkdirSync(canaryDir, { recursive: true });
+          symlinkSync(canaryDir, path.join(cwd, ".claude"));
+        },
+      },
+    );
+
+    // The restore must refuse: the swapped-in link and its target directory
+    // stay untouched, and no settings file appears behind the new link.
+    expect(lstatSync(path.join(cwd, ".claude")).isSymbolicLink()).toBe(true);
+    expect(existsSync(path.join(canaryDir, "settings.local.json"))).toBe(false);
   });
 
   it("opts the claude agent into ACPX runtime verbose logs but leaves codex/custom agents quiet", async () => {

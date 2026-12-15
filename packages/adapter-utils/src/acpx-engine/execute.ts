@@ -1665,6 +1665,13 @@ interface PaperclipClaudeSettingsResult {
   previousContents: string | null;
   /** Whether this run wrote the file at all (false for in-place SSH workspaces). */
   wrote: boolean;
+  /**
+   * What the `.claude` directory symlink pointed at before the run, or null
+   * when it was a real directory. A dotfiles setup legitimately symlinks
+   * `.claude`; preparation writes through that link, so restoration may too —
+   * but only while the link still points at the same place.
+   */
+  preRunDirLink: string | null;
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1686,6 +1693,7 @@ async function preparePaperclipClaudeSettings(input: {
   persist: boolean;
 }): Promise<PaperclipClaudeSettingsResult> {
   const filePath = path.join(input.cwd, ".claude", "settings.local.json");
+  const settingsDir = path.dirname(filePath);
   const instanceRoot = defaultPaperclipInstanceDir();
   const companyRoot = path.join(instanceRoot, "companies", input.companyId);
   const paperclipAdditionalDirectories = uniqueSorted([
@@ -1700,6 +1708,15 @@ async function preparePaperclipClaudeSettings(input: {
     `Bash(${input.cwd}/scripts/paperclip-issue-update.sh:*)`,
     `Bash(${input.cwd}/scripts/paperclip:*)`,
   ]);
+
+  // Record the pre-run shape of the settings directory: a dotfiles setup
+  // symlinks `.claude` legitimately, and preparation writes through that
+  // link, so restoration may too — but only while the link still points at
+  // the same place (#25093 review).
+  const preRunDirStat = await fs.lstat(settingsDir).catch(() => null);
+  const preRunDirLink = preRunDirStat?.isSymbolicLink()
+    ? await fs.readlink(settingsDir).catch(() => null)
+    : null;
 
   let existing: Record<string, unknown> = {};
   const existingRaw = await fs.readFile(filePath, "utf8").catch(() => null);
@@ -1752,6 +1769,7 @@ async function preparePaperclipClaudeSettings(input: {
     overrodeDontAsk,
     previousContents: existingRaw,
     wrote: input.persist,
+    preRunDirLink,
   };
 }
 
@@ -1767,15 +1785,28 @@ async function restorePaperclipClaudeSettings(
   try {
     // A malicious remote run can sync a symlink back over the settings file
     // or its .claude directory; restoring through it would write or delete a
-    // host path outside the workspace. Refuse those and say so.
+    // host path outside the workspace. A symlinked `.claude` that the run
+    // started with is different: a dotfiles setup owns that link, and
+    // preparation already wrote through it, so restoration follows it too —
+    // but only while it still points where it did before the run.
     const [fileStat, dirStat] = await Promise.all([
       fs.lstat(result.filePath).catch(() => null),
       fs.lstat(path.dirname(result.filePath)).catch(() => null),
     ]);
-    if (fileStat?.isSymbolicLink() || dirStat?.isSymbolicLink()) {
+    if (fileStat?.isSymbolicLink()) {
       await onLog?.(
         "stderr",
-        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the path is now a symlink.\n`,
+        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the file is now a symlink.\n`,
+      ).catch(() => {});
+      return;
+    }
+    const dirNowLink = dirStat?.isSymbolicLink()
+      ? await fs.readlink(path.dirname(result.filePath)).catch(() => null)
+      : null;
+    if (dirNowLink !== null && dirNowLink !== result.preRunDirLink) {
+      await onLog?.(
+        "stderr",
+        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the .claude directory link changed during the run.\n`,
       ).catch(() => {});
       return;
     }
