@@ -223,29 +223,63 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     if (validated.exitCode !== 0 || validated.timedOut) throw new Error("runner_remote_codex_credentials_path_invalid");
     await materializeLaunchState();
     const localSkillsPath = resolve(input.root, "codex-home", "skills");
-    if (validated.stdout.trim() === "skills_absent" && existsSync(localSkillsPath)) {
-      if (input.runtimeContext) {
-        await measure("stage.asset.codex_skills.verify", () =>
-          assertSelectedSkillsTree(
-            localSkillsPath,
-            input.runtimeContext!.source.skills.map(skill => skill.runtimeName),
-          ),
-        );
+    if (validated.stdout.trim() === "skills_absent") {
+      if (existsSync(localSkillsPath)) {
+        if (input.runtimeContext) {
+          await measure("stage.asset.codex_skills.verify", () =>
+            assertSelectedSkillsTree(
+              localSkillsPath,
+              input.runtimeContext!.source.skills.map(skill => skill.runtimeName),
+            ),
+          );
+        }
+        await measure("stage.asset.codex_skills", async () => {
+          const cleared = await input.runner.execute({
+            command: "node",
+            args: ["-e", clearRemoteCodexSkills, home.targetPath!, input.isolatedCodexSkills!.workspaceRoot],
+            bypassSession: true,
+            timeoutMs: 10_000,
+          });
+          if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+          await input.stageDirectory({
+            sourcePath: localSkillsPath,
+            targetPath: posix.join(home.targetPath!, "skills"),
+            mode: 0o555,
+          });
+        });
+      } else if (input.runtimeContext && input.runtimeContext.source.skills.length > 0) {
+        const sourceSkills = input.runtimeContext.source.skills;
+        const seenNames = new Set<string>();
+        for (const skill of sourceSkills) {
+          if (!/^[A-Za-z0-9._-]+$/.test(skill.runtimeName) || skill.runtimeName === "." || skill.runtimeName === ".." || seenNames.has(skill.runtimeName)) {
+            throw new Error("runner_remote_codex_skills_invalid");
+          }
+          seenNames.add(skill.runtimeName);
+        }
+        const allowRecoveryConcurrent =
+          input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
+        await measure("stage.asset.codex_skills", async () => {
+          const cleared = await input.runner.execute({
+            command: "node",
+            args: ["-e", clearRemoteCodexSkills, home.targetPath!, input.isolatedCodexSkills!.workspaceRoot],
+            bypassSession: true,
+            timeoutMs: 10_000,
+          });
+          if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+          const stageSkill = async (skill: (typeof sourceSkills)[number]) => {
+            await input.stageDirectory({
+              sourcePath: skill.bundle.rootPath,
+              targetPath: posix.join(home.targetPath!, "skills", skill.runtimeName),
+              mode: 0o555,
+            });
+          };
+          if (allowRecoveryConcurrent) {
+            await runWithConcurrency(sourceSkills, RUNTIME_CONTEXT_STAGE_CONCURRENCY, stageSkill);
+          } else {
+            for (const skill of sourceSkills) await stageSkill(skill);
+          }
+        });
       }
-      await measure("stage.asset.codex_skills", async () => {
-        const cleared = await input.runner.execute({
-          command: "node",
-          args: ["-e", clearRemoteCodexSkills, home.targetPath!, input.isolatedCodexSkills!.workspaceRoot],
-          bypassSession: true,
-          timeoutMs: 10_000,
-        });
-        if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
-        await input.stageDirectory({
-          sourcePath: localSkillsPath,
-          targetPath: posix.join(home.targetPath!, "skills"),
-          mode: 0o555,
-        });
-      });
     }
     return;
   }

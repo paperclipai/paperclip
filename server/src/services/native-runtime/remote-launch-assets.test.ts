@@ -204,6 +204,17 @@ it("rebuilds missing codex-home/skills during replacement-sandbox recovery witho
   expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
 });
 
+it("rebuilds missing codex-home/skills from runtimeContext when a replacement controller also lacks the local skills tree", async () => {
+  const f = await filesystemFixture();
+  await releaseMaterializedNativeRuntimeSkills(join(f.root, "codex-home", "skills"));
+  expect(existsSync(join(f.root, "codex-home", "skills"))).toBe(false);
+  expect(existsSync(join(f.remote, "skills"))).toBe(false);
+  await stageRemoteLaunchAssets({ ...f.input, scope: "recovery" });
+  expect(existsSync(join(f.remote, "skills", "test", "SKILL.md"))).toBe(true);
+  expect(readFileSync(join(f.remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+  expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
+});
+
 describe("remote launch asset staging", () => {
   it("delivers the selected Codex skills to the same discoverable path used by explicit turn input", async () => {
     const f = await filesystemFixture();
