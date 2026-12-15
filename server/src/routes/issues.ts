@@ -430,7 +430,10 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
-import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import {
+  createRunSecretRedactionRegistry,
+  redactRegisteredSecretValues,
+} from "../services/run-secret-redaction.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -5562,6 +5565,9 @@ export function issueRoutes(
       assigneeAgentId: string | null;
       assigneeUserId: string | null;
       status: string;
+      originKind?: string | null;
+      originId?: string | null;
+      responsibleUserId?: string | null;
     },
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
@@ -5576,6 +5582,9 @@ export function issueRoutes(
         parentIssueId: issue.parentId,
         assigneeAgentId: issue.assigneeAgentId,
         assigneeUserId: issue.assigneeUserId,
+        originKind: issue.originKind,
+        originId: issue.originId,
+        responsibleUserId: issue.responsibleUserId,
         status: issue.status,
       },
       scope: {
@@ -8347,7 +8356,7 @@ export function issueRoutes(
     if (identifier) {
       if (
         req.method === "GET"
-        && /^\/issues\/[^/]+\/comments\/?$/.test(req.path)
+        && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces)\/?$/.test(req.path)
         && typeof svc.getReadAccessContextById === "function"
       ) {
         const context = await memoizeIssueReadAccessContext(
@@ -8856,11 +8865,22 @@ export function issueRoutes(
     req: Request,
     issue: T,
     time: <R>(phase: "documents" | "work_products", read: () => Promise<R>) => Promise<R> = (_phase, read) => read(),
+    preloaded?: {
+      documentPayload?: Awaited<ReturnType<typeof documentsSvc.getIssueDocumentPayload>>;
+      workProducts?: Awaited<ReturnType<typeof workProductsSvc.listForIssue>>;
+      channelPath?: string | null;
+    },
   ) {
     const [documentPayload, workProducts, channelPath] = await Promise.all([
-      time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
-      time("work_products", () => workProductsSvc.listForIssue(issue.id)),
-      resolveVisibleChannelPathForIssue(req, issue),
+      preloaded?.documentPayload !== undefined
+        ? Promise.resolve(preloaded.documentPayload)
+        : time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
+      preloaded?.workProducts !== undefined
+        ? Promise.resolve(preloaded.workProducts)
+        : time("work_products", () => workProductsSvc.listForIssue(issue.id, { companyId: issue.companyId })),
+      preloaded && "channelPath" in preloaded
+        ? Promise.resolve(preloaded.channelPath ?? null)
+        : resolveVisibleChannelPathForIssue(req, issue),
     ]);
     return {
       ...stripIssueClaimTokenHash(issue),
@@ -8890,9 +8910,12 @@ export function issueRoutes(
     const items = await readIssueChatBootstrapItems({
       companyId,
       refs: parsed.data.ids,
-      resolve: (ref) => (isUuidLike(ref) ? svc.getById(ref) : svc.getByIdentifier(ref)),
+      ...(typeof svc.getByRefsInCompany === "function"
+        ? { resolveBatch: (refs) => svc.getByRefsInCompany(companyId, refs) }
+        : { resolve: (ref) => (isUuidLike(ref) ? svc.getById(ref) : svc.getByIdentifier(ref)) }),
       filterReadable: (rows) => filterIssuesForActor(req, rows),
-      read: (issue) => readChatBootstrapPayload(req, issue),
+      readBatch: (readableIssues, concurrency) =>
+        readChatBootstrapPayloads(req, companyId, readableIssues, concurrency),
     });
     res.setHeader("Cache-Control", "private, no-store");
     res.json({ items });
@@ -8931,16 +8954,97 @@ export function issueRoutes(
     return interactions.filter(interaction => !google.has(interaction.id));
   }
 
+  type ChatBootstrapPreloaded = {
+    documentPayload?: Awaited<ReturnType<typeof documentsSvc.getIssueDocumentPayload>>;
+    workProducts?: Awaited<ReturnType<typeof workProductsSvc.listForIssue>>;
+    channelPath?: string | null;
+    interactions?: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>;
+    attachments?: Array<ReturnType<typeof withContentPath>>;
+    presence?: Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>;
+  };
+
+  /**
+   * Batch shared per-issue tables (documents, work products, attachments,
+   * interactions, live run presence, and channel paths) in one query per table
+   * across all readable tasks, then fan out the remaining per-task reads.
+   */
+  async function readChatBootstrapPayloads(
+    req: Request,
+    companyId: string,
+    readableIssues: Array<NonNullable<Awaited<ReturnType<typeof svc.getById>>>>,
+    concurrency: number,
+  ) {
+    if (readableIssues.length === 0) {
+      return new Map<string, Awaited<ReturnType<typeof readChatBootstrapPayload>>>();
+    }
+    if (readableIssues.length === 1) {
+      const only = readableIssues[0]!;
+      return new Map([[only.id, await readChatBootstrapPayload(req, only)]]);
+    }
+    const issueIds = readableIssues.map((issue) => issue.id);
+    const interactionsSvc = issueThreadInteractionService(db);
+    const [
+      documentPayloadsByIssue,
+      workProductsByIssue,
+      attachmentsByIssue,
+      rawInteractionsByIssue,
+      presenceByIssue,
+      channelPathsByChannelId,
+    ] = await Promise.all([
+      documentsSvc.getIssueDocumentPayloads(companyId, readableIssues),
+      workProductsSvc.listForIssues(companyId, issueIds),
+      svc.listAttachmentsForIssues(companyId, issueIds),
+      interactionsSvc.listForIssues(companyId, readableIssues),
+      issueRunPresence.presenceForIssues(companyId, readableIssues),
+      resolveVisibleChannelPathsForIssues(req, companyId, readableIssues),
+    ]);
+    let googleInteractionIds: Set<string> | null = null;
+    if (isCloudSupportSession(req.actor)) {
+      const allInteractionIds = [...rawInteractionsByIssue.values()].flatMap((rows) => rows.map((row) => row.id));
+      googleInteractionIds = allInteractionIds.length > 0
+        ? await interactionsCarryingGoogleWorkspaceAction(db, companyId, allInteractionIds)
+        : new Set<string>();
+    }
+    const results = new Map<string, Awaited<ReturnType<typeof readChatBootstrapPayload>>>();
+    let next = 0;
+    const workers = Array.from({ length: Math.min(concurrency, readableIssues.length) }, async () => {
+      while (next < readableIssues.length) {
+        const issue = readableIssues[next++]!;
+        const rawInteractions = rawInteractionsByIssue.get(issue.id) ?? [];
+        const filteredInteractions = googleInteractionIds
+          ? rawInteractions.filter((interaction) => !googleInteractionIds!.has(interaction.id))
+          : rawInteractions;
+        const payload = await readChatBootstrapPayload(req, issue, {
+          documentPayload: documentPayloadsByIssue.get(issue.id),
+          workProducts: workProductsByIssue.get(issue.id) ?? [],
+          channelPath: issue.channelId ? (channelPathsByChannelId.get(issue.channelId) ?? null) : null,
+          interactions: filteredInteractions,
+          attachments: (attachmentsByIssue.get(issue.id) ?? []).map(withContentPath),
+          presence: presenceByIssue.get(issue.id),
+        });
+        results.set(issue.id, payload);
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
   /**
    * One task's chat bootstrap payload, shared by the batch and single-task
    * routes. Each field is the payload of the named single endpoint; the caller
    * has already resolved the task and authorized the read.
    */
-  async function readChatBootstrapPayload(req: Request, issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
+  async function readChatBootstrapPayload(
+    req: Request,
+    issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    preloaded?: ChatBootstrapPreloaded,
+  ) {
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-    const presencePromise = issueRunPresence.presenceForIssue(issue);
+    const presencePromise = preloaded?.presence
+      ? Promise.resolve(preloaded.presence)
+      : issueRunPresence.presenceForIssue(issue);
     const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, presence] = await Promise.all([
-      readIssueCore(req, issue),
+      readIssueCore(req, issue, undefined, preloaded),
       readRecentComments(issue).then(async (recentComments) => ({
         recentComments,
         // `/activity?view=comment-inputs` for the saved recent comments, as the chat requests them.
@@ -8955,9 +9059,13 @@ export function issueRoutes(
         skipLivenessBackfill: true,
         precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
       }),
-      issueThreadInteractionService(db).listForIssue(issue.id, issue)
-        .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
-      svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
+      preloaded?.interactions !== undefined
+        ? Promise.resolve(preloaded.interactions)
+        : issueThreadInteractionService(db).listForIssue(issue.id, issue)
+            .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
+      preloaded?.attachments !== undefined
+        ? Promise.resolve(preloaded.attachments)
+        : svc.listAttachments(issue.id, issue.companyId).then((rows) => rows.map(withContentPath)),
       presencePromise,
     ]);
     return {
@@ -10164,7 +10272,7 @@ export function issueRoutes(
         .listReviewAttention(issue.companyId, [issue])
         .then((map) => map.get(issue.id) ?? null),
       svc.getCurrentScheduledRetry(issue.id),
-      svc.listAttachments(issue.id),
+      svc.listAttachments(issue.id, issue.companyId),
       documentsSvc.getIssueDocumentByKey(
         issue.id,
         ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -10573,7 +10681,7 @@ export function issueRoutes(
           ? svc.getIssueExecutionWorkspace(issue.companyId, issue.executionWorkspaceId)
           : executionWorkspacesSvc.getStoredById(issue.companyId, issue.executionWorkspaceId, { includeRuntimeServices: true })
         : Promise.resolve(null)),
-      timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
+      timing.time("work_products", () => workProductsSvc.listForIssue(issue.id, { companyId: issue.companyId })),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
       timing.time("stalled_dependencies", () =>
         typeof svc.listIssueStalledDependencies === "function"
@@ -11888,12 +11996,13 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const workProducts = await workProductsSvc.listForIssue(issue.id, {
+      companyId: issue.companyId,
       refreshPullRequests: req.query.refreshPullRequests === "true",
     });
     res.json(workProducts);
@@ -12022,6 +12131,7 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const docs = await documentsSvc.listIssueDocuments(issue.id, {
+      companyId: issue.companyId,
       includeSystem: req.query.includeSystem === "true",
     });
     await recordAgentChildTaskRead(db, req, issue);
@@ -18605,7 +18715,7 @@ export function issueRoutes(
     );
     if (!existing) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
-    const attachments = await svc.listAttachments(id);
+    const attachments = await svc.listAttachments(id, existing.companyId);
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!issue) {
@@ -18938,21 +19048,31 @@ export function issueRoutes(
     description?: string | null;
     conversationAgentId?: string | null;
   }) {
-    const window = await svc.listRecentCommentWindow(issue);
-    const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, window.comments);
+    const [window, swarmMarkers, redactionValues] = await Promise.all([
+      svc.listRecentCommentWindow(issue),
+      loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
+      runRedactions.redactionValuesForIssue(issue.companyId, issue.id),
+    ]);
+    const comments = applyAntigravitySwarmMarkers(window.comments, swarmMarkers);
     if (window.conversation) {
-      return runRedactions.redactForIssue(issue.companyId, issue.id, {
+      return redactRegisteredSecretValues(
+        {
+          comments,
+          latestCommentId: window.latestCommentId,
+          oldestCommentId: window.oldestCommentId,
+          hasMore: window.hasMore,
+        },
+        redactionValues,
+      );
+    }
+    return redactRegisteredSecretValues(
+      {
         comments,
         latestCommentId: window.latestCommentId,
-        oldestCommentId: window.oldestCommentId,
         hasMore: window.hasMore,
-      });
-    }
-    return runRedactions.redactForIssue(issue.companyId, issue.id, {
-      comments,
-      latestCommentId: window.latestCommentId,
-      hasMore: window.hasMore,
-    });
+      },
+      redactionValues,
+    );
   }
 
   router.get("/issues/:id/recent-comments", async (req, res) => {
@@ -19404,7 +19524,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
@@ -20803,7 +20923,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
@@ -20826,7 +20946,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, id),
+      getIssueReadAccessContext(req, id),
       "Issue not found",
     );
     if (!issue) return;
@@ -22224,12 +22344,12 @@ export function issueRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      getIssueById(req, issueId),
+      getIssueReadAccessContext(req, issueId),
       "Issue not found",
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const attachments = await svc.listAttachments(issueId);
+    const attachments = await svc.listAttachments(issueId, issue.companyId);
     res.json(attachments.map(withContentPath));
   });
 

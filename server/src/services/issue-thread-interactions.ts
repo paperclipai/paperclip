@@ -4900,7 +4900,9 @@ export function issueThreadInteractionService(
         db
           .select()
           .from(issueThreadInteractions)
-          .where(eq(issueThreadInteractions.issueId, issueId))
+          .where(known?.companyId
+            ? and(eq(issueThreadInteractions.companyId, known.companyId), eq(issueThreadInteractions.issueId, issueId))
+            : eq(issueThreadInteractions.issueId, issueId))
           .orderBy(
             asc(issueThreadInteractions.createdAt),
             asc(issueThreadInteractions.id),
@@ -4920,6 +4922,42 @@ export function issueThreadInteractionService(
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map((row) => hydrateInteractionForIssue(row, issue));
       return withAcceptanceReadiness(interactions, issue);
+    },
+
+    listForIssues: async (
+      companyId: string,
+      issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+    ) => {
+      const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
+      const uniqueIds = [...issueById.keys()];
+      const byIssue = new Map<string, IssueThreadInteraction[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.issueId, uniqueIds),
+        ))
+        .orderBy(
+          asc(issueThreadInteractions.createdAt),
+          asc(issueThreadInteractions.id),
+        );
+      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        const item = hydrateInteractionForIssue(row, issue);
+        const group = hydratedByIssue.get(row.issueId);
+        if (group) group.push(item);
+        else hydratedByIssue.set(row.issueId, [item]);
+      }
+      await Promise.all(
+        [...hydratedByIssue.entries()].map(async ([issueId, group]) => {
+          byIssue.set(issueId, await withAcceptanceReadiness(group, issueById.get(issueId)));
+        }),
+      );
+      return byIssue;
     },
 
     getById: async (interactionId: string) => {
