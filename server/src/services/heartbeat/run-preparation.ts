@@ -4,7 +4,7 @@ import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
-import type { AuthorizationActor } from "../authorization.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
@@ -2368,6 +2368,32 @@ export async function readAddressedInteractionWake(input: {
   };
 }
 
+async function readQueuedRunNotice(input: { db: Db; companyId: string; agentId?: string | null;
+  contextSnapshot: Record<string, unknown> }) {
+  if (input.contextSnapshot.wakeReason !== "issue_queued_run_overdue" || !input.agentId) return null;
+  const { issueId, runId } = parseObject(input.contextSnapshot.queuedRunNotice);
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (typeof issueId !== "string" || !uuid.test(issueId) || typeof runId !== "string" || !uuid.test(runId)) return null;
+  const [source] = await input.db.select({ issue: issues, since: heartbeatRuns.createdAt }).from(issues)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.status, "queued"), eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issues.id}::text`))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, issueId), isNull(issues.hiddenAt),
+      inArray(issues.status, ["todo", "in_progress", "blocked"])));
+  if (!source) return null;
+  const { issue } = source;
+  const decision = await authorizationService(input.db).decide({
+    actor: { type: "agent", companyId: input.companyId, agentId: input.agentId },
+    action: "issue:read",
+    resource: { type: "issue", companyId: input.companyId, issueId, projectId: issue.projectId, parentIssueId: issue.parentId,
+      assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId, status: issue.status },
+  });
+  if (!decision.allowed) return null;
+  const label = issue.identifier ?? issue.id;
+  const minutes = Math.floor((Date.now() - source.since.getTime()) / 60_000);
+  return `Task ${label} has waited ${minutes} minutes for queued run ${runId}. Open /issues/${label} to inspect the current queue. The queued run was kept in place.`;
+}
+
 export async function buildPaperclipWakePayload(input: {
   db: Db;
   companyId: string;
@@ -2441,11 +2467,13 @@ export async function buildPaperclipWakePayload(input: {
           )
           .then((rows) => rows[0] ?? null)
       : null);
+  const queuedRunNotice = await readQueuedRunNotice(input);
   if (
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
     !issueSummary &&
-    !agentMessageText
+    !agentMessageText &&
+    !queuedRunNotice
   )
     return null;
 
@@ -2899,6 +2927,7 @@ export async function buildPaperclipWakePayload(input: {
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: input.contextSnapshot.blockerStall ?? null,
+    ...(queuedRunNotice ? { queuedRunNotice } : {}),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {

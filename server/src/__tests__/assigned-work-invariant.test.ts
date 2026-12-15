@@ -6,6 +6,8 @@ import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
   issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
@@ -73,6 +75,52 @@ describePostgres("assigned-work invariant sweep", () => {
     }
     return { companyId, agentId, issue, run };
   }
+
+  it("schedules an age deadline and sends one manager wake without replacing the queue head", async () => {
+    const f = await seedCompany();
+    const issueId = await f.issue();
+    const managerId = randomUUID();
+    await db.insert(agents).values({ id: managerId, companyId: f.companyId, name: "Manager", role: "ceo",
+      adapterType: "codex_local", status: "idle", adapterConfig: {} });
+    await db.update(agents).set({ reportsTo: managerId }).where(eq(agents.id, f.agentId));
+    const createdAt = new Date(Date.now() - HOUR / 2);
+    const run = await f.run(issueId, { status: "queued", startedAt: null, finishedAt: null,
+      errorCode: null, livenessState: null, createdAt });
+    let now = new Date();
+    const enqueueWakeup = vi.fn(async (agentId: string, opts: { idempotencyKey?: string; reason: string;
+      payload: Record<string, unknown> }) => {
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: "automation",
+        triggerDetail: "system", reason: opts.reason, payload: opts.payload, status: "queued",
+        idempotencyKey: opts.idempotencyKey }).returning();
+      return { id: wake!.id };
+    });
+    const scope = { companyId: f.companyId, issueId };
+    const sweep = () => assignedWorkSweep(db, { enqueueWakeup, now: () => now });
+    expect(await sweep().listSuspects(scope, null, 10)).toEqual([expect.objectContaining({ id: issueId })]);
+    expect((await sweep().checkIssue(scope))?.retryAt).toEqual(new Date(createdAt.getTime() + HOUR));
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+
+    now = new Date(createdAt.getTime() + HOUR + 1);
+    await Promise.all([sweep().checkIssue(scope), sweep().checkIssue(scope)]);
+    const attempts = enqueueWakeup.mock.calls.length;
+    await sweep().checkIssue(scope);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(attempts);
+    const notices = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.idempotencyKey, `issue_blocker_stalled:queue-age:${run!.id}`),
+    ));
+    expect(notices).toEqual([expect.objectContaining({
+      agentId: managerId, reason: "issue_queued_run_overdue",
+      payload: { queuedRunNotice: { issueId, runId: run!.id } },
+    })]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]?.status).toBe("queued");
+    const wake = () => buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: managerId,
+      contextSnapshot: { wakeReason: "issue_queued_run_overdue", queuedRunNotice: { issueId, runId: run!.id } },
+    });
+    expect(renderPaperclipWakePrompt(await wake())).toContain(run!.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
+    expect(renderPaperclipWakePrompt(await wake())).not.toContain(run!.id);
+  });
 
   it("a deploy-interrupted in_progress task with nothing pending gets exactly one continuation; the stranded sweep leaves it", async () => {
     const f = await seedCompany();
