@@ -15,6 +15,7 @@ export type AgentRosterOption = {
   avatarUrl?: string | null;
   searchText?: string;
   isFormerMember?: boolean;
+  aliasValues?: string[];
 };
 export const emptyAgentRosterFilters: AgentRosterFilters = {
   model: [],
@@ -64,6 +65,7 @@ export function buildAgentRosterIndex(
 
   const byAgentId = new Map<string, Record<AgentRosterFilterField, AgentRosterOption>>();
   const choices = Object.fromEntries(agentRosterFilterFields.map(field => [field, new Map<string, AgentRosterOption>()])) as Record<AgentRosterFilterField, Map<string, AgentRosterOption>>;
+  const formerCreatorAliases = new Set<string>();
 
   for (const agent of agents) {
     if (["terminated", "pending_approval"].includes(agent.status)) continue;
@@ -85,6 +87,7 @@ export function buildAgentRosterIndex(
     } else {
       const creatorProfile = resolveAgentCreatorProfile(agent.createdByUserId, userProfiles, directoryLoaded);
       if (creatorProfile?.isFormerMember) {
+        formerCreatorAliases.add(`user:${agent.createdByUserId}`);
         createdBy = { value: "former", label: creatorProfile.label, avatarUrl: null, isFormerMember: true };
       } else if (creatorProfile) {
         createdBy = {
@@ -116,6 +119,10 @@ export function buildAgentRosterIndex(
       choices[field].set(values[field].value, values[field]);
     }
   }
+  const formerOption = choices.createdBy.get("former");
+  if (formerOption && formerCreatorAliases.size > 0) {
+    formerOption.aliasValues = [...formerCreatorAliases];
+  }
   const options = Object.fromEntries(agentRosterFilterFields.map(field => [field,
     [...choices[field].values()].sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value)),
   ])) as Record<AgentRosterFilterField, AgentRosterOption[]>;
@@ -134,11 +141,58 @@ export function buildAgentRosterIndex(
   return { byAgentId, options };
 }
 
+/**
+ * Map any previously selected raw option aliases (such as `user:<id>` selected
+ * while the user directory was loading) to their canonical grouped option value
+ * (such as `former`) once the directory resolves, deduplicating while keeping order.
+ */
+export function normalizeAgentRosterFilters(
+  filters: AgentRosterFilters,
+  options: Record<AgentRosterFilterField, AgentRosterOption[]>,
+): AgentRosterFilters {
+  let changed = false;
+  const next = { ...filters };
+  for (const field of agentRosterFilterFields) {
+    const selected = filters[field];
+    if (selected.length === 0) continue;
+    const aliasMap = new Map<string, string>();
+    for (const option of options[field]) {
+      if (!option.aliasValues?.length) continue;
+      for (const alias of option.aliasValues) {
+        aliasMap.set(alias, option.value);
+      }
+    }
+    if (aliasMap.size === 0) continue;
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    let fieldChanged = false;
+    for (const value of selected) {
+      const canonical = aliasMap.get(value) ?? value;
+      if (canonical !== value) fieldChanged = true;
+      if (seen.has(canonical)) {
+        fieldChanged = true;
+        continue;
+      }
+      seen.add(canonical);
+      normalized.push(canonical);
+    }
+    if (fieldChanged) {
+      changed = true;
+      next[field] = normalized;
+    }
+  }
+  return changed ? next : filters;
+}
+
 export function matchesAgentRosterFilters(
   values: Record<AgentRosterFilterField, AgentRosterOption> | undefined,
   filters: AgentRosterFilters,
 ) {
   return agentRosterFilterFields.every(
-    field => filters[field].length === 0 || (values !== undefined && filters[field].includes(values[field].value)),
+    field =>
+      filters[field].length === 0 ||
+      (values !== undefined &&
+        (filters[field].includes(values[field].value) ||
+          (values[field].aliasValues?.some(alias => filters[field].includes(alias)) ?? false))),
   );
 }

@@ -11,6 +11,7 @@ import {
   countActiveAgentRosterFilters,
   emptyAgentRosterFilters,
   matchesAgentRosterFilters,
+  normalizeAgentRosterFilters,
   searchAgentRosterFilterOptions,
   toggleAgentRosterFilterValue,
   type AgentRosterFilterField,
@@ -75,7 +76,7 @@ function renderOptionIcon(field: AgentRosterFilterField, option: AgentRosterOpti
 /** Page-owned state keeps filters when switching views and isolates them by company. */
 export function useAgentRosterFilters(companyId: string | null, agents: Agent[] = emptyAgents) {
   const [selection, setSelection] = useState({ companyId, filters: emptyAgentRosterFilters });
-  const filters = selection.companyId === companyId ? selection.filters : emptyAgentRosterFilters;
+  const rawFilters = selection.companyId === companyId ? selection.filters : emptyAgentRosterFilters;
   const accounts = useQuery({
     queryKey: ["ai-connections", companyId],
     queryFn: () => aiConnectionsApi.list(companyId!),
@@ -89,6 +90,10 @@ export function useAgentRosterFilters(companyId: string | null, agents: Agent[] 
   const index = useMemo(
     () => buildAgentRosterIndex(agents, accounts.data, userDirectory.data?.users),
     [agents, accounts.data, userDirectory.data?.users],
+  );
+  const filters = useMemo(
+    () => normalizeAgentRosterFilters(rawFilters, index.options),
+    [rawFilters, index.options],
   );
   const activeCount = countActiveAgentRosterFilters(filters);
   const matches = useCallback(

@@ -6,6 +6,7 @@ import {
   countActiveAgentRosterFilters,
   emptyAgentRosterFilters,
   matchesAgentRosterFilters,
+  normalizeAgentRosterFilters,
   searchAgentRosterFilterOptions,
   toggleAgentRosterFilterValue,
 } from "./agent-roster-filters";
@@ -111,6 +112,48 @@ describe("agent roster filters", () => {
     expect(searchAgentRosterFilterOptions(options, "   ")).toHaveLength(2);
     expect(toggleAgentRosterFilterValue(["a"], "b")).toEqual(["a", "b"]);
     expect(toggleAgentRosterFilterValue(["a", "b"], "a")).toEqual(["b"]);
+  });
+
+  it("preserves creator selection and matching rows when a creator becomes grouped as a former member after directory loads", () => {
+    const agents = [
+      agent("removed-a", { createdByUserId: "user-removed-1" }),
+      agent("removed-b", { createdByUserId: "user-removed-2" }),
+      agent("active", { createdByUserId: "user-alice" }),
+    ];
+
+    // While user directory is still loading (users === undefined), creators use user:<id>
+    const loadingIndex = buildAgentRosterIndex(agents, undefined, undefined);
+    expect(loadingIndex.options.createdBy.map(o => o.value)).toContain("user:user-removed-1");
+    const selectedWhileLoading = {
+      ...emptyAgentRosterFilters,
+      createdBy: ["user:user-removed-1"],
+    };
+    expect(
+      agents.filter(a => matchesAgentRosterFilters(loadingIndex.byAgentId.get(a.id), selectedWhileLoading)).map(a => a.id),
+    ).toEqual(["removed-a"]);
+
+    // Once user directory resolves, removed creators are grouped under "former"
+    const loadedIndex = buildAgentRosterIndex(agents, undefined, [
+      member("user-alice", "Alice Lovelace", "alice@example.com", null),
+    ]);
+    const normalized = normalizeAgentRosterFilters(selectedWhileLoading, loadedIndex.options);
+    expect(normalized.createdBy).toEqual(["former"]);
+    expect(countActiveAgentRosterFilters(normalized)).toBe(1);
+
+    // Matching rows are preserved both before and after normalization
+    expect(
+      agents.filter(a => matchesAgentRosterFilters(loadedIndex.byAgentId.get(a.id), selectedWhileLoading)).map(a => a.id),
+    ).toEqual(["removed-a", "removed-b"]);
+    expect(
+      agents.filter(a => matchesAgentRosterFilters(loadedIndex.byAgentId.get(a.id), normalized)).map(a => a.id),
+    ).toEqual(["removed-a", "removed-b"]);
+
+    // Multiple former creators selected while loading deduplicate to a single "former" entry
+    const bothSelected = normalizeAgentRosterFilters(
+      { ...emptyAgentRosterFilters, createdBy: ["user:user-removed-1", "user:user-removed-2", "user:user-alice"] },
+      loadedIndex.options,
+    );
+    expect(bothSelected.createdBy).toEqual(["former", "user:user-alice"]);
   });
 
   it("indexes hundreds of connection names and users once for a large roster", () => {

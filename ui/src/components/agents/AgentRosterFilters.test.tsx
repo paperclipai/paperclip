@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Agent } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accessApi, type CompanyUserDirectoryResponse } from "@/api/access";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import {
   countActiveAgentRosterFilters,
   emptyAgentRosterFilters,
@@ -9,7 +13,7 @@ import {
   type AgentRosterFilters as FilterState,
   type AgentRosterOption,
 } from "@/lib/agent-roster-filters";
-import { AgentRosterFilters } from "./AgentRosterFilters";
+import { AgentRosterFilters, useAgentRosterFilters } from "./AgentRosterFilters";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -162,5 +166,125 @@ describe("AgentRosterFilters", () => {
       clearBtn.click();
     });
     expect(onChange).toHaveBeenCalledWith(emptyAgentRosterFilters);
+  });
+
+  it("preserves creator selection and matching rows when user directory resolves and groups a creator as a former member", async () => {
+    let resolveDirectory!: (value: CompanyUserDirectoryResponse) => void;
+    const directoryPromise = new Promise<CompanyUserDirectoryResponse>((resolve) => {
+      resolveDirectory = resolve;
+    });
+    const listConnectionsSpy = vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-alice",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    });
+    const listDirectorySpy = vi.spyOn(accessApi, "listUserDirectory").mockReturnValue(directoryPromise);
+
+    const agents = [
+      {
+        id: "agent-former",
+        name: "Former Agent",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        createdByUserId: "user-removed",
+      },
+      {
+        id: "agent-active",
+        name: "Active Agent",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        createdByUserId: "user-alice",
+      },
+    ] as Agent[];
+
+    function Harness() {
+      const rosterFilters = useAgentRosterFilters("company-1", agents);
+      const visible = agents.filter(rosterFilters.matches);
+      return (
+        <div>
+          <AgentRosterFilters {...rosterFilters} count={visible.length} />
+          <ul data-testid="visible-agents">
+            {visible.map((a) => (
+              <li key={a.id}>{a.name}</li>
+            ))}
+          </ul>
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Harness />
+          </QueryClientProvider>,
+        );
+      });
+
+      // Open popover while user directory is still loading
+      const trigger = container.querySelector('button[aria-label="Filter agents"]') as HTMLButtonElement;
+      await act(async () => {
+        trigger.click();
+      });
+
+      const dialog = document.body.querySelector('[role="dialog"][aria-label="Agent filter choices"]')!;
+      const loadingCreatorCheckbox = dialog.querySelector(
+        'button[role="checkbox"][aria-label="user-rem"]',
+      ) as HTMLButtonElement;
+      expect(loadingCreatorCheckbox).not.toBeNull();
+
+      await act(async () => {
+        loadingCreatorCheckbox.click();
+      });
+
+      // Only the agent created by user-removed matches while loading
+      const list = container.querySelector('[data-testid="visible-agents"]')!;
+      expect(list.textContent).toContain("Former Agent");
+      expect(list.textContent).not.toContain("Active Agent");
+
+      // Finish loading user directory where user-removed is absent (former member)
+      await act(async () => {
+        resolveDirectory({
+          users: [
+            {
+              principalId: "user-alice",
+              status: "active",
+              membershipRole: "owner",
+              user: { id: "user-alice", name: "Alice Lovelace", email: "alice@paperclip.ai", image: null },
+            },
+          ],
+        });
+        await directoryPromise;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      // Selection and matching row remain preserved; Former member is checked without a fallback phantom option
+      expect(list.textContent).toContain("Former Agent");
+      expect(list.textContent).not.toContain("Active Agent");
+      expect(dialog.textContent).not.toContain("Previously selected created by");
+      const formerCheckbox = dialog.querySelector(
+        'button[role="checkbox"][aria-label="Former member"]',
+      ) as HTMLButtonElement;
+      expect(formerCheckbox).not.toBeNull();
+      expect(formerCheckbox.getAttribute("aria-checked")).toBe("true");
+
+      // Unchecking Former member cleanly clears the selection
+      await act(async () => {
+        formerCheckbox.click();
+      });
+      expect(list.textContent).toContain("Former Agent");
+      expect(list.textContent).toContain("Active Agent");
+      expect(formerCheckbox.getAttribute("aria-checked")).toBe("false");
+    } finally {
+      listConnectionsSpy.mockRestore();
+      listDirectorySpy.mockRestore();
+      queryClient.clear();
+    }
   });
 });

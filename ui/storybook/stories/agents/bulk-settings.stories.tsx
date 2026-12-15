@@ -41,7 +41,7 @@ function BulkSettingsPage({ failOne = false, localHermes = false }: { failOne?: 
       const path = url.pathname;
       if (path === `/api/companies/${companyId}/agents`) return Response.json(agents);
       if (path === `/api/companies/${companyId}/ai-connections`) return Response.json({ currentUserId: "user-board", canManageConnections: true, connections: accounts, pools: [] });
-      if (path === `/api/companies/${companyId}/users`) return Response.json({ users: [] });
+      if (path === `/api/companies/${companyId}/user-directory`) return Response.json({ users: [] });
       const adapter = path.match(/\/adapters\/([^/]+)\/models$/)?.[1];
       if (adapter) return Response.json(Object.values(harnesses).find(h => h.adapter === adapter)?.models.map(id => ({ id, label: id })) ?? []);
       const agentId = path.match(/^\/api\/agents\/([^/]+)$/)?.[1];
@@ -60,6 +60,7 @@ function BulkSettingsPage({ failOne = false, localHermes = false }: { failOne?: 
       return previous(input, init);
     };
     client.setQueryData(queryKeys.agents.list(companyId), agents);
+    client.removeQueries({ queryKey: queryKeys.access.companyUserDirectory(companyId) });
     setSelectedCompanyId(companyId);
     navigate("/PAP/agents/all", { replace: true });
     setReady(true);

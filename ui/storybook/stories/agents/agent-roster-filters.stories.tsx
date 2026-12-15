@@ -117,7 +117,7 @@ function buildRosterAgents(): Agent[] {
   });
 }
 
-function AgentsFiltersStoryPage() {
+function AgentsFiltersStoryPage({ failFirstDirectory = false }: { failFirstDirectory?: boolean }) {
   const [ready, setReady] = useState(false);
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -125,6 +125,7 @@ function AgentsFiltersStoryPage() {
 
   useEffect(() => {
     const agents = buildRosterAgents();
+    let failedDirectoryOnce = false;
     const previous = window.fetch;
     window.fetch = async (input, init) => {
       const url = new URL(
@@ -141,7 +142,11 @@ function AgentsFiltersStoryPage() {
           pools: [],
         });
       }
-      if (path === `/api/companies/${companyId}/users`) {
+      if (path === `/api/companies/${companyId}/user-directory`) {
+        if (failFirstDirectory && !failedDirectoryOnce) {
+          failedDirectoryOnce = true;
+          return Response.json({ error: "User directory temporarily unavailable." }, { status: 503 });
+        }
         return Response.json({ users: directoryUsers });
       }
       return previous(input, init);
@@ -153,16 +158,14 @@ function AgentsFiltersStoryPage() {
       connections: accounts,
       pools: [],
     });
-    client.setQueryData(queryKeys.access.companyUserDirectory(companyId), {
-      users: directoryUsers,
-    });
+    client.removeQueries({ queryKey: queryKeys.access.companyUserDirectory(companyId) });
     setSelectedCompanyId(companyId);
     navigate("/PAP/agents/all", { replace: true });
     setReady(true);
     return () => {
       window.fetch = previous;
     };
-  }, [client, navigate, setSelectedCompanyId]);
+  }, [client, navigate, setSelectedCompanyId, failFirstDirectory]);
 
   return ready ? (
     <PluginLauncherProvider>
@@ -202,7 +205,7 @@ export const PopoverOpenDark: Story = {
     await userEvent.click(await page.findByRole("button", { name: "Filter agents" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Agent filter choices" }));
     await expect(dialog.getByRole("textbox", { name: "Search creators" })).toBeVisible();
-    await expect(dialog.getByRole("checkbox", { name: "Maya Lin" })).toBeVisible();
+    await expect(await dialog.findByRole("checkbox", { name: "Maya Lin" })).toBeVisible();
   },
 };
 
@@ -213,7 +216,7 @@ export const PopoverOpenLight: Story = {
     const screen = within(canvasElement.ownerDocument.body);
     await userEvent.click(await page.findByRole("button", { name: "Filter agents" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Agent filter choices" }));
-    await userEvent.click(dialog.getByRole("checkbox", { name: "Maya Lin" }));
+    await userEvent.click(await dialog.findByRole("checkbox", { name: "Maya Lin" }));
     await userEvent.click(dialog.getByRole("checkbox", { name: "Devon Brooks" }));
     await userEvent.click(dialog.getByRole("checkbox", { name: "Codex" }));
     await expect(dialog.getByRole("button", { name: "Clear filters" })).toBeVisible();
@@ -226,6 +229,7 @@ export const SearchAndMultiselectJourney: Story = {
     const screen = within(canvasElement.ownerDocument.body);
     await userEvent.click(await page.findByRole("button", { name: "Filter agents" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Agent filter choices" }));
+    await expect(await dialog.findByRole("checkbox", { name: "Maya Lin" })).toBeVisible();
 
     // Search creators by email and select Maya Lin
     const creatorSearch = dialog.getByRole("textbox", { name: "Search creators" });
@@ -246,5 +250,28 @@ export const SearchAndMultiselectJourney: Story = {
     // Verify Clear filters restores all agents
     await userEvent.click(dialog.getByRole("button", { name: "Clear filters" }));
     await expect(dialog.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
+  },
+};
+
+export const DirectoryRetryJourney: Story = {
+  args: { failFirstDirectory: true },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const screen = within(canvasElement.ownerDocument.body);
+
+    // Wait for initial /user-directory failure alert and select the fallback creator before retry
+    const creatorAlert = (await page.findByText(/Creator names couldn’t be loaded/)).closest('[role="alert"]') as HTMLElement;
+    await userEvent.click(page.getByRole("button", { name: "Filter agents" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Agent filter choices" }));
+    await userEvent.click(await dialog.findByRole("checkbox", { name: "user-rem" }));
+    await userEvent.keyboard("{Escape}");
+
+    // Retry triggers a fresh /user-directory request that resolves with the story's directoryUsers
+    await userEvent.click(within(creatorAlert).getByRole("button", { name: "Retry" }));
+    await userEvent.click(page.getByRole("button", { name: "Filter agents" }));
+    const refreshedDialog = within(await screen.findByRole("dialog", { name: "Agent filter choices" }));
+    await expect(await refreshedDialog.findByRole("checkbox", { name: "Maya Lin" })).toBeVisible();
+    await expect(refreshedDialog.getByRole("checkbox", { name: "Former member" })).toBeChecked();
+    await expect(refreshedDialog.queryByText(/Previously selected/)).not.toBeInTheDocument();
   },
 };
