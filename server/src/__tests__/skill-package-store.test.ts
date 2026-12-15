@@ -835,12 +835,17 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const originalGet = storage.getObject.bind(storage);
     let inFlight = 0;
     let maxInFlight = 0;
+    let allEntered!: () => void;
+    const allInFlight = new Promise<void>(resolve => { allEntered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
     vi.spyOn(storage, "getObject").mockImplementation(async (...args) => {
       if (archiveKeys.has(args[1])) {
         inFlight++;
         maxInFlight = Math.max(maxInFlight, inFlight);
+        if (inFlight === SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY) allEntered();
         try {
-          await new Promise(resolve => setTimeout(resolve, 80));
+          await gate;
           return await originalGet(...args);
         } finally {
           inFlight--;
@@ -848,12 +853,18 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       }
       return originalGet(...args);
     });
-    const startedAt = performance.now();
-    const results = await Promise.all(fixtures.map(f => f.store.versionFiles(f.skills[0]!.version)));
-    const elapsedMs = performance.now() - startedAt;
-    expect(maxInFlight).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
-    expect(elapsedMs).toBeLessThan(280);
-    expect(results.every(entries => entries[0]!.path === "SKILL.md")).toBe(true);
+    const reads = Promise.all(fixtures.map(f => f.store.versionFiles(f.skills[0]!.version)));
+    try {
+      await allInFlight;
+      expect(inFlight).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      expect(maxInFlight).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      release();
+      const results = await reads;
+      expect(results.every(entries => entries[0]!.path === "SKILL.md")).toBe(true);
+    } finally {
+      release();
+      await reads.catch(() => undefined);
+    }
   });
 
   it("caps concurrent cold response memory at SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES without starving waiters", async () => {
@@ -874,22 +885,36 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       bytes,
     );
 
-    const large1 = startHold(halfBudget);
-    const large2 = startHold(halfBudget);
+    const large1 = startHold(halfBudget + 1024);
+    await vi.waitFor(() => expect(active).toBe(1));
+
+    const abortHead = new AbortController();
+    const blockedHead = startHold(halfBudget, abortHead.signal);
+    const smallFollower = startHold(1024);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(active).toBe(1);
+    expect(queue.waiting).toHaveLength(2);
+
+    abortHead.abort(new Error("cancelled"));
+    await expect(blockedHead).rejects.toThrow("cancelled");
+    await vi.waitFor(() => expect(active).toBe(2));
+    expect(queue.activeBytes).toBe(halfBudget + 2048);
+    expect(queue.waiting).toHaveLength(0);
+
+    while (releases.length > 0) releases.shift()!();
+    await Promise.all([large1, smallFollower]);
+
+    maxActive = 0;
+    const fill1 = startHold(halfBudget);
+    const fill2 = startHold(halfBudget);
     await vi.waitFor(() => expect(active).toBe(2));
 
-    const abortLarge3 = new AbortController();
-    const large3 = startHold(halfBudget, abortLarge3.signal);
     const small1 = startHold(1024);
     const small2 = startHold(1024);
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(active).toBe(2);
     expect(maxActive).toBe(2);
     expect(queue.activeBytes).toBe(SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES);
-    expect(queue.waiting).toHaveLength(3);
-
-    abortLarge3.abort(new Error("cancelled"));
-    await expect(large3).rejects.toThrow("cancelled");
     expect(queue.waiting).toHaveLength(2);
 
     releases.shift()!();
@@ -897,7 +922,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(queue.activeBytes).toBe(halfBudget + 2048);
 
     while (releases.length > 0) releases.shift()!();
-    await Promise.all([large1, large2, small1, small2]);
+    await Promise.all([fill1, fill2, small1, small2]);
     expect(queue.active).toBe(0);
     expect(queue.activeBytes).toBe(0);
     expect(queue.waiting).toHaveLength(0);
