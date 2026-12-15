@@ -1245,6 +1245,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: var(--scrollbar-thumb-hover);
 }
 
+#main-content {
+  --main-content-gutter: calc(var(--spacing) * 4);
+  @variant md {
+    --main-content-gutter: calc(var(--spacing) * 6);
+  }
+}
+
+.record-page-layout {
+  --record-page-max-w: var(--container-3xl);
+}
+
+.record-page-layout .record-page-column {
+  width: 100%;
+  max-width: var(--record-page-max-w);
+  margin-inline: auto;
+}
+
+.record-page-layout .record-page-bleed {
+  margin-inline: calc(var(--main-content-gutter, calc(var(--spacing) * 4)) * -1);
+}
+
+.record-page-layout .record-page-bleed-track {
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: max(
+    var(--main-content-gutter, calc(var(--spacing) * 4)),
+    calc((100% - var(--record-page-max-w)) / 2)
+  );
+}
+
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
    otherwise-useful reserved main scrollbar gutter so that viewport can meet
    the properties-pane border instead of stopping one scrollbar-width early. */

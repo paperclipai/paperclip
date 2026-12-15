@@ -433,4 +433,101 @@ describe("remote launch asset staging", () => {
     await expect(stageRemoteLaunchAssets(f.input)).rejects.toBe(failure);
     expect(f.stageDirectory).toHaveBeenCalledOnce();
   });
+
+  it("parallelizes 25 multi-file skill uploads and overlaps codex skills with runtimeContext while preserving ordering invariants", async () => {
+    const f = await filesystemFixture();
+    f.input.runner.allowConcurrentSyncOperations = true;
+    const baseSkill = f.source.skills[0]!;
+    const skills: typeof f.source.skills = [];
+    for (let i = 0; i < 25; i += 1) {
+      const skillRoot = join(f.root, `bench-skill-${i}`);
+      mkdirSync(join(skillRoot, "scripts"), { recursive: true });
+      writeFileSync(
+        join(skillRoot, "SKILL.md"),
+        `---\nname: raw-${i}\ndescription: Skill ${i}\n---\nBody ${i}\n`,
+      );
+      writeFileSync(join(skillRoot, "scripts", "run.sh"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+      skills.push({
+        ...baseSkill,
+        key: `company/skill-${i}`,
+        runtimeName: i % 5 === 0 ? `group-${i}/skill-${i}` : `skill-${i}`,
+        bundle: { ...baseSkill.bundle, rootPath: skillRoot },
+      });
+    }
+    f.source.skills = skills;
+    f.input.runtimeContext!.target.skills = skills.map((skill, index) => ({
+      ...skill,
+      bundle: { ...skill.bundle, rootPath: `/session/filesystem/context/skills/${index}-digest` },
+    }));
+    await releaseMaterializedNativeRuntimeSkills(join(f.root, "codex-home", "skills"));
+    await prepareIsolatedCodexHome({ context: f.source, codexHome: join(f.root, "codex-home") });
+
+    let inFlightContextSkills = 0;
+    let maxInFlightContextSkills = 0;
+    let inFlightTotalDirs = 0;
+    let maxInFlightTotalDirs = 0;
+    let codexAndContextOverlapped = false;
+    let codexUploadInFlight = false;
+    let clearedAt = 0;
+    let configStagedAt = 0;
+    let lastContextSkillStagedAt = 0;
+    let manifestStagedAt = 0;
+    let caStagedAt = 0;
+    let seq = 0;
+    const batchFull = deferred();
+    const releaseBatch = deferred();
+
+    const realExecute = f.input.runner.execute;
+    f.input.runner.execute = vi.fn(async (cmd) => {
+      const res = await realExecute(cmd);
+      if (cmd.command === "node") clearedAt = ++seq;
+      return res;
+    });
+    f.input.stageDirectory = vi.fn(async ({ targetPath }) => {
+      inFlightTotalDirs += 1;
+      maxInFlightTotalDirs = Math.max(maxInFlightTotalDirs, inFlightTotalDirs);
+      const isCodexSkills = targetPath === join(f.remote, "skills");
+      const isContextSkill = targetPath.startsWith("/session/filesystem/context/skills/");
+      if (isCodexSkills) {
+        codexUploadInFlight = true;
+        if (inFlightContextSkills > 0) codexAndContextOverlapped = true;
+      }
+      if (isContextSkill) {
+        inFlightContextSkills += 1;
+        maxInFlightContextSkills = Math.max(maxInFlightContextSkills, inFlightContextSkills);
+        if (codexUploadInFlight) codexAndContextOverlapped = true;
+      }
+      if (inFlightContextSkills === 8 && codexUploadInFlight) {
+        batchFull.resolve();
+      }
+      if (isContextSkill || isCodexSkills) {
+        await releaseBatch.promise;
+      }
+      if (isCodexSkills) codexUploadInFlight = false;
+      if (isContextSkill) {
+        inFlightContextSkills -= 1;
+        lastContextSkillStagedAt = ++seq;
+      }
+      inFlightTotalDirs -= 1;
+    });
+    f.input.stageFile = vi.fn(async ({ targetPath }) => {
+      if (targetPath.endsWith("/config.toml")) configStagedAt = ++seq;
+      if (targetPath.endsWith("/runtime-context.json")) manifestStagedAt = ++seq;
+      if (targetPath.endsWith("/ca.pem")) caStagedAt = ++seq;
+    });
+
+    const pending = stageRemoteLaunchAssets(f.input);
+    await batchFull.promise;
+    releaseBatch.resolve();
+    await pending;
+
+    expect(maxInFlightContextSkills).toBe(8);
+    expect(maxInFlightTotalDirs).toBe(9);
+    expect(codexAndContextOverlapped).toBe(true);
+    expect(clearedAt).toBeGreaterThan(0);
+    expect(configStagedAt).toBeGreaterThan(clearedAt);
+    expect(manifestStagedAt).toBeGreaterThan(lastContextSkillStagedAt);
+    expect(caStagedAt).toBeGreaterThan(manifestStagedAt);
+    expect(f.input.stageDirectory).toHaveBeenCalledTimes(27);
+  });
 });

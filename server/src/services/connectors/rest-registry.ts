@@ -83,6 +83,40 @@ import { BUNNY_NET_TOOLS, isBunnyNetConnection, isCurrentBunnyNetCatalogEntry, b
 import { NHOST_TOOLS, isNhostConnection, isCurrentNhostCatalogEntry, nhostClient, nhostRisk } from "./nhost/index.js";
 import { SALESFLARE_TOOLS, isSalesflareConnection, isCurrentSalesflareCatalogEntry, salesflareClient, salesflareRisk } from "./salesflare/index.js";
 import { SAVVYCAL_TOOLS, isSavvyCalConnection, isCurrentSavvyCalCatalogEntry, savvyCalClient, savvyCalRisk } from "./savvycal/index.js";
+import { CROWDIN_TOOLS, isCrowdinConnection, isCurrentCrowdinCatalogEntry, crowdinClient, crowdinRisk } from "./crowdin/index.js";
+import { PUBMED_TOOLS, isPubmedConnection, isCurrentPubmedCatalogEntry, pubmedClient, pubmedRisk } from "./pubmed/index.js";
+import {
+  CLINICALTRIALS_GOV_TOOLS,
+  isClinicalTrialsGovConnection,
+  isCurrentClinicalTrialsGovCatalogEntry,
+  clinicalTrialsGovClient,
+  clinicalTrialsGovRisk,
+} from "./clinicaltrials-gov/index.js";
+import { SEMANTIC_SCHOLAR_TOOLS, isSemanticScholarConnection, isCurrentSemanticScholarCatalogEntry, semanticScholarClient, semanticScholarRisk } from "./semantic-scholar/index.js";
+import { COINGECKO_TOOLS, isCoingeckoConnection, isCurrentCoingeckoCatalogEntry, coingeckoClient, coingeckoRisk } from "./coingecko/index.js";
+import { ZENODO_TOOLS, isZenodoConnection, isCurrentZenodoCatalogEntry, zenodoClient, zenodoRisk } from "./zenodo/index.js";
+import { FIGSHARE_TOOLS, isFigshareConnection, isCurrentFigshareCatalogEntry, figshareClient, figshareRisk } from "./figshare/index.js";
+import { DEV_TO_TOOLS, isDevToConnection, isCurrentDevToCatalogEntry, devToClient, devToRisk } from "./dev-to/index.js";
+import { ZEPLIN_TOOLS, isZeplinConnection, isCurrentZeplinCatalogEntry, zeplinClient, zeplinRisk } from "./zeplin/index.js";
+import { STORYBLOK_TOOLS, isStoryblokConnection, isCurrentStoryblokCatalogEntry, storyblokClient, storyblokRisk } from "./storyblok/index.js";
+import { PRINTIFY_TOOLS, isPrintifyConnection, isCurrentPrintifyCatalogEntry, printifyClient, printifyRisk } from "./printify/index.js";
+import { SHIPPO_CATALOG_TOOLS, isShippoConnection, isCurrentShippoCatalogEntry, shippoClient, shippoRisk } from "./shippo/index.js";
+import { ALPHA_VANTAGE_TOOLS, isAlphaVantageConnection, isCurrentAlphaVantageCatalogEntry, alphaVantageClient, alphaVantageRisk } from "./alpha-vantage/index.js";
+import { COINMARKETCAP_TOOLS, isCoinmarketcapConnection, isCurrentCoinmarketcapCatalogEntry, coinmarketcapClient, coinmarketcapRisk } from "./coinmarketcap/index.js";
+import { TWELVE_DATA_CATALOG_TOOLS, isTwelveDataConnection, isCurrentTwelveDataCatalogEntry, twelveDataClient, twelveDataRisk } from "./twelve-data/index.js";
+import { CLOUDCONVERT_TOOLS, isCloudconvertConnection, isCurrentCloudconvertCatalogEntry, cloudconvertClient, cloudconvertRisk } from "./cloudconvert/index.js";
+import { CONVERTAPI_TOOLS, isConvertapiConnection, isCurrentConvertapiCatalogEntry, convertapiClient, convertapiRisk } from "./convertapi/index.js";
+import { ZEROBOUNCE_TOOLS, isZeroBounceConnection, isCurrentZeroBounceCatalogEntry, zerobounceClient, zerobounceRisk } from "./zerobounce/index.js";
+import { HCTI_CATALOG_TOOLS, isHctiConnection, isCurrentHctiCatalogEntry, hctiClient, hctiRisk } from "./htmlcss-to-image/index.js";
+import { VISUALPING_TOOLS, isVisualpingConnection, isCurrentVisualpingCatalogEntry, visualpingClient, visualpingRisk } from "./visualping/index.js";
+import { HYGRAPH_TOOLS, isHygraphConnection, isCurrentHygraphCatalogEntry, hygraphClient, hygraphRisk } from "./hygraph/index.js";
+import { TEMPLATED_TOOLS, isTemplatedConnection, isCurrentTemplatedCatalogEntry, templatedClient, templatedRisk } from "./templated/index.js";
+import { OLOSTEP_TOOLS, isOlostepConnection, isCurrentOlostepCatalogEntry, olostepClient, olostepRisk } from "./olostep/index.js";
+import { ORSHOT_TOOLS, isOrshotConnection, isCurrentOrshotCatalogEntry, orshotClient, orshotRisk } from "./orshot/index.js";
+import { REFINER_TOOLS, isRefinerConnection, isCurrentRefinerCatalogEntry, refinerClient, refinerRisk } from "./refiner/index.js";
+import { PDF4ME_TOOLS, isPdf4meConnection, isCurrentPdf4meCatalogEntry, pdf4meClient, pdf4meRisk } from "./pdf4me/index.js";
+import { FINNHUB_TOOLS, isFinnhubConnection, isCurrentFinnhubCatalogEntry, finnhubClient, finnhubRisk } from "./finnhub/index.js";
+import { SHORT_IO_TOOLS, isShortIoConnection, isCurrentShortIoCatalogEntry, shortIoClient, shortIoRisk } from "./short-io/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -611,6 +645,202 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: savvyCalRisk, isCurrent: isCurrentSavvyCalCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       savvyCalClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "crowdin", name: "Crowdin",
+    matches: isCrowdinConnection, tools: CROWDIN_TOOLS,
+    risk: crowdinRisk, isCurrent: isCurrentCrowdinCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      crowdinClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "pubmed", name: "PubMed",
+    matches: isPubmedConnection, tools: PUBMED_TOOLS,
+    risk: pubmedRisk, isCurrent: isCurrentPubmedCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      pubmedClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "clinicaltrials-gov", name: "ClinicalTrials.gov",
+    matches: isClinicalTrialsGovConnection, tools: CLINICALTRIALS_GOV_TOOLS,
+    risk: clinicalTrialsGovRisk, isCurrent: isCurrentClinicalTrialsGovCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      clinicalTrialsGovClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "semantic-scholar", name: "Semantic Scholar",
+    matches: isSemanticScholarConnection, tools: SEMANTIC_SCHOLAR_TOOLS,
+    risk: semanticScholarRisk, isCurrent: isCurrentSemanticScholarCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      semanticScholarClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "coingecko", name: "CoinGecko",
+    matches: isCoingeckoConnection, tools: COINGECKO_TOOLS,
+    risk: coingeckoRisk, isCurrent: isCurrentCoingeckoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      coingeckoClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "zenodo", name: "Zenodo",
+    matches: isZenodoConnection, tools: ZENODO_TOOLS,
+    risk: zenodoRisk, isCurrent: isCurrentZenodoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      zenodoClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "figshare", name: "Figshare",
+    matches: isFigshareConnection, tools: FIGSHARE_TOOLS,
+    risk: figshareRisk, isCurrent: isCurrentFigshareCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      figshareClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "dev-to", name: "DEV.to",
+    matches: isDevToConnection, tools: DEV_TO_TOOLS,
+    risk: devToRisk, isCurrent: isCurrentDevToCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      devToClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "zeplin", name: "Zeplin",
+    matches: isZeplinConnection, tools: ZEPLIN_TOOLS,
+    risk: zeplinRisk, isCurrent: isCurrentZeplinCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      zeplinClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "storyblok", name: "Storyblok",
+    matches: isStoryblokConnection, tools: STORYBLOK_TOOLS,
+    risk: storyblokRisk, isCurrent: isCurrentStoryblokCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      storyblokClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "printify", name: "Printify",
+    matches: isPrintifyConnection, tools: PRINTIFY_TOOLS,
+    risk: printifyRisk, isCurrent: isCurrentPrintifyCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      printifyClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "shippo", name: "Shippo",
+    matches: isShippoConnection, tools: SHIPPO_CATALOG_TOOLS,
+    risk: shippoRisk, isCurrent: isCurrentShippoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      shippoClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "alpha-vantage", name: "Alpha Vantage",
+    matches: isAlphaVantageConnection, tools: ALPHA_VANTAGE_TOOLS,
+    risk: alphaVantageRisk, isCurrent: isCurrentAlphaVantageCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      alphaVantageClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "coinmarketcap", name: "CoinMarketCap",
+    matches: isCoinmarketcapConnection, tools: COINMARKETCAP_TOOLS,
+    risk: coinmarketcapRisk, isCurrent: isCurrentCoinmarketcapCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      coinmarketcapClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "twelve-data", name: "Twelve Data",
+    matches: isTwelveDataConnection, tools: TWELVE_DATA_CATALOG_TOOLS,
+    risk: twelveDataRisk, isCurrent: isCurrentTwelveDataCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      twelveDataClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "cloudconvert", name: "CloudConvert",
+    matches: isCloudconvertConnection, tools: CLOUDCONVERT_TOOLS,
+    risk: cloudconvertRisk, isCurrent: isCurrentCloudconvertCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      cloudconvertClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "convertapi", name: "ConvertAPI",
+    matches: isConvertapiConnection, tools: CONVERTAPI_TOOLS,
+    risk: convertapiRisk, isCurrent: isCurrentConvertapiCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      convertapiClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "zerobounce", name: "ZeroBounce",
+    matches: isZeroBounceConnection, tools: ZEROBOUNCE_TOOLS,
+    risk: zerobounceRisk, isCurrent: isCurrentZeroBounceCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      zerobounceClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "htmlcss-to-image", name: "HTML/CSS to Image",
+    matches: isHctiConnection, tools: HCTI_CATALOG_TOOLS,
+    risk: hctiRisk, isCurrent: isCurrentHctiCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      hctiClient(headers, request, settings(connection).userId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "visualping", name: "Visualping",
+    matches: isVisualpingConnection, tools: VISUALPING_TOOLS,
+    risk: visualpingRisk, isCurrent: isCurrentVisualpingCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      visualpingClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "hygraph", name: "Hygraph",
+    matches: isHygraphConnection, tools: HYGRAPH_TOOLS,
+    risk: hygraphRisk, isCurrent: isCurrentHygraphCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      hygraphClient(headers, request, settings(connection).contentEndpoint, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "templated", name: "Templated",
+    matches: isTemplatedConnection, tools: TEMPLATED_TOOLS,
+    risk: templatedRisk, isCurrent: isCurrentTemplatedCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      templatedClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "olostep", name: "Olostep",
+    matches: isOlostepConnection, tools: OLOSTEP_TOOLS,
+    risk: olostepRisk, isCurrent: isCurrentOlostepCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      olostepClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "orshot", name: "Orshot",
+    matches: isOrshotConnection, tools: ORSHOT_TOOLS,
+    risk: orshotRisk, isCurrent: isCurrentOrshotCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      orshotClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "refiner", name: "Refiner",
+    matches: isRefinerConnection, tools: REFINER_TOOLS,
+    risk: refinerRisk, isCurrent: isCurrentRefinerCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      refinerClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "pdf4me", name: "PDF4me",
+    matches: isPdf4meConnection, tools: PDF4ME_TOOLS,
+    risk: pdf4meRisk, isCurrent: isCurrentPdf4meCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      pdf4meClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "finnhub", name: "Finnhub",
+    matches: isFinnhubConnection, tools: FINNHUB_TOOLS,
+    risk: finnhubRisk, isCurrent: isCurrentFinnhubCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      finnhubClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "short-io", name: "Short.io",
+    matches: isShortIoConnection, tools: SHORT_IO_TOOLS,
+    risk: shortIoRisk, isCurrent: isCurrentShortIoCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      shortIoClient(headers, request, signal, deadlineAt),
   },
 ];
 

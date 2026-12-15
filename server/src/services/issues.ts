@@ -3777,6 +3777,24 @@ function cloneRowWithoutClaimTokenHash<T extends Record<string, unknown>>(
   return safeRow;
 }
 
+function copyIssueListRow(row: Record<string, unknown>): Record<string, unknown> {
+  const prototype = Object.getPrototypeOf(row);
+  if (
+    (prototype !== Object.prototype && prototype !== null) ||
+    Object.prototype.hasOwnProperty.call(row, "__proto__") ||
+    Object.getOwnPropertySymbols(row).length > 0
+  ) {
+    return "claimTokenHash" in row ? cloneRowWithoutClaimTokenHash(row) : { ...row };
+  }
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(row);
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    if (key !== "claimTokenHash") out[key] = row[key];
+  }
+  return out;
+}
+
 export function attachIssueLabels(
   rows: IssueListInputRow[],
   labelsByIssueId: Map<string, IssueLabelRow[]>,
@@ -3790,16 +3808,12 @@ export function attachIssueLabels(
       labelsByIssueId,
       catalogTagIndexByCompany,
     );
-    const safeRow = "claimTokenHash" in row
-      ? cloneRowWithoutClaimTokenHash(row)
-      : row;
-    return {
-      ...safeRow,
-      kvLabels,
-      labels,
-      labelIds,
-      watchdog: watchdogByIssueId?.get(row.id) ?? null,
-    } as unknown as IssueWithLabels;
+    const out = copyIssueListRow(row);
+    out.kvLabels = kvLabels;
+    out.labels = labels;
+    out.labelIds = labelIds;
+    out.watchdog = watchdogByIssueId?.get(row.id) ?? null;
+    return out as unknown as IssueWithLabels;
   });
 }
 
@@ -3920,9 +3934,6 @@ export function assembleIssueListRows(
 
   for (let i = 0; i < pageRows.length; i++) {
     const row = pageRows[i]!;
-    const safeRow = "claimTokenHash" in row
-      ? cloneRowWithoutClaimTokenHash(row)
-      : row;
     const description = descriptionsDecoded
       ? (row.description ?? null)
       : decodeDatabaseTextPreview(
@@ -3958,20 +3969,18 @@ export function assembleIssueListRows(
         myLastReadAt: userStats?.myLastReadAt ?? null,
         lastExternalCommentAt: userStats?.lastExternalCommentAt ?? null,
       });
-      out = {
-        ...safeRow,
-        description,
-        kvLabels,
-        labels,
-        labelIds,
-        watchdog,
-        activeRun,
-        lastActivityAt,
-        reviewAttention,
-        myLastTouchAt: userContext.myLastTouchAt,
-        lastExternalCommentAt: userContext.lastExternalCommentAt,
-        isUnreadForMe: userContext.isUnreadForMe,
-      };
+      out = copyIssueListRow(row);
+      out.description = description;
+      out.kvLabels = kvLabels;
+      out.labels = labels;
+      out.labelIds = labelIds;
+      out.watchdog = watchdog;
+      out.activeRun = activeRun;
+      out.lastActivityAt = lastActivityAt;
+      out.reviewAttention = reviewAttention;
+      out.myLastTouchAt = userContext.myLastTouchAt;
+      out.lastExternalCommentAt = userContext.lastExternalCommentAt;
+      out.isUnreadForMe = userContext.isUnreadForMe;
       const archive = archiveByIssueId.get(row.id);
       if (archive && archive.archivedAt.getTime() >= lastActivityAt.getTime()) {
         out.archivedAt = archive.archivedAt;
@@ -3980,17 +3989,15 @@ export function assembleIssueListRows(
         out.archivedByRunId = archive.archivedByRunId;
       }
     } else {
-      out = {
-        ...safeRow,
-        description,
-        kvLabels,
-        labels,
-        labelIds,
-        watchdog,
-        activeRun,
-        lastActivityAt,
-        reviewAttention,
-      };
+      out = copyIssueListRow(row);
+      out.description = description;
+      out.kvLabels = kvLabels;
+      out.labels = labels;
+      out.labelIds = labelIds;
+      out.watchdog = watchdog;
+      out.activeRun = activeRun;
+      out.lastActivityAt = lastActivityAt;
+      out.reviewAttention = reviewAttention;
     }
 
     if (inboxArchive) {
@@ -7581,6 +7588,8 @@ export function issueService(db: Db) {
         originKind: issues.originKind,
         originId: issues.originId,
         responsibleUserId: issues.responsibleUserId,
+        executionWorkspaceId: issues.executionWorkspaceId,
+        conversationAgentId: issues.conversationAgentId,
       })
       .from(issues)
       .where(eq(issues.id, id))
@@ -7601,10 +7610,103 @@ export function issueService(db: Db) {
         originKind: issues.originKind,
         originId: issues.originId,
         responsibleUserId: issues.responsibleUserId,
+        executionWorkspaceId: issues.executionWorkspaceId,
+        conversationAgentId: issues.conversationAgentId,
       })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
+  }
+
+  async function getIssueRunPresenceContextByRef(raw: string) {
+    const id = raw.trim();
+    const identifier = normalizeIssueReferenceIdentifier(id);
+    if (!identifier && !isUuidLike(id)) {
+      return null;
+    }
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        executionRunId: issues.executionRunId,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        responsibleUserId: issues.responsibleUserId,
+      })
+      .from(issues)
+      .where(identifier ? eq(issues.identifier, identifier.toUpperCase()) : eq(issues.id, id))
+      .then((rows) => rows[0] ?? null));
+  }
+
+  async function getIssuesByRefsInCompany(companyId: string, refs: readonly string[]) {
+    const uuids: string[] = [];
+    const identifiers: string[] = [];
+    const seenUuids = new Set<string>();
+    const seenIdentifiers = new Set<string>();
+    for (const raw of refs) {
+      const trimmed = raw.trim();
+      const identifier = normalizeIssueReferenceIdentifier(trimmed);
+      if (identifier) {
+        const upper = identifier.toUpperCase();
+        if (!seenIdentifiers.has(upper)) {
+          seenIdentifiers.add(upper);
+          identifiers.push(upper);
+        }
+      } else if (isUuidLike(trimmed)) {
+        const lower = trimmed.toLowerCase();
+        if (!seenUuids.has(lower)) {
+          seenUuids.add(lower);
+          uuids.push(lower);
+        }
+      }
+    }
+    if (uuids.length === 0 && identifiers.length === 0) {
+      return new Map<string, Awaited<ReturnType<typeof withIssueLabels>>[number]>();
+    }
+    const matchClauses = [
+      ...(uuids.length > 0 ? [inArray(issues.id, uuids)] : []),
+      ...(identifiers.length > 0 ? [inArray(issues.identifier, identifiers)] : []),
+    ];
+    const rows = await retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<null>`null`,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, companyId),
+        matchClauses.length === 1 ? matchClauses[0]! : or(...matchClauses),
+      )));
+    if (rows.length === 0) {
+      return new Map<string, Awaited<ReturnType<typeof withIssueLabels>>[number]>();
+    }
+    const enriched = await withIssueLabels(db, rows);
+    const byId = new Map<string, (typeof enriched)[number]>();
+    const byIdentifier = new Map<string, (typeof enriched)[number]>();
+    for (const item of enriched) {
+      byId.set(item.id.toLowerCase(), item);
+      if (item.identifier) {
+        byIdentifier.set(item.identifier.toUpperCase(), item);
+      }
+    }
+    const byRef = new Map<string, (typeof enriched)[number]>();
+    for (const raw of refs) {
+      const trimmed = raw.trim();
+      const identifier = normalizeIssueReferenceIdentifier(trimmed);
+      const matched = identifier
+        ? byIdentifier.get(identifier.toUpperCase())
+        : isUuidLike(trimmed)
+          ? byId.get(trimmed.toLowerCase())
+          : undefined;
+      if (matched) {
+        byRef.set(raw, matched);
+      }
+    }
+    return byRef;
   }
 
   async function enrichIssueComments(
@@ -10027,6 +10129,11 @@ export function issueService(db: Db) {
       }
       return getIssueReadAccessContextByUuid(id);
     },
+
+    getRunPresenceContextByRef: async (raw: string) => getIssueRunPresenceContextByRef(raw),
+
+    getByRefsInCompany: async (companyId: string, refs: readonly string[]) =>
+      getIssuesByRefsInCompany(companyId, refs),
 
     getByIdForUpdate: async (id: string, dbOrTx: any) => {
       return dbOrTx
@@ -16132,7 +16239,7 @@ export function issueService(db: Db) {
       });
     },
 
-    listAttachments: async (issueId: string) =>
+    listAttachments: async (issueId: string, companyId?: string) =>
       db
         .select({
           id: issueAttachments.id,
@@ -16154,8 +16261,63 @@ export function issueService(db: Db) {
         })
         .from(issueAttachments)
         .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
-        .where(eq(issueAttachments.issueId, issueId))
+        .where(companyId
+          ? and(eq(issueAttachments.companyId, companyId), eq(issueAttachments.issueId, issueId))
+          : eq(issueAttachments.issueId, issueId))
         .orderBy(desc(issueAttachments.createdAt)),
+
+    listAttachmentsForIssues: async (companyId: string, issueIds: readonly string[]) => {
+      const uniqueIds = [...new Set(issueIds)];
+      const byIssue = new Map<string, Array<{
+        id: string;
+        companyId: string;
+        issueId: string;
+        issueCommentId: string | null;
+        originatingRunId: string | null;
+        assetId: string;
+        provider: string;
+        objectKey: string;
+        contentType: string;
+        byteSize: number;
+        sha256: string;
+        originalFilename: string | null;
+        createdByAgentId: string | null;
+        createdByUserId: string | null;
+        createdAt: Date;
+        updatedAt: Date;
+      }>>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await db
+        .select({
+          id: issueAttachments.id,
+          companyId: issueAttachments.companyId,
+          issueId: issueAttachments.issueId,
+          issueCommentId: issueAttachments.issueCommentId,
+          originatingRunId: issueAttachments.originatingRunId,
+          assetId: issueAttachments.assetId,
+          provider: assets.provider,
+          objectKey: assets.objectKey,
+          contentType: assets.contentType,
+          byteSize: assets.byteSize,
+          sha256: assets.sha256,
+          originalFilename: assets.originalFilename,
+          createdByAgentId: assets.createdByAgentId,
+          createdByUserId: assets.createdByUserId,
+          createdAt: issueAttachments.createdAt,
+          updatedAt: issueAttachments.updatedAt,
+        })
+        .from(issueAttachments)
+        .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
+        .where(and(
+          eq(issueAttachments.companyId, companyId),
+          inArray(issueAttachments.issueId, uniqueIds),
+        ))
+        .orderBy(desc(issueAttachments.createdAt));
+      for (const row of rows) {
+        byIssue.get(row.issueId)?.push(row);
+      }
+      return byIssue;
+    },
 
     getAttachmentById: async (id: string) =>
       db

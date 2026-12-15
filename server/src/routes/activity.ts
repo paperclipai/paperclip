@@ -199,6 +199,9 @@ export function activityRoutes(db: Db) {
     assigneeAgentId: string | null;
     assigneeUserId: string | null;
     status: string;
+    originKind?: string | null;
+    originId?: string | null;
+    responsibleUserId?: string | null;
   }) {
     const decision = await access.decide({
       actor: req.actor,
@@ -212,6 +215,9 @@ export function activityRoutes(db: Db) {
         assigneeAgentId: issue.assigneeAgentId,
         assigneeUserId: issue.assigneeUserId,
         status: issue.status,
+        originKind: issue.originKind,
+        originId: issue.originId,
+        responsibleUserId: issue.responsibleUserId,
       },
     });
     if (decision.allowed) return true;
@@ -225,6 +231,13 @@ export function activityRoutes(db: Db) {
       return issueSvc.getByIdentifier(identifier);
     }
     return issueSvc.getById(rawId);
+  }
+
+  async function resolveIssueReadAccessContextByRef(rawId: string) {
+    if (typeof issueSvc.getReadAccessContextById === "function") {
+      return issueSvc.getReadAccessContextById(rawId);
+    }
+    return resolveIssueByRef(rawId);
   }
 
   router.get("/companies/:companyId/activity", async (req, res) => {
@@ -357,7 +370,7 @@ export function activityRoutes(db: Db) {
 
   router.get("/issues/:id/activity", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (req.query.view === "comment-inputs") {
@@ -374,7 +387,7 @@ export function activityRoutes(db: Db) {
 
   router.get("/issues/:id/runs", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
@@ -387,7 +400,7 @@ export function activityRoutes(db: Db) {
       return;
     }
     const result = await (req.query.view === "recent"
-      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2)
+      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
     res.json(result);
   });

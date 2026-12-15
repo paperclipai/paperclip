@@ -912,6 +912,27 @@ async function awaitProviderDrainBarrier(input: {
   return false;
 }
 
+const RECOVERY_BINDING_PASSTHROUGH_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "harness.ready", "session.started", "session.resumed",
+]);
+const TURN_TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled",
+]);
+
+export function firstCommittedEventAfter<T extends { sourceSeq: number }>(
+  events: readonly T[],
+  sourceSeq: number,
+): T | undefined {
+  let low = 0;
+  let high = events.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (events[mid]!.sourceSeq > sourceSeq) high = mid;
+    else low = mid + 1;
+  }
+  return events[low];
+}
+
 export function committedEventWindowComplete(state: { committedEvents: readonly { sourceSeq: number }[]; ackedSourceSeq: number } | undefined): boolean {
   if (!state || state.committedEvents.length !== state.ackedSourceSeq) return false;
   const seen = new Set(state.committedEvents.map(event => event.sourceSeq));
@@ -8769,7 +8790,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : undefined;
       const event =
         deferredEvent ??
-        events.find((candidate) => candidate.sourceSeq > this.#eventSourceSeq);
+        firstCommittedEventAfter(events, this.#eventSourceSeq);
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         return this.#deferredTurnStartEvents.length > 0 ? "held" : "none";
@@ -8783,9 +8804,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           `PRP provider event window advanced past source sequence ${this.#eventSourceSeq + 1}`,
         );
       }
-      if (this.#recoveryTurnBindingPending && ![
-        "harness.ready", "session.started", "session.resumed",
-      ].includes(event.eventType)) {
+      if (this.#recoveryTurnBindingPending && !RECOVERY_BINDING_PASSTHROUGH_EVENT_TYPES.has(event.eventType)) {
         // Reconnection can deliver mid-turn items before thread/read obtains
         // the authenticated active provider turn. Retain canonical events,
         // not notifications rehydrated with an empty/stale turn identity.
@@ -8829,12 +8848,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       const terminalWhileTurnStartPending =
         this.#turnStartResponsePending &&
-        ([
-          "turn.completed",
-          "turn.failed",
-          "turn.interrupted",
-          "turn.cancelled",
-        ].includes(event.eventType) ||
+        (TURN_TERMINAL_EVENT_TYPES.has(event.eventType) ||
           (event.eventType === "provider.event" &&
             unwrapRunnerdProviderNotifications(eventPayload).some(
               (notification) => notification.method === "turn/completed",

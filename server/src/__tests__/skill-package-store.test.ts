@@ -17,7 +17,7 @@ import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
-import { skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withSkillPackageReadScope } from "../services/skill-package-store.js";
+import { SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY, SKILL_PACKAGE_STORAGE_IO_CONCURRENCY, skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withSkillPackageReadScope } from "../services/skill-package-store.js";
 import { skillPackageMaintenance } from "../services/skill-package-maintenance.js";
 import { skillPackageManifest, validateSkillPackageManifest, writeSkillPackageArchive, extractSkillPackageArchive,
   verifySkillPackageDirectory } from "../services/skill-package-files.js";
@@ -625,6 +625,102 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(await verifySkillPackageDirectory(root, skillPackageManifest(files).files)).toBe(true);
   });
 
+  it("shares one cold archive download across distinct skills even when cache publication is busy", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    const read = vi.spyOn(storage, "getObject");
+    await packageCache.withActiveSkillPackage(root, async () => {
+      const [first, second] = await Promise.all([
+        f.store.readVersionFile(f.skills[0]!.version, "SKILL.md"),
+        f.store.readVersionFile(f.skills[1]!.version, "SKILL.md"),
+      ]);
+      expect(first).toMatchObject({ content: files[0]!.content });
+      expect(second).toMatchObject({ content: files[1]!.content });
+    });
+    expect(read.mock.calls.filter(call => call[1].endsWith("files.tar.gz"))).toHaveLength(1);
+  });
+
+  it("shares a cold package fill with an in-flight transaction on a one-connection pool without deadlocking", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    let calls = 0;
+    let secondCheck!: () => void;
+    const readyToEnterFill = new Promise<void>(resolve => { secondCheck = resolve; });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const lstat = fs.lstat.bind(fs);
+    const stat = vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+      if (String(args[0]) === root && ++calls === 2) {
+        secondCheck();
+        await blocked;
+      }
+      return lstat(...args);
+    });
+    const read = vi.spyOn(storage, "getObject");
+    const outside = f.store.readVersionFile(f.skills[0]!.version, "SKILL.md");
+    try {
+      await readyToEnterFill;
+      await db.transaction(async tx => {
+        await tx.execute(sql`select 1`);
+        release();
+        const cancellation = new AbortController();
+        const timer = setTimeout(() => cancellation.abort(new Error("Same-package cold read deadlocked the pool")), 2_000);
+        try {
+          const inner = await skillPackageStore(tx as unknown as typeof db, storage, db)
+            .versionFiles(f.skills[1]!.version, true, cancellation.signal);
+          expect(inner).toEqual([{ path: "SKILL.md", kind: "skill", content: files[1]!.content }]);
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+      expect(await outside).toMatchObject({ content: files[0]!.content });
+      expect(read.mock.calls.filter(call => call[1].endsWith("files.tar.gz"))).toHaveLength(1);
+    } finally {
+      release();
+      stat.mockRestore();
+      await outside.catch(() => undefined);
+    }
+  });
+
+  it("honors caller cancellation during post-fill cleanup without aborting a peer reader", async () => {
+    const f = await fixture();
+    let enteredTrim!: () => void;
+    const trimStarted = new Promise<void>(resolve => { enteredTrim = resolve; });
+    let releaseTrim!: () => void;
+    const trimBlocked = new Promise<void>(resolve => { releaseTrim = resolve; });
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
+      enteredTrim();
+      await trimBlocked;
+    });
+    const cancellation = new AbortController();
+    const cancelled = f.store.versionFiles(f.skills[0]!.version, true, cancellation.signal).catch(error => error);
+    const peer = f.store.versionFiles(f.skills[1]!.version);
+    try {
+      await trimStarted;
+      cancellation.abort(new Error("Caller cancelled during trim"));
+      expect((await cancelled).message).toBe("Caller cancelled during trim");
+      releaseTrim();
+      expect(await peer).toEqual([{ path: "SKILL.md", kind: "skill", content: files[1]!.content }]);
+    } finally {
+      releaseTrim();
+      await Promise.allSettled([cancelled, peer]);
+    }
+  });
+
+  it("recovers joined cold readers when the published cache directory is evicted before they read", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementationOnce(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const [first, second] = await Promise.all([
+      f.store.readVersionFile(f.skills[0]!.version, "SKILL.md"),
+      f.store.readVersionFile(f.skills[1]!.version, "SKILL.md"),
+    ]);
+    expect(first).toMatchObject({ content: files[0]!.content });
+    expect(second).toMatchObject({ content: files[1]!.content });
+  });
+
   it("shares a cold manifest while allowing one caller to cancel without aborting another", async () => {
     const f = await fixture();
     const get = storage.getObject.bind(storage);
@@ -740,11 +836,11 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
     let active = 0;
-    const occupying = Array.from({ length: 2 }, () => f.store.withIsolatedPackage(f.companyId, f.id, async () => {
+    const occupying = Array.from({ length: SKILL_PACKAGE_STORAGE_IO_CONCURRENCY }, () => f.store.withIsolatedPackage(f.companyId, f.id, async () => {
       active++;
       await blocked;
     }));
-    await vi.waitFor(() => expect(active).toBe(2));
+    await vi.waitFor(() => expect(active).toBe(SKILL_PACKAGE_STORAGE_IO_CONCURRENCY));
     let bodies = 0;
     const observe = (_connection: number, query: string) => {
       if (query.includes('"file_inventory"') && query.includes('"company_skill_repository_snapshots"')) bodies++;
@@ -770,7 +866,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const queued = rows.slice(0, 32).map(row => read(row.id));
     try {
       await vi.waitFor(() => expect(kind === "files" ? skillPackageStorageIoDepth().waiting : ready).toBe(32));
-      if (kind === "files") expect(dbModule.dedicatedDbConnectionStats(db)?.inUse).toBe(2);
+      if (kind === "files") expect(dbModule.dedicatedDbConnectionStats(db)?.inUse).toBe(SKILL_PACKAGE_STORAGE_IO_CONCURRENCY);
       // The final reader observes the full queue only after all earlier readers
       // have reached admission. None may preload repository bodies while waiting.
       await expect(read(rows[32]!.id)).rejects.toThrow("busy");
@@ -807,9 +903,10 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       await db.transaction(async tx => {
         await tx.execute(sql`select 1`);
         release();
-        // Their second cache misses now queue the cold fallback while this
-        // transaction owns the only ordinary connection.
-        await vi.waitFor(() => expect([...roots.values()]).toEqual([2, 2]));
+        // Their second cache misses now enter the cold fallback (and may even
+        // complete trimSkillPackageCache's stat) without stalling on the
+        // ordinary connection held by this transaction.
+        await vi.waitFor(() => expect([...roots.values()].every(count => count >= 2)).toBe(true));
         const cancellation = new AbortController();
         timeout = setTimeout(() => cancellation.abort(new Error("Cold read deadlocked the pool")), 1_000);
         const third = fixtures[2]!;
@@ -838,25 +935,25 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const blocked = new Promise<void>(resolve => { release = resolve; });
     vi.spyOn(fs, "open").mockImplementation(async (...args) => {
       if (args[0] === target) {
-        if (++entered === 2) bothEntered();
+        if (++entered === SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY) bothEntered();
         await blocked;
       }
       return open(...args);
     });
     const version = { ...f.skills[0]!.version, packageFileMap: null };
     const storageRead = vi.spyOn(storage, "getObject");
-    const reads = [f.store.versionFiles(version), f.store.versionFiles(version)];
+    const reads = Array.from({ length: SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY }, () => f.store.versionFiles(version));
     let preview: ReturnType<typeof f.store.readVersionFile> | undefined;
     try {
       await started;
       reads.push(f.store.versionFiles(version));
       preview = f.store.readVersionFile(version, files[0]!.path);
       reads.push(...Array.from({ length: 30 }, () => f.store.versionFiles(version)));
-      // These queries share the one-connection pool, so the third inventory has
+      // These queries share the one-connection pool, so the extra inventory has
       // loaded its descriptor by the time preparation finishes. Its byte read
-      // must still be queued behind the two active readers.
+      // must still be queued behind the active readers.
       expect((await f.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
-      expect(entered).toBe(2);
+      expect(entered).toBe(SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY);
       await expect(f.store.versionFiles(version)).rejects.toThrow("busy");
       expect(storageRead).not.toHaveBeenCalled();
       release();
@@ -1079,5 +1176,31 @@ describe.skipIf(!support.supported)("external skill packages", () => {
         expect(entries.map(entry => entry.missingDetail ?? entry.sourceStatus)).toEqual(["available", "available"]);
       }
     } finally { release(); await Promise.allSettled([...occupied, ...herd]); }
+  });
+
+  it("trims obsolete package cache directories after releasing the outer shared lock on runtime fills", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    await fs.mkdir(paths.parent, { recursive: true });
+    // Seed 65 obsolete orphan package directories (> MAX_PACKAGES = 64) with old mtimes.
+    const orphans = Array.from({ length: 65 }, () => randomUUID());
+    const oldTime = new Date(Date.now() - 60 * 60_000);
+    for (const orphanId of orphans) {
+      const dir = path.join(paths.parent, orphanId);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.utimes(dir, oldTime, oldTime);
+    }
+
+    // Runtime fill acquires the shared lock via withPackage, materializes f.id,
+    // and defers trimSkillPackageCache until the outer shared lock releases.
+    const entries = await f.resolve();
+    expect(entries.map(entry => entry.sourceStatus)).toEqual(["available", "available"]);
+
+    // Verify that deferred trimming actually acquired the exclusive lock and removed
+    // obsolete directories (trim removes up to 2 per cold fill).
+    const remaining = (await fs.readdir(paths.parent)).filter(name => /^[a-f0-9-]{36}$/i.test(name));
+    expect(remaining).toContain(f.id);
+    expect(remaining.length).toBeLessThan(66);
   });
 });
