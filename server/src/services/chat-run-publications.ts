@@ -1,3 +1,4 @@
+import { githubPublicationMayHaveWritten } from "./chat-channels/github/retry.js";
 import { notifyChatNativeProgress } from "./chat-native-progress-notifications.js";
 import { allowsAutomaticRunPublication, chatRunProjectionWindow } from "./chat-run-publication-policy.js";
 import { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
@@ -191,7 +192,8 @@ export async function githubRunReplyState(
       unsettled = true;
     }
     // An assessment can publish findings before a later step fails or loses
-    // authority. Those durable receipts still prove a reply was delivered.
+    // authority. Those receipts count as review output for callers that do
+    // not need proof of a reply in the original thread.
     if (action.operation === "assessment" && !input.requireSettled) {
       const [review] = await db
         .select({ receipts: chatGitHubReviews.publicationReceipts })
@@ -218,10 +220,7 @@ export async function githubRunReplyState(
           confirmed = true;
         } else if (input.requireSettled) unsettled = true;
       }
-    } else if (action.result?.replyWriteStarted === true || ["received", "processing"].includes(action.status) ||
-      (action.status === "failed" && (action.result?.retryable === true || action.result?.code === "publication_failed")) ||
-      // A later authorization denial cannot disprove an earlier ambiguous write.
-      (action.status === "cancelled" && Number(action.result?.attempts ?? 0) > 1)) {
+    } else if (githubPublicationMayHaveWritten(action)) {
       unsettled = true;
     }
   }

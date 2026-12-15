@@ -202,7 +202,13 @@ or a changed head does not satisfy the example rule. Reuse an eligible confirmed
 assessment instead of publishing it again only to change status.
 
 A finite discussion reply can finish after confirmed publication when no assigned
-work remains. It does not need a new assessment or score. Use a response wait
+work remains. For a native turn answering an inline review comment, Paperclip
+requires a confirmed reply to the original message in its thread before it accepts
+a done report. This also applies when a board follow-up inherits authority to
+reply to that message. An assessment finding in another thread leaves the
+original reply outstanding.
+The thread can receive replies after the pull request closes or merges. An
+ordinary discussion reply leaves the review score as it was. Use a response wait
 only for an authorized reply or later review that the assignment still needs.
 Timed checks require a saved monitor. An open PR or an available continuation
 alone is not a reason to wait. GitHub's merge requirements remain separate.

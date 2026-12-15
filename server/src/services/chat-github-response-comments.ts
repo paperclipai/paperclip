@@ -24,7 +24,7 @@ import { stageGitHubDeliveryReceiptRemoval } from "./chat-receipt-reactions.js";
 import { logActivity } from "./activity-log.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
-import { isMainPullResponse, legacyPullResponseMarkers, pullResponseMarker, requestResponseMarker,
+import { githubResponseActionKey, isMainPullResponse, legacyPullResponseMarkers, pullResponseMarker, requestResponseMarker,
   retireLegacyResponsePlaceholder, stagePullResponse, type GitHubResponseSource } from "./chat-channels/github/response-target.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -34,7 +34,6 @@ type Source = GitHubResponseSource;
 type Comment = { id: number; body?: string; html_url: string; user?: { login?: string } };
 const generation = (endpoint: Source["endpoint"]) => (endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
 const stoppedAcknowledgement = Symbol("stopped GitHub acknowledgement");
-const actionKey = (deliveryId: string) => `github_response:${deliveryId}`;
 const statusMarker = "<!-- paperclip-response-kind:status -->";
 // The complete status notices posted before the kind marker existed.
 const legacyStatusBodies = new Set(["Work is paused. Your request is saved. See the Paperclip task for details.",
@@ -71,7 +70,7 @@ async function findResponseComment(source: Source, api: Api, legacyMarkers: stri
 async function stageResponse(db: Db, source: Source) {
   const lookup = () => db.select().from(chatActions).where(and(
     eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
-    eq(chatActions.providerActionId, actionKey(source.delivery.id)),
+    eq(chatActions.providerActionId, githubResponseActionKey(source.delivery.id)),
   )).then(rows => rows[0]);
   const existing = await lookup();
   const response = existing ?? await db.transaction(async tx => {
@@ -80,7 +79,7 @@ async function stageResponse(db: Db, source: Source) {
       companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
       conversationId: source.conversation.id, deliveryId: source.delivery.id,
       principalId: source.delivery.principalId, kind: "github_response_comment",
-      providerActionId: actionKey(source.delivery.id),
+      providerActionId: githubResponseActionKey(source.delivery.id),
       payload: { botExternalId: source.endpoint.botExternalId, agentId: source.endpoint.assignedAgentId },
       status: "received",
     }).onConflictDoNothing().returning();
@@ -95,7 +94,7 @@ async function stageResponse(db: Db, source: Source) {
 
 export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
-  input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
+  input: { body: string; final: boolean; replyRunId?: string; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
     status?: boolean },
   assertCurrent: () => Promise<void>,
@@ -198,6 +197,7 @@ export async function writeGitHubResponseComment(
     }, updatedAt: new Date() }).where(eq(chatActions.id, target.id));
     await tx.update(chatActions).set({ status: "processed", result: {
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
+      ...(source.replyId && input.final && input.replyRunId ? { replyRunId: input.replyRunId } : {}),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
     if (input.final || alreadyFinal) {
@@ -449,7 +449,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         await writeGitHubResponseComment(db, sibling, api, lease, {
           body: link.deliveryId === primary.delivery.id
             ? `Review complete. See the [review finding](${receipt.url}).`
-            : `Handled with the [response to this request](${receipt.url}).`, final: true, versionAt: new Date(),
+            : `Handled with the [response to this request](${receipt.url}).`, final: true, replyRunId: input.runId, versionAt: new Date(),
         }, async () => { await assertCurrent(); await context(link.deliveryId!); });
       } catch (error) {
         const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;
