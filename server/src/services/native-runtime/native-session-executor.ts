@@ -14346,6 +14346,7 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
         throw error;
       }
@@ -14366,6 +14367,7 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
         throw error;
       }
@@ -15050,6 +15052,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (taskSettleScope)
           await trace.end(taskSettleScope, { outcome: "failed" });
+        await attemptFailureStep(() => controlPlane.flushEventPersistenceObservers());
         await trace.finish("failed");
       });
       throw error;
@@ -15341,6 +15344,7 @@ async function executePaperclipNativeSessionAttempt(
         terminal.runTerminalState === "succeeded" ? "ok" : "failed",
     });
   }
+  await controlPlane.flushEventPersistenceObservers().catch(() => {});
   await trace.finish(
     terminal.runTerminalState === "succeeded" ? "ok" : "failed",
   );
