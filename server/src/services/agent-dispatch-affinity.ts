@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { currentControllerBootId } from "./controller-process-identity.js";
+import {
+  currentControllerBootId,
+  currentProcessSpaceHash,
+  processExists,
+  UNKNOWN_PROCESS_SPACE,
+} from "./controller-process-identity.js";
 
 export const AGENT_DISPATCH_AFFINITY_CACHE_TTL_MS = 2_000;
 const AFFINITY_HASH_DOMAIN = "paperclip:agent-dispatch-affinity:v1\0";
@@ -19,9 +24,15 @@ export type AgentDispatchAffinityDecision = {
 };
 
 export type ListLiveDispatchingBootIdsOptions = {
+  /** Optional explicit cohort filter; idle non-stopped/non-fenced siblings in this cohort stay eligible. */
+  cohortId?: string | null;
   /** Optional raw process-space filter (strips any fallback cohort suffix). */
   processSpace?: string | null;
   excludeBootIds?: readonly string[];
+  /** Local process-space override for tests (defaults to `currentProcessSpaceHash()`). */
+  localProcessSpace?: string;
+  /** OS PID liveness probe for same-host sibling checks (defaults to `processExists`). */
+  isProcessAlive?: (pid: number) => boolean;
 };
 
 export type ResolveAgentDispatchAffinityOptions = ListLiveDispatchingBootIdsOptions & {
@@ -31,7 +42,10 @@ export type ResolveAgentDispatchAffinityOptions = ListLiveDispatchingBootIdsOpti
 export type AgentDispatchAffinityOptions = {
   db: Db;
   bootId?: string;
+  cohortId?: string | null;
   processSpace?: string | null;
+  localProcessSpace?: string;
+  isProcessAlive?: (pid: number) => boolean;
   cacheTtlMs?: number;
   now?: () => number;
 };
@@ -46,6 +60,23 @@ function normalizeBootIds(liveBootIds: readonly string[]): string[] {
     normalized.push(bootId);
   }
   return normalized;
+}
+
+function stripCohortSuffix(processSpace: string): string {
+  const index = processSpace.indexOf(COHORT_PROCESS_SPACE_DELIMITER);
+  return index >= 0 ? processSpace.slice(0, index) : processSpace;
+}
+
+function decodeCohortSuffix(processSpace: string): string | null {
+  const index = processSpace.indexOf(COHORT_PROCESS_SPACE_DELIMITER);
+  if (index < 0) return null;
+  const encoded = processSpace.slice(index + COHORT_PROCESS_SPACE_DELIMITER.length);
+  if (!encoded) return null;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return encoded;
+  }
 }
 
 /**
@@ -101,51 +132,85 @@ export function selectPreferredDispatchBootId(agentId: string, liveBootIds: read
   return bestBootId;
 }
 
+type LiveDispatchCandidateRow = {
+  bootId: string;
+  processSpace: string;
+  pid: number;
+  leaseActive: boolean;
+  nativeCohortId: string | null;
+};
+
 /**
  * Queries live, non-fenced, non-stopped dispatching `controller_instances` rows.
  *
- * A dispatching worker is considered live while:
+ * A dispatching worker is considered eligible while:
  * - `stopped_at is null and fenced_at is null`
  * - `dispatching_at is not null` (excludes non-dispatching `web`-only rows)
  * - `dispatch_lease_expires_at is not null` (draining/released workers clear it to NULL)
- * - `(dispatch_lease_expires_at > now() or lease_expires_at > now())`
- *   This covers both freshly booted workers (before their first stamped run extends
- *   `lease_expires_at`) and steady-state workers whose handover lease lapsed without an
- *   older deployment cohort while their controller lease stays live (sleep-safe).
+ * - And one of:
+ *   1. It shares this worker's readable local `process_space` and its OS PID is still alive
+ *      (keeps healthy idle same-host siblings eligible after leases lapse during DB sleep,
+ *      while immediately excluding crashed local PIDs).
+ *   2. An explicit `cohortId` filter is active and the row belongs to that cohort
+ *      (keeps healthy idle same-cohort remote siblings eligible across idle sleep so they
+ *      can transition idle-to-busy without starvation; stops, drains, and fences exclude them).
+ *   3. Its handover or controller lease is currently active (`dispatch_lease_expires_at > now()
+ *      or lease_expires_at > now()`), expiring out unscoped foreign rows automatically.
  */
 export async function listLiveDispatchingBootIds(
   db: Db,
   options: ListLiveDispatchingBootIdsOptions = {},
 ): Promise<string[]> {
-  const processSpace = options.processSpace?.trim() || null;
-  const rows = await db.execute<{ bootId: string }>(
-    processSpace
-      ? sql`
-        select boot_id as "bootId"
-        from controller_instances
-        where stopped_at is null
-          and fenced_at is null
-          and dispatching_at is not null
-          and dispatch_lease_expires_at is not null
-          and (dispatch_lease_expires_at > now() or lease_expires_at > now())
-          and split_part(process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1) = ${processSpace}
-        order by epoch asc, boot_id asc`
-      : sql`
-        select boot_id as "bootId"
-        from controller_instances
-        where stopped_at is null
-          and fenced_at is null
-          and dispatching_at is not null
-          and dispatch_lease_expires_at is not null
-          and (dispatch_lease_expires_at > now() or lease_expires_at > now())
-        order by epoch asc, boot_id asc`,
-  ) as unknown as Array<{ bootId: string }>;
+  const cohortFilter = options.cohortId?.trim() || null;
+  const processSpaceFilter = options.processSpace?.trim() ? stripCohortSuffix(options.processSpace.trim()) : null;
+  const localSpace = options.localProcessSpace ?? currentProcessSpaceHash();
+  const isAlive = options.isProcessAlive ?? processExists;
+
+  const rows = await db.execute<LiveDispatchCandidateRow>(sql`
+    select
+      boot_id as "bootId",
+      process_space as "processSpace",
+      pid,
+      (dispatch_lease_expires_at > now() or lease_expires_at > now()) as "leaseActive",
+      nullif(to_jsonb(controller_instances)->>'cohort_id', '') as "nativeCohortId"
+    from controller_instances
+    where stopped_at is null
+      and fenced_at is null
+      and dispatching_at is not null
+      and dispatch_lease_expires_at is not null
+    order by epoch asc, boot_id asc`,
+  ) as unknown as LiveDispatchCandidateRow[];
+
   const excluded = options.excludeBootIds?.length ? new Set(options.excludeBootIds) : null;
   const result: string[] = [];
   for (const row of rows) {
     if (!row?.bootId) continue;
     if (excluded?.has(row.bootId)) continue;
-    result.push(row.bootId);
+
+    const rawSpace = stripCohortSuffix(row.processSpace ?? "");
+    const rowCohort = row.nativeCohortId?.trim() || decodeCohortSuffix(row.processSpace ?? "");
+
+    if (cohortFilter && rowCohort !== cohortFilter) continue;
+    if (processSpaceFilter && rawSpace !== processSpaceFilter) continue;
+
+    const isSameLocalSpace =
+      localSpace !== UNKNOWN_PROCESS_SPACE && rawSpace.length > 0 && rawSpace === localSpace;
+    if (isSameLocalSpace) {
+      if (!Number.isInteger(row.pid) || row.pid <= 0 || !isAlive(row.pid)) continue;
+      result.push(row.bootId);
+      continue;
+    }
+
+    if (cohortFilter) {
+      // Same explicit cohort in another container: healthy idle siblings stay selectable
+      // until stopped, fenced, or drained (dispatch_lease_expires_at cleared).
+      result.push(row.bootId);
+      continue;
+    }
+
+    if (row.leaseActive) {
+      result.push(row.bootId);
+    }
   }
   return result;
 }
@@ -201,7 +266,10 @@ export async function resolveAgentDispatchAffinity(
 export function createAgentDispatchAffinity(options: AgentDispatchAffinityOptions) {
   const { db } = options;
   const localBootId = options.bootId ?? currentControllerBootId();
+  const cohortId = options.cohortId ?? null;
   const processSpace = options.processSpace ?? null;
+  const localProcessSpace = options.localProcessSpace;
+  const isProcessAlive = options.isProcessAlive;
   const cacheTtlMs = Math.max(0, options.cacheTtlMs ?? AGENT_DISPATCH_AFFINITY_CACHE_TTL_MS);
   const now = options.now ?? (() => Date.now());
 
@@ -219,7 +287,12 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
       return inFlight.promise;
     }
     const generation = cacheGeneration;
-    const promise = listLiveDispatchingBootIds(db, { processSpace }).then(
+    const promise = listLiveDispatchingBootIds(db, {
+      cohortId,
+      processSpace,
+      localProcessSpace,
+      isProcessAlive,
+    }).then(
       (bootIds) => {
         if (generation === cacheGeneration) {
           cachedBootIds = bootIds;

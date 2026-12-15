@@ -5,7 +5,14 @@ import { controllerInstances, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import {
+  getRegisteredAgentDispatchAffinity,
+  getRegisteredAgentDispatchDb,
+  registerAgentDispatchAffinity,
+  registerAgentDispatchDb,
+} from "./agent-start-lock.js";
+import {
   createRunStartHandover,
+  registerRunStartHandover,
   resolveRunStartHandoverCohort,
   type RunStartHandover,
 } from "./run-start-handover.js";
@@ -31,7 +38,7 @@ function createTestCoordinator() {
 }
 
 describe("resolveRunStartHandoverCohort", () => {
-  it("resolves explicit cohort IDs and same-host multi-worker env flags cleanly", () => {
+  it("resolves generic cohort IDs and same-host multi-worker env flags without platform-specific defaults", () => {
     expect(resolveRunStartHandoverCohort({ env: {} })).toEqual({
       cohortId: null,
       sameHostMultiWorker: false,
@@ -47,6 +54,7 @@ describe("resolveRunStartHandoverCohort", () => {
       cohortId: "cohort-explicit",
       sameHostMultiWorker: false,
     });
+    // Platform-specific env vars must NOT activate cohort behavior in Core directly.
     expect(
       resolveRunStartHandoverCohort({
         env: {
@@ -55,7 +63,7 @@ describe("resolveRunStartHandoverCohort", () => {
         },
       }),
     ).toEqual({
-      cohortId: "railway-dep-1",
+      cohortId: null,
       sameHostMultiWorker: false,
     });
     expect(
@@ -70,7 +78,7 @@ describe("resolveRunStartHandoverCohort", () => {
       resolveRunStartHandoverCohort({
         cohortId: "override-cohort",
         sameHostMultiWorker: true,
-        env: { RAILWAY_DEPLOYMENT_ID: "ignored" },
+        env: { PAPERCLIP_CONTROLLER_COHORT_ID: "ignored" },
       }),
     ).toEqual({
       cohortId: "override-cohort",
@@ -94,6 +102,9 @@ dbSuite("run-start-handover sibling cohort awareness", () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
+    registerRunStartHandover(null);
+    registerAgentDispatchDb(null);
+    registerAgentDispatchAffinity(null);
     while (activeHandovers.length > 0) {
       await activeHandovers.pop()!.stop();
     }
@@ -346,5 +357,27 @@ dbSuite("run-start-handover sibling cohort awareness", () => {
     } finally {
       await db.execute(sql`alter table controller_instances drop column if exists cohort_id`);
     }
+  });
+
+  it("automatically wires and cleans up agent dispatch DB lock and soft affinity when registering a cohort-active handover", async () => {
+    vi.stubEnv("PAPERCLIP_CONTROLLER_COHORT_ID", "");
+    vi.stubEnv("PAPERCLIP_MULTI_WORKER_SAME_HOST", "");
+
+    // Single-worker default handover must NOT register DB lock or affinity (preserves N=1 zero-SQL path).
+    const single = makeHandover({ bootId: "wire-single", processSpace: "host-single" });
+    registerRunStartHandover(single.handover);
+    expect(getRegisteredAgentDispatchDb()).toBeNull();
+    expect(getRegisteredAgentDispatchAffinity()).toBeNull();
+
+    // Cohort-active handover automatically wires BOTH DB lock and soft affinity on registration.
+    const cohortWorker = makeHandover({ bootId: "wire-cohort-1", processSpace: "host-multi", cohortId: "deploy-wire-v1" });
+    registerRunStartHandover(cohortWorker.handover);
+    expect(getRegisteredAgentDispatchDb()).toBe(db);
+    expect(getRegisteredAgentDispatchAffinity()).not.toBeNull();
+
+    // Stopping the active handover cleanly unregisters both dispatch guards.
+    await cohortWorker.handover.stop();
+    expect(getRegisteredAgentDispatchDb()).toBeNull();
+    expect(getRegisteredAgentDispatchAffinity()).toBeNull();
   });
 });

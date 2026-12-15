@@ -5,7 +5,12 @@ import { logger } from "../middleware/logger.js";
 
 export const AGENT_DISPATCH_PASS_DEADLINE_MS = 60_000;
 export const AGENT_DISPATCH_LOCK_NAMESPACE = "agent_dispatch";
+export const AGENT_DISPATCH_SOFT_AFFINITY_DEFER_MS = 25;
 const ABORT_RELEASE_FALLBACK_MS = 1_500;
+
+export type AgentDispatchAffinityResolver = {
+  resolve(agentId: string): Promise<{ isLocal: boolean; singleWorkerFastPath: boolean }>;
+};
 
 export type AgentDispatchPass<R, T> = {
   request: R;
@@ -15,6 +20,10 @@ export type AgentDispatchPass<R, T> = {
   track?(pass: Promise<unknown>): void;
   /** Optional DB override for cross-process locking (`null` disables DB lock even if registered). */
   db?: Db | null;
+  /** Optional soft-affinity resolver override (`null` disables affinity stagger even if registered). */
+  affinity?: AgentDispatchAffinityResolver | null;
+  /** Milliseconds a non-preferred worker yields before attempting the DB lock (default 25 ms). */
+  softAffinityDeferMs?: number;
 };
 
 export type AgentDispatchDbLockResult<T> =
@@ -28,6 +37,8 @@ type AgentDispatchState = { followUp: FollowUp | null; startedAtMs: number; expi
 const dispatchStates = new Map<string, AgentDispatchState>();
 const dispatchingAgent = new AsyncLocalStorage<string>();
 let registeredDispatchDb: Db | null = null;
+let registeredDispatchAffinity: AgentDispatchAffinityResolver | null = null;
+let registeredSoftAffinityDeferMs = AGENT_DISPATCH_SOFT_AFFINITY_DEFER_MS;
 
 class AgentDispatchLockAbortSentinel extends Error {
   constructor() {
@@ -60,6 +71,24 @@ export function getRegisteredAgentDispatchDb(): Db | null {
   return registeredDispatchDb;
 }
 
+/**
+ * Registers the process-wide soft-affinity resolver used when cross-process DB
+ * dispatch locking is active. Non-preferred workers yield briefly so the
+ * preferred worker claims warm-session locality first, while still taking over
+ * automatically if the preferred worker does not claim the lock.
+ */
+export function registerAgentDispatchAffinity(
+  affinity: AgentDispatchAffinityResolver | null,
+  options: { deferMs?: number } = {},
+): void {
+  registeredDispatchAffinity = affinity;
+  registeredSoftAffinityDeferMs = Math.max(0, options.deferMs ?? AGENT_DISPATCH_SOFT_AFFINITY_DEFER_MS);
+}
+
+export function getRegisteredAgentDispatchAffinity(): AgentDispatchAffinityResolver | null {
+  return registeredDispatchAffinity;
+}
+
 export function agentDispatchLockKey(agentId: string): string {
   return `${AGENT_DISPATCH_LOCK_NAMESPACE}:${agentId}`;
 }
@@ -83,6 +112,23 @@ async function raceWithAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
+}
+
+async function delayWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  if (ms <= 0) return true;
+  return await new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -160,6 +206,8 @@ export function dispatchForAgent<R, T>(agentId: string, spec: AgentDispatchPass<
 
 function startPass<R, T>(agentId: string, spec: AgentDispatchPass<R, T>, request: R): Promise<T> {
   const db = spec.db !== undefined ? spec.db : registeredDispatchDb;
+  const affinity = spec.affinity !== undefined ? spec.affinity : registeredDispatchAffinity;
+  const deferMs = Math.max(0, spec.softAffinityDeferMs ?? registeredSoftAffinityDeferMs);
   const controller = new AbortController();
   const expired = deferred<void>();
   const state: AgentDispatchState = { followUp: null, startedAtMs: performance.now(), expire: () => expire() };
@@ -195,26 +243,68 @@ function startPass<R, T>(agentId: string, spec: AgentDispatchPass<R, T>, request
   };
   const deadline = setTimeout(expire, AGENT_DISPATCH_PASS_DEADLINE_MS);
   deadline.unref?.();
-  const pass = db
-    ? tryAcquireAgentDispatchDbLock(
-        db,
+
+  const runDbLockedPass = async (): Promise<T> => {
+    const activeRun: { promise: Promise<{ value: T; settle?: () => Promise<void> }> | null } = { promise: null };
+    try {
+      if (affinity) {
+        let decision: { isLocal: boolean; singleWorkerFastPath: boolean } | null = null;
+        try {
+          decision = await raceWithAbort(affinity.resolve(agentId), controller.signal);
+        } catch (err) {
+          if (err instanceof AgentDispatchLockAbortSentinel) {
+            clearTimeout(deadline);
+            release();
+            return spec.idle;
+          }
+          logger.warn({ err, agentId }, "agent dispatch affinity check failed; proceeding to DB lock");
+        }
+        if (decision && !decision.singleWorkerFastPath && !decision.isLocal && deferMs > 0) {
+          const completed = await delayWithAbort(deferMs, controller.signal);
+          if (!completed) {
+            clearTimeout(deadline);
+            release();
+            return spec.idle;
+          }
+        }
+      }
+      const lockResult = await tryAcquireAgentDispatchDbLock(
+        db!,
         agentId,
-        () => dispatchingAgent.run(agentId, () => spec.run(request, controller.signal)),
+        () => {
+          activeRun.promise = dispatchingAgent.run(agentId, () => spec.run(request, controller.signal));
+          return activeRun.promise;
+        },
         { signal: controller.signal },
-      ).then(
-        async (lockResult) => {
-          clearTimeout(deadline);
-          release();
-          if (!lockResult.acquired) return spec.idle;
-          if (lockResult.value.settle) await outsideAgentDispatch(lockResult.value.settle);
-          return lockResult.value.value;
-        },
-        (err: unknown) => {
-          clearTimeout(deadline);
-          release();
-          throw err;
-        },
-      )
+      );
+      clearTimeout(deadline);
+      release();
+      if (!lockResult.acquired) {
+        // Preserve deferred cleanup (e.g. post-commit effects and cancellations) if a slow
+        // callback finishes after the deadline already aborted and released the DB lock.
+        if (lockResult.reason === "aborted" && activeRun.promise) {
+          void activeRun.promise.then(
+            async ({ settle }) => {
+              if (settle) await outsideAgentDispatch(settle);
+            },
+            () => undefined,
+          ).catch((settleErr: unknown) => {
+            logger.warn({ err: settleErr, agentId }, "deferred settle failed after aborted agent dispatch pass");
+          });
+        }
+        return spec.idle;
+      }
+      if (lockResult.value.settle) await outsideAgentDispatch(lockResult.value.settle);
+      return lockResult.value.value;
+    } catch (err) {
+      clearTimeout(deadline);
+      release();
+      throw err;
+    }
+  };
+
+  const pass = db
+    ? runDbLockedPass()
     : dispatchingAgent.run(agentId, () => spec.run(request, controller.signal)).then(
         async ({ value, settle }) => {
           clearTimeout(deadline);

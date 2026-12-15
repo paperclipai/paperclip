@@ -85,6 +85,7 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
   async function insertWorker(input: {
     bootId: string;
     processSpace?: string;
+    pid?: number;
     dispatching?: boolean;
     dispatchLeaseMs?: number | null;
     leaseMs?: number;
@@ -101,7 +102,7 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
     await db.insert(controllerInstances).values({
       bootId: input.bootId,
       processSpace: input.processSpace ?? "container-a",
-      pid: 1001,
+      pid: input.pid ?? 1001,
       leaseExpiresAt,
       dispatchingAt,
       dispatchLeaseExpiresAt,
@@ -269,5 +270,59 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
       isLocal: true,
       singleWorkerFastPath: true,
     });
+  });
+
+  it("keeps healthy idle siblings selectable for idle-to-busy transitions while excluding crashed local PIDs and drained/stopped cohort peers", async () => {
+    // 1. Same-host idle-to-busy: busy sibling has active lease; healthy idle sibling has both
+    // handover & controller leases lapsed in the past (after DB sleep) with a live OS PID;
+    // crashed sibling has a dead PID and must be excluded immediately.
+    await insertWorker({ bootId: "host-busy", processSpace: "host-1", pid: 2001, dispatchLeaseMs: -60_000, leaseMs: 60_000 });
+    await insertWorker({ bootId: "host-idle", processSpace: "host-1", pid: 2002, dispatchLeaseMs: -60_000, leaseMs: -60_000 });
+    await insertWorker({ bootId: "host-crashed", processSpace: "host-1", pid: 2003, dispatchLeaseMs: 20_000, leaseMs: 60_000 });
+
+    const livePids = new Set([2001, 2002]);
+    const sameHostLive = await listLiveDispatchingBootIds(db, {
+      processSpace: "host-1",
+      localProcessSpace: "host-1",
+      isProcessAlive: (pid) => livePids.has(pid),
+    });
+    expect(sameHostLive).toEqual(["host-busy", "host-idle"]);
+
+    // Verify idle sibling receives its HRW share of agents (can transition idle-to-busy)
+    let idleSelected = 0;
+    for (let i = 0; i < 40; i += 1) {
+      const decision = await resolveAgentDispatchAffinity(db, `idle-to-busy-agent-${i}`, {
+        bootId: "host-idle",
+        processSpace: "host-1",
+        localProcessSpace: "host-1",
+        isProcessAlive: (pid) => livePids.has(pid),
+      });
+      if (decision.isLocal) idleSelected += 1;
+    }
+    expect(idleSelected).toBeGreaterThan(5);
+
+    // 2. Remote same-cohort idle-to-busy: remote sibling in cohort "cohort-a" has both leases
+    // lapsed after idle sleep (stopped_at=null, fenced_at=null, dispatch_lease_expires_at!=null).
+    await db.delete(controllerInstances);
+    await insertWorker({ bootId: "cohort-busy", processSpace: "remote-1|cohort:cohort-a", dispatchLeaseMs: -60_000, leaseMs: 60_000 });
+    await insertWorker({ bootId: "cohort-idle", processSpace: "remote-2|cohort:cohort-a", dispatchLeaseMs: -60_000, leaseMs: -60_000 });
+    await insertWorker({ bootId: "cohort-other", processSpace: "remote-3|cohort:cohort-b", dispatchLeaseMs: 20_000, leaseMs: 60_000 });
+
+    const cohortLive = await listLiveDispatchingBootIds(db, {
+      cohortId: "cohort-a",
+      localProcessSpace: "local-viewer-space",
+    });
+    expect(cohortLive).toEqual(["cohort-busy", "cohort-idle"]);
+
+    // Draining (dispatch_lease_expires_at = null) or stopping immediately excludes the idle cohort peer
+    await db
+      .update(controllerInstances)
+      .set({ dispatchLeaseExpiresAt: null })
+      .where(eq(controllerInstances.bootId, "cohort-idle"));
+    const afterDrain = await listLiveDispatchingBootIds(db, {
+      cohortId: "cohort-a",
+      localProcessSpace: "local-viewer-space",
+    });
+    expect(afterDrain).toEqual(["cohort-busy"]);
   });
 });

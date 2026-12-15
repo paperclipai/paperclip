@@ -6,8 +6,10 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import {
   AGENT_DISPATCH_PASS_DEADLINE_MS,
   dispatchForAgent,
+  getRegisteredAgentDispatchAffinity,
   getRegisteredAgentDispatchDb,
   isAgentDispatchActive,
+  registerAgentDispatchAffinity,
   registerAgentDispatchDb,
   tryAcquireAgentDispatchDbLock,
   type AgentDispatchPass,
@@ -178,11 +180,13 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
 
   afterEach(() => {
     registerAgentDispatchDb(null);
+    registerAgentDispatchAffinity(null);
     vi.useRealTimers();
   });
 
   afterAll(async () => {
     registerAgentDispatchDb(null);
+    registerAgentDispatchAffinity(null);
     await temporary?.cleanup();
   });
 
@@ -396,5 +400,100 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
       sql`select count(*)::text as count from pg_locks where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())`,
     ) as unknown as Array<{ count: string }>;
     expect(Number(lockRows[0]?.count ?? 0)).toBe(0);
+  });
+
+  it("preserves deferred settle cleanup when a slow DB-locked pass finishes after its deadline aborts", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    const agentId = randomUUID();
+    registerAgentDispatchDb(workerADb);
+
+    const entered = gate();
+    const finishSlowRun = gate();
+    const settled = gate();
+    const events: string[] = [];
+
+    const firstPass = dispatchForAgent(agentId, {
+      request: "slow",
+      idle: "idle",
+      merge: (_c, n) => n,
+      async run() {
+        entered.open();
+        await finishSlowRun.opened;
+        return {
+          value: "late-value",
+          settle: async () => {
+            events.push(`settle:active=${isAgentDispatchActive(agentId)}`);
+            settled.open();
+          },
+        };
+      },
+    });
+    await entered.opened;
+
+    // Trigger deadline expiry via performance clock; pass 1 aborts and releases the DB lock,
+    // letting pass 2 run immediately.
+    vi.advanceTimersByTime(AGENT_DISPATCH_PASS_DEADLINE_MS);
+    const secondPass = dispatchForAgent(agentId, {
+      request: "next",
+      idle: "idle",
+      merge: (_c, n) => n,
+      async run() {
+        events.push("pass-2-ran");
+        return { value: "pass-2" };
+      },
+    });
+
+    expect(await firstPass).toBe("idle");
+    expect(await secondPass).toBe("pass-2");
+
+    // Now the slow pass finally finishes: its settle callback MUST still execute cleanly.
+    finishSlowRun.open();
+    await settled.opened;
+    expect(events).toEqual(["pass-2-ran", "settle:active=false"]);
+  });
+
+  it("staggers non-preferred workers via soft affinity so the preferred worker claims first while still taking over if preferred is absent", async () => {
+    const agentId = randomUUID();
+    registerAgentDispatchDb(workerADb);
+    const nonPreferredAffinity = {
+      resolve: vi.fn(async () => ({ isLocal: false, singleWorkerFastPath: false })),
+    };
+    registerAgentDispatchAffinity(nonPreferredAffinity, { deferMs: 40 });
+    expect(getRegisteredAgentDispatchAffinity()).toBe(nonPreferredAffinity);
+
+    // Non-preferred worker yields 40ms; preferred worker (workerBDb) claims immediately and wins.
+    const preferredEntered = gate();
+    const preferredRelease = gate();
+    let nonPreferredRan = false;
+    const nonPreferredPass = dispatchForAgent(agentId, {
+      request: "non-preferred",
+      idle: "skipped",
+      merge: (_c, n) => n,
+      async run() {
+        nonPreferredRan = true;
+        return { value: "non-preferred-ran" };
+      },
+    });
+    const preferredLock = tryAcquireAgentDispatchDbLock(workerBDb, agentId, async () => {
+      preferredEntered.open();
+      await preferredRelease.opened;
+      return "preferred-won";
+    });
+    await preferredEntered.opened;
+    expect(await nonPreferredPass).toBe("skipped");
+    expect(nonPreferredRan).toBe(false);
+    preferredRelease.open();
+    expect(await preferredLock).toEqual({ acquired: true, value: "preferred-won" });
+
+    // If preferred worker does NOT claim the lock, non-preferred worker still takes over after deferMs.
+    const fallbackResult = await dispatchForAgent(agentId, {
+      request: "fallback",
+      idle: "skipped",
+      merge: (_c, n) => n,
+      async run() {
+        return { value: "fallback-ran" };
+      },
+    });
+    expect(fallbackResult).toBe("fallback-ran");
   });
 });
