@@ -51,10 +51,13 @@ describe("nocodb REST connector", () => {
     const writeTools = [
       "nocodb_create_record",
       "nocodb_update_record",
-      "nocodb_delete_record",
     ];
     for (const tool of NOCODB_TOOLS) {
-      const expectedRisk = readTools.includes(tool.name) ? "read" : "write";
+      const expectedRisk = readTools.includes(tool.name)
+        ? "read"
+        : tool.name === "nocodb_delete_record"
+          ? "destructive"
+          : "write";
       expect(nocodbRisk(tool.name)).toBe(expectedRisk);
       expect(
         isCurrentNocoDbCatalogEntry({
@@ -66,6 +69,7 @@ describe("nocodb REST connector", () => {
       ).toBe(true);
     }
     expect(writeTools.every((n) => nocodbRisk(n) === "write")).toBe(true);
+    expect(nocodbRisk("nocodb_delete_record")).toBe("destructive");
     expect(
       isCurrentNocoDbCatalogEntry({
         toolName: "nocodb_list_workspaces",

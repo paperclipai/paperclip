@@ -30,10 +30,11 @@
     ],
     "write": [
       "nocodb_create_record",
-      "nocodb_update_record",
-      "nocodb_delete_record"
+      "nocodb_update_record"
     ],
-    "destructive": []
+    "destructive": [
+      "nocodb_delete_record"
+    ]
   },
   "agentInstructions": {
     "id": "nocodb-default-v1",

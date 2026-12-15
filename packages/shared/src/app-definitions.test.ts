@@ -5465,7 +5465,8 @@ it("exposes Baserow in the app store with Allowed read/write defaults", () => {
   expect(app!.methods[0]?.transport).toBe("rest_api");
   expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://api.baserow.io");
   expect(app!.reviewedTools?.read).toHaveLength(3);
-  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.destructive).toEqual(["baserow_delete_row"]);
   expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.agentInstructions?.id).toBe("baserow-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
@@ -5479,7 +5480,8 @@ it("exposes NocoDB in the app store with Allowed read/write defaults", () => {
   expect(app!.methods[0]?.transport).toBe("rest_api");
   expect(app!.methods[0]?.auth).toBe("api_key");
   expect(app!.reviewedTools?.read).toHaveLength(5);
-  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.destructive).toEqual(["nocodb_delete_record"]);
   expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.agentInstructions?.id).toBe("nocodb-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });

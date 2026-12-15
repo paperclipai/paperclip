@@ -93,7 +93,7 @@ export const baserowOperations = [
     "delete_row",
     "Delete Baserow row",
     "Permanently move an existing row in a Baserow table to trash by table ID and row ID.",
-    "write",
+    "destructive",
     z.object({
       tableId: positiveId.describe("Numeric Baserow table ID."),
       rowId: positiveId.describe("Numeric row ID."),

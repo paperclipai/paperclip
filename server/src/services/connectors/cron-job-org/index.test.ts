@@ -43,7 +43,8 @@ describe("cron-job-org REST connector", () => {
 
     expect(CRON_JOB_ORG_TOOLS).toHaveLength(6);
     expect(CRON_JOB_ORG_TOOLS.filter((t) => cronJobOrgRisk(t.name) === "read")).toHaveLength(3);
-    expect(CRON_JOB_ORG_TOOLS.filter((t) => cronJobOrgRisk(t.name) === "write")).toHaveLength(3);
+    expect(CRON_JOB_ORG_TOOLS.filter((t) => cronJobOrgRisk(t.name) === "write")).toHaveLength(2);
+    expect(CRON_JOB_ORG_TOOLS.filter((t) => cronJobOrgRisk(t.name) === "destructive")).toHaveLength(1);
     expect(cronJobOrgRisk("cron_job_org_unknown")).toBe("destructive");
 
     for (const tool of CRON_JOB_ORG_TOOLS) {

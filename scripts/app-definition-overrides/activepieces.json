@@ -18,6 +18,12 @@
   ],
   "docsUrl": "https://www.activepieces.com/docs/ai/mcp",
   "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.activepieces.com/docs/ai/mcp",
+    "quarantineNewEntries": true,
+    "unlisted": "write"
+  },
   "agentInstructions": {
     "id": "activepieces-default-v1",
     "version": 1,

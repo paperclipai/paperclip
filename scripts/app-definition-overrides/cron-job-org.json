@@ -26,10 +26,11 @@
     ],
     "write": [
       "cron_job_org_create_job",
-      "cron_job_org_update_job",
-      "cron_job_org_delete_job"
+      "cron_job_org_update_job"
     ],
-    "destructive": []
+    "destructive": [
+      "cron_job_org_delete_job"
+    ]
   },
   "agentInstructions": {
     "id": "cron-job-org-default-v1",

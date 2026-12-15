@@ -101,7 +101,7 @@ export const nocodbOperations = [
     "delete_record",
     "Delete NocoDB record",
     "Permanently delete a record from a NocoDB table by record ID.",
-    "write",
+    "destructive",
     z.object({
       tableId: idSchema.describe("NocoDB table ID."),
       recordId: recordIdSchema.describe("Primary key ID of the record to delete."),

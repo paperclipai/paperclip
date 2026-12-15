@@ -113,7 +113,7 @@ export const cronJobOrgOperations = [
     "delete_job",
     "Delete cron-job.org job",
     "Delete an existing scheduled cron job by ID.",
-    "write",
+    "destructive",
     z.object({
       jobId: jobIdSchema.describe("Numeric cron-job.org job ID to delete."),
     }).strict(),
