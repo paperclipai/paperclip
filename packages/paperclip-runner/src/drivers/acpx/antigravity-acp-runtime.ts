@@ -106,6 +106,14 @@ function replyConfirmsModel(reply: Json | undefined, requested: string): boolean
   return jsonRecord(jsonRecord(reply).models).currentModelId === requested;
 }
 
+function initialModelConfirmed(selections: Map<string, string>, opened: Json, requested: string): boolean {
+  const reportedModelId = jsonRecord(jsonRecord(opened).models).currentModelId;
+  const hasReportedModel = typeof reportedModelId === "string" && reportedModelId.length > 0;
+  if (hasReportedModel && reportedModelId !== requested) return false;
+  if (selections.has("model")) return confirmedModelMatches(selections, requested);
+  return hasReportedModel;
+}
+
 interface SavedAntigravitySession {
   sessionId: string;
   cwd: string;
@@ -168,10 +176,14 @@ async function applyModelSelection(
       const family = model.slice(0, cut);
       const level = model.slice(cut + 1);
       try {
-        const r1 = await connection.request("session/set_config_option", { sessionId, configId: "model", value: family }, timeoutMs);
-        mergeSelections(r1);
-        const r2 = await connection.request("session/set_config_option", { sessionId, configId: "thought_level", value: level }, timeoutMs);
-        mergeSelections(r2);
+        if (selections.get("model") !== family) {
+          const r1 = await connection.request("session/set_config_option", { sessionId, configId: "model", value: family }, timeoutMs);
+          mergeSelections(r1);
+        }
+        if (selections.get("thought_level") !== level) {
+          const r2 = await connection.request("session/set_config_option", { sessionId, configId: "thought_level", value: level }, timeoutMs);
+          mergeSelections(r2);
+        }
         await connection.drain();
         if (!confirmedModelMatches(selections, model)) {
           await waitForSelection(() => confirmedModelMatches(selections, model), readbackTimeoutMs);
@@ -222,6 +234,9 @@ export async function openAntigravityAcpRuntime(
     });
   };
   const spawnStartedAtMs = performance.now();
+  const savedSessionPromise = options.resumeIdentity !== undefined
+    ? readSavedSession(options.stateDirectory)
+    : null;
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
@@ -334,19 +349,20 @@ export async function openAntigravityAcpRuntime(
       ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
       : undefined;
     let opened: Json;
+    let savedSession: SavedAntigravitySession | null = null;
     if (options.resumeIdentity !== undefined) {
-      const saved = await readSavedSession(options.stateDirectory);
-      if (!saved || saved.cwd !== options.cwd || saved.readOnly !== (options.readOnly === true)) {
+      savedSession = await savedSessionPromise!;
+      if (!savedSession || savedSession.cwd !== options.cwd || savedSession.readOnly !== (options.readOnly === true)) {
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation is missing or changed scope");
       }
       try {
         opened = await connection.request("session/resume", {
-          sessionId: saved.sessionId,
+          sessionId: savedSession.sessionId,
           cwd: options.cwd,
           mcpServers,
           ...(sessionMeta ? { _meta: sessionMeta } : {}),
         }, requestTimeoutMs);
-        sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : saved.sessionId;
+        sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : savedSession.sessionId;
       } catch (error) {
         if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
           throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
@@ -383,30 +399,43 @@ export async function openAntigravityAcpRuntime(
       );
     }
     if (options.readOnly === true) {
-      const modeReply = await connection.request("session/set_mode", { sessionId, modeId: "plan" }, requestTimeoutMs);
-      mergeSelections(modeReply);
-      await connection.drain();
-      const confirmedPlan = await waitForSelection(() => selections.get("mode") === "plan", readbackTimeoutMs);
-      if (!confirmedPlan || selections.get("mode") !== "plan") {
-        throw new AntigravityAcpError(
-          "ANTIGRAVITY_MODE_UNAVAILABLE",
-          "Antigravity could not enter read-only plan mode.",
-          "unknown",
-        );
+      if (selections.get("mode") !== "plan") {
+        const modeReply = await connection.request("session/set_mode", { sessionId, modeId: "plan" }, requestTimeoutMs);
+        mergeSelections(modeReply);
+        await connection.drain();
+        const confirmedPlan = await waitForSelection(() => selections.get("mode") === "plan", readbackTimeoutMs);
+        if (!confirmedPlan || selections.get("mode") !== "plan") {
+          throw new AntigravityAcpError(
+            "ANTIGRAVITY_MODE_UNAVAILABLE",
+            "Antigravity could not enter read-only plan mode.",
+            "unknown",
+          );
+        }
       }
       readOnlyModeBound = true;
     }
-    await applyModelSelection(
-      connection, sessionId, currentModel, requestTimeoutMs, readbackTimeoutMs,
-      selections, mergeSelections, waitForSelection,
-    );
+    if (!initialModelConfirmed(selections, opened, currentModel)) {
+      await applyModelSelection(
+        connection, sessionId, currentModel, requestTimeoutMs, readbackTimeoutMs,
+        selections, mergeSelections, waitForSelection,
+      );
+    }
     options.signal?.throwIfAborted();
-    await writeSavedSession(options.stateDirectory, {
+    const nextSavedSession: SavedAntigravitySession = {
       sessionId,
       cwd: options.cwd,
       model: currentModel,
       readOnly: options.readOnly === true,
-    }).catch(() => undefined);
+    };
+    const savedUnchanged =
+      savedSession !== null &&
+      savedSession.sessionId === nextSavedSession.sessionId &&
+      savedSession.cwd === nextSavedSession.cwd &&
+      savedSession.model === nextSavedSession.model &&
+      savedSession.readOnly === nextSavedSession.readOnly;
+    if (!savedUnchanged) {
+      await writeSavedSession(options.stateDirectory, nextSavedSession).catch(() => undefined);
+    }
     emitBootSpan("acpx.session_open", sessionOpenStartedAtMs);
   } catch (error) {
     options.signal?.removeEventListener("abort", abortAdmission);
