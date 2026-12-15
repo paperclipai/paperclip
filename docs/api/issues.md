@@ -153,6 +153,12 @@ Structured coordination fields on `POST /api/companies/{companyId}/issues` and `
 - `resultSchemaRef`: optional `<name>@<positive-integer>` schema reference (for example `test-report@1`); validated against built-in and company schemas.
 - `schemaBlocks`: optional array of `{ schema, version, data }` blocks (at most 32), combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `description` and validated against registered JSON Schemas.
 
+Duplicate guard on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
+
+- `idempotencyKey`: optional string (1-255 characters), unique per company. A repeat create with the same key returns the original issue with `200`, `deduplicated: true` and `deduplicationReason: "idempotency_key"`, whatever the rest of the body says. Build it from the source of the work, for example `{commentId}:{sliceName}`. On the children route, a key already used under a different parent returns `409` ("Child creation idempotency key belongs to another parent issue").
+- `allowDuplicate`: optional boolean, default `false`. While `false`, a create whose normalized title (trimmed, case-insensitive, runs of whitespace collapsed) matches an open sibling under the same parent created in the last 48 hours returns that sibling with `200`, `deduplicated: true` and `deduplicationReason: "recent_open_title"`. Set `true` to create a second issue with the same title. It does not bypass `idempotencyKey`.
+- A deduplicated response does not log a new creation or wake the assignee again.
+
 ## Update Issue
 
 ```
