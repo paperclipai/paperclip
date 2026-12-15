@@ -381,7 +381,15 @@ export function antigravityCredentialTurn(input: {
 /** Google identity verification can itself rotate a refresh token. Retire the
  * native process before exporting its final token so no live in-memory client
  * can retain an older generation while the connection owner verifies/saves it. */
-export function bindAntigravityCredentialTurn(session: NativeSession, input: Parameters<typeof antigravityCredentialTurn>[0]): NativeSession {
+export function bindAntigravityCredentialTurn(
+  session: NativeSession,
+  input: Parameters<typeof antigravityCredentialTurn>[0] & {
+    /** Durable account cleanup scope for warm sessions that outlive turn 1's disposable managed home. */
+    cleanupScope?: RetainedGoogleCleanupScope;
+    /** Keep the warm session alive across turns and run retire -> saveRotation -> remove on session close. */
+    deferHandoffToClose?: boolean;
+  },
+): NativeSession {
   const callbacks = antigravityCredentialTurn(input);
   const close = session.close.bind(session);
   const detach = session.detachControllerForRestart?.bind(session);
@@ -399,9 +407,15 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
     retired = true;
   };
   let retryHandoff: (() => Promise<void>) | undefined;
-  const retain = () => retryHandoff ??= retainGoogleCredentialCleanupForHome(input.managedHome, {
-    cleanup: handoff, ...(retired ? {} : { retired: retirement, ...(proveRetirement ? { retryRetirement } : {}) }),
-  });
+  const retain = () => {
+    const options = {
+      cleanup: handoff,
+      ...(retired ? {} : { retired: retirement, ...(proveRetirement ? { retryRetirement } : {}) }),
+    };
+    return retryHandoff ??= (input.cleanupScope
+      ? retainGoogleCredentialCleanup({ scope: input.cleanupScope, home: input.managedHome, ...options })
+      : retainGoogleCredentialCleanupForHome(input.managedHome, options));
+  };
   const retire: NativeSession["close"] = options => retirement ??= Promise.resolve().then(() => close(options)).catch(error => {
     if (error && typeof error === "object") proveRetirement = retirementProofs.get(error);
     // close() may be called before the turn-completion callback. It still
@@ -428,7 +442,9 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
     }
   })().finally(() => { handoffRunning = undefined; });
   bindManagedNativeCredentialTurn(session, {
-    copyBack: handoff,
+    // When durable Postgres writeback is bound, keep warm sessions alive across
+    // turns and run the full retire -> saveRotation -> remove handoff on close.
+    copyBack: input.deferHandoffToClose && input.saveRotation ? async () => {} : handoff,
     remove: async () => {
       if (copied && !removed) { await callbacks.remove(); removed = true; }
     },
