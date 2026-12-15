@@ -433,6 +433,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableFreshSessionHandoff: {
+    title: "Fresh session handoff",
+    description:
+      "Add the Fresh session handoff block (recent task history) to the first prompt of a fresh agent session. Off by default: the current request and continuation sections already carry this history.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableRunnerPreviewIngress: {
     title: "Runner Preview Ingress (Deprecated)",
     description:

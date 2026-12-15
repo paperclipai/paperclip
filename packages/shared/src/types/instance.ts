@@ -161,6 +161,12 @@ export interface InstanceExperimentalSettings {
    */
   enableSandboxDuplexBridge: boolean;
   /**
+   * Put the "Fresh session handoff" block back into a fresh session's first
+   * prompt. Default off: the continuation context and evidence sections carry
+   * the same history.
+   */
+  enableFreshSessionHandoff: boolean;
+  /**
    * MCP Tasks: long provider tool calls become durable tasks that survive
    * timeouts, restarts, and deploys. Default off: the extension is not
    * declared, so behavior matches a client without it.

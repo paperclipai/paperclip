@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import { renderNativeSessionHandoff } from "./native-session-handoff.js";
+import { createNativeSessionHandoffLoader, renderNativeSessionHandoff } from "./native-session-handoff.js";
+
+const settings = vi.hoisted(() => ({ enableFreshSessionHandoff: false }));
+vi.mock("../instance-settings.js", () => ({ instanceSettingsService: () => ({ getExperimental: async () => settings }) }));
 
 const modelFacingHistorySources = [
   "../../../../packages/shared/src/types/execution-continuation.ts",
@@ -76,5 +79,30 @@ describe("renderNativeSessionHandoff", () => {
       expect.objectContaining({ id: "c-peer", author: "other_agent", authorAgentId: "agent-peer", body: "PEER NOTE" }),
       expect.objectContaining({ id: "c-own", author: "agent", authorAgentId: "agent-self", body: "OWN REPLY" }),
     ]));
+  });
+});
+
+describe("createNativeSessionHandoffLoader", () => {
+  function load() {
+    const query = { from: () => query, where: () => query, limit: async () => [] };
+    const db = { select: vi.fn(() => query) };
+    const loader = createNativeSessionHandoffLoader({
+      db: db as never, companyId: "company-1", issueId: "issue-1", agentId: "agent-1", before: new Date(),
+    });
+    return { db, packet: loader() };
+  }
+
+  it("leaves the handoff out without reading task history by default", async () => {
+    settings.enableFreshSessionHandoff = false;
+    const { db, packet } = load();
+    expect(await packet).toBeNull();
+    expect(db.select).not.toHaveBeenCalled();
+  });
+
+  it("builds the handoff from task history when the instance setting is on", async () => {
+    settings.enableFreshSessionHandoff = true;
+    const { db, packet } = load();
+    await packet;
+    expect(db.select).toHaveBeenCalled();
   });
 });

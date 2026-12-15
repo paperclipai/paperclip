@@ -103,6 +103,9 @@ export const instanceExperimentalSettingsSchema = z.object({
   // off the host keeps the file bridge for every run with no manifest change and
   // no redeploy. The host reads this per run before it selects the transport.
   enableSandboxDuplexBridge: z.boolean().default(false),
+  // Off leaves the "Fresh session handoff" block out of the
+  // first prompt of a fresh session. On puts it back, without a deploy.
+  enableFreshSessionHandoff: z.boolean().default(false),
   // MCP Tasks (io.modelcontextprotocol/tasks): durable long provider calls.
   // Off: Paperclip never declares the extension, so servers never return tasks.
   enableMcpTasks: z.boolean().default(false),
