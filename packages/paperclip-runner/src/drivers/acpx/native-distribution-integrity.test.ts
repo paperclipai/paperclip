@@ -15,7 +15,7 @@ import { blockingCopilotPeer, directoryFixture, filePrototype, fixture, gate, ha
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...original, open: vi.fn(original.open), rm: vi.fn(original.rm), mkdir: vi.fn(original.mkdir), chmod: vi.fn(original.chmod), rename: vi.fn(original.rename) };
+  return { ...original, copyFile: vi.fn(original.copyFile), open: vi.fn(original.open), rm: vi.fn(original.rm), mkdir: vi.fn(original.mkdir), chmod: vi.fn(original.chmod), rename: vi.fn(original.rename) };
 });
 
 useNativeStoreFixtures();
@@ -708,4 +708,73 @@ describe("native ACPX execution closure", () => {
       await Promise.all(fences.map(server => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))));
     }
   }, 15_000);
+
+  it("verifies sealed target digests on COPYFILE_FICLONE_FORCE success and rejects corrupted clones", async () => {
+    const mib = 1024 * 1024;
+    const { declaration, entries } = await manyFileFixture([5 * mib + 77]);
+    const originalCopyFile = vi.mocked(copyFile).getMockImplementation()!;
+    vi.mocked(copyFile).mockImplementation(async (src, dest) => originalCopyFile(src, dest, constants.COPYFILE_EXCL));
+    try {
+      const created = await createNativeAcpxDistributionSnapshot(declaration, entries);
+      try {
+        const target = join(created.distributionRoot, "file-00");
+        const info = await stat(target);
+        expect(info.mode & 0o777).toBe(0o400);
+        expect(hash(await readFile(target))).toBe(entries.find(e => e.path === "file-00")!.sha256);
+      } finally {
+        await created.commandDirectory.close();
+        await created.snapshot.close();
+      }
+      // Warm reuse succeeds without re-copying.
+      const copyCountBeforeWarm = vi.mocked(copyFile).mock.calls.length;
+      const warm = await createNativeAcpxDistributionSnapshot(declaration, entries);
+      try {
+        expect(vi.mocked(copyFile).mock.calls.length).toBe(copyCountBeforeWarm);
+      } finally {
+        await warm.commandDirectory.close();
+        await warm.snapshot.close();
+      }
+    } finally {
+      vi.mocked(copyFile).mockImplementation(originalCopyFile);
+    }
+
+    // A corrupted clone produced by copyFile is rejected before publishing.
+    const corruptFixture = await manyFileFixture([5 * mib + 19]);
+    vi.mocked(copyFile).mockImplementation(async (_src, dest) => {
+      await writeFile(dest, Buffer.alloc(5 * mib + 19, 0xab), { flag: "wx" });
+    });
+    try {
+      await expect(createNativeAcpxDistributionSnapshot(corruptFixture.declaration, corruptFixture.entries))
+        .rejects.toThrow("digest mismatch: file-00");
+    } finally {
+      vi.mocked(copyFile).mockImplementation(originalCopyFile);
+    }
+  });
+
+  it("short-circuits unsupported reflink probes per closure and verifies multi-chunk streaming fallback", async () => {
+    const mib = 1024 * 1024;
+    const { declaration, entries } = await manyFileFixture([5 * mib + 11, 5 * mib + 23, 5 * mib + 37]);
+    const originalCopyFile = vi.mocked(copyFile).getMockImplementation()!;
+    const callsStart = vi.mocked(copyFile).mock.calls.length;
+    vi.mocked(copyFile).mockImplementation(async () => {
+      const err = new Error("ENOSYS") as NodeJS.ErrnoException;
+      err.code = "ENOSYS";
+      throw err;
+    });
+    try {
+      const created = await createNativeAcpxDistributionSnapshot(declaration, entries);
+      try {
+        for (const entry of entries) {
+          expect(hash(await readFile(join(created.distributionRoot, entry.path)))).toBe(entry.sha256);
+        }
+        // Only the initial concurrent wave attempts copyFile before reflinkState.supported flips false.
+        expect(vi.mocked(copyFile).mock.calls.length - callsStart).toBeLessThanOrEqual(3);
+      } finally {
+        await created.commandDirectory.close();
+        await created.snapshot.close();
+      }
+    } finally {
+      vi.mocked(copyFile).mockImplementation(originalCopyFile);
+    }
+  });
 });
