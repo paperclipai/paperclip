@@ -82,9 +82,11 @@ export const aiProviderRoutingSchema = z
       (route.baseUrl || route.auth !== "bearer")
     )
       invalid("OpenRouter uses its official endpoint and an API key.");
+    // One canonical shape: the harness selects the wire format and models
+    // come from the Boundless catalog, so reconnects always match.
     if (
       route.kind === "boundless" &&
-      (route.baseUrl || route.auth !== "bearer")
+      (route.baseUrl || route.auth !== "bearer" || route.protocol !== "chat" || route.models.length > 0)
     )
       invalid("Boundless uses its official endpoint and an API key.");
     if (route.auth === "api_key" && route.protocol !== "messages")

@@ -9,6 +9,7 @@ import { createXai } from "@ai-sdk/xai";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
+  aiRoutingBaseUrl,
   FAST_RESPONSE_MAX_BYTES,
   FAST_RESPONSE_MAX_CHARACTERS,
   unitsToCents,
@@ -113,10 +114,13 @@ export function fastResponseModel(
       redirect: "error",
     });
   };
+  // Fixed-endpoint routes have no saved URL; never fall back to a provider SDK default.
   const baseURL =
     route?.kind === "openrouter"
       ? "https://openrouter.ai/api/v1"
-      : route?.baseUrl?.replace(/\/+$/, "");
+      : route?.kind === "boundless"
+        ? aiRoutingBaseUrl(route, "opencode_local")
+        : route?.baseUrl?.replace(/\/+$/, "");
   const common = { fetch: guardedFetch, ...(baseURL ? { baseURL } : {}) };
   if (route?.kind === "bedrock")
     return createAmazonBedrock({
@@ -144,6 +148,8 @@ export function fastResponseModel(
         : { apiKey: route?.auth === "none" ? "" : credential }),
     })(model);
   }
+  if (route?.kind === "boundless")
+    return createOpenAI({ ...common, apiKey: credential }).chat(model);
   if (route || metadata.provider === "openai") {
     const provider = createOpenAI({
       ...common,

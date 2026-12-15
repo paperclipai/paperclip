@@ -10,6 +10,7 @@ import {
   supportsAiConnectionUsage,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "../services/ai-provider-routing.js";
+import { fastResponseModel } from "../services/fast-response-provider.js";
 import { probeAiConnectionUsage } from "../services/ai-connection-usage.js";
 import { validateBoundlessApiKey } from "../services/ai-api-key-test.js";
 import { boundlessCatalogModels, listBoundlessModels, resetBoundlessModelCacheForTests } from "../services/boundless-models.js";
@@ -45,6 +46,9 @@ describe("Boundless routing", () => {
     expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "chat", baseUrl: "https://evil.example/v1" }).success).toBe(false);
     expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "messages", auth: "api_key" }).success).toBe(false);
     expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "chat", auth: "none" }).success).toBe(false);
+    // A single canonical routing keeps sign-in and pasted-key reconnects identical.
+    expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "responses" }).success).toBe(false);
+    expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "chat", models: [{ id: "z-ai/glm-5.3-flash" }] }).success).toBe(false);
     const input = { provider: "openai", method: "api_key", name: "My Boundless", ownership: "personal", routing, apiKey: "key" };
     expect(createAiConnectionSchema.safeParse(input).success).toBe(true);
     expect(createAiConnectionSchema.safeParse({ ...input, provider: "anthropic" }).success).toBe(false);
@@ -74,6 +78,22 @@ describe("Boundless routing", () => {
     expect(aiRoutingModel(routing, "claude_local", "z-ai/glm-5.3-flash")).toBe("z-ai/glm-5.3-flash");
     const hermes = managedProviderRouting(routing, "hermes_local", "bl-key", "z-ai/glm-5.3-flash");
     expect(hermes.hermesConfig).toContain('base_url: "https://api.inference.boundless.network/v1"');
+  });
+});
+
+describe("Boundless fast responses", () => {
+  it("sends fast-response requests and the key to the Boundless gateway, never an SDK default", async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValue(json({
+      id: "r", object: "chat.completion", created: 0, model: "z-ai/glm-5.3-flash",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    const model = fastResponseModel({ metadata, credential: "bl-key", model: "z-ai/glm-5.3-flash" }, request);
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as Parameters<typeof model.doGenerate>[0]);
+    const [url, init] = request.mock.calls[0]!;
+    expect(String(url)).toBe("https://api.inference.boundless.network/v1/chat/completions");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer bl-key");
+    expect(init?.redirect).toBe("error");
   });
 });
 
