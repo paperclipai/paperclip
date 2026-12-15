@@ -160,7 +160,11 @@ import { completeManagedNativeCredentialTurn } from "./managed-native-credential
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
-import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
+import {
+  readRemoteWorkspaceApiFile,
+  readVerifiedRemoteWorkspaceFile,
+  streamRemoteWorkspaceFileToTemp,
+} from "./remote-deliverable-file.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import {
   hasAcknowledgedNativeGitHubSupersessionStopIntent,
@@ -18000,6 +18004,19 @@ async function createRunnerdBackendWithinSessionClaim(
       : imageGenerationBindingForRun({ providerKind: input.execution.provider.kind, contextSnapshot: reviewRun?.contextSnapshot }),
     readRemoteWorkspaceFile: !pluginTask && remoteTarget && remoteCommandRunner
       ? (file) => readVerifiedRemoteWorkspaceFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, ...file })
+      : undefined,
+    readRemoteApiFile: !pluginTask && remoteTarget && remoteCommandRunner
+      ? (filePath, maxBytes) => readRemoteWorkspaceApiFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, filePath, maxBytes })
+      : undefined,
+    streamRemoteApiFile: !pluginTask && remoteTarget && remoteCommandRunner
+      ? (filePath, maxBytes, onBytesWritten) =>
+          streamRemoteWorkspaceFileToTemp({
+            runner: remoteCommandRunner,
+            workspaceRoot: remoteTarget.remoteCwd,
+            filePath,
+            maxBytes,
+            onBytesWritten,
+          })
       : undefined,
     currentWakeComments: currentWakeComments ?? undefined,
     chatAttachmentReadScope: input.chatAttachmentReadScope,

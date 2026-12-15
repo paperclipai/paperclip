@@ -1272,6 +1272,12 @@ function toRuntimeService(
   };
 }
 
+export function toExecutionWorkspaceRuntimeService(
+  row: WorkspaceRuntimeServiceRow & { configIndex?: number | null },
+): WorkspaceRuntimeService {
+  return toRuntimeService(row);
+}
+
 function toExecutionWorkspace(
   row: ExecutionWorkspaceRow,
   runtimeServices: WorkspaceRuntimeService[] = [],
@@ -1389,6 +1395,41 @@ function noActiveRuntimeServicesForWorkspaceCondition(row: ExecutionWorkspaceRow
   return sql`not exists (select 1 from ${workspaceRuntimeServices} where ${activeServiceConditions})`;
 }
 
+export function selectEffectiveRuntimeServicesForExecutionWorkspace(
+  row: ExecutionWorkspaceRow,
+  executionRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
+  projectRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
+  projectWorkspaceMetadata: Record<string, unknown> | null,
+): Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }> {
+  if (!usesInheritedProjectRuntimeServices(row)) {
+    const workspaceRuntime = readExecutionWorkspaceConfig(
+      (row.metadata as Record<string, unknown> | null) ?? null,
+    )?.workspaceRuntime ?? null;
+    return workspaceRuntime
+      ? selectConfiguredRuntimeServiceRows(executionRuntimeServiceRows, workspaceRuntime, {
+          fallbackScopeTypes: ["execution_workspace"],
+        })
+      : executionRuntimeServiceRows;
+  }
+
+  const workspaceRuntime = readProjectWorkspaceRuntimeConfig(projectWorkspaceMetadata)?.workspaceRuntime ?? null;
+  const effectiveProjectRows = selectConfiguredRuntimeServiceRows(
+    projectRuntimeServiceRows,
+    workspaceRuntime,
+  );
+  const executionScopedRows = selectConfiguredRuntimeServiceRows(
+    executionRuntimeServiceRows.filter(
+      (runtimeService) => runtimeService.scopeType !== "project_workspace",
+    ),
+    workspaceRuntime,
+  );
+  return [...effectiveProjectRows, ...executionScopedRows].sort(
+    (left, right) =>
+      (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
+      (right.configIndex ?? Number.MAX_SAFE_INTEGER),
+  );
+}
+
 async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   db: RuntimeServiceReadDb,
   companyId: string,
@@ -1425,59 +1466,23 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
           )
       : Promise.resolve([]),
   ]);
-  const projectRuntimeConfigByWorkspaceId = new Map(
+  const projectWorkspaceMetadataById = new Map(
     projectWorkspaceRows.map((row) => [
       row.id,
-      readProjectWorkspaceRuntimeConfig((row.metadata as Record<string, unknown> | null) ?? null)?.workspaceRuntime
-        ?? null,
-    ]),
-  );
-  const effectiveProjectRuntimeServices = new Map(
-    uniqueProjectWorkspaceIds.map((projectWorkspaceId) => [
-      projectWorkspaceId,
-      selectConfiguredRuntimeServiceRows(
-        projectRuntimeServices.get(projectWorkspaceId) ?? [],
-        projectRuntimeConfigByWorkspaceId.get(projectWorkspaceId) ?? null,
-      ),
+      (row.metadata as Record<string, unknown> | null) ?? null,
     ]),
   );
 
   return new Map(
-    rows.map((row) => {
-      if (!usesInheritedProjectRuntimeServices(row)) {
-        const runtimeServiceRows = executionRuntimeServices.get(row.id) ?? [];
-        const workspaceRuntime = readExecutionWorkspaceConfig(
-          (row.metadata as Record<string, unknown> | null) ?? null,
-        )?.workspaceRuntime ?? null;
-        return [
-          row.id,
-          workspaceRuntime
-            ? selectConfiguredRuntimeServiceRows(runtimeServiceRows, workspaceRuntime, {
-                // Runtime rows created before shared services defaulted to project-workspace
-                // scope remain valid for configs owned directly by an execution workspace.
-                fallbackScopeTypes: ["execution_workspace"],
-              })
-            : runtimeServiceRows,
-        ] as const;
-      }
-
-      const workspaceRuntime = projectRuntimeConfigByWorkspaceId.get(row.projectWorkspaceId!) ?? null;
-      const executionScopedRows = selectConfiguredRuntimeServiceRows(
-        (executionRuntimeServices.get(row.id) ?? []).filter(
-          (runtimeService) => runtimeService.scopeType !== "project_workspace",
-        ),
-        workspaceRuntime,
-      );
-      const effectiveRows = [
-        ...(effectiveProjectRuntimeServices.get(row.projectWorkspaceId!) ?? []),
-        ...executionScopedRows,
-      ].sort(
-        (left, right) =>
-          (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
-          (right.configIndex ?? Number.MAX_SAFE_INTEGER),
-      );
-      return [row.id, effectiveRows] as const;
-    }),
+    rows.map((row) => [
+      row.id,
+      selectEffectiveRuntimeServicesForExecutionWorkspace(
+        row,
+        executionRuntimeServices.get(row.id) ?? [],
+        row.projectWorkspaceId ? (projectRuntimeServices.get(row.projectWorkspaceId) ?? []) : [],
+        row.projectWorkspaceId ? (projectWorkspaceMetadataById.get(row.projectWorkspaceId) ?? null) : null,
+      ),
+    ] as const),
   );
 }
 
@@ -1844,6 +1849,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       companyId: input.companyId, issueId: input.task.id, executionRunId: input.task.executionRunId,
     });
     if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.task.id })) return {};
+    const initializingSource =
+      input.task.projectWorkspaceId == null && input.task.workspaceSelection == null;
     const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
       companyId: input.companyId,
       projectId: input.nextProjectId,
@@ -1851,6 +1858,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       assigneeAdapterOverrides: input.assigneeAdapterOverrides,
       executionPolicy: input.executionPolicy,
       isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
+      ...(initializingSource && input.task.executionWorkspaceSettings != null
+        ? { existingExecutionWorkspaceSettings: input.task.executionWorkspaceSettings }
+        : {}),
       allowTrustDenial: true,
       resolveSourceWorkspaceStrategy,
     });
@@ -1860,7 +1870,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     };
   }
 
-  /** Reconciles unbound tasks whose project-derived workspace still points to a previous project after a move on an older release. */
   async function reconcileStaleProjectWorkspaceAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
     const [candidate] = await db.select({
       projectId: issues.projectId,
@@ -1869,20 +1878,25 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       workspaceSelection: issues.workspaceSelection,
       workspacePendingSelection: issues.workspacePendingSelection,
     }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
-    if (!candidate || candidate.executionWorkspaceId != null || candidate.workspacePendingSelection != null
-      || candidate.workspaceSelection?.source !== "project"
-      || candidate.workspaceSelection.selection.kind !== "configured_source") return false;
-    if (!await isProjectDerivedWorkspaceBindingStale(db, { companyId: input.companyId, task: candidate })) return false;
+    const needsReconciliation = async (task: typeof candidate, reader: Db | DbTransaction) => {
+      if (task.executionWorkspaceId != null || task.workspacePendingSelection != null) return false;
+      if (task.projectId && task.projectWorkspaceId == null && task.workspaceSelection == null) return true;
+      return task.workspaceSelection?.source === "project"
+        && task.workspaceSelection.selection.kind === "configured_source"
+        && await isProjectDerivedWorkspaceBindingStale(reader, { companyId: input.companyId, task });
+    };
+    if (!candidate || !await needsReconciliation(candidate, db)) return false;
     const experimental = await instanceSettingsService(db).getExperimental();
     return db.transaction(async tx => {
       const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(
         eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
       )).for("update"));
-      if (!task || !await isProjectDerivedWorkspaceBindingStale(tx, { companyId: input.companyId, task })) return false;
+      if (!task || !await needsReconciliation(task, tx)) return false;
       const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
         companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId: input.runId,
       });
       if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
+      const initializingSource = task.projectWorkspaceId == null && task.workspaceSelection == null;
       const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
         companyId: input.companyId,
         projectId: task.projectId,
@@ -1890,9 +1904,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         assigneeAdapterOverrides: task.assigneeAdapterOverrides,
         executionPolicy: task.executionPolicy,
         isolatedWorkspacesEnabled: experimental.enableIsolatedWorkspaces,
+        ...(initializingSource ? { existingExecutionWorkspaceSettings: task.executionWorkspaceSettings } : {}),
         allowTrustDenial: true,
         resolveSourceWorkspaceStrategy,
       });
+      if (initializingSource && !derived.projectWorkspaceId) return false;
       await notifyStatusCardIssueChange(tx, input.companyId);
       await tx.update(issues).set({
         ...derived,
@@ -5792,6 +5808,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               ...transition.patch,
               actorAgentId: input.actor.agentId ?? null,
               actorUserId: input.actor.actorType === "user" ? input.actor.actorId : null,
+              ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
             },
             tx,
           );

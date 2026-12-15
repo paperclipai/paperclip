@@ -3753,6 +3753,41 @@
       "when": 1797263067593,
       "tag": "0537_lumpy_warhawk",
       "breakpoints": true
+    },
+    {
+      "idx": 538,
+      "version": "7",
+      "when": 1797266129047,
+      "tag": "0538_yielding_havok",
+      "breakpoints": true
+    },
+    {
+      "idx": 539,
+      "version": "7",
+      "when": 1797277025342,
+      "tag": "0539_equal_junta",
+      "breakpoints": true
+    },
+    {
+      "idx": 540,
+      "version": "7",
+      "when": 1797278774187,
+      "tag": "0540_even_stature",
+      "breakpoints": true
+    },
+    {
+      "idx": 541,
+      "version": "7",
+      "when": 1797282660731,
+      "tag": "0541_equal_hitman",
+      "breakpoints": true
+    },
+    {
+      "idx": 542,
+      "version": "7",
+      "when": 1797290794913,
+      "tag": "0542_lovely_omega_flight",
+      "breakpoints": true
     }
   ]
 }

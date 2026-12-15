@@ -994,6 +994,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         </div>
       ) : (
         <RecordTableView
+          databaseId={database.id}
           records={combinedRecords}
           columns={visibleColumns}
           companyId={selectedCompanyId!}

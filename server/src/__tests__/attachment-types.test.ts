@@ -7,6 +7,7 @@ import {
   isInlineAttachmentContentType,
   matchesContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_RECORD_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   parseAllowedTypes,
@@ -262,6 +263,8 @@ describe("formatAttachmentSize", () => {
   it("renders the default deployment cap as a round megabyte figure", () => {
     expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
     expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("10 MB");
+    expect(MAX_RECORD_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)).toBe("1 GB");
   });
 
   it("keeps one decimal place for fractional sizes and drops a trailing .0", () => {

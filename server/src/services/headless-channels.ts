@@ -29,7 +29,6 @@ import {
   schemaBlockSchema,
   splitMessageIntoTitleAndDescription,
   type ChannelPage,
-  type ChannelQueueConfig,
   type ChannelView,
   type CommentView,
   type HeadlessIssueView,
@@ -37,6 +36,10 @@ import {
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict } from "../errors.js";
+import {
+  buildChannelViewsQuery,
+  listChannelViewsQuery,
+} from "./headless-channel-queries.js";
 import {
   assertChannelPathWritePreconditions,
   attachTagLabels,
@@ -72,7 +75,6 @@ import {
   formatBlocksAsFencedJson,
   validateSchemaBlocks,
 } from "./headless-schemas.js";
-import { listIssueDependencyReadinessMap } from "./issues.js";
 
 export {
   assertChannelPathWritePreconditions,
@@ -104,106 +106,7 @@ export async function buildChannelViews(
   companyId: string,
   channelRows: Array<typeof channels.$inferSelect>,
 ): Promise<ChannelView[]> {
-  if (channelRows.length === 0) return [];
-
-  const channelIds = channelRows.map((c) => c.id);
-  const channelIssues = await dbOrTx
-    .select({
-      id: issues.id,
-      channelId: issues.channelId,
-      status: issues.status,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-      conversationAgentId: issues.conversationAgentId,
-    })
-    .from(issues)
-    .where(
-      and(
-        eq(issues.companyId, companyId),
-        inArray(issues.channelId, channelIds),
-        isNull(issues.hiddenAt),
-      ),
-    );
-
-  const candidateReadyIds = channelIssues
-    .filter(
-      (i) =>
-        i.status === "todo" &&
-        !i.assigneeAgentId &&
-        !i.assigneeUserId &&
-        !i.conversationAgentId,
-    )
-    .map((i) => i.id);
-
-  const blockedIssueIds = new Set<string>();
-  if (candidateReadyIds.length > 0) {
-    const readinessMap = await listIssueDependencyReadinessMap(
-      dbOrTx as unknown as Db,
-      companyId,
-      candidateReadyIds,
-      false,
-    );
-    for (const [issueId, readiness] of readinessMap) {
-      if (!readiness.isDependencyReady) {
-        blockedIssueIds.add(issueId);
-      }
-    }
-  }
-
-  const counts = new Map<
-    string,
-    { threadCount: number; openTaskCount: number; readyTaskCount: number }
-  >();
-  for (const chId of channelIds) {
-    counts.set(chId, { threadCount: 0, openTaskCount: 0, readyTaskCount: 0 });
-  }
-
-  for (const row of channelIssues) {
-    if (!row.channelId) continue;
-    const c = counts.get(row.channelId);
-    if (!c) continue;
-    c.threadCount += 1;
-    if (
-      row.status === "todo" ||
-      row.status === "in_progress" ||
-      row.status === "in_review" ||
-      row.status === "blocked"
-    ) {
-      c.openTaskCount += 1;
-    }
-    if (
-      row.status === "todo" &&
-      !row.assigneeAgentId &&
-      !row.assigneeUserId &&
-      !row.conversationAgentId &&
-      !blockedIssueIds.has(row.id)
-    ) {
-      c.readyTaskCount += 1;
-    }
-  }
-
-  return channelRows.map((ch) => {
-    const c = counts.get(ch.id) ?? {
-      threadCount: 0,
-      openTaskCount: 0,
-      readyTaskCount: 0,
-    };
-    return {
-      id: ch.id,
-      companyId: ch.companyId,
-      path: ch.path,
-      description: ch.description ?? null,
-      visibility: ch.visibility,
-      defaultProjectId: ch.defaultProjectId ?? null,
-      queueConfig: (ch.queueConfig ?? {}) as ChannelQueueConfig,
-      threadCount: c.threadCount,
-      openTaskCount: c.openTaskCount,
-      readyTaskCount: c.readyTaskCount,
-      lastActivityAt: ch.lastActivityAt.toISOString(),
-      createdAt: ch.createdAt.toISOString(),
-      updatedAt: ch.updatedAt.toISOString(),
-    };
-  });
+  return buildChannelViewsQuery(dbOrTx, companyId, channelRows);
 }
 
 export async function listChannels(
@@ -211,35 +114,9 @@ export async function listChannels(
   companyId: string,
   actor: HeadlessActorContext,
   prefix?: string,
+  opts?: { verifyCompanyExists?: boolean },
 ): Promise<ChannelView[]> {
-  enforceHeadlessScopes(actor, { action: "read" });
-
-  const conditions = [
-    eq(channels.companyId, companyId),
-    isNull(channels.archivedAt),
-  ];
-
-  if (prefix && prefix.trim().length > 0) {
-    const norm = normalizeChannelPathOrThrow(prefix, {
-      allowSubtreePrefix: true,
-    });
-    conditions.push(channelSubtreeCondition(norm.path));
-  }
-
-  const rows = await db
-    .select()
-    .from(channels)
-    .where(and(...conditions))
-    .orderBy(asc(channels.path));
-
-  const visibleRows: Array<typeof channels.$inferSelect> = [];
-  for (const row of rows) {
-    if (!isChannelAllowedByScopes(actor, row.path)) continue;
-    if (!(await canAccessChannel(db, row, actor))) continue;
-    visibleRows.push(row);
-  }
-
-  return buildChannelViews(db, companyId, visibleRows);
+  return listChannelViewsQuery(db, companyId, actor, prefix, opts);
 }
 
 const createChannelPostInputSchema = z
