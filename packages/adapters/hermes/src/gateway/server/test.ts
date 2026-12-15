@@ -4,7 +4,7 @@ import type {
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
 import { asString } from "@paperclipai/adapter-utils/server-utils";
-import { gatewayFetch, isAddressRefusal, type HermesGatewayNetwork } from "./network.js";
+import { GatewayAddressRefusedError, gatewayFetch, type HermesGatewayNetwork } from "./network.js";
 import {
   allowsInsecureRemoteHttp,
   isLoopbackHostname,
@@ -153,7 +153,7 @@ export async function testEnvironment(
         : "Check apiBaseUrl, API_SERVER_KEY, and that the Hermes API server is reachable from Paperclip.",
     });
   } catch (err) {
-    checks.push(isAddressRefusal(err) ? {
+    checks.push(err instanceof GatewayAddressRefusedError ? {
       code: "hermes_gateway_address_not_allowed",
       level: "error",
       message: err.message,

@@ -19,7 +19,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import crypto, { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
-import { gatewayConnection, type OpenClawGatewayNetwork } from "./network.js";
+import { createGatewayWebSocket, GatewayOpenTimeoutError, openGatewaySocket, type OpenClawGatewayNetwork } from "./network.js";
 
 type SessionKeyStrategy = "fixed" | "issue" | "run";
 
@@ -671,12 +671,11 @@ class GatewayWsClient {
     buildConnectParams: (nonce: string) => Record<string, unknown>,
     timeoutMs: number,
   ): Promise<Record<string, unknown> | null> {
-    const connection = await gatewayConnection(this.opts.network, this.opts.url, timeoutMs);
-    this.ws = new WebSocket(this.opts.url, {
-      ...connection,
+    const socket = await openGatewaySocket(this.opts.network, this.opts.url, timeoutMs);
+    this.ws = createGatewayWebSocket(this.opts.url, {
       headers: this.opts.headers,
       maxPayload: 25 * 1024 * 1024,
-    });
+    }, socket);
 
     const ws = this.ws;
 
@@ -1460,7 +1459,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const lower = message.toLowerCase();
-      const timedOut = lower.includes("timeout");
+      const timedOut = err instanceof GatewayOpenTimeoutError || lower.includes("timeout");
       const pairingRequired = lower.includes("pairing required");
 
       if (

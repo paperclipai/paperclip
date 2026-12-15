@@ -27,7 +27,7 @@ import {
   isRemotePlainHttp,
   remotePlainHttpDeniedMessage,
 } from "./transport-security.js";
-import { gatewayFetch, isAddressRefusal, type GatewayFetch, type HermesGatewayNetwork } from "./network.js";
+import { GatewayAddressRefusedError, gatewayFetch, type GatewayFetch, type HermesGatewayNetwork } from "./network.js";
 import { classifyTerminalFailure } from "./terminal-failure.js";
 
 type SessionKeyStrategy = "issue" | "agent" | "run" | "none";
@@ -447,12 +447,17 @@ function fetchFailureMessage(err: unknown): string {
   return causeCode ? `${message} (${causeCode}: ${causeMessage})` : `${message} (${causeMessage})`;
 }
 
-async function fetchJson(request: GatewayFetch, url: string, init: RequestInit): Promise<unknown> {
+async function fetchJson(
+  request: GatewayFetch,
+  url: string,
+  init: RequestInit,
+  options?: Parameters<GatewayFetch>[2],
+): Promise<unknown> {
   let response: Response;
   try {
-    response = await request(url, init);
+    response = await request(url, init, options);
   } catch (err) {
-    if (isAddressRefusal(err)) {
+    if (err instanceof GatewayAddressRefusedError) {
       const refusal = new Error(`Hermes gateway request refused: ${err.message}`) as HermesHttpError;
       refusal.code = "hermes_gateway_api_base_url_invalid";
       throw refusal;
@@ -639,7 +644,7 @@ async function pollStatus(input: {
         method: "GET",
         headers: input.headers,
         signal: input.signal,
-      });
+      }, { reuseConnection: true });
       const normalized = extractStatus(status);
       if (normalized && TERMINAL_STATUSES.has(normalized)) {
         markTerminal(input.state, {

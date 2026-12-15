@@ -3,20 +3,28 @@ import type { HermesGatewayNetwork } from "@paperclipai/hermes-paperclip-adapter
 import type { OpenClawGatewayNetwork } from "@paperclipai/adapter-openclaw-gateway/server";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { readRemoteConnectionFailure } from "../services/remote-connection-failure.js";
+import { RemoteHttpConnectionPool } from "../services/remote-http-connection-pool.js";
 import { guardedHttpAdapterFetch, HttpAdapterEndpointError, openGuardedHttpAdapterSocket } from "./http/remote-fetch.js";
 
 const GATEWAY_RESPONSE_TIMEOUT_MS = 300_000;
+const GATEWAY_IDLE_CONNECTION_MS = 15_000;
 
 export function gatewayAdapterNetwork(): (HermesGatewayNetwork & OpenClawGatewayNetwork) | undefined {
   if (!isCloudManagedInstance()) return undefined;
-  return { fetch: gatewayFetch, openSocket: openGatewaySocket };
+  const pool = new RemoteHttpConnectionPool(GATEWAY_IDLE_CONNECTION_MS);
+  return {
+    fetch: (url, init, options) => gatewayFetch(url, init, options?.reuseConnection ? pool : undefined),
+    openSocket: openGatewaySocket,
+    isAddressRefusal: (error) => error instanceof HttpAdapterEndpointError && error.code === "remote_http_private_endpoint",
+    isTimeout: (error) => error instanceof Error && (error as NodeJS.ErrnoException).code === "ETIMEDOUT",
+  };
 }
 
-async function gatewayFetch(url: string, init: RequestInit): Promise<Response> {
+async function gatewayFetch(url: string, init: RequestInit, connectionPool?: RemoteHttpConnectionPool): Promise<Response> {
   const convert = (error: unknown) => init.signal?.aborted ? error : gatewayTransportError(error);
   let response: Response;
   try {
-    response = await guardedHttpAdapterFetch(url, init, { responseTimeoutMs: GATEWAY_RESPONSE_TIMEOUT_MS });
+    response = await guardedHttpAdapterFetch(url, init, { responseTimeoutMs: GATEWAY_RESPONSE_TIMEOUT_MS, connectionPool });
   } catch (error) {
     throw convert(error);
   }

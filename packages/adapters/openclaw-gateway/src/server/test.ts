@@ -5,8 +5,7 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { asString, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-import { gatewayConnection, type OpenClawGatewayNetwork } from "./network.js";
+import { createGatewayWebSocket, GatewayAddressRefusedError, openGatewaySocket, type OpenClawGatewayNetwork } from "./network.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -100,9 +99,9 @@ async function probeGateway(input: {
   timeoutMs: number;
   network?: OpenClawGatewayNetwork;
 }): Promise<"ok" | "challenge_only" | "failed"> {
-  const connection = await gatewayConnection(input.network, input.url, input.timeoutMs);
+  const socket = await openGatewaySocket(input.network, input.url, input.timeoutMs);
   return await new Promise((resolve) => {
-    const ws = new WebSocket(input.url, { ...connection, headers: input.headers, maxPayload: 2 * 1024 * 1024 });
+    const ws = createGatewayWebSocket(input.url, { headers: input.headers, maxPayload: 2 * 1024 * 1024 }, socket);
     const timeout = setTimeout(() => {
       try {
         ws.close();
@@ -305,7 +304,12 @@ export async function testEnvironment(
         });
       }
     } catch (err) {
-      checks.push({
+      checks.push(err instanceof GatewayAddressRefusedError ? {
+        code: "openclaw_gateway_address_not_allowed",
+        level: "error",
+        message: err.message,
+        hint: "Set the gateway URL to its public address.",
+      } : {
         code: "openclaw_gateway_probe_error",
         level: "warn",
         message: err instanceof Error ? err.message : "Gateway probe failed",
