@@ -97,5 +97,8 @@ export const issueRecoveryActions = pgTable(
       .on(table.id)
       .where(sql`${table.status} = 'resolved' and ${table.evidence}->>'continuationDelivery' = 'pending'`)
       .concurrently(),
+    companySourceUpdatedIdx: index("issue_recovery_actions_company_source_updated_idx")
+      .on(table.companyId, table.sourceIssueId, table.updatedAt.desc())
+      .concurrently(),
   }),
 );

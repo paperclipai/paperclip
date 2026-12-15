@@ -3788,6 +3788,13 @@
       "when": 1797290794913,
       "tag": "0542_lovely_omega_flight",
       "breakpoints": true
+    },
+    {
+      "idx": 543,
+      "version": "7",
+      "when": 1797294592943,
+      "tag": "0543_perf_seq_scan_and_recovery_indexes",
+      "breakpoints": true
     }
   ]
 }

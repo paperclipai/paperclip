@@ -4807,13 +4807,12 @@ async function readIssueBlockerAttentionBatch(
           .where(
             and(
               eq(issues.companyId, companyId),
-              eq(issues.originKind, BLOCKER_ATTENTION_OPEN_RECOVERY_ORIGIN_KIND),
+              // Use SQL literals matching `issues_active_liveness_recovery_incident_uq`
+              // so PostgreSQL can prove the partial index predicate under generic plans.
+              sql`${issues.originKind} = 'harness_liveness_escalation'`,
               isNotNull(issues.originId),
               visibleIssueCondition(),
-              notInArray(
-                issues.status,
-                BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES,
-              ),
+              sql`${issues.status} not in ('done', 'cancelled')`,
             ),
           ) as Promise<Array<{ id: string; originId: string | null }>>)
       : Promise.resolve([] as Array<{ id: string; originId: string | null }>),

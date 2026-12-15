@@ -576,11 +576,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     cursor: string | null, limit: number) {
     const at = now();
     const liveRun = sql`exists (select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
+        and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text
         and (r.context_snapshot->>'issueId') = ${issues.id}::text
         and r.status in ('queued', 'running', 'scheduled_retry')
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz))`;
     const liveUnstalledRun = sql`exists (select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
+        and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text
         and (r.context_snapshot->>'issueId') = ${issues.id}::text
         and r.status in ('queued', 'running', 'scheduled_retry')
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
@@ -635,7 +637,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
         -- except a recent board escalation, which the predicate judges by its failed run's cause
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
-          where sr.company_id = ra.company_id and sr.id::text = ra.evidence->>'latestRunId'
+          where sr.company_id = ra.company_id
+            and sr.id = case when (ra.evidence->>'latestRunId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              then (ra.evidence->>'latestRunId')::uuid end
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
                 and ${setupFailureBeforeProviderWorkSql("sr")}))))
