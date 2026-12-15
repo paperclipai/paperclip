@@ -238,6 +238,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       select count(*)::int as count
       from pg_locks
       where locktype = 'advisory'
+        and database = (select oid from pg_database where datname = current_database())
         and pid <> pg_backend_pid()
         and granted = true
     `)) as unknown as Array<{ count: number }>;
