@@ -24,6 +24,7 @@ const SYSTEM = `Return only a brief, positive acknowledgement as plain text in t
 One sentence, at most two, at most 320 characters.
 Name or refer to the specific request in the user's message (using recent turns or title for short follow-ups). Never reply with generic filler like "I'll help you with that" or "Happy to help".
 Do not answer the task, solve the question, ask questions, invent findings, claim completed actions, or promise an ETA.
+When the user supplies text for the agent to return verbatim, acknowledge the request without repeating that text as the answer.
 The input state field describes delivery: queued means received, not executing; accepted means describe intent, not actions already performed.
 Never print a state label such as Queued.
 Do not output JSON, copy the input structure, or add tools, links, mentions, markdown, or reasoning.
