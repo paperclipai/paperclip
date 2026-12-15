@@ -13252,20 +13252,18 @@ async function executePaperclipNativeSessionAttempt(
     const prepareRunnerEnvironment = () => (prepareRunnerEnvironmentPromise ??= (async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
         if (!input.execution.workspace.cwd) throw new Error("native_workspace_required");
-        if (!releaseGitHubRun) {
-          githubAccess ??= await timeController("github_access", () => createNativeGitHubAccess({
-            scope: input.execution.binding,
-            target: input.runnerExecutionTarget,
-            cwd: input.execution.workspace.cwd!,
-            env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment),
-            resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
-            onLog: input.onLog,
-            launcherKey: nativeGitHubLauncherKey(input.execution),
-          }));
-          executionContext?.assertOpen();
-          releaseGitHubRun = githubAccess.activate(input.execution.binding);
-          input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
-        }
+        githubAccess ??= await timeController("github_access", () => createNativeGitHubAccess({
+          scope: input.execution.binding,
+          target: input.runnerExecutionTarget,
+          cwd: input.execution.workspace.cwd!,
+          env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment),
+          resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
+          onLog: input.onLog,
+          launcherKey: nativeGitHubLauncherKey(input.execution),
+        }));
+        executionContext?.assertOpen();
+        releaseGitHubRun = githubAccess.activate(input.execution.binding);
+        input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
       }
       return input.runnerEnvironment;
     })().catch((error) => {

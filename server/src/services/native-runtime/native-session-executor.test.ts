@@ -21336,22 +21336,13 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  it.each(["codex", "opencode"] as const)("reuses the active run GitHub broker when %s reattachment opens a replacement session", async provider => {
-    const previousBundledManifest = state.bundledPackManifestPath;
-    const previousBundledBinary = state.bundledRunnerBinary;
-    const previousResolveRemote = state.resolveRemoteRunnerBinary.getMockImplementation();
-    const previousResolveLocal = state.resolveRunnerBinary.getMockImplementation();
-    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
-      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
-    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
-    onTestFinished(() => {
-      service.mockRestore();
-      state.bundledPackManifestPath = previousBundledManifest;
-      state.bundledRunnerBinary = previousBundledBinary;
-      if (previousResolveRemote) state.resolveRemoteRunnerBinary.mockImplementation(previousResolveRemote);
-      if (previousResolveLocal) state.resolveRunnerBinary.mockImplementation(previousResolveLocal);
-    });
-    const base = scopedNativeExecution(`replacement-github-reattach-${provider}`);
+  async function setupRemoteReattachReplacementFixture(options: {
+    scope: string;
+    provider?: "codex" | "opencode";
+    installedPack?: unknown;
+  }) {
+    const provider = options.provider ?? "codex";
+    const base = scopedNativeExecution(options.scope);
     const current = {
       ...base,
       ...(provider === "opencode" ? {
@@ -21370,7 +21361,86 @@ describe("runnerd provider runtime wiring", () => {
     const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
     await mkdir(join(root, "control-plane"), { recursive: true });
     await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
-    let installed: unknown = null;
+    let runnerStopped = false, sessionArchived = false;
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (script.includes(".continuity-break-")) sessionArchived = true;
+      if (request.args[2] === "paperclip-runner-recovery-check") {
+        const signalled = script.includes('kill -"$6"');
+        const exitCode = runnerStopped ? 45 : 0;
+        if (signalled) runnerStopped = true;
+        return { exitCode, timedOut: false, stderr: "", stdout: "" };
+      }
+      if (sessionArchived && script.includes("runner-state.json")) return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stderr: "",
+        stdout: request.args[0] === "--build-metadata" ? JSON.stringify({
+          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+          packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+          durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+          providerPacks: options.installedPack
+            ? [{ root: "/opt/paperclip-runner/provider-pack", manifest: options.installedPack, immutable: true }]
+            : [],
+        }) : request.args[0] === "--version" ? "1.18.34\n"
+          : script.includes("base64") ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "suspended" })).toString("base64")
+          : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "",
+      };
+    });
+    const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
+    const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
+    const freshOpenSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    state.createBackend
+      .mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "reattached" }) } as never)
+      .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, descriptor: () => ({ name: "replacement" }) } as never);
+    return {
+      current,
+      identity,
+      nativeIdentity,
+      freshOpenSession,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: "environment",
+        leaseId: identity.environmentLeaseId,
+        providerKey: "daytona",
+        runner: { execute },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+      } as never,
+      restartRecovery: {
+        kind: "reattach_remote_runner" as const,
+        runId: current.binding.runId,
+        leaseOwner: "controller",
+        controllerGeneration: 2,
+        providerAttempt: 1,
+        restartKind: "hard" as const,
+        recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+      },
+    };
+  }
+
+  it.each(["codex", "opencode"] as const)("reuses the active run GitHub broker when %s reattachment opens a replacement session", async provider => {
+    const previousBundledManifest = state.bundledPackManifestPath;
+    const previousBundledBinary = state.bundledRunnerBinary;
+    const previousResolveRemote = state.resolveRemoteRunnerBinary.getMockImplementation();
+    const previousResolveLocal = state.resolveRunnerBinary.getMockImplementation();
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    onTestFinished(() => {
+      service.mockRestore();
+      state.bundledPackManifestPath = previousBundledManifest;
+      state.bundledRunnerBinary = previousBundledBinary;
+      if (previousResolveRemote) state.resolveRemoteRunnerBinary.mockImplementation(previousResolveRemote);
+      if (previousResolveLocal) state.resolveRunnerBinary.mockImplementation(previousResolveLocal);
+    });
+    let installedPack: unknown = null;
     if (provider === "opencode") {
       const packRoot = await mkdtemp(join(tmpdir(), "paperclip-replacement-github-pack-"));
       onTestFinished(() => rm(packRoot, { recursive: true, force: true }));
@@ -21393,10 +21463,10 @@ describe("runnerd provider runtime wiring", () => {
           [agent, QUALIFIED_ACPX_PROFILES[agent as "grok" | "claude" | "codex"].commandDigest])),
         distDigest: digest, artifacts,
         bridgeDigest: "sha256:" + createHash("sha256").update(digest + "\n" + digest + "\n" + digest).digest("hex") };
-      installed = { schema: "paperclip-runner/remote-provider-pack/v1", payload,
+      installedPack = { schema: "paperclip-runner/remote-provider-pack/v1", payload,
         digest: "sha256:" + createHash("sha256").update(canonical(payload)).digest("hex") };
       state.bundledPackManifestPath = join(packRoot, "provider-pack.json");
-      await writeFile(state.bundledPackManifestPath, JSON.stringify(installed));
+      await writeFile(state.bundledPackManifestPath, JSON.stringify(installedPack));
       state.bundledRunnerBinary = join(packRoot, "linux-paperclip-runnerd");
       const daemon = Buffer.alloc(64); daemon.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]); daemon.writeUInt16LE(62, 18);
       await writeFile(state.bundledRunnerBinary, daemon);
@@ -21410,26 +21480,17 @@ describe("runnerd provider runtime wiring", () => {
       state.resolveRemoteRunnerBinary.mockResolvedValue(runnerBinary);
       state.resolveRunnerBinary.mockReturnValue(runnerBinary);
     }
-    let runnerStopped = false, sessionArchived = false;
-    const execute = vi.fn(async (request: { args: string[] }) => {
-      const script = request.args[1] ?? "";
-      if (script.includes(".continuity-break-")) sessionArchived = true;
-      if (request.args[2] === "paperclip-runner-recovery-check") {
-        const signalled = script.includes('kill -"$6"');
-        const exitCode = runnerStopped ? 45 : 0;
-        if (signalled) runnerStopped = true;
-        return { exitCode, timedOut: false, stderr: "", stdout: "" };
-      }
-      if (sessionArchived && script.includes("runner-state.json")) return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
-      return { exitCode: 0, timedOut: false, stderr: "",
-        stdout: request.args[0] === "--build-metadata" ? JSON.stringify({
-          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
-          packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
-          durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-          providerPacks: installed ? [{ root: "/opt/paperclip-runner/provider-pack", manifest: installed, immutable: true }] : [],
-        }) : request.args[0] === "--version" ? "1.18.34\n"
-          : script.includes("base64") ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "suspended" })).toString("base64")
-          : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "" };
+    const {
+      current,
+      identity,
+      nativeIdentity,
+      freshOpenSession,
+      runnerExecutionTarget,
+      restartRecovery,
+    } = await setupRemoteReattachReplacementFixture({
+      scope: `replacement-github-reattach-${provider}`,
+      provider,
+      installedPack,
     });
     let githubActive = false;
     let githubStopped = false;
@@ -21448,14 +21509,6 @@ describe("runnerd provider runtime wiring", () => {
       activate,
       stop,
     }));
-    const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
-    const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
-    const freshOpenSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
-    state.createBackend.mockClear();
-    state.createTransport.mockClear();
-    state.createBackend
-      .mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "reattached" }) } as never)
-      .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, descriptor: () => ({ name: "replacement" }) } as never);
     state.execute.mockClear();
     state.execute.mockImplementationOnce(async options => {
       const replaced = await options.backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never);
@@ -21493,27 +21546,8 @@ describe("runnerd provider runtime wiring", () => {
       managedGitHub: true,
       runnerIngressAuthorized: true,
       leaseOwner: "controller",
-      runnerExecutionTarget: {
-        kind: "remote",
-        transport: "sandbox",
-        remoteCwd: "/workspace",
-        environmentId: "environment",
-        leaseId: identity.environmentLeaseId,
-        providerKey: "daytona",
-        runner: { execute },
-        effectiveCapabilities: { runnerWebSocketIngress: true },
-        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
-      } as never,
-      restartRecovery: {
-        kind: "reattach_remote_runner",
-        runId: current.binding.runId,
-        leaseOwner: "controller",
-        controllerGeneration: 2,
-        providerAttempt: 1,
-        restartKind: "hard",
-        recoveryRequestId: null,
-        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
-      },
+      runnerExecutionTarget,
+      restartRecovery,
     });
     expect(executionResult.exitCode).toBe(0);
     expect(githubAccess.create).toHaveBeenCalledOnce();
@@ -21526,50 +21560,17 @@ describe("runnerd provider runtime wiring", () => {
   });
 
   it("preserves prepared runnerEnvironment on replacement without re-running prepareRunnerEnvironment", async () => {
-    const current = scopedNativeExecution("replacement-prepared-env");
-    const identity = {
-      runId: current.binding.runId,
-      normalizedSessionId: current.session.normalizedSessionId!,
-      runnerInstanceId: "admitted-codex",
-      environmentLeaseId: "admitted-lease",
-      turnId: `turn_attachment_${randomUUID()}`,
-      itemId: `item_attachment_${randomUUID()}`,
-    };
-    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
-    await mkdir(join(root, "control-plane"), { recursive: true });
-    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
-    let runnerStopped = false, sessionArchived = false;
-    const execute = vi.fn(async (request: { args: string[] }) => {
-      const script = request.args[1] ?? "";
-      if (script.includes(".continuity-break-")) sessionArchived = true;
-      if (request.args[2] === "paperclip-runner-recovery-check") {
-        const signalled = script.includes('kill -"$6"');
-        const exitCode = runnerStopped ? 45 : 0;
-        if (signalled) runnerStopped = true;
-        return { exitCode, timedOut: false, stderr: "", stdout: "" };
-      }
-      if (sessionArchived && script.includes("runner-state.json")) return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
-      return { exitCode: 0, timedOut: false, stderr: "",
-        stdout: request.args[0] === "--build-metadata" ? JSON.stringify({
-          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
-          packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
-          durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-          providerPacks: [],
-        }) : script.includes("base64") ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "suspended" })).toString("base64")
-          : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "" };
-    });
+    const {
+      current,
+      identity,
+      nativeIdentity,
+      runnerExecutionTarget,
+      restartRecovery,
+    } = await setupRemoteReattachReplacementFixture({ scope: "replacement-prepared-env" });
     const prepareRunnerEnvironment = vi.fn(async () => {
       if (prepareRunnerEnvironment.mock.calls.length > 1) throw new Error("GitHub session is closed or busy");
       return { PAPERCLIP_GITHUB_BROKER_TOKEN: "single-prepare-capability" };
     });
-    const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
-    const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
-    const freshOpenSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
-    state.createBackend.mockClear();
-    state.createTransport.mockClear();
-    state.createBackend
-      .mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "reattached" }) } as never)
-      .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, descriptor: () => ({ name: "replacement" }) } as never);
     const backend = await createRunnerdBackend({
       db: leaseDb(current),
       execution: current,
@@ -21577,27 +21578,8 @@ describe("runnerd provider runtime wiring", () => {
       runnerIngressAuthorized: true,
       prepareRunnerEnvironment,
       controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
-      runnerExecutionTarget: {
-        kind: "remote",
-        transport: "sandbox",
-        remoteCwd: "/workspace",
-        environmentId: "environment",
-        leaseId: identity.environmentLeaseId,
-        providerKey: "daytona",
-        runner: { execute },
-        effectiveCapabilities: { runnerWebSocketIngress: true },
-        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
-      } as never,
-      restartRecovery: {
-        kind: "reattach_remote_runner",
-        runId: current.binding.runId,
-        leaseOwner: "controller",
-        controllerGeneration: 2,
-        providerAttempt: 1,
-        restartKind: "hard",
-        recoveryRequestId: null,
-        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
-      },
+      runnerExecutionTarget,
+      restartRecovery,
     });
     await backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never);
     expect(prepareRunnerEnvironment).toHaveBeenCalledOnce();
