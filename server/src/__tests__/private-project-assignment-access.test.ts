@@ -416,6 +416,51 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     expect(member.body.assigneeAgentId).toBe(fixture.memberAgent.id);
   }, 30_000);
 
+  it("refuses a task-directory task in a private project for a non-member, matching run setup", async () => {
+    const fixture = await seedFixture();
+    const taskDirectory = { version: 1, source: "explicit", selection: { kind: "task_directory" } } as const;
+    const { assertTaskWorkspaceExecutionAccess } = await import("../services/task-workspace-access.js");
+    const runtimeCheck = (issueId: string, agentId: string) => assertTaskWorkspaceExecutionAccess(db,
+      { type: "agent", agentId, companyId: fixture.companyId }, fixture.companyId,
+      { issueId, persistedSelection: taskDirectory.selection });
+
+    for (const projectId of [fixture.privateProject.id, fixture.filelessPrivateProject.id]) {
+      const task = await seedIssue(fixture, { projectId, assigneeAgentId: fixture.memberAgent.id,
+        visibility: "private", workspaceSelection: taskDirectory });
+      await db.insert(projectAccessMembers).values({ companyId: fixture.companyId, projectId,
+        subjectType: "agent", subjectId: fixture.memberAgent.id }).onConflictDoNothing();
+      await expect(runtimeCheck(task.id, fixture.memberAgent.id)).resolves.toBeTruthy();
+      await db.update(issues).set({ assigneeAgentId: fixture.outsiderAgent.id }).where(eq(issues.id, task.id));
+      await expect(runtimeCheck(task.id, fixture.outsiderAgent.id))
+        .rejects.toThrow("Project is private and the actor is not an access member.");
+      const [before] = await db.update(issues).set({ assigneeAgentId: fixture.memberAgent.id })
+        .where(eq(issues.id, task.id)).returning();
+
+      const response = await request(fixture.app).patch(`/api/issues/${task.id}`).send({ assigneeAgentId: fixture.outsiderAgent.id });
+      expectAssignmentRejected(response, fixture);
+      expect(JSON.stringify(response.body)).not.toContain(projectId);
+      const [after] = await db.select().from(issues).where(eq(issues.id, task.id));
+      expect(after).toMatchObject({ assigneeAgentId: fixture.memberAgent.id, statusVersion: before!.statusVersion });
+    }
+    await expectNoRunSideEffects(fixture);
+  }, 30_000);
+
+  it("still assigns a task-directory task in a personal project that supplies no workspace files", async () => {
+    const fixture = await seedFixture();
+    const personal = await request(fixture.app).post(`/api/companies/${fixture.companyId}/issues`).send({
+      title: "Personal work", status: "todo", visibility: "private",
+    });
+    expect(personal.status, JSON.stringify(personal.body)).toBe(201);
+    await db.update(issues).set({ workspaceSelection: { version: 1, source: "explicit", selection: { kind: "task_directory" } } })
+      .where(eq(issues.id, personal.body.id));
+    const { assertTaskWorkspaceExecutionAccess } = await import("../services/task-workspace-access.js");
+    const assigned = await request(fixture.app).patch(`/api/issues/${personal.body.id}`).send({ assigneeAgentId: fixture.outsiderAgent.id });
+    expect(assigned.status, JSON.stringify(assigned.body)).toBe(200);
+    await expect(assertTaskWorkspaceExecutionAccess(db, { type: "agent", agentId: fixture.outsiderAgent.id,
+      companyId: fixture.companyId }, fixture.companyId, { issueId: personal.body.id,
+      persistedSelection: { kind: "task_directory" } })).resolves.toBeTruthy();
+  }, 30_000);
+
   describe("execution policy transitions", () => {
     const agentPrincipal = (agentId: string) => ({ type: "agent" as const, agentId, userId: null });
     const userPrincipal = (userId: string) => ({ type: "user" as const, agentId: null, userId });
