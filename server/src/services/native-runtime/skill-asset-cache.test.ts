@@ -150,5 +150,20 @@ describe("skill-asset-cache", () => {
     const repaired = await materializeAsset(files);
     expect(repaired.digest).toBe(cold.digest);
     expect(await fs.readFile(target, "utf8")).toBe("# Instructions\n");
+
+    await chmod(repaired.rootPath, 0o755);
+    await mkdir(path.join(repaired.rootPath, "extra-dir"));
+    await chmod(repaired.rootPath, 0o555);
+    expect(await verifyCachedPublishedAsset(repaired.digest, repaired.manifestDigest)).toBeNull();
+    const refreshed = await materializeAsset(files);
+    expect(refreshed.digest).toBe(cold.digest);
+
+    await chmod(path.join(refreshed.rootPath, "extra-dir"), 0o755);
+    await writeFile(path.join(refreshed.rootPath, "extra-dir", "smuggled.txt"), "bad\n");
+    await chmod(path.join(refreshed.rootPath, "extra-dir"), 0o555);
+    expect(await verifyCachedPublishedAsset(refreshed.digest, refreshed.manifestDigest)).toBeNull();
+    const rebuilt = await materializeAsset(files);
+    expect(rebuilt.digest).toBe(cold.digest);
+    await expect(fs.lstat(path.join(rebuilt.rootPath, "extra-dir", "smuggled.txt"))).rejects.toThrow();
   });
 });

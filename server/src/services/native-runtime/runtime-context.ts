@@ -2,13 +2,13 @@ import { skillExecutionContent } from "../skill-execution-content.js";
 import { withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
 import {
   cachedSkillAsset,
-  captureFileSignature,
-  capturePublishedTreeSnapshot,
   dirStatSignature,
   fileStatSignature,
   forgetPublishedAsset,
   rememberPublishedAsset,
   rememberSkillAsset,
+  verifyAndCaptureManifestSignature,
+  verifyAndCaptureTreeSnapshot,
   verifyCachedPublishedAsset,
   type TreeSnapshot,
   type TreeSnapshotEntry,
@@ -211,12 +211,13 @@ async function makeDirectoriesReadOnly(directory: string): Promise<void> {
 
 async function verifyMaterializedAsset(
   rootPath: string,
-  manifestFiles: Array<{ path: string; sha256: string; mode: number; size: number }>,
-): Promise<void> {
-  const expected = manifestFiles.map(file => ({ ...file, executable: Boolean(file.mode & 0o111) }));
-  if (!await measureRunPhase("runtime_context.asset_read", () => verifyFileManifest(rootPath, expected))) {
+  expected: readonly FileManifestEntry[],
+): Promise<TreeSnapshot> {
+  const snapshot = await measureRunPhase("runtime_context.asset_read", () => verifyAndCaptureTreeSnapshot(rootPath, expected));
+  if (!snapshot) {
     throw new Error("runtime context asset digest mismatch");
   }
+  return snapshot;
 }
 
 async function materializeAssetInternal(files: AssetFile[]): Promise<MaterializedAssetResult> {
@@ -244,23 +245,24 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
     const assetsRoot = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
     const rootPath = path.join(assetsRoot, "bundles", assetDigest);
     const manifestPath = path.join(assetsRoot, "manifests", `${assetDigest}.json`);
-    const [existing, rootStat] = await Promise.all([
-      measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8").catch(() => null)),
+    const [existingManifestSignature, rootStat] = await Promise.all([
+      measureRunPhase("runtime_context.asset_cache", () => verifyAndCaptureManifestSignature(manifestPath, manifestDigest)),
       fs.stat(rootPath).catch(() => null),
     ]);
     const rootExists = rootStat?.isDirectory();
-    if (existing !== null && rootExists && sha256(existing) === manifestDigest
-      && await verifyFileManifest(rootPath, expectedManifest)) {
-      const bundle: NativeRuntimeAssetReference = {
-        schema: NATIVE_RUNTIME_ASSET_SCHEMA,
-        digest: assetDigest,
-        manifestDigest,
-        rootPath,
-        fileCount: manifestFiles.length,
-        totalBytes,
-      };
-      const bundleSnapshot = await capturePublishedTreeSnapshot(rootPath, expectedManifest);
-      return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
+    if (existingManifestSignature !== null && rootExists) {
+      const bundleSnapshot = await verifyAndCaptureTreeSnapshot(rootPath, expectedManifest);
+      if (bundleSnapshot) {
+        const bundle: NativeRuntimeAssetReference = {
+          schema: NATIVE_RUNTIME_ASSET_SCHEMA,
+          digest: assetDigest,
+          manifestDigest,
+          rootPath,
+          fileCount: manifestFiles.length,
+          totalBytes,
+        };
+        return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
+      }
     }
     if (!locked) return withRuntimeAssetUse(assetDigest, publishOrReuse, true);
     forgetPublishedAsset(assetDigest, manifestDigest);
@@ -268,6 +270,7 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
     // or damaged disposable copy can be rebuilt under the publication/GC lock.
     if (rootExists) await removeRuntimeAssetTree(rootPath);
     await fs.rm(manifestPath, { force: true });
+    let bundleSnapshot: TreeSnapshot | null = null;
     await measureRunPhase("runtime_context.asset_materialize", async () => {
       const stagingRoot = path.join(assetsRoot, ".staging", randomUUID());
       await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
@@ -308,7 +311,7 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
           if (error.code !== "EEXIST") throw error;
           if (sha256(await measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8"))) !== manifestDigest) throw new Error(`runtime context manifest race mismatch: ${assetDigest}`);
         });
-        await measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, manifestFiles), { fileCount: manifestFiles.length, bytes: totalBytes });
+        bundleSnapshot = await measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, expectedManifest), { fileCount: manifestFiles.length, bytes: totalBytes });
       } catch (error) {
         await fs.rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
         throw error;
@@ -322,12 +325,11 @@ async function materializeAssetInternal(files: AssetFile[]): Promise<Materialize
       fileCount: manifestFiles.length,
       totalBytes,
     };
-    const bundleSnapshot = await capturePublishedTreeSnapshot(rootPath, expectedManifest);
     return { bundle, manifest: expectedManifest, bundleSnapshot, manifestSignature: null };
   });
   if (result.bundleSnapshot && !result.manifestSignature) {
     const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${assetDigest}.json`);
-    const manifestSignature = await captureFileSignature(manifestPath);
+    const manifestSignature = await verifyAndCaptureManifestSignature(manifestPath, manifestDigest);
     if (manifestSignature) {
       rememberPublishedAsset(result.bundle, result.bundleSnapshot, manifestSignature);
       return { ...result, manifestSignature };

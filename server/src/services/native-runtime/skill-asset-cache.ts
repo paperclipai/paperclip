@@ -1,10 +1,10 @@
 import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
-import type { BigIntStats } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
-import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
+import type { FileManifestEntry } from "../file-manifest-cache.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 export type TreeSnapshotEntry = { path: string; signature: string };
@@ -45,6 +45,10 @@ const MAX_CONCURRENT_STATS = 64;
 let activeStats = 0;
 const waitingStats: Array<() => void> = [];
 
+const MAX_CONCURRENT_READS = 16;
+let activeReads = 0;
+const waitingReads: Array<() => void> = [];
+
 async function withStatSlot<T>(action: () => Promise<T>): Promise<T> {
   if (activeStats >= MAX_CONCURRENT_STATS) {
     await new Promise<void>((resolve) => waitingStats.push(resolve));
@@ -60,6 +64,21 @@ async function withStatSlot<T>(action: () => Promise<T>): Promise<T> {
   }
 }
 
+async function withReadSlot<T>(action: () => Promise<T>): Promise<T> {
+  if (activeReads >= MAX_CONCURRENT_READS) {
+    await new Promise<void>((resolve) => waitingReads.push(resolve));
+  } else {
+    activeReads++;
+  }
+  try {
+    return await action();
+  } finally {
+    const next = waitingReads.shift();
+    if (next) next();
+    else activeReads--;
+  }
+}
+
 const cacheKey = (source: string) => `${resolvePaperclipInstanceRoot()}:${source}`;
 const publishedKey = (digest: string, manifestDigest: string) =>
   `${resolvePaperclipInstanceRoot()}:${digest}:${manifestDigest}`;
@@ -72,18 +91,37 @@ export function dirStatSignature(stat: BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
 }
 
-export async function captureFileSignature(filePath: string): Promise<string | null> {
-  const stat = await withStatSlot(() => fs.lstat(filePath, { bigint: true }).catch(() => null));
-  if (!stat || !stat.isFile() || stat.isSymbolicLink()) return null;
-  return fileStatSignature(stat);
-}
-
 export async function verifyFileSignature(filePath: string, expectedSignature: string): Promise<boolean> {
-  const actual = await captureFileSignature(filePath);
-  return actual !== null && actual === expectedSignature;
+  const stat = await withStatSlot(() => fs.lstat(filePath, { bigint: true }).catch(() => null));
+  if (!stat || !stat.isFile() || stat.isSymbolicLink()) return false;
+  return fileStatSignature(stat) === expectedSignature;
 }
 
-export async function captureTreeSnapshot(
+export async function verifyAndCaptureManifestSignature(
+  manifestPath: string,
+  expectedDigest: string,
+): Promise<string | null> {
+  return withReadSlot(async () => {
+    const handle = await fs.open(manifestPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
+    if (!handle) return null;
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile() || before.isSymbolicLink()) return null;
+      const content = await handle.readFile();
+      if (createHash("sha256").update(content).digest("hex") !== expectedDigest) return null;
+      const after = await handle.stat({ bigint: true });
+      const signature = fileStatSignature(before);
+      if (fileStatSignature(after) !== signature) return null;
+      return signature;
+    } catch {
+      return null;
+    } finally {
+      await handle.close();
+    }
+  });
+}
+
+export async function verifyAndCaptureTreeSnapshot(
   root: string,
   manifest: readonly FileManifestEntry[],
 ): Promise<TreeSnapshot | null> {
@@ -99,8 +137,9 @@ export async function captureTreeSnapshot(
     const dirEntries = await withStatSlot(() => fs.readdir(currentPath, { withFileTypes: true }).catch(() => null));
     if (!dirEntries) return false;
     const afterStat = await withStatSlot(() => fs.lstat(currentPath, { bigint: true }).catch(() => null));
-    if (!afterStat || dirStatSignature(beforeStat) !== dirStatSignature(afterStat)) return false;
-    directories.push({ path: relative, signature: dirStatSignature(beforeStat) });
+    const directorySignature = dirStatSignature(beforeStat);
+    if (!afterStat || dirStatSignature(afterStat) !== directorySignature) return false;
+    directories.push({ path: relative, signature: directorySignature });
 
     const outcomes = await Promise.all(dirEntries.map(async (entry) => {
       const nextRelative = relative ? `${relative}/${entry.name}` : entry.name;
@@ -111,19 +150,36 @@ export async function captureTreeSnapshot(
       if (!expected) return false;
       seenFiles.add(nextRelative);
       const target = path.join(root, nextRelative);
-      const stat = await withStatSlot(() => fs.lstat(target, { bigint: true }).catch(() => null));
-      if (
-        !stat
-        || !stat.isFile()
-        || stat.isSymbolicLink()
-        || stat.size !== BigInt(expected.size)
-        || Boolean(stat.mode & 0o111n) !== expected.executable
-        || (expected.mode !== undefined && Number(stat.mode & 0o555n) !== expected.mode)
-      ) {
-        return false;
-      }
-      files.push({ path: nextRelative, signature: fileStatSignature(stat) });
-      return true;
+      return withReadSlot(async () => {
+        const handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
+        if (!handle) return false;
+        try {
+          const before = await handle.stat({ bigint: true });
+          if (
+            !before.isFile()
+            || before.isSymbolicLink()
+            || before.size !== BigInt(expected.size)
+            || Boolean(before.mode & 0o111n) !== expected.executable
+            || (expected.mode !== undefined && Number(before.mode & 0o555n) !== expected.mode)
+          ) {
+            return false;
+          }
+          const hash = createHash("sha256");
+          for await (const chunk of handle.createReadStream({ autoClose: false })) {
+            hash.update(chunk);
+          }
+          if (hash.digest("hex") !== expected.sha256) return false;
+          const after = await handle.stat({ bigint: true });
+          const signature = fileStatSignature(before);
+          if (fileStatSignature(after) !== signature) return false;
+          files.push({ path: nextRelative, signature });
+          return true;
+        } catch {
+          return false;
+        } finally {
+          await handle.close();
+        }
+      });
     }));
     return outcomes.every(Boolean);
   }
@@ -132,56 +188,6 @@ export async function captureTreeSnapshot(
   directories.sort((a, b) => a.path.localeCompare(b.path));
   files.sort((a, b) => a.path.localeCompare(b.path));
   return { directories, files };
-}
-
-export async function capturePublishedTreeSnapshot(
-  root: string,
-  manifest: readonly FileManifestEntry[],
-): Promise<TreeSnapshot | null> {
-  const dirSet = new Set<string>([""]);
-  for (const entry of manifest) {
-    let dir = path.posix.dirname(entry.path);
-    while (dir && dir !== "." && !dirSet.has(dir)) {
-      dirSet.add(dir);
-      dir = path.posix.dirname(dir);
-    }
-  }
-  const dirPaths = [...dirSet].sort((a, b) => a.localeCompare(b));
-  const sortedFiles = [...manifest].sort((a, b) => a.path.localeCompare(b.path));
-  const [directories, files] = await Promise.all([
-    Promise.all(dirPaths.map((relative) =>
-      withStatSlot(async (): Promise<TreeSnapshotEntry | null> => {
-        const target = relative ? path.join(root, relative) : root;
-        const stat = await fs.lstat(target, { bigint: true }).catch(() => null);
-        if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) return null;
-        return { path: relative, signature: dirStatSignature(stat) };
-      }),
-    )),
-    Promise.all(sortedFiles.map((entry) =>
-      withStatSlot(async (): Promise<TreeSnapshotEntry | null> => {
-        const target = path.join(root, entry.path);
-        const stat = await fs.lstat(target, { bigint: true }).catch(() => null);
-        if (
-          !stat
-          || !stat.isFile()
-          || stat.isSymbolicLink()
-          || stat.size !== BigInt(entry.size)
-          || Boolean(stat.mode & 0o111n) !== entry.executable
-          || (entry.mode !== undefined && Number(stat.mode & 0o555n) !== entry.mode)
-        ) {
-          return null;
-        }
-        return { path: entry.path, signature: fileStatSignature(stat) };
-      }),
-    )),
-  ]);
-  if (directories.some((entry) => entry === null) || files.some((entry) => entry === null)) {
-    return null;
-  }
-  return {
-    directories: directories as TreeSnapshotEntry[],
-    files: files as TreeSnapshotEntry[],
-  };
 }
 
 export async function verifyTreeSnapshot(root: string, snapshot: TreeSnapshot): Promise<boolean> {
@@ -204,6 +210,7 @@ export async function verifyTreeSnapshot(root: string, snapshot: TreeSnapshot): 
 }
 
 function touchSkillEntry(key: string, cached: CachedSkill) {
+  if (entries.get(key) !== cached) return;
   entries.delete(key);
   entries.set(key, cached);
 }
@@ -232,8 +239,10 @@ export async function verifyCachedPublishedAsset(
     verifyTreeSnapshot(cached.bundle.rootPath, cached.bundleSnapshot),
   ]);
   if (!manifestOk || !treeOk) return null;
-  publishedBundles.delete(key);
-  publishedBundles.set(key, cached);
+  if (publishedBundles.get(key) === cached) {
+    publishedBundles.delete(key);
+    publishedBundles.set(key, cached);
+  }
   return {
     bundle: cached.bundle,
     bundleSnapshot: cached.bundleSnapshot,
@@ -286,9 +295,9 @@ export async function cachedSkillAsset(source: string): Promise<NativeRuntimeAss
     if (cached.snapshots && await verifyTreeSnapshot(source, cached.snapshots.source)) {
       return { valid: true };
     }
-    if (!await verifyFileManifest(source, cached.manifest)) return { valid: false };
-    const refreshed = await captureTreeSnapshot(source, cached.manifest);
-    return { valid: true, refreshed: refreshed ?? undefined };
+    const refreshed = await verifyAndCaptureTreeSnapshot(source, cached.manifest);
+    if (!refreshed) return { valid: false };
+    return { valid: true, refreshed };
   };
 
   const manifestPath = path.join(
@@ -307,26 +316,22 @@ export async function cachedSkillAsset(source: string): Promise<NativeRuntimeAss
         ]);
         if (manifestOk && treeOk) return { valid: true, refreshedManifestNeeded: false };
       }
-      const [manifest, rootStat] = await Promise.all([
-        fs.readFile(manifestPath).catch(() => null),
-        fs.lstat(cached.bundle.rootPath).catch(() => null),
+      const [manifestSignature, refreshedBundle] = await Promise.all([
+        verifyAndCaptureManifestSignature(manifestPath, cached.bundle.manifestDigest),
+        verifyAndCaptureTreeSnapshot(cached.bundle.rootPath, cached.manifest),
       ]);
-      if (!manifest || !rootStat?.isDirectory() || rootStat.isSymbolicLink()) return { valid: false, refreshedManifestNeeded: false };
-      if (createHash("sha256").update(manifest).digest("hex") !== cached.bundle.manifestDigest) {
-        return { valid: false, refreshedManifestNeeded: false };
-      }
-      if (!await verifyFileManifest(cached.bundle.rootPath, cached.manifest)) return { valid: false, refreshedManifestNeeded: false };
-      const refreshedBundle = await capturePublishedTreeSnapshot(cached.bundle.rootPath, cached.manifest);
+      if (!manifestSignature || !refreshedBundle) return { valid: false, refreshedManifestNeeded: false };
       return {
         valid: true,
-        refreshedBundle: refreshedBundle ?? undefined,
+        refreshedBundle,
         refreshedManifestNeeded: true,
       };
     });
     if (!result.valid) return { valid: false };
     const refreshedManifest = result.refreshedManifestNeeded
-      ? (await captureFileSignature(manifestPath)) ?? undefined
+      ? (await verifyAndCaptureManifestSignature(manifestPath, cached.bundle.manifestDigest)) ?? undefined
       : undefined;
+    if (result.refreshedManifestNeeded && !refreshedManifest) return { valid: false };
     return { valid: true, refreshedBundle: result.refreshedBundle, refreshedManifest };
   };
 
