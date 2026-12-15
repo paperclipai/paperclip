@@ -5,7 +5,11 @@ description: "Coordinate multi-step company workflows over Paperclip Record Data
 
 # Coordinate Workflows Over Paperclip Record Databases
 
-Use Paperclip's **Workflow Coordination Layer** to turn Responsibilities, Record Databases, Routines, and Tasks into a clean, self-enforcing business process without building fragile workflow scripts or over-planning speculative task trees.
+Use Paperclip's **Workflow Coordination Layer** to execute, enforce, and evolve workflows connecting Responsibilities, Record Databases, Routines, Requirements, Snapshot-Aware Reviews, and Horizon-Bounded Task Planning.
+
+- **Interviewing a human to define, build out, or reshape a Responsibility?** Load the sibling **`paperclip-build-responsibility-interview`** skill first (plain domain language, humble multi-turn interview, real-example skill calibration, and visual blueprint before wiring).
+- **Interviewing a human to design new or extended Record Databases?** Load **`paperclip-model-records-interview`** (and **`paperclip-records`** for day-to-day Record CRUD).
+- Use *this* skill for **backstage tool wiring, CEL rule authoring, event-driven triggers, and unattended frontier execution**.
 
 ---
 
@@ -66,9 +70,11 @@ Humans never read or edit CEL expressions in the UI; Paperclip renders visual ru
 - Call **`set_record_requirements`** with `requestReview: { "requirementKeys": ["messaging_brief_approved"], "note": "..." }` when work is ready for human or peer-agent review. This opens an Inbox review for humans or creates and wakes a peer-review task for a designated `reviewerAgentId`.
 - When `reviewConfig.invalidateOnChange` watches `{ "body": true, "columns": ["tier"] }`, editing watched columns or the record's Markdown `body` after approval transitions the review to **`stale`** (`cachedOutcome: "unmet"`). Authors can continue editing freely, but advancing into a gated stage (`blocksWhenCel`, e.g. `r.props.status in ['production', 'ready', 'published']`) returns **`409 record_requirement_blocked`**. Re-request review instead of trying to bypass the status gate.
 
-### 5. Lifecycle-Aware Rework & Event-Driven Routines
+### 5. Lifecycle-Aware Rework, Event-Driven Routines & Aligned Permissions
 - **`create_coordinated_tasks`** deduplicates open (`backlog` / `todo` / `in_progress` / `in_review` / `blocked`) tasks fulfilling the same `recordRequirementId`. Once a prior task is `done` or `cancelled`, if a review requests changes or goes `stale`, calling `create_coordinated_tasks` cleanly opens a fresh rework task.
-- Use **`update_routine`** `eventTriggers` for cross-agent handoffs (for example, `kind: "record_event"`, `watchDatabase: "marketing/scripts"`, `eventTypes: ["updated"]`, `enteredCel: "r.props.status == 'approved'"`, `batchWindowSeconds: 60`) so downstream routines wake automatically on rising-edge transitions with zero idle polling.
+- Use **`update_routine`** `eventTriggers` for cross-agent handoffs (`kind: "record_event"`, `watchDatabase: "marketing/scripts"`, `eventTypes: ["updated"]`, `enteredCel: "r.props.status == 'approved'"`, `batchWindowSeconds: 60`, or `kind: "review_event"`, `watchRequirementId`, `reviewEvents: ["approved", "changes_requested"]`) so downstream routines wake automatically on rising-edge transitions with zero idle polling.
+- When a Responsibility or its Record Databases are private (`accessMode: "restricted"`), keep read/edit grants aligned across both (`PUT /api/responsibilities/{id}/permissions` and `update_record_database` `permissions`) so cross-database predicates and designated `reviewerAgentId` peer-review tasks stay within authorized scope.
+- When a Responsibility has an agreed numeric Evaluation metric, record real observed readings via `POST /api/responsibilities/{responsibilityId}/metrics/{metricId}/readings` (`metricId: "primary"` for the headline bar) — never post estimated or fabricated readings.
 
 ---
 
