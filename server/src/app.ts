@@ -112,6 +112,7 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "./services/cloud-trial-inference.js";
+import { createPeerIpcRouter } from "./services/peer-ipc.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
@@ -559,6 +560,12 @@ export async function createApp(
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
+  // Authenticated internal peer-to-peer mesh endpoint. Mounted after
+  // idleAdmissionMiddleware (which allows POST /internal/peer/v1/messages
+  // through idle drain as a control request while tracking it for
+  // drainHttpRequestWork shutdown) and before express.json() so HMAC
+  // signatures are verified before reading raw body bytes.
+  app.use(createPeerIpcRouter());
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);

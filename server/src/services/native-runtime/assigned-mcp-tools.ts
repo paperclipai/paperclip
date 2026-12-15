@@ -1,12 +1,27 @@
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import {
   connectionGrantDelegations, connectionGrantMembers, connectionGrants, toolApplications, toolCatalogEntries,
   toolConnectionInstalls, toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
   toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import { admitToolInputSchema, canonicalToolInputSchema, TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
+import { TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
+import {
+  admitAssignedToolSchemaSync,
+  ASSIGNED_RAW_SCHEMA_CACHE_BYTES,
+  ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES,
+  assignedRawSchemaCacheStats,
+  assignedSchemaAdmissionCacheSize,
+  assignedSchemaCacheStats,
+  deepFreeze,
+  freezeRawAssignedSchema,
+} from "./assigned-mcp-schema-cache.js";
 import { cacheInvalidationBus, installDrizzleTableSettlementHooks, publishCacheInvalidation } from "../cache-invalidation-bus.js";
+import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
@@ -161,121 +176,18 @@ function closestNames(reference: string, names: string[]): string {
   return closest.length > 0 ? ` Closest assigned names: ${closest.join(", ")}.` : "";
 }
 
-export const ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES = 768 * 1024;
-export const ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES = 1024;
-export const ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES = 16 * 1024 * 1024;
-export const ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES = 512;
-export const ASSIGNED_RAW_SCHEMA_CACHE_BYTES = 8 * 1024 * 1024;
+export {
+  ASSIGNED_RAW_SCHEMA_CACHE_BYTES,
+  ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES,
+  assignedRawSchemaCacheStats,
+  assignedSchemaAdmissionCacheSize,
+  assignedSchemaCacheStats,
+};
 
-type AssignedSchemaOutcome =
-  | { ok: true; schema?: Readonly<Record<string, unknown>>; bytes: number }
-  | { ok: false; reason: string; bytes: number };
-type AssignedSchemaAdmission = { ok: true; schema: Readonly<Record<string, unknown>> } | { ok: false; reason: string };
-type FrozenRawSchemaEntry = { schema: Readonly<Record<string, unknown>>; bytes: number };
-
-const assignedSchemaOutcomes = new Map<string, AssignedSchemaOutcome>();
-let assignedSchemaCacheBytes = 0;
-const frozenRawSchemas = new Map<string, FrozenRawSchemaEntry>();
-let frozenRawSchemaBytes = 0;
-
-export function assignedSchemaAdmissionCacheSize(): number {
-  return assignedSchemaOutcomes.size;
-}
-
-export function assignedSchemaCacheStats(): { entries: number; bytes: number } {
-  return { entries: assignedSchemaOutcomes.size, bytes: assignedSchemaCacheBytes };
-}
-
-export function assignedRawSchemaCacheStats(): { entries: number; bytes: number } {
-  return { entries: frozenRawSchemas.size, bytes: frozenRawSchemaBytes };
-}
-
-function storeAssignedSchemaOutcome(key: string, outcome: AssignedSchemaOutcome): void {
-  const existing = assignedSchemaOutcomes.get(key);
-  if (existing) {
-    assignedSchemaCacheBytes -= existing.bytes;
-    assignedSchemaOutcomes.delete(key);
-  }
-  assignedSchemaOutcomes.set(key, outcome);
-  assignedSchemaCacheBytes += outcome.bytes;
-  while (assignedSchemaOutcomes.size > ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES) {
-    const oldestKey = assignedSchemaOutcomes.keys().next().value!;
-    const oldest = assignedSchemaOutcomes.get(oldestKey);
-    assignedSchemaOutcomes.delete(oldestKey);
-    if (oldest) assignedSchemaCacheBytes -= oldest.bytes;
-  }
-  if (assignedSchemaCacheBytes > ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES) {
-    for (const entry of assignedSchemaOutcomes.values()) {
-      if (assignedSchemaCacheBytes <= ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES) break;
-      if (entry.ok && entry.schema !== undefined) {
-        entry.schema = undefined;
-        assignedSchemaCacheBytes -= entry.bytes;
-        entry.bytes = 0;
-      }
-    }
-  }
-}
-
-function cloneFrozenSchemaTopLevel(schema: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
-  return Object.freeze({ ...schema });
-}
-
-function freezeRawAssignedSchema(key: string, raw: Record<string, unknown>, bytes: number): Readonly<Record<string, unknown>> {
-  const cached = frozenRawSchemas.get(key);
-  if (cached) {
-    frozenRawSchemas.delete(key);
-    frozenRawSchemas.set(key, cached);
-    return cloneFrozenSchemaTopLevel(cached.schema);
-  }
-  const frozen = deepFreeze(structuredClone(raw));
-  if (bytes <= ASSIGNED_RAW_SCHEMA_CACHE_BYTES) {
-    frozenRawSchemas.set(key, { schema: frozen, bytes });
-    frozenRawSchemaBytes += bytes;
-    while (frozenRawSchemas.size > ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES || frozenRawSchemaBytes > ASSIGNED_RAW_SCHEMA_CACHE_BYTES) {
-      const oldestKey = frozenRawSchemas.keys().next().value!;
-      const oldest = frozenRawSchemas.get(oldestKey);
-      frozenRawSchemas.delete(oldestKey);
-      if (oldest) frozenRawSchemaBytes -= oldest.bytes;
-    }
-    return cloneFrozenSchemaTopLevel(frozen);
-  }
-  return frozen;
-}
-
-async function admitAssignedToolSchema(key: string, schema: Record<string, unknown>, bytes: number): Promise<AssignedSchemaAdmission> {
-  let outcome = assignedSchemaOutcomes.get(key);
-  if (!outcome) {
-    await new Promise<void>(resolve => setImmediate(resolve));
-    outcome = assignedSchemaOutcomes.get(key);
-  }
-  if (!outcome) {
-    const admission = admitToolInputSchema(schema);
-    if (admission.ok) {
-      const canonical = admission.schema ?? canonicalToolInputSchema(schema)!.schema;
-      const frozen = deepFreeze(canonical);
-      const retainSchema = bytes <= ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES;
-      outcome = retainSchema ? { ok: true, schema: frozen, bytes } : { ok: true, bytes: 0 };
-      storeAssignedSchemaOutcome(key, outcome);
-      return { ok: true, schema: retainSchema ? cloneFrozenSchemaTopLevel(frozen) : frozen };
-    }
-    outcome = { ok: false, reason: admission.reason, bytes: 0 };
-    storeAssignedSchemaOutcome(key, outcome);
-    return outcome;
-  }
-  if (outcome.ok) {
-    if (outcome.schema) {
-      storeAssignedSchemaOutcome(key, outcome);
-      return { ok: true, schema: cloneFrozenSchemaTopLevel(outcome.schema) };
-    }
-    const frozen = deepFreeze(canonicalToolInputSchema(schema)!.schema);
-    const retainSchema = bytes <= ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES;
-    const updated: AssignedSchemaOutcome = retainSchema ? { ok: true, schema: frozen, bytes } : { ok: true, bytes: 0 };
-    storeAssignedSchemaOutcome(key, updated);
-    return { ok: true, schema: retainSchema ? cloneFrozenSchemaTopLevel(frozen) : frozen };
-  }
-  storeAssignedSchemaOutcome(key, outcome);
-  return outcome;
-}
+const ASSIGNED_SCHEMA_YIELD_INTERVAL_MS = 8;
 
 type AssignedTool = Readonly<{ name: string; displayName: string; description: string; risk: ToolGatewayDescriptor["risk"] }>;
 type AssignedCatalogTool = Readonly<{ tool: AssignedTool; schema: Readonly<Record<string, unknown>>; definition: Readonly<ToolDefinition> }>;
@@ -499,31 +411,6 @@ export function assignedRetainedCatalogCacheStats(): { entries: number; bytes: n
   return { entries: retainedCatalogs.size, bytes: retainedCatalogBytes };
 }
 
-function deepFreeze<T>(value: T): T {
-  if (!value || typeof value !== "object" || Object.isFrozen(value)) {
-    return value;
-  }
-  Object.freeze(value);
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index += 1) {
-      const nested = value[index];
-      if (nested && typeof nested === "object" && !Object.isFrozen(nested)) {
-        deepFreeze(nested);
-      }
-    }
-    return value;
-  }
-  const record = value as Record<string, unknown>;
-  for (const key in record) {
-    if (!Object.hasOwn(record, key)) continue;
-    const nested = record[key];
-    if (nested && typeof nested === "object" && !Object.isFrozen(nested)) {
-      deepFreeze(nested);
-    }
-  }
-  return value;
-}
-
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -579,52 +466,59 @@ export function formatAssignedToolGatewayError(error: unknown): unknown {
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {
-  const tools = new Map<string, AssignedCatalogTool>();
-  const definitions: Readonly<ToolDefinition>[] = [];
-  const readDefinitions: Readonly<ToolDefinition>[] = [];
-  const unavailable: Array<{ tool: string; reason: string }> = [];
-  const unchecked: string[] = [];
-  const overlongStandard: string[] = [];
-  const overlongRead: string[] = [];
-  let listingSchemaBytes = 0;
-  let bytes = identity.length;
-  for (const entry of listing) {
-    const compilable = entry.bytes <= TOOL_INPUT_SCHEMA_MAX_BYTES
-      && (listingSchemaBytes += entry.bytes) <= ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES;
-    let schema: Readonly<Record<string, unknown>>;
-    if (compilable) {
-      const admission = await admitAssignedToolSchema(entry.digest, entry.raw, entry.bytes);
-      if (!admission.ok) {
-        unavailable.push({ tool: entry.tool.name, reason: admission.reason });
-        continue;
+  return measureRunPhase("assigned_mcp.admit_schemas", async () => {
+    const tools = new Map<string, AssignedCatalogTool>();
+    const definitions: Readonly<ToolDefinition>[] = [];
+    const readDefinitions: Readonly<ToolDefinition>[] = [];
+    const unavailable: Array<{ tool: string; reason: string }> = [];
+    const unchecked: string[] = [];
+    const overlongStandard: string[] = [];
+    const overlongRead: string[] = [];
+    let listingSchemaBytes = 0;
+    let bytes = identity.length;
+    let sliceStart = performance.now();
+    for (const entry of listing) {
+      const compilable = entry.bytes <= TOOL_INPUT_SCHEMA_MAX_BYTES
+        && (listingSchemaBytes += entry.bytes) <= ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES;
+      let schema: Readonly<Record<string, unknown>>;
+      if (compilable) {
+        const { admission, cacheHit } = admitAssignedToolSchemaSync(entry.digest, entry.raw, entry.bytes);
+        if (!cacheHit && performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          sliceStart = performance.now();
+        }
+        if (!admission.ok) {
+          unavailable.push({ tool: entry.tool.name, reason: admission.reason });
+          continue;
+        }
+        schema = admission.schema;
+      } else {
+        schema = freezeRawAssignedSchema(entry.digest, entry.raw, entry.bytes);
+        unchecked.push(entry.tool.name);
       }
-      schema = admission.schema;
-    } else {
-      schema = freezeRawAssignedSchema(entry.digest, entry.raw, entry.bytes);
-      unchecked.push(entry.tool.name);
+      const frozenTool = Object.freeze(entry.tool);
+      const description = `${frozenTool.displayName}: ${frozenTool.description}`;
+      const definition = Object.freeze({
+        name: entry.name, description, inputSchema: schema,
+      });
+      bytes += entry.bytes + description.length;
+      if (Buffer.byteLength(description, "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES) {
+        overlongStandard.push(frozenTool.name);
+        if (frozenTool.risk === "read") overlongRead.push(frozenTool.name);
+      }
+      definitions.push(definition);
+      if (frozenTool.risk === "read") readDefinitions.push(definition);
+      tools.set(entry.name, Object.freeze({ tool: frozenTool, schema: definition.inputSchema, definition }));
     }
-    const frozenTool = Object.freeze(entry.tool);
-    const description = `${frozenTool.displayName}: ${frozenTool.description}`;
-    const definition = Object.freeze({
-      name: entry.name, description, inputSchema: schema,
+    return Object.freeze({
+      identity, bytes, tools,
+      definitions: Object.freeze(definitions),
+      readDefinitions: Object.freeze(readDefinitions),
+      unavailable: deepFreeze(unavailable),
+      unchecked: Object.freeze(unchecked),
+      overlongStandard: Object.freeze(overlongStandard),
+      overlongRead: Object.freeze(overlongRead),
     });
-    bytes += entry.bytes + description.length;
-    if (Buffer.byteLength(description, "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES) {
-      overlongStandard.push(frozenTool.name);
-      if (frozenTool.risk === "read") overlongRead.push(frozenTool.name);
-    }
-    definitions.push(definition);
-    if (frozenTool.risk === "read") readDefinitions.push(definition);
-    tools.set(entry.name, Object.freeze({ tool: frozenTool, schema: definition.inputSchema, definition }));
-  }
-  return Object.freeze({
-    identity, bytes, tools,
-    definitions: Object.freeze(definitions),
-    readDefinitions: Object.freeze(readDefinitions),
-    unavailable: deepFreeze(unavailable),
-    unchecked: Object.freeze(unchecked),
-    overlongStandard: Object.freeze(overlongStandard),
-    overlongRead: Object.freeze(overlongRead),
   });
 }
 
@@ -748,6 +642,67 @@ async function resolveAssignedCatalog(
   return { catalog, key, ...createSessionRelease(key, holder) };
 }
 
+async function loadAssignedCatalog(input: {
+  gateway: ToolGatewayService;
+  gatewayPublicId: string;
+  bearerToken: string;
+  companyId?: string;
+  agentId?: string;
+}) {
+  const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
+  const listed = await measureRunPhase("assigned_mcp.list_tools", () => input.gateway.listToolsForNamedGateway({
+    gatewayPublicId: input.gatewayPublicId,
+    bearerToken: input.bearerToken,
+  }));
+  const { listing, reviewPublicationTools } = await measureRunPhase("assigned_mcp.prepare_listing", async () => {
+    const entries: AssignedListingEntry[] = [];
+    const listedNames = new Map<string, string>();
+    const reviewTools = new Set<string>();
+    for (const descriptor of deduplicateToolDescriptors(listed)) {
+      const name = assignedToolName(descriptor.name);
+      const previous = listedNames.get(name);
+      if (previous !== undefined) {
+        throw new ToolGatewayHttpError(409,
+          `Assigned MCP tool name collision for ${JSON.stringify([previous, descriptor.name])}.`,
+          "assigned_mcp_tool_name_collision");
+      }
+      listedNames.set(name, descriptor.name);
+      if (descriptor.providerType === "paperclip_github_chat" && descriptor.upstreamToolName === "submit_review") {
+        reviewTools.add(descriptor.name);
+      }
+      const hasParametersSchema = descriptor.parametersSchema != null;
+      const raw = (hasParametersSchema ? descriptor.parametersSchema : DEFAULT_EMPTY_SCHEMA) as Record<string, unknown>;
+      let bytes: number;
+      let digest: string;
+      if (!hasParametersSchema) {
+        bytes = DEFAULT_EMPTY_SCHEMA_BYTES;
+        digest = DEFAULT_EMPTY_SCHEMA_DIGEST;
+      } else {
+        const serialized = JSON.stringify(raw);
+        bytes = Buffer.byteLength(serialized, "utf8");
+        digest = sha256(serialized);
+      }
+      entries.push({
+        name, raw, bytes, digest,
+        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
+      });
+    }
+    return { listing: entries, reviewPublicationTools: reviewTools };
+  });
+  const resolved = await measureRunPhase("assigned_mcp.resolve_catalog", () =>
+    resolveAssignedCatalog(
+      {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        gatewayPublicId: input.gatewayPublicId,
+        startGeneration,
+      },
+      listing,
+    ),
+  );
+  return { ...resolved, reviewPublicationTools };
+}
+
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
 export async function createAssignedMcpTools(input: {
   gateway: ToolGatewayService;
@@ -759,52 +714,7 @@ export async function createAssignedMcpTools(input: {
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
-  const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
-  const listed = await input.gateway.listToolsForNamedGateway({
-    gatewayPublicId: input.gatewayPublicId,
-    bearerToken: input.bearerToken,
-  });
-  const listing: AssignedListingEntry[] = [];
-  const listedNames = new Map<string, string>();
-  const reviewPublicationTools = new Set<string>();
-  for (const descriptor of deduplicateToolDescriptors(listed)) {
-    const name = assignedToolName(descriptor.name);
-    const previous = listedNames.get(name);
-    if (previous !== undefined) {
-      throw new ToolGatewayHttpError(409,
-        `Assigned MCP tool name collision for ${JSON.stringify([previous, descriptor.name])}.`,
-        "assigned_mcp_tool_name_collision");
-    }
-    listedNames.set(name, descriptor.name);
-    if (descriptor.providerType === "paperclip_github_chat" && descriptor.upstreamToolName === "submit_review") {
-      reviewPublicationTools.add(descriptor.name);
-    }
-    const hasParametersSchema = descriptor.parametersSchema != null;
-    const raw = (hasParametersSchema ? descriptor.parametersSchema : DEFAULT_EMPTY_SCHEMA) as Record<string, unknown>;
-    let bytes: number;
-    let digest: string;
-    if (!hasParametersSchema) {
-      bytes = DEFAULT_EMPTY_SCHEMA_BYTES;
-      digest = DEFAULT_EMPTY_SCHEMA_DIGEST;
-    } else {
-      const serialized = JSON.stringify(raw);
-      bytes = Buffer.byteLength(serialized, "utf8");
-      digest = sha256(serialized);
-    }
-    listing.push({
-      name, raw, bytes, digest,
-      tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
-    });
-  }
-  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(
-    {
-      companyId: input.companyId,
-      agentId: input.agentId,
-      gatewayPublicId: input.gatewayPublicId,
-      startGeneration,
-    },
-    listing,
-  );
+  const { catalog, key: catalogKey, release, drop, reviewPublicationTools } = await loadAssignedCatalog(input);
   const { tools, unavailable, unchecked } = catalog;
   if (
     (unavailable.length > 0 || unchecked.length > 0) &&

@@ -3809,6 +3809,13 @@
       "when": 1797349324000,
       "tag": "0545_woozy_proteus",
       "breakpoints": true
+    },
+    {
+      "idx": 546,
+      "version": "7",
+      "when": 1797363106529,
+      "tag": "0546_free_stone_men",
+      "breakpoints": true
     }
   ]
 }
