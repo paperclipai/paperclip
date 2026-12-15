@@ -325,6 +325,7 @@ import {
   updateToolApplicationSchema,
   createToolConnectionSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   connectionTokenRequestSchema,
   startConnectionAuthorizationSchema,
   createToolStdioCommandTemplateSchema,
@@ -13130,6 +13131,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/grants/installations",
   tags: ["tool-access"],
   summary: "Add an installation grant to a tool connection",
+  body: createConnectionInstallationSchema,
   responses: {
     201: r.ok(),
     400: r.badRequest,

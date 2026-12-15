@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "slug": "newsdata-io",
+  "name": "NewsData.io",
+  "description": "Search breaking global, crypto, and financial market news articles and browse publishers via the NewsData.io REST API.",
+  "categories": [
+    "content",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/newsdata-io.png"
+  },
+  "urlPatterns": [
+    "https://newsdata.io/*"
+  ],
+  "docsUrl": "https://newsdata.io/documentation",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "newsdata_search_latest",
+      "newsdata_search_crypto",
+      "newsdata_search_market",
+      "newsdata_list_sources"
+    ],
+    "write": []
+  },
+  "agentInstructions": {
+    "id": "newsdata-io-default-v1",
+    "version": 1,
+    "text": "When working with NewsData.io: use read-only search calls for latest, crypto, or financial market news and source listings with narrow filters and small page sizes to conserve daily API credits; no write actions are supported. Send only public search keywords, ticker or coin symbols, country/language codes, and domain names—never private user data, credentials, or internal secrets. If a call returns rate-limited, unauthorized, or fails, report the error cleanly and adjust query parameters rather than retrying the same request in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "NewsData.io API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect NewsData.io using an API key from your NewsData.io dashboard.",
+      "defaults": {
+        "serverUrl": "https://newsdata.io"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter NewsData.io API key",
+          "helperMd": "Copy your API key from the NewsData.io dashboard under API Key."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-ACCESS-KEY",
+        "prefix": null
+      },
+      "guidanceMd": "Search latest global, crypto, and market news and inspect NewsData.io publishers via read-only REST calls.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://newsdata.io/documentation",
+        "keys": "https://newsdata.io/api-key"
+      }
+    }
+  ]
+}

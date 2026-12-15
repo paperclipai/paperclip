@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -171,6 +172,11 @@ type Actor = {
   userId?: string | null;
   actorResponsibleUserId?: string | null;
   runId?: string | null;
+};
+/** For calls that can create a webhook secret, which a support session doesn't get. */
+export type RoutineActor = Actor & {
+  /** Who made the request. `null` when the server itself asks, such as a plugin or an import. */
+  requester: SupportSessionActor | null;
 };
 
 export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
@@ -1538,9 +1544,10 @@ export function routineService(
   async function createWebhookSecret(
     companyId: string,
     routineId: string,
-    actor: Actor,
+    actor: RoutineActor,
     executor?: Db,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     const secretValue = crypto.randomBytes(24).toString("hex");
     const providerId = getConfiguredSecretProvider();
     const input = {
@@ -3026,7 +3033,7 @@ export function routineService(
     createTrigger: async (
       routineId: string,
       input: CreateRoutineTrigger,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial | null; revision: RoutineRevision }> => {
       const routine = await getRoutineById(routineId);
       if (!routine) throw notFound("Routine not found");
@@ -3235,7 +3242,7 @@ export function routineService(
 
     rotateTriggerSecret: async (
       id: string,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial; revision: RoutineRevision }> => {
       const existing = await getTriggerById(id);
       if (!existing) throw notFound("Routine trigger not found");
@@ -3243,6 +3250,7 @@ export function routineService(
         throw unprocessable("Only webhook triggers can rotate secrets");
       }
 
+      assertSupportSessionMayMintCredentials(actor.requester);
       const secretValue = crypto.randomBytes(24).toString("hex");
       await secretsSvc.rotate(existing.secretId, { value: secretValue }, actor);
       const { trigger, revision } = await db.transaction(async (tx) => {
@@ -3296,7 +3304,7 @@ export function routineService(
     restoreRevision: async (
       routineId: string,
       revisionId: string,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{
       routine: Routine;
       revision: RoutineRevision;

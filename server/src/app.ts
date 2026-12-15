@@ -667,6 +667,10 @@ export async function createApp(
   // A signed claim above commits identity before any normal request can seed
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
+  // Deterministic preset artwork carries no tenant or agent state; serve before
+  // actorMiddleware so browser image loads never trigger session SQL lookups.
+  const agentAvatars = agentAvatarRoutes();
+  app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
@@ -829,8 +833,6 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
-  const agentAvatars = agentAvatarRoutes();
-  api.use(agentAvatars.router);
   api.use(boardMutationGuard());
   api.use("/health", health);
   api.use(openApiRoutes());
