@@ -6,6 +6,7 @@ import { Router, type Request, type Response } from "express";
 import { controllerInstances, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId, currentProcessSpaceHash } from "./controller-process-identity.js";
+import { trackIdleWork } from "./task-admission.js";
 
 export const PEER_IPC_MESSAGE_PATH = "/internal/peer/v1/messages";
 export const PEER_IPC_PROTOCOL_VERSION = "1";
@@ -1075,13 +1076,17 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
     }
 
     try {
-      const result = await handler(parsedPayload, {
-        topic,
-        originBootId,
-        timestampMs,
-        nonce,
-        receivedAtMs: currentMs,
-      });
+      const result = await trackIdleWork(
+        Promise.resolve().then(() =>
+          handler(parsedPayload, {
+            topic,
+            originBootId,
+            timestampMs,
+            nonce,
+            receivedAtMs: currentMs,
+          }),
+        ),
+      );
       sendJsonResponse(res, 200, result === undefined ? { ok: true } : { ok: true, result });
     } catch (error) {
       logger.warn({ err: error, topic, originBootId }, "peer IPC topic handler failed");

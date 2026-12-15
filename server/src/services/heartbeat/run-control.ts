@@ -132,7 +132,7 @@ import {
   cancelNativeSession,
   closeWarmNativeSessionsForEnvironment,
 } from "../native-runtime/index.js";
-import { steerNativeSession } from "../native-runtime/native-session-executor.js";
+import { getNativeSessionSteeringState, steerNativeSession } from "../native-runtime/native-session-executor.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import {
   peerIpcConfigured,
@@ -311,7 +311,7 @@ function readNonEmptyString(value: unknown): string | null {
 export const PEER_IPC_TOPIC_RUN_CONTROL = "run-control";
 const PEER_RUN_CONTROL_NATIVE_AWAIT_MS = 250;
 
-export type PeerRunControlAction = "cancel" | "steer" | "interrupt";
+export type PeerRunControlAction = "cancel" | "steer" | "steer-probe" | "interrupt";
 
 export type PeerRunControlMessage =
   | {
@@ -330,6 +330,11 @@ export type PeerRunControlMessage =
       messageId: string;
       message: string;
       timeoutMs?: number;
+    }
+  | {
+      action: "steer-probe";
+      runId: string;
+      companyId: string;
     };
 
 export type PeerRunControlDeliveryResult = {
@@ -341,6 +346,7 @@ export type PeerRunControlDeliveryResult = {
   signalledProcess?: boolean;
   cancelledNative?: boolean;
   steeredTurnId?: string;
+  steeringDisposition?: "available" | "unsupported" | "temporarily_unavailable";
   ignoredReason?: string;
 };
 
@@ -435,6 +441,13 @@ function parsePeerRunControlMessage(payload: unknown): PeerRunControlMessage | n
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     };
   }
+  if (action === "steer-probe") {
+    return {
+      action: "steer-probe",
+      runId,
+      companyId,
+    };
+  }
   return null;
 }
 
@@ -459,6 +472,7 @@ export type RegisterPeerRunControlHandlerOptions = {
     options: { db: Db; scope: "run"; cancellationRequestId?: string },
   ) => Promise<unknown>;
   steerNative?: typeof steerNativeSession;
+  probeSteeringState?: typeof getNativeSessionSteeringState;
   onLocalRunControl?: (
     message: PeerRunControlMessage,
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode">,
@@ -480,6 +494,7 @@ export function registerPeerRunControlHandler(
   const terminateProcess = options.terminateProcess ?? terminateHeartbeatRunProcess;
   const cancelNative = options.cancelNative ?? ((runId, reason, opts) => cancelNativeSession(runId, reason, opts));
   const steerNative = options.steerNative ?? steerNativeSession;
+  const probeSteeringState = options.probeSteeringState ?? getNativeSessionSteeringState;
 
   return register<unknown, PeerRunControlDeliveryResult>(PEER_IPC_TOPIC_RUN_CONTROL, async (payload) => {
     const message = parsePeerRunControlMessage(payload);
@@ -501,6 +516,26 @@ export function registerPeerRunControlHandler(
 
     if (!run) {
       return { action: message.action, runId: message.runId, delivered: false, ignoredReason: "run_not_found" };
+    }
+
+    if (message.action === "steer-probe") {
+      if (run.status !== "running") {
+        return {
+          action: "steer-probe",
+          runId: message.runId,
+          delivered: true,
+          steeringDisposition: "temporarily_unavailable",
+        };
+      }
+      const state = await probeSteeringState(message.runId).catch(() => ({
+        disposition: "temporarily_unavailable" as const,
+      }));
+      return {
+        action: "steer-probe",
+        runId: message.runId,
+        delivered: true,
+        steeringDisposition: state.disposition,
+      };
     }
 
     if (message.action === "steer") {
@@ -2493,21 +2528,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     });
   }
 
-  async function steerRunInternal(
-    runId: string,
-    input: { companyId: string; messageId: string; message: string; timeoutMs?: number },
-  ) {
-    return steerRunViaPeer(db, {
-      runId,
-      companyId: input.companyId,
-      messageId: input.messageId,
-      message: input.message,
-      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-      ...(dependencies.options.peerIpc ? { peerIpc: dependencies.options.peerIpc } : {}),
-      ...(dependencies.options.localBootId ? { localBootId: dependencies.options.localBootId } : {}),
-    });
-  }
-
   return {
     cancelBudgetScopeWork,
     releaseIssueExecutionAndPromote,
@@ -2516,7 +2536,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     resumeRemoteStopComments,
     cancelRunInternal,
     interruptRunInternal,
-    steerRunInternal,
     resumeExecutionWaitComments,
     resumeQueuedCommentInterrupt,
     resumeSavedLegacyComments: resumeSavedComments,

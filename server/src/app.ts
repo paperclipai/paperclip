@@ -558,6 +558,11 @@ export async function createApp(
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
+  // Authenticated internal peer-to-peer mesh endpoint. Mounted before
+  // idleAdmissionMiddleware and express.json() so a draining worker still
+  // receives peer Stop/control messages (peer-ipc tracks authenticated work
+  // via trackIdleWork) and verifies HMAC headers before reading raw bytes.
+  app.use(createPeerIpcRouter());
   app.use(idleAdmissionMiddleware);
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
@@ -586,10 +591,6 @@ export async function createApp(
   // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
   const posthogProxy = resolvePostHogProxyMount(process.env);
   if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
-  // Authenticated internal peer-to-peer mesh endpoint. Mounted before
-  // express.json() so HMAC signatures are verified before reading raw bytes,
-  // and fails closed (503) whenever peer IPC signing is unconfigured.
-  app.use(createPeerIpcRouter());
 
   app.use(
     COMPANY_IMPORT_API_PATH,

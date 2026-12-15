@@ -25,7 +25,12 @@ import {
   type PeerRunControlDeliveryResult,
 } from "./heartbeat/run-control.js";
 import { NativeSessionSteeringError } from "./native-runtime/native-session-executor.js";
-import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "./queued-comment-steering.js";
+import {
+  deliverSteeredMessage,
+  getSteerableSessionDisposition,
+  steeringDeliveryIsUncertain,
+} from "./queued-comment-steering.js";
+import { startTaskDrain, stopTaskDrain } from "./task-admission.js";
 import { callbacks } from "./heartbeat/__tests__/run-control-fixtures.js";
 import {
   createPeerIpcService,
@@ -976,6 +981,7 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
     let mode: "ok" | "unsupported" | "timeout" = "ok";
     const unregister = registerPeerRunControlHandler(db, {
       peerIpc: peerB.peer,
+      probeSteeringState: async () => ({ disposition: "available", activeTurnId: "turn-remote-99" }),
       steerNative: async () => {
         if (mode === "unsupported") {
           throw new NativeSessionSteeringError("steering_unsupported", "Unsupported");
@@ -988,6 +994,15 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
     });
 
     try {
+      // Board steering availability probe routes across peers when the run is owned by Peer B.
+      const disposition = await getSteerableSessionDisposition(db, {
+        companyId,
+        runId,
+        peerIpc: peerA.peer,
+        localBootId: peerA.bootId,
+      });
+      expect(disposition).toBe("available");
+
       const ack = await deliverSteeredMessage(db, {
         companyId,
         runId,
@@ -1038,6 +1053,61 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       expect(timeoutErr).toBeInstanceOf(NativeSessionSteeringError);
       expect((timeoutErr as NativeSessionSteeringError).code).toBe("steering_timeout");
       expect(steeringDeliveryIsUncertain(timeoutErr, true)).toBe(true);
+
+      // Transport failure after connection (dropped socket / network_error) MUST remain uncertain
+      // so callers do not discard the pending identity when the peer may have accepted steering.
+      const dropServer = await startNodeServer((req) => {
+        req.socket.destroy();
+      });
+      activeServers.push(dropServer.server);
+      const dropBootId = randomUUID();
+      await db.insert(controllerInstances).values({
+        bootId: dropBootId,
+        processSpace: "drop-space",
+        pid: 4242,
+        leaseExpiresAt: sql`now()`,
+        internalUrl: dropServer.origin,
+        processRole: "worker",
+        cohortId: "cohort-1",
+      });
+      await db.update(heartbeatRuns).set({ controllerBootId: dropBootId }).where(eq(heartbeatRuns.id, runId));
+      let droppedErr: unknown;
+      try {
+        await deliverSteeredMessage(db, {
+          companyId,
+          runId,
+          messageId: randomUUID(),
+          message: "Dropped connection steer",
+          identity: null,
+          peerIpc: peerA.peer,
+          localBootId: peerA.bootId,
+        });
+      } catch (err) {
+        droppedErr = err;
+      }
+      expect(droppedErr).toBeInstanceOf(NativeSessionSteeringError);
+      expect((droppedErr as NativeSessionSteeringError).code).toBe("steering_timeout");
+      expect(steeringDeliveryIsUncertain(droppedErr, true)).toBe(true);
+
+      // Definite pre-delivery failure (peer_not_found) stays steering_temporarily_unavailable (not uncertain).
+      await db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+      let missingPeerErr: unknown;
+      try {
+        await deliverSteeredMessage(db, {
+          companyId,
+          runId,
+          messageId: randomUUID(),
+          message: "Missing peer steer",
+          identity: null,
+          peerIpc: peerA.peer,
+          localBootId: peerA.bootId,
+        });
+      } catch (err) {
+        missingPeerErr = err;
+      }
+      expect(missingPeerErr).toBeInstanceOf(NativeSessionSteeringError);
+      expect((missingPeerErr as NativeSessionSteeringError).code).toBe("steering_temporarily_unavailable");
+      expect(steeringDeliveryIsUncertain(missingPeerErr, true)).toBe(false);
     } finally {
       unregister();
     }
@@ -1103,18 +1173,29 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       adapterExecutionControls.set(runId, liveControl);
 
       const peerA = createPeerIpcService({ localBootId: randomUUID(), secret: appSecret });
-      const sent = await peerA.sendToPeer<PeerRunControlDeliveryResult>(
-        db,
-        workerBootId,
-        PEER_IPC_TOPIC_RUN_CONTROL,
-        { action: "cancel", runId, companyId, reason: "assembled stop" },
-      );
-      expect(sent.ok).toBe(true);
-      if (sent.ok) {
-        expect(sent.result).toMatchObject({ delivered: true, abortedAdapter: true });
+      // Even while an idle drain is active on the worker (normal API routes return 503),
+      // authenticated peer Stop messages bypass idleAdmissionMiddleware and abort the run.
+      startTaskDrain({ purpose: "idle", ttlMs: 30_000 });
+      try {
+        const drainedApiRes = await fetch(`${started.origin}/api/companies`);
+        expect(drainedApiRes.status).toBe(503);
+
+        const sent = await peerA.sendToPeer<PeerRunControlDeliveryResult>(
+          db,
+          workerBootId,
+          PEER_IPC_TOPIC_RUN_CONTROL,
+          { action: "cancel", runId, companyId, reason: "assembled stop during drain" },
+        );
+        expect(sent.ok).toBe(true);
+        if (sent.ok) {
+          expect(sent.result).toMatchObject({ delivered: true, abortedAdapter: true });
+        }
+        expect(liveControl.controller.signal.aborted).toBe(true);
+      } finally {
+        stopTaskDrain();
       }
-      expect(liveControl.controller.signal.aborted).toBe(true);
     } finally {
+      stopTaskDrain();
       unregister();
       resetPeerIpcForTests();
       vi.unstubAllEnvs();
