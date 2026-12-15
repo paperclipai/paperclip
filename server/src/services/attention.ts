@@ -1,7 +1,7 @@
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { and, asc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -49,10 +49,12 @@ import type {
   AttentionTriageAttribution,
   AttentionViewCounts,
   AttentionWorkspaceRef,
+  IssueThreadInteraction,
   IssueThreadInteractionEffectiveResolverPolicySource,
   IssueThreadInteractionResolverPolicyProvenance,
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -66,6 +68,8 @@ import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { presentReviewQuestion } from "./question-interaction-answers.js";
+import { isCloudSupportSession } from "./cloud-support-session.js";
+import { interactionsCarryingGoogleWorkspaceAction } from "./tool-access/connections/google-content-retention.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -2564,15 +2568,19 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // Hydrate presentation-only metadata (project/workspace, attachments,
       // plan documents, blocking-issue banners, agent names, transfer actors,
-      // and training examples) only for the final returned page in one wave.
+      // inline thread interactions, and training examples) only for the final
+      // returned page in one wave.
       if (items.length > 0) {
         await timing.time("presentation", async () => {
+          const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
           const pageContextIssueIds: string[] = [];
           const pageImageIssueIds: string[] = [];
           const pagePlanDocIssueIds: string[] = [];
           const pageBlockedOwnerIssueIds: string[] = [];
           const pageAgentIds: string[] = [];
-          const trainable: Array<{ sourceKind: "approval" | "interaction"; sourceId: string }> = [];
+          const pageInteractionIds: string[] = [];
+          const trainableApprovals: string[] = [];
+          const trainableInteractions: string[] = [];
 
           for (const item of items) {
             const contextIssueId = contextIssueIdByDedupKey.get(item.dedupKey);
@@ -2588,16 +2596,42 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             const originAgentId = readMetadataAgentId(item);
             if (originAgentId) pageAgentIds.push(originAgentId);
             if (item.decideByAttribution?.agentId) pageAgentIds.push(item.decideByAttribution.agentId);
-            if (options.userId) {
+            if (item.sourceKind === "issue_thread_interaction") {
+              pageInteractionIds.push(item.subject.id);
+            }
+            if (options.userId && UUID_RE.test(item.subject.id)) {
               if (item.sourceKind === "approval") {
-                trainable.push({ sourceKind: "approval", sourceId: item.subject.id });
+                trainableApprovals.push(item.subject.id);
               } else if (item.sourceKind === "issue_thread_interaction") {
-                trainable.push({ sourceKind: "interaction", sourceId: item.subject.id });
+                trainableInteractions.push(item.subject.id);
               }
             }
           }
 
+          const trainingSourceClauses: SQL[] = [];
+          if (trainableApprovals.length > 0) {
+            trainingSourceClauses.push(and(
+              eq(decisionTrainingExamples.sourceKind, "approval"),
+              inUuidArray(decisionTrainingExamples.sourceId, [...new Set(trainableApprovals)]),
+            )!);
+          }
+          if (trainableInteractions.length > 0) {
+            trainingSourceClauses.push(and(
+              eq(decisionTrainingExamples.sourceKind, "interaction"),
+              inUuidArray(decisionTrainingExamples.sourceId, [...new Set(trainableInteractions)]),
+            )!);
+          }
+          const trainingSourcePredicate = trainingSourceClauses.length === 0
+            ? undefined
+            : trainingSourceClauses.length === 1
+              ? trainingSourceClauses[0]!
+              : or(...trainingSourceClauses)!;
+
           const uniqueAgentIds = [...new Set(pageAgentIds)];
+          // Support sessions must never receive Google Workspace tool previews;
+          // withhold `item.interaction` on Google review cards so they match
+          // `withoutGoogleReviewsForSupportSession` on `/issues/:id/interactions`.
+          const supportSession = isCloudSupportSession(options.actor);
           const [
             contextByIssueId,
             pageImageMap,
@@ -2605,6 +2639,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             pageBlockingMap,
             agentNameById,
             examples,
+            pageInteractionById,
+            googleRestrictedInteractionIds,
           ] = await Promise.all([
             pageContextIssueIds.length > 0
               ? loadIssueContextByIds(readDb, companyId, pageContextIssueIds, readCondition)
@@ -2625,7 +2661,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                   .where(and(eq(agents.companyId, companyId), inArray(agents.id, uniqueAgentIds)))
                   .then((rows) => new Map(rows.map((row) => [row.id, row.name] as const)))
               : Promise.resolve(new Map<string, string>()),
-            options.userId && trainable.length > 0
+            options.userId && trainingSourcePredicate
               ? readDb
                   .select({
                     id: decisionTrainingExamples.id,
@@ -2636,14 +2672,21 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                   .where(and(
                     eq(decisionTrainingExamples.companyId, companyId),
                     eq(decisionTrainingExamples.createdByUserId, options.userId),
-                    inArray(decisionTrainingExamples.sourceId, trainable.map((entry) => entry.sourceId)),
+                    trainingSourcePredicate,
                   ))
               : Promise.resolve([] as Array<{ id: string; sourceKind: string; sourceId: string }>),
+            pageInteractionIds.length > 0
+              ? issueThreadInteractionService(readDb).listByIds(companyId, pageInteractionIds)
+              : Promise.resolve(new Map<string, IssueThreadInteraction>()),
+            pageInteractionIds.length > 0 && supportSession
+              ? interactionsCarryingGoogleWorkspaceAction(readDb, companyId, pageInteractionIds)
+              : Promise.resolve(new Set<string>()),
             // "Transferred by @x" on cards that reached their viewer via transfer.
             attachTransferredBy(readDb, companyId, items),
           ]);
 
           const exampleBySource = new Map(examples.map((row) => [`${row.sourceKind}:${row.sourceId}`, row.id]));
+          const hasTrainable = trainableApprovals.length > 0 || trainableInteractions.length > 0;
           for (const item of items) {
             const contextIssueId = contextIssueIdByDedupKey.get(item.dedupKey);
             if (contextIssueId) {
@@ -2677,6 +2720,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 }
               }
             }
+            if (item.sourceKind === "issue_thread_interaction" && !googleRestrictedInteractionIds.has(item.subject.id)) {
+              const hydrated = pageInteractionById.get(item.subject.id);
+              if (hydrated) {
+                item.interaction = presentReviewQuestion(hydrated);
+              }
+            }
             const originAgentId = readMetadataAgentId(item);
             const requesterUserId = readMetadataRequesterUserId(item);
             const originAgentName = originAgentId ? agentNameById.get(originAgentId) ?? null : null;
@@ -2690,7 +2739,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 agentName: agentNameById.get(item.decideByAttribution.agentId) ?? null,
               };
             }
-            if (options.userId && trainable.length > 0) {
+            if (options.userId && hasTrainable) {
               const sourceKind = item.sourceKind === "approval"
                 ? "approval"
                 : item.sourceKind === "issue_thread_interaction"
@@ -2730,15 +2779,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
     taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string }): Promise<AttentionItem[]> => {
       if (issueIds.length === 0) return [];
       const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
-      if (feed.items.length === 0) return [];
-      const interactionById = await issueThreadInteractionService(db).listByIds(
-        companyId,
-        feed.items.map((item) => item.subject.id),
-      );
-      return feed.items.map((item) => {
-        const interaction = interactionById.get(item.subject.id);
-        return interaction ? { ...item, interaction: presentReviewQuestion(interaction) } : item;
-      });
+      return feed.items;
     },
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
       const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
