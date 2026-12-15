@@ -57,6 +57,7 @@ import { hasAcknowledgedNativeReassignmentStopIntent } from "../acknowledged-nat
 import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { heartbeatService } from "../heartbeat.js";
+import { publishLiveEvent } from "../live-events.js";
 import { reportRunFailure } from "../run-failure-report.js";
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
@@ -2135,6 +2136,98 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect.any(String),
       expect.objectContaining({ keepIdleOnFailure: scheduled }),
     );
+  });
+
+  it.each([true, false])("keeps agent idle and marks heartbeat.run.status autoRetryScheduled=%s across setup, execute, and adapter failures", async scheduled => {
+    const retryResult = (run: typeof heartbeatRuns.$inferSelect) =>
+      scheduled
+        ? {
+            outcome: "scheduled" as const,
+            run,
+            dueAt: new Date("2099-01-01T00:00:00.000Z"),
+            attempt: 1,
+            maxAttempts: 3,
+            reusedExisting: false,
+          }
+        : {
+            outcome: "not_scheduled" as const,
+            reason: "Retry budget exhausted",
+            issueId: null,
+          };
+
+    // 1. failRunSetup (workspace_storage_incomplete)
+    const tag = scheduled ? "T" : "F";
+    const setupFixture = await fixture(undefined, `AR1${tag}${randomUUID().slice(0, 4)}`);
+    vi.mocked(publishLiveEvent).mockClear();
+    setupFixture.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(retryResult(setupFixture.run));
+    await setupFixture.completion.failRunSetup(setupFixture.setup(remoteIncomplete()));
+    expect(setupFixture.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      setupFixture.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: scheduled }),
+    );
+    const setupEvents = vi.mocked(publishLiveEvent).mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.type === "heartbeat.run.status" && event.payload?.runId === setupFixture.run.id);
+    expect(setupEvents).toHaveLength(1);
+    if (scheduled) {
+      expect(setupEvents[0]?.payload).toMatchObject({ status: "failed", autoRetryScheduled: true });
+    } else {
+      expect(setupEvents[0]?.payload).toMatchObject({ status: "failed" });
+      expect(setupEvents[0]?.payload).not.toHaveProperty("autoRetryScheduled");
+    }
+
+    // 2. failRun (workspace_storage_incomplete)
+    const execFixture = await fixture({ runtimeMode: "native" }, `AR2${tag}${randomUUID().slice(0, 4)}`);
+    vi.mocked(publishLiveEvent).mockClear();
+    execFixture.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(retryResult(execFixture.run));
+    await execFixture.completion.failRun(execFixture.failure(remoteIncomplete()));
+    expect(execFixture.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      execFixture.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: scheduled }),
+    );
+    const execEvents = vi.mocked(publishLiveEvent).mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.type === "heartbeat.run.status" && event.payload?.runId === execFixture.run.id);
+    expect(execEvents).toHaveLength(1);
+    if (scheduled) {
+      expect(execEvents[0]?.payload).toMatchObject({ status: "failed", autoRetryScheduled: true });
+    } else {
+      expect(execEvents[0]?.payload).toMatchObject({ status: "failed" });
+      expect(execEvents[0]?.payload).not.toHaveProperty("autoRetryScheduled");
+    }
+
+    // 3. completeRun (failed transient_upstream outcome)
+    const completeFixture = await fixture(undefined, `AR3${tag}${randomUUID().slice(0, 4)}`);
+    vi.mocked(publishLiveEvent).mockClear();
+    completeFixture.input.adapterResult = {
+      ...completeFixture.input.adapterResult,
+      exitCode: 1,
+      errorMessage: "Upstream 503 service unavailable",
+      errorCode: "adapter_failed",
+      errorFamily: "transient_upstream",
+    };
+    completeFixture.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(retryResult(completeFixture.run));
+    await completeFixture.completion.completeRun(completeFixture.input);
+    expect(completeFixture.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      completeFixture.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: scheduled }),
+    );
+    const completeEvents = vi.mocked(publishLiveEvent).mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.type === "heartbeat.run.status" && event.payload?.runId === completeFixture.run.id);
+    expect(completeEvents).toHaveLength(1);
+    if (scheduled) {
+      expect(completeEvents[0]?.payload).toMatchObject({ status: "failed", autoRetryScheduled: true });
+    } else {
+      expect(completeEvents[0]?.payload).toMatchObject({ status: "failed" });
+      expect(completeEvents[0]?.payload).not.toHaveProperty("autoRetryScheduled");
+    }
   });
 
   it.each(["fresh", "started", "retained"] as const)("waits for an updating runtime after a %s refusal instead of the two-attempt bootstrap retry", async scenario => {

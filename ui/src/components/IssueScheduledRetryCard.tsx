@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Clock, RotateCcw, AlertCircle, Loader2, CheckCircle2 } from "lucide-react";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -24,21 +25,33 @@ interface IssueScheduledRetryCardProps {
   scheduledRetry: IssueScheduledRetry | null | undefined;
 }
 
+const QUIET_SYSTEM_WAIT_REASONS = new Set([
+  "workspace_busy",
+  "environment_provider_wait",
+  "runtime_update_wait",
+  "runner_revision_wait",
+  "storage_unavailable_wait",
+  "ai_connection_busy",
+  "agent_directory_wait",
+  "interrupted_preparation",
+  "server_restart",
+]);
+
 export function IssueScheduledRetryCard({
   issueId,
   scheduledRetry,
 }: IssueScheduledRetryCardProps) {
   const retryNow = useRetryNowMutation(issueId);
+  const [detailsOpen, setDetailsOpen] = useState(false);
 
   if (!scheduledRetry || !issueId) return null;
   if (scheduledRetry.status !== "scheduled_retry") return null;
 
-  // Workspace contention is a transient wait with nothing for the user to do.
+  // Transient infrastructure waits have nothing for the user to do.
   // The composer strip and properties row carry the quiet status instead.
-  if (scheduledRetry.scheduledRetryReason === "workspace_busy"
-    || scheduledRetry.scheduledRetryReason === "environment_provider_wait"
-    || scheduledRetry.scheduledRetryReason === "runtime_update_wait"
-    || scheduledRetry.scheduledRetryReason === "runner_revision_wait") return null;
+  if (scheduledRetry.scheduledRetryReason && QUIET_SYSTEM_WAIT_REASONS.has(scheduledRetry.scheduledRetryReason)) {
+    return null;
+  }
 
   const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);
   const dueAtIso = scheduledRetry.scheduledRetryAt
@@ -114,7 +127,20 @@ export function IssueScheduledRetryCard({
           ) : null}
           {scheduledRetry.error ? (
             <div className="mt-1 text-xs text-muted-foreground">
-              Last attempt failed: {scheduledRetry.error}{/[.!?]$/.test(scheduledRetry.error.trim()) ? "" : "."} Paperclip will retry automatically.
+              <span>Paperclip will retry automatically.</span>
+              {" "}
+              <button
+                type="button"
+                onClick={() => setDetailsOpen((prev) => !prev)}
+                className="text-foreground underline-offset-2 hover:underline"
+              >
+                {detailsOpen ? "Hide technical details" : "Show technical details"}
+              </button>
+              {detailsOpen ? (
+                <div className="mt-1 rounded-md border border-border bg-muted/40 px-2 py-1.5 font-mono text-xs text-muted-foreground break-words">
+                  {scheduledRetry.error}
+                </div>
+              ) : null}
             </div>
           ) : null}
           {isError ? ( // query-error-ok: mutation result

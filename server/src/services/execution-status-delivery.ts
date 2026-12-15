@@ -1,5 +1,5 @@
 import { and, eq, isNotNull, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { publishLiveEvent } from "./live-events.js";
 import { logger } from "../middleware/logger.js";
@@ -22,6 +22,14 @@ export async function deliverExecutionStatuses(
       startedAt: heartbeatRuns.startedAt,
       finishedAt: heartbeatRuns.finishedAt,
       executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
+      autoRetryScheduled: sql<boolean>`(
+        ${heartbeatRuns.status} in ('failed', 'timed_out') and (
+          ${heartbeatRuns.nativePhase} = 'retryable_failure'
+          or (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ->> 'autoRetryScheduled') = 'true'
+          or (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'freshContinuationSupersededAt')
+          or (coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) ? 'successorRunId')
+        )
+      )`,
     })
     .from(heartbeatRuns)
     .leftJoin(
@@ -32,6 +40,13 @@ export async function deliverExecutionStatuses(
           ${heartbeatRuns.nativeIssueId},
           ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
         )`),
+      ),
+    )
+    .leftJoin(
+      nativeRunFinalizations,
+      and(
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id),
       ),
     )
     .where(isNotNull(heartbeatRuns.executionStatusDeliveryId))
@@ -52,6 +67,7 @@ export async function deliverExecutionStatuses(
           startedAt: run.startedAt?.toISOString() ?? null,
           finishedAt: run.finishedAt?.toISOString() ?? null,
           deliveryId: run.executionStatusDeliveryId,
+          ...(run.autoRetryScheduled ? { autoRetryScheduled: true } : {}),
         },
       });
       options.failpoint?.("published");
