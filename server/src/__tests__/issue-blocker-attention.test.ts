@@ -9,11 +9,13 @@ import {
   companies,
   createDb,
   applyPendingMigrations,
+  executionWorkspaces,
   heartbeatRuns,
   issueApprovals,
   issueRelations,
   issueThreadInteractions,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1493,5 +1495,153 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       return JSON.stringify(plan);
     });
     expect(genericRecoveryPlan).toContain("issues_active_liveness_recovery_incident_uq");
+
+    // Keyset paging over >500 completed workspace blockers finds a trailing unfinalized blocker
+    // and stops early once rowLimit unresolved blockers establish truncation:
+    const [workspace] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "bpf-rollup-ws",
+      })
+      .returning();
+    const rollupRootId = await insertIssue({
+      companyId,
+      identifier: "BPF-ROLLUP",
+      title: "Rollup blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const insertedDoneBlockers = await db
+      .insert(issues)
+      .values(
+        Array.from({ length: 520 }, (_, idx) => ({
+          companyId,
+          identifier: `BPF-DONE-${idx}`,
+          title: `Completed workspace blocker ${idx}`,
+          status: "done",
+          executionWorkspaceId: workspace!.id,
+        })),
+      )
+      .returning({ id: issues.id });
+    await db.insert(issueRelations).values(
+      insertedDoneBlockers.map((blocker) => ({
+        companyId,
+        issueId: blocker.id,
+        relatedIssueId: rollupRootId,
+        type: "blocks" as const,
+      })),
+    );
+    const sortedDoneIds = insertedDoneBlockers.map((row) => row.id).sort();
+    const trailingDoneId = sortedDoneIds.at(-1)!;
+    const [prepRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId,
+        issueId: trailingDoneId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "succeeded",
+      })
+      .returning();
+    await db.insert(workspaceOperations).values({
+      companyId,
+      executionWorkspaceId: workspace!.id,
+      heartbeatRunId: prepRun!.id,
+      issueId: trailingDoneId,
+      phase: "workspace_prepare",
+      status: "succeeded",
+    });
+
+    // Finalize the shared workspace first so only explicit unfinalized operations remain pending,
+    // then add a newer unfinalized operation on trailingDoneId.
+    const baseTime = new Date("2026-06-01T00:00:00.000Z");
+    await db.insert(workspaceOperations).values([
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: null,
+        phase: "workspace_finalize",
+        status: "succeeded",
+        startedAt: baseTime,
+        createdAt: baseTime,
+      },
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: trailingDoneId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 10_000),
+        createdAt: new Date(baseTime.getTime() + 10_000),
+      },
+    ]);
+
+    const fillerRoots = Array.from({ length: 1995 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      parentId: null,
+      identifier: `BPF-FILL-${idx}`,
+      title: `Filler ${idx}`,
+      status: "blocked",
+      executionRunId: null,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    }));
+    const rollupInput = [
+      {
+        id: rollupRootId,
+        companyId,
+        parentId: null,
+        identifier: "BPF-ROLLUP",
+        title: "Rollup blocked root",
+        status: "blocked",
+        executionRunId: null,
+        assigneeAgentId: agentId,
+        assigneeUserId: null,
+      },
+      ...fillerRoots,
+    ];
+    const trailingBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+    expect(trailingBatch.deferredRootIds.has(rollupRootId)).toBe(false);
+    expect(trailingBatch.attention.get(rollupRootId)?.pendingFinalizeBlockerIssueIds).toEqual([
+      trailingDoneId,
+    ]);
+
+    // When the first 6 sorted blockers (>= rowLimit = 5) have pending finalize, Stage 1 stops
+    // after the first 250-row finalize chunk without paging through the remaining completed rows.
+    await db.insert(workspaceOperations).values(
+      sortedDoneIds.slice(0, 6).map((issueId, idx) => ({
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 20_000 + idx),
+        createdAt: new Date(baseTime.getTime() + 20_000 + idx),
+      })),
+    );
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const earlyStopBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+      expect(earlyStopBatch.deferredRootIds.has(rollupRootId)).toBe(true);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    const workspaceOpQueries = recordedQueries.filter((q) => q.sql.includes("workspace_operations"));
+    expect(workspaceOpQueries).toHaveLength(1);
   });
 });

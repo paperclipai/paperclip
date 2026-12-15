@@ -4845,6 +4845,20 @@ async function readIssueBlockerAttentionBatch(
   const expanded = new Set<string>();
   const queried = new Set<string>();
   const pendingFinalizeBlockerIssueIds = new Set<string>();
+  const checkedDoneBlockerIds = new Set<string>();
+  const checkPendingFinalizeRows = async (rows: IssueBlockerAttentionQueryRow[]) => {
+    const uncheckedPairs = rows.flatMap((row) => {
+      if (row.status !== "done" || !row.executionWorkspaceId || checkedDoneBlockerIds.has(row.blockerIssueId)) {
+        return [];
+      }
+      checkedDoneBlockerIds.add(row.blockerIssueId);
+      return [{ blockerIssueId: row.blockerIssueId, executionWorkspaceId: row.executionWorkspaceId }];
+    });
+    if (uncheckedPairs.length > 0) {
+      const pendingFinalize = await listPendingFinalizeBlockerIssueIds(dbOrTx, companyId, uncheckedPairs);
+      for (const id of pendingFinalize) pendingFinalizeBlockerIssueIds.add(id);
+    }
+  };
   for (let depth = 0; depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
     const active = [...traversals.values()].filter(traversal => !traversal.truncated && traversal.frontier.length > 0);
     if (active.length === 0) break;
@@ -4861,22 +4875,45 @@ async function readIssueBlockerAttentionBatch(
       if (remaining <= 0) break;
       const rowLimit = remaining + 1;
       const explicitFetchLimit = Math.max(rowLimit, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE);
-      const selectExplicitBlockers = (onlyDoneWithWorkspace = false): Promise<IssueBlockerAttentionQueryRow[]> => {
-        const base = dbOrTx
-          .select({
-            issueId: issueRelations.relatedIssueId,
-            blockerIssueId: issues.id,
-            id: issues.id,
-            companyId: issues.companyId,
-            parentId: issues.parentId,
-            identifier: issues.identifier,
-            title: issues.title,
-            status: issues.status,
-            executionRunId: issues.executionRunId,
-            executionWorkspaceId: issues.executionWorkspaceId,
-            assigneeAgentId: issues.assigneeAgentId,
-            assigneeUserId: issues.assigneeUserId,
-          })
+      const explicitSelectFields = {
+        issueId: issueRelations.relatedIssueId,
+        blockerIssueId: issues.id,
+        id: issues.id,
+        companyId: issues.companyId,
+        parentId: issues.parentId,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        executionRunId: issues.executionRunId,
+        executionWorkspaceId: issues.executionWorkspaceId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      };
+      const explicitBlockerRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
+        .select(explicitSelectFields)
+        .from(issueRelations)
+        .innerJoin(issues, eq(issues.id, issueRelations.issueId))
+        .where(
+          and(
+            eq(issueRelations.companyId, companyId),
+            sql`${issueRelations.type} = 'blocks'`,
+            inArray(issueRelations.relatedIssueId, chunk),
+            eq(issues.companyId, companyId),
+            sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+          ),
+        )
+        .orderBy(
+          sql`case when ${issues.status} <> 'done' then 0 else 1 end`,
+          asc(issues.id),
+          asc(issueRelations.relatedIssueId),
+        )
+        .limit(explicitFetchLimit);
+      const selectDoneWorkspaceBlockersPage = (
+        cursor: { blockerIssueId: string; issueId: string | null } | null,
+        pageLimit: number,
+      ): Promise<IssueBlockerAttentionQueryRow[]> =>
+        dbOrTx
+          .select(explicitSelectFields)
           .from(issueRelations)
           .innerJoin(issues, eq(issues.id, issueRelations.issueId))
           .where(
@@ -4885,16 +4922,14 @@ async function readIssueBlockerAttentionBatch(
               sql`${issueRelations.type} = 'blocks'`,
               inArray(issueRelations.relatedIssueId, chunk),
               eq(issues.companyId, companyId),
-              onlyDoneWithWorkspace
-                ? sql`(${issues.status} = 'done' and ${issues.executionWorkspaceId} is not null)`
-                : sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+              sql`(${issues.status} = 'done' and ${issues.executionWorkspaceId} is not null)`,
+              cursor?.issueId
+                ? sql`(${issues.id}, ${issueRelations.relatedIssueId}) > (${cursor.blockerIssueId}::uuid, ${cursor.issueId}::uuid)`
+                : undefined,
             ),
-          );
-        return onlyDoneWithWorkspace
-          ? base
-          : base.orderBy(sql`case when ${issues.status} <> 'done' then 0 else 1 end`).limit(explicitFetchLimit);
-      };
-      const explicitBlockerRowsPromise = selectExplicitBlockers(false);
+          )
+          .orderBy(asc(issues.id), asc(issueRelations.relatedIssueId))
+          .limit(pageLimit);
       const childRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
         .select({
           issueId: issues.parentId,
@@ -4923,40 +4958,52 @@ async function readIssueBlockerAttentionBatch(
       ]);
 
       for (const id of chunk) queried.add(id);
-      let candidateExplicitRows = explicitBlockerRows;
-      const nonDoneExplicitCount = candidateExplicitRows.reduce(
-        (acc, row) => acc + (row.status !== "done" ? 1 : 0),
-        0,
+      const allUnresolvedExplicitRows = explicitBlockerRows.filter((row) => row.status !== "done");
+      const initialDoneWorkspaceRows = explicitBlockerRows.filter(
+        (row) => row.status === "done" && Boolean(row.executionWorkspaceId),
       );
-      const hitExplicitFetchCap = candidateExplicitRows.length >= explicitFetchLimit;
-      if (hitExplicitFetchCap && nonDoneExplicitCount < rowLimit) {
-        const allDoneWorkspaceRows = await selectExplicitBlockers(true);
-        candidateExplicitRows = [
-          ...candidateExplicitRows.filter((row) => row.status !== "done"),
-          ...allDoneWorkspaceRows,
-        ];
+      const appendPendingFinalizeRows = async (rows: IssueBlockerAttentionQueryRow[]) => {
+        for (const candidateChunk of chunkList(rows, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE / 2)) {
+          if (allUnresolvedExplicitRows.length >= rowLimit) break;
+          await checkPendingFinalizeRows(candidateChunk);
+          for (const row of candidateChunk) {
+            if (pendingFinalizeBlockerIssueIds.has(row.blockerIssueId)) {
+              allUnresolvedExplicitRows.push(row);
+            }
+          }
+        }
+      };
+      const hitExplicitFetchCap = explicitBlockerRows.length >= explicitFetchLimit;
+      if (allUnresolvedExplicitRows.length < rowLimit && initialDoneWorkspaceRows.length > 0) {
+        await appendPendingFinalizeRows(initialDoneWorkspaceRows);
       }
-      const doneWorkspaceCandidates = candidateExplicitRows.flatMap((row) =>
-        row.status === "done" && row.executionWorkspaceId
-          ? [{ blockerIssueId: row.blockerIssueId, executionWorkspaceId: row.executionWorkspaceId }]
-          : [],
-      );
-      if (doneWorkspaceCandidates.length > 0) {
-        const pendingFinalize = await listPendingFinalizeBlockerIssueIds(
-          dbOrTx,
-          companyId,
-          doneWorkspaceCandidates,
-        );
-        for (const id of pendingFinalize) pendingFinalizeBlockerIssueIds.add(id);
+      let exhaustedDonePages = !hitExplicitFetchCap;
+      if (hitExplicitFetchCap && allUnresolvedExplicitRows.length < rowLimit) {
+        const maxDoneRowsToScan = BLOCKER_ATTENTION_MAX_NODES * 4;
+        let scannedDoneRows = initialDoneWorkspaceRows.length;
+        let cursor = initialDoneWorkspaceRows.at(-1) ?? null;
+        while (
+          allUnresolvedExplicitRows.length < rowLimit &&
+          scannedDoneRows < maxDoneRowsToScan
+        ) {
+          const pageLimit = Math.min(
+            ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE / 2,
+            maxDoneRowsToScan - scannedDoneRows,
+          );
+          const donePage = await selectDoneWorkspaceBlockersPage(cursor, pageLimit);
+          scannedDoneRows += donePage.length;
+          if (donePage.length > 0) {
+            await appendPendingFinalizeRows(donePage);
+            cursor = donePage.at(-1) ?? cursor;
+          }
+          if (donePage.length < pageLimit) {
+            exhaustedDonePages = true;
+            break;
+          }
+        }
       }
-      const allUnresolvedExplicitRows = candidateExplicitRows.filter(
-        (row) =>
-          row.status !== "done" ||
-          pendingFinalizeBlockerIssueIds.has(row.blockerIssueId),
-      );
       const explicitComplete =
-        allUnresolvedExplicitRows.length < rowLimit &&
-        !(hitExplicitFetchCap && nonDoneExplicitCount >= rowLimit);
+        exhaustedDonePages && allUnresolvedExplicitRows.length < rowLimit;
       const unresolvedExplicitBlockerRows = allUnresolvedExplicitRows.slice(0, rowLimit);
       fetchedRows += unresolvedExplicitBlockerRows.length + childRows.length;
       let complete = explicitComplete && childRows.length < rowLimit;

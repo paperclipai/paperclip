@@ -172,10 +172,12 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("3"));
     expect(fixture.list).toHaveBeenCalledTimes(1);
     expect(fixture.summary).not.toHaveBeenCalled();
-    expect(client.getQueryData(coordinatorAttentionSummaryQueryKey("company", "scott"))).toMatchObject({
+    expect(client.getQueryData(coordinatorAttentionSummaryQueryKey("company", "scott"))).toEqual({
       companyId: "company",
+      generatedAt: "2026-12-15T12:00:00.000Z",
       deskBadgeCount: 3,
       waitingCount: 1,
+      nextSnoozeAt: null,
       viewCounts: { mine: 3, unassigned: 2, company: 0, archived: 1, all: 5 },
     });
 

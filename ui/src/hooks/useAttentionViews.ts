@@ -24,24 +24,47 @@ interface AttentionViewFeedOptions {
   refetchInterval?: number;
 }
 
+/**
+ * View-independent summary counts shared between `/attention/summary` and every
+ * `/attention?view=...` feed response. View-filtered totals (`totalCount` and
+ * `countsBySourceKind`) are included only when the source is `view === "all"`
+ * or `/attention/summary`.
+ */
+export type SharedAttentionSummaryCounts = Pick<
+  AttentionSummary,
+  "companyId" | "generatedAt" | "deskBadgeCount" | "viewCounts" | "waitingCount" | "nextSnoozeAt"
+> &
+  Partial<Pick<AttentionSummary, "totalCount" | "countsBySourceKind">>;
+
 function seedSummaryCacheFromFeed(
   queryClient: QueryClient,
   companyId: string,
   userId: string,
   feed: AttentionFeed,
+  view: AttentionFeedView,
   updatedAt?: number,
 ) {
   const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
-  const existing = queryClient.getQueryData<AttentionSummary>(summaryKey);
+  const existing = queryClient.getQueryData<SharedAttentionSummaryCounts>(summaryKey);
   const incomingTime = Date.parse(feed.generatedAt ?? "") || 0;
   const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
   if (existing && (updatedAt !== undefined ? incomingTime <= existingTime : incomingTime < existingTime)) {
     return;
   }
-  const { items: _items, nextCursor: _nextCursor, receipts: _receipts, ...summary } = feed;
-  queryClient.setQueryData<AttentionSummary>(
+  const sharedSummary: SharedAttentionSummaryCounts = {
+    companyId: feed.companyId,
+    generatedAt: feed.generatedAt,
+    deskBadgeCount: feed.deskBadgeCount,
+    viewCounts: feed.viewCounts,
+    ...(feed.waitingCount !== undefined ? { waitingCount: feed.waitingCount } : {}),
+    ...(feed.nextSnoozeAt !== undefined ? { nextSnoozeAt: feed.nextSnoozeAt } : {}),
+    ...(view === "all"
+      ? { totalCount: feed.totalCount, countsBySourceKind: feed.countsBySourceKind }
+      : {}),
+  };
+  queryClient.setQueryData<SharedAttentionSummaryCounts>(
     summaryKey,
-    summary,
+    sharedSummary,
     updatedAt !== undefined ? { updatedAt } : undefined,
   );
 }
@@ -63,7 +86,7 @@ export function useAttentionViewFeed(
     queryFn: async () => {
       const feed = await attentionApi.list(companyId!, { all: true, view });
       if (companyId && userId) {
-        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed);
+        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
       }
       return feed;
     },
@@ -73,9 +96,9 @@ export function useAttentionViewFeed(
   });
   useEffect(() => {
     if (companyId && userId && query.data) {
-      seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, query.dataUpdatedAt || Date.now());
+      seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
     }
-  }, [companyId, userId, query.data, query.dataUpdatedAt, queryClient]);
+  }, [companyId, userId, view, query.data, query.dataUpdatedAt, queryClient]);
   return query;
 }
 
