@@ -12,6 +12,13 @@ export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
+/**
+ * Least time between two scheduled saves from one tab. Every localStorage
+ * write is copied into every other open tab of the origin, and a record can be
+ * megabytes, so saving after each query update made background tabs run out
+ * of memory. pagehide, hiding the tab and refused reads still save at once.
+ */
+export const QUERY_CACHE_MIN_WRITE_INTERVAL = 15_000;
 export const REVISION_PREFIX = "paperclip:query-cache-revision:";
 const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
@@ -258,14 +265,19 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   now?: () => number;
   eventTarget?: Window | null;
   debounceMs?: number;
+  minWriteIntervalMs?: number;
 }): { flush: () => void; clear: () => void; dispose: () => void } {
   const storage = options.storage === undefined ? browserStorage() : options.storage;
   const buildId = options.buildId;
   const now = options.now ?? Date.now;
   const target = options.eventTarget === undefined ? (typeof window === "undefined" ? null : window) : options.eventTarget;
+  const page: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener"> | null = target?.document ?? null;
   let owner: string | null = null;
   let ownerRevision: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Unsaved query changes, and when this tab last saved them.
+  let dirty = false;
+  let lastFlushAt = Number.NEGATIVE_INFINITY;
   let suspended = false;
   let disposed = false;
   let sessionEpoch = 0;
@@ -477,6 +489,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
 
   const flush = () => {
     cancelTimer();
+    dirty = false;
+    lastFlushAt = now();
     if (observeStorage()) return;
     if (!storage || disposed || suspended || hasUnverifiedSession(client)) return;
     const session = client.getQueryData(queryKeys.auth.session);
@@ -576,6 +590,17 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (active !== userId) storage.setItem(QUERY_CACHE_ACTIVE, userId);
     } catch {}
   };
+  // Saves the latest cache state after a short quiet period, at most once per
+  // minimum interval, and not while the tab is hidden. A pending save is kept
+  // rather than pushed back: flush() reads the cache as it is when it runs.
+  const schedule = () => {
+    dirty = true;
+    if (page?.visibilityState === "hidden") { cancelTimer(); return; }
+    if (timer !== undefined) return;
+    const debounce = options.debounceMs ?? 250;
+    const wait = Math.max(debounce, lastFlushAt + (options.minWriteIntervalMs ?? QUERY_CACHE_MIN_WRITE_INTERVAL) - now());
+    timer = setTimeout(flush, wait);
+  };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (disposed) return;
     // Any answer or local write replaces what was restored.
@@ -662,8 +687,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (userId) scrubSaved(userId, saved);
       flush(); return;
     }
-    cancelTimer();
-    timer = setTimeout(flush, options.debounceMs ?? 250);
+    schedule();
   });
   const onStorage = (event: StorageEvent) => {
     if (owner && event.key === revisionKey(owner) && event.newValue !== ownerRevision) { suspendAccount(); return; }
@@ -675,14 +699,23 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     observeStorage();
   };
   const onPageHide = () => flush();
+  // A hidden tab saves once as it hides and then waits; the visible tab
+  // keeps the saved reads current.
+  const onVisibilityChange = () => {
+    if (!dirty) return;
+    if (page?.visibilityState === "hidden") flush();
+    else schedule();
+  };
   target?.addEventListener("storage", onStorage);
   target?.addEventListener("pagehide", onPageHide);
+  page?.addEventListener("visibilitychange", onVisibilityChange);
   const dispose = () => {
     disposed = true;
     cancelTimer();
     unsubscribe();
     target?.removeEventListener("storage", onStorage);
     target?.removeEventListener("pagehide", onPageHide);
+    page?.removeEventListener("visibilitychange", onVisibilityChange);
     controllers.delete(client);
   };
   const open = (issueId: string) => {

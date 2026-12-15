@@ -718,3 +718,70 @@ describe("persisted read cache", () => {
     expect(first.storage.getItem(`${QUERY_CACHE_PREFIX}bob:root`)).toContain('"bob"');
   });
 });
+
+// Every localStorage write is copied into every other open tab of the origin,
+// so a busy tab must not rewrite its multi-megabyte records after each update:
+// background tabs ran out of memory holding the copies.
+describe("persisted read cache write rate", () => {
+  const rootRecord = `${QUERY_CACHE_PREFIX}alice:root`;
+  const taskKey = [...queryKeys.issues.detail("task-one"), "core"];
+  function busyTab(page?: EventTarget & { visibilityState: DocumentVisibilityState }) {
+    const storage = new MemoryStorage();
+    const saves: string[] = [];
+    const setItem = storage.setItem.bind(storage);
+    storage.setItem = (key: string, value: string) => { if (key === rootRecord) saves.push(value); setItem(key, value); };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const events = Object.assign(new EventTarget(), page ? { document: page } : {});
+    const handle = startPersistedQueryCache(client, { storage, buildId: "build-one", eventTarget: events as unknown as Window });
+    handles.push(() => { handle.dispose(); client.clear(); });
+    seed(client);
+    return { client, storage, saves, events };
+  }
+  const update = (client: QueryClient, title: string) => client.setQueryData(taskKey, { id: "task-one", companyId: "company-one", title });
+  const saved = (storage: MemoryStorage) => [...storage.values.values()].join(" ");
+  const visiblePage = () => Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+
+  it("saves a busy tab at most once per minimum interval and keeps the latest reads", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    for (let i = 0; i < 240; i += 1) { update(tab.client, `Run ${i}`); await vi.advanceTimersByTimeAsync(250); }
+    // One save shortly after the first change, then one per 15 s over the minute.
+    expect(tab.saves.length).toBeGreaterThanOrEqual(4);
+    expect(tab.saves.length).toBeLessThanOrEqual(5);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(saved(tab.storage)).toContain("Run 239");
+  });
+
+  it("saves a hidden tab once as it hides, not while hidden, and again once visible", async () => {
+    vi.useFakeTimers();
+    const page = visiblePage();
+    const tab = busyTab(page);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.saves).toHaveLength(1);
+    update(tab.client, "Before hiding");
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    expect(tab.saves).toHaveLength(2);
+    expect(saved(tab.storage)).toContain("Before hiding");
+    for (let i = 0; i < 240; i += 1) { update(tab.client, `Hidden ${i}`); await vi.advanceTimersByTimeAsync(250); }
+    expect(tab.saves).toHaveLength(2);
+    page.visibilityState = "visible";
+    page.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.saves).toHaveLength(3);
+    expect(saved(tab.storage)).toContain("Hidden 239");
+  });
+
+  it("saves at once on pagehide inside the minimum interval", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab(visiblePage());
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.saves).toHaveLength(1);
+    update(tab.client, "Closing");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(tab.saves).toHaveLength(1);
+    tab.events.dispatchEvent(new Event("pagehide"));
+    expect(tab.saves).toHaveLength(2);
+    expect(saved(tab.storage)).toContain("Closing");
+  });
+});
