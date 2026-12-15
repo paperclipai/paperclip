@@ -212,13 +212,11 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
     const coldMs = performance.now() - started;
 
     expect(cold.persistedExecutionWorkspace).not.toBeNull();
-    // Both attachExecutionWorkspaceId and bindTaskWorkspace overlapped concurrently.
     expect(maxConcurrent).toBeGreaterThanOrEqual(2);
 
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
     expect(updatedIssue?.executionWorkspaceId).toBe(cold.persistedExecutionWorkspace!.id);
 
-    // Warm reuse run: prepares the existing workspace without creating a duplicate row.
     const [storedRow] = await db
       .select()
       .from(executionWorkspaces)
@@ -237,7 +235,6 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
       run: run2,
       task: {
         ...f.input.task,
-        // Clear executionWorkspacePreference so warm reuse also exercises bindTaskWorkspace overlap.
         issueRef: { ...updatedIssue!, executionWorkspacePreference: null },
         context: { issueId: f.issue.id, projectId: f.project.id },
       },
@@ -277,7 +274,6 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
     };
 
     await expect(prepareHeartbeatWorkspace(db, f.input)).rejects.toThrow("repository_admission_denied");
-    // Context snapshot on heartbeat_runs must not be updated when admission fails.
     const [runRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
     expect((runRow?.contextSnapshot as Record<string, unknown> | null)?.executionWorkspaceId).toBeUndefined();
   });

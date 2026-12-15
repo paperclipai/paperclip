@@ -968,7 +968,6 @@ async function prepareHeartbeatWorkspaceLocked(
     repoRef: resolvedWorkspace.repoRef,
     additionalWorkspaces: resolvedWorkspace.additionalWorkspaces,
   } satisfies ExecutionWorkspaceInput;
-  // stripHostWorkspaceProvision only removes provision commands, never changing strategy type.
   const latestWorkspaceStrategyType = resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, rawHostExecutionWorkspaceConfig);
   if (pluginTaskWorkspace && !pluginPrepared && latestWorkspaceStrategyType === "git_worktree") {
     throw new WorkspaceValidationFailure("The selected plugin environment does not support Core Git worktree preparation.",
@@ -1598,9 +1597,6 @@ async function prepareHeartbeatWorkspaceLocked(
     }
     throw error;
   }
-  // Keep workspace_operation_binding -> workspace_config_recording ordered on
-  // the shared recorder, while overlapping previous-workspace idle transition
-  // and issue binding in parallel.
   const operationAndConfigPromise = timeWorkspace("workspace_operation_binding", () =>
     workspaceOperationRecorder.attachExecutionWorkspaceId(persistedExecutionWorkspace?.id ?? null),
   ).then(() =>
@@ -1660,7 +1656,6 @@ async function prepareHeartbeatWorkspaceLocked(
         eq(projectWorkspaces.projectId, executionWorkspace.projectId!),
       )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)).then((rows) => rows)
     : null;
-  // Prevent unhandled rejection if task repository admission throws first.
   repositoryRowsPromise?.catch(() => undefined);
   if (shouldRunTaskRepositoryAdmission) {
     const taskRepositories = await timeWorkspace("workspace_repository_admission", () =>
