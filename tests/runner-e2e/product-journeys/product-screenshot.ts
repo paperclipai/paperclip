@@ -30,8 +30,6 @@ export async function captureProductScreenshot(page: Page, origin: string, file:
     } catch (error) {
       if (!(error instanceof errors.TimeoutError)) throw error;
       if (lastAttempt || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screenshot_timeout");
-      // A visible product page can still be settling. Retry the same capture
-      // once without reloading the page or replaying a journey action.
     }
   }
 }
