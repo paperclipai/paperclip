@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -29,7 +30,12 @@ vi.mock("../services/agent-environment-test.js", async (importOriginal) => {
       ...args: Parameters<typeof actual.agentEnvironmentTestService>
     ): ReturnType<typeof actual.agentEnvironmentTestService> => ({
       ...actual.agentEnvironmentTestService(...args),
-      testManagedEnvironment: async () => ({ status: "pass", checks: [] }),
+      testManagedEnvironment: async (): Promise<AdapterEnvironmentTestResult> => ({
+        adapterType: "claude_local",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      }),
     }),
   };
 });
