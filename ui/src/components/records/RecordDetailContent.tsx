@@ -56,6 +56,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
@@ -559,6 +560,14 @@ export function RecordDetailContent({
           onUnlinkTask={onUnlinkTask}
         />
       </section>
+
+      <RecordRequirementsSection
+        companyId={companyId}
+        recordId={record.id}
+        recordGeneration={record.generation}
+        documentRevision={record.document?.latestRevisionNumber ?? null}
+        readOnly={!canUpdate}
+      />
 
       {relationColumns.length > 0 ? (
         <section aria-label="Related records">

@@ -2206,8 +2206,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const connections = await svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined);
-    const canManageConnections = await isToolConnectionManagerQuiet(req, companyId);
+    const [{ connections, total }, canManageConnections] = await Promise.all([
+      svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
+      isToolConnectionManagerQuiet(req, companyId),
+    ]);
     let visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
     if (req.actor.type === "agent") {
       const management = connectionManagementService(db);
@@ -2231,7 +2233,6 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // person's draft, or a connector whose plugin is unavailable. A board
     // reader that must know every source (the session replay privacy check)
     // treats any hidden row as unknown.
-    const total = await svc.countConnections(companyId);
     res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
   });
 
@@ -3011,11 +3012,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const connections = await svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined);
-    const canManageConnections = await isToolConnectionManagerQuiet(req, companyId);
-    const visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
+    const [connections, canManageConnections] = await Promise.all([
+      svc.listConnectionsForVisibility(companyId),
+      isToolConnectionManagerQuiet(req, companyId),
+    ]);
+    const visibleIds = filterVisibleToolConnections(connections, {
+      userId: connectionRequestUserId(req),
+      canManageConnections,
+    })
+      .filter((connection) =>
+        connection.status !== "archived"
+        && connection.transport !== "runtime_auth")
+      .map((connection) => connection.id);
     res.setHeader("Cache-Control", "private, max-age=300");
-    res.json({ icons: await listCompanyProviderToolIcons(db, companyId, visible.map(connection => connection.id)) });
+    res.json({
+      icons: visibleIds.length > 0
+        ? await listCompanyProviderToolIcons(db, companyId, visibleIds)
+        : [],
+    });
   });
 
   router.get("/tool-connections/:connectionId/activity", managementGuard("connections:audit", "GET /tool-connections/:connectionId/activity", { personal: true }), async (req, res) => {
