@@ -3487,7 +3487,11 @@ async function labelMapForIssues(
         })
         .from(issueLabels)
         .innerJoin(labels, eq(issueLabels.labelId, labels.id))
-        .where(sql`${issueLabels.issueId} = ANY(${sql.param(issueIdChunk)}::uuid[])`)
+        .where(
+          issueIdChunk.length === 1
+            ? eq(issueLabels.issueId, issueIdChunk[0]!)
+            : sql`${issueLabels.issueId} = ANY(${sql.param(issueIdChunk)}::uuid[])`,
+        )
         .orderBy(asc(labels.name), asc(labels.id)),
   );
   for (const rows of chunkResults) {
@@ -9368,13 +9372,17 @@ export function issueService(db: Db) {
       const pageIds = candidateSelection?.ids ?? null;
       const precomputedLastActivity = candidateSelection?.lastActivityByIssueId ?? null;
       if (pageIds?.length === 0) return [];
+      const normalizedFilterIssueIds = filters?.issueIds?.length
+        ? [...new Set(filters.issueIds.map((id) => id.trim().toLowerCase()).filter(Boolean))]
+        : null;
       const overlapTargetIds =
         pageIds !== null
           ? pageIds
-          : filters?.issueIds?.length &&
+          : normalizedFilterIssueIds &&
+              normalizedFilterIssueIds.length > 0 &&
               offset === 0 &&
-              (limit === undefined || filters.issueIds.length <= limit)
-            ? filters.issueIds
+              (limit === undefined || normalizedFilterIssueIds.length <= limit)
+            ? normalizedFilterIssueIds
             : null;
       const overlapPageQueryWithWave3 =
         overlapTargetIds !== null &&
