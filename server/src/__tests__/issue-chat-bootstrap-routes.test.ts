@@ -670,6 +670,23 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     await request(server).get(`/api/issues/${foreignTask.issueId}/live-runs`).expect(404);
     await request(server).get(`/api/issues/${foreignTask.identifier}/active-run`).expect(404);
 
+    // Personal dashboard conversations must stay 404 to non-owners on `/live-runs` and `/active-run`.
+    const personalConversationId = randomUUID();
+    const personalIdentifier = `PERS-${++issueCounter}`;
+    await ctx.db.insert(issues).values({
+      id: personalConversationId,
+      companyId: f.companyId,
+      identifier: personalIdentifier,
+      issueNumber: issueCounter,
+      title: "Private dashboard conversation",
+      status: "in_progress",
+      originKind: "responsibility_dashboard",
+      originId: `other-user-${randomUUID()}`,
+      responsibleUserId: `other-user-${randomUUID()}`,
+    });
+    await request(server).get(`/api/issues/${personalConversationId}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${personalIdentifier}/active-run`).expect(404);
+
     // 3. Batch chat-bootstrap resolves mixed UUID + identifier refs in one issues query and batches
     //    documents, work products, attachments, and interactions into one query per table.
     const refs = [tasks[0]!.issueId, tasks[1]!.identifier, tasks[2]!.issueId, tasks[0]!.identifier, foreignTask.issueId, randomUUID()];

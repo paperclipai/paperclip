@@ -7624,6 +7624,9 @@ export function issueService(db: Db) {
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        responsibleUserId: issues.responsibleUserId,
       })
       .from(issues)
       .where(identifier ? eq(issues.identifier, identifier.toUpperCase()) : eq(issues.id, id))

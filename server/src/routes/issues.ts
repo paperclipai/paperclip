@@ -430,10 +430,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
-import {
-  createRunSecretRedactionRegistry,
-  redactRegisteredSecretValues,
-} from "../services/run-secret-redaction.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -19048,31 +19045,26 @@ export function issueRoutes(
     description?: string | null;
     conversationAgentId?: string | null;
   }) {
-    const [window, swarmMarkers, redactionValues] = await Promise.all([
+    const [window, swarmMarkers] = await Promise.all([
       svc.listRecentCommentWindow(issue),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
-      runRedactions.redactionValuesForIssue(issue.companyId, issue.id),
     ]);
     const comments = applyAntigravitySwarmMarkers(window.comments, swarmMarkers);
+    // Keep secret redaction lookup after the comment window read so a secret
+    // registered before a newly written comment is always seen and masked.
     if (window.conversation) {
-      return redactRegisteredSecretValues(
-        {
-          comments,
-          latestCommentId: window.latestCommentId,
-          oldestCommentId: window.oldestCommentId,
-          hasMore: window.hasMore,
-        },
-        redactionValues,
-      );
-    }
-    return redactRegisteredSecretValues(
-      {
+      return runRedactions.redactForIssue(issue.companyId, issue.id, {
         comments,
         latestCommentId: window.latestCommentId,
+        oldestCommentId: window.oldestCommentId,
         hasMore: window.hasMore,
-      },
-      redactionValues,
-    );
+      });
+    }
+    return runRedactions.redactForIssue(issue.companyId, issue.id, {
+      comments,
+      latestCommentId: window.latestCommentId,
+      hasMore: window.hasMore,
+    });
   }
 
   router.get("/issues/:id/recent-comments", async (req, res) => {
