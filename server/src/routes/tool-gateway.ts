@@ -1,4 +1,5 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
+import { isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -578,6 +579,14 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         return;
       }
       assertCompanyAccess(req, companyId);
+      // A gateway session acts with the agent's full tool access, the owner's
+      // Google Workspace grants included, so a support session gets none.
+      if (isCloudSupportSession(req.actor)) {
+        throw forbidden(
+          "Paperclip support sessions can't open tool gateway sessions in this workspace.",
+          { code: SUPPORT_SESSION_GOOGLE_DATA_CODE },
+        );
+      }
       if (req.actor.type === "board") {
         const decision = await access.decide({
           actor: req.actor,
@@ -720,6 +729,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         actor: {
           agentId: actor.agentId,
           userId: req.actor.type === "board" ? req.actor.userId : null,
+          ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
         },
       });
       res.json(actionRequest);

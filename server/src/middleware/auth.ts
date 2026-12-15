@@ -907,6 +907,10 @@ async function resolveCloudTenantActorOnce(
     isInstanceAdmin,
     canManageExperimentalSettings: stackRole === "admin",
     source: "cloud_tenant",
+    // Paperclip staff entering through Cloud's audited admin stack login.
+    // Trusted only on this path: the marker rides with the verified tenant
+    // token, and Cloud drops browser-supplied `x-paperclip-cloud-*` headers.
+    ...(req.header("x-paperclip-cloud-support-session")?.trim() === "1" ? { supportSession: true } : {}),
   };
 }
 

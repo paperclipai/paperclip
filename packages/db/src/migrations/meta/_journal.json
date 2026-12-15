@@ -3781,6 +3781,13 @@
       "when": 1797282660731,
       "tag": "0541_equal_hitman",
       "breakpoints": true
+    },
+    {
+      "idx": 542,
+      "version": "7",
+      "when": 1797290794913,
+      "tag": "0542_lovely_omega_flight",
+      "breakpoints": true
     }
   ]
 }

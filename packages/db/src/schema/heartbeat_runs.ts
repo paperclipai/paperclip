@@ -359,5 +359,13 @@ export const heartbeatRuns = pgTable(
       .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
       .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
       .concurrently(),
+    scheduledRetryDueIdx: index("heartbeat_runs_scheduled_retry_due_idx")
+      .on(table.scheduledRetryAt, table.createdAt, table.id)
+      .where(sql`${table.status} = 'scheduled_retry' and jsonb_typeof(${table.resultJson}->'startupCancellation') is distinct from 'object'`)
+      .concurrently(),
+    agentActiveStatusIdx: index("heartbeat_runs_agent_active_status_idx")
+      .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
+      .where(sql`${table.status} IN ('queued', 'running')`)
+      .concurrently(),
   }),
 );

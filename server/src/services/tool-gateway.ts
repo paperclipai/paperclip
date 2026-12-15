@@ -1,4 +1,5 @@
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
+import { googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
   AwsMcpCredentialError,
   isAwsMcpConnection,
@@ -13164,7 +13165,8 @@ export function createToolGatewayService(
       issueId?: string;
       interactionId?: string;
       actionRequestId: string;
-      actor: { agentId?: string | null; userId?: string | null };
+      /** `supportSession`: a Paperclip support session, which never runs Google Workspace calls. */
+      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
     }) {
       if (input.actor.agentId)
         throw new ToolGatewayHttpError(
@@ -13195,6 +13197,13 @@ export function createToolGatewayService(
           404,
           "Tool invocation not found",
           "invocation_not_found",
+        );
+      }
+      if (input.actor.supportSession && (await googleConnectionIdsAmong(db, input.companyId, [invocation.connectionId])).size > 0) {
+        throw new ToolGatewayHttpError(
+          403,
+          supportSessionGoogleDataRestricted().message,
+          SUPPORT_SESSION_GOOGLE_DATA_CODE,
         );
       }
       if (input.issueId !== undefined || input.interactionId !== undefined) {

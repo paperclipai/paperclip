@@ -288,7 +288,14 @@ function deriveRepoNameFromRepoUrl(repoUrl: string | null): string | null {
   }
 }
 
-function deriveProjectCodebase(input: {
+export function toProjectWorkspace(
+  row: ProjectWorkspaceRow,
+  runtimeServices: WorkspaceRuntimeService[] = [],
+): ProjectWorkspace {
+  return toWorkspace(row, runtimeServices);
+}
+
+export function deriveProjectCodebase(input: {
   companyId: string;
   projectId: string;
   primaryWorkspace: ProjectWorkspace | null;

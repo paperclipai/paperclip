@@ -2,9 +2,9 @@ import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import {
-  AgentProviderConnection,
+  ProviderAuthStep,
   type ProviderConnection,
-} from "@/components/new-agent/AgentProviderConnection";
+} from "@/components/provider-auth/ProviderAuthStep";
 import {
   resetOnboardingFixtureState,
   setOnboardingFixtureState,
@@ -25,23 +25,14 @@ function ConnectionStory({
           Connection selected. Continue to agent configuration.
         </div>
       ) : (
-        <AgentProviderConnection
+        <ProviderAuthStep
           companyId="company-storybook"
           adapterType={adapterType}
           environmentId={STORYBOOK_SANDBOX_ENVIRONMENT_ID}
           canLogin
+          allowSavedCredentials
           onBack={() => {}}
           onConnected={setConnection}
-          testConnection={async (value) => {
-            if (
-              Object.values(value.env).some(
-                (binding) =>
-                  typeof binding === "string" || binding.type === "plain",
-              )
-            )
-              throw new Error("Expected a stored reference");
-            return true;
-          }}
         />
       )}
     </div>
@@ -84,22 +75,10 @@ export const ClaudeSubscription: Story = {
     });
     return resetOnboardingFixtureState;
   },
-  play: async ({ canvasElement }) => {
-    await userEvent.click(await within(canvasElement).findByRole("radio"));
-  },
 };
-export const NewClaudeSubscription: Story = {
-  play: async ({ canvasElement }) => {
-    await userEvent.click(await within(canvasElement).findByRole("radio"));
-  },
-};
+export const NewClaudeSubscription: Story = {};
 export const NewCodexSubscription: Story = {
   args: { adapterType: "codex_local" },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Use subscription instead" }));
-    await userEvent.click(canvas.getByRole("radio"));
-  },
 };
 export const ClaudeApiKeys: Story = {
   beforeEach: () => {
@@ -108,7 +87,6 @@ export const ClaudeApiKeys: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("radio"));
     await expect(
       await canvas.findByRole("combobox", { name: "Saved API key" }),
     ).not.toHaveValue("");
@@ -145,6 +123,5 @@ export const CodexSubscription: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await canvas.findByRole("combobox", { name: "Saved subscription" });
-    await userEvent.click(canvas.getByRole("radio"));
   },
 };

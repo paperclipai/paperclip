@@ -124,16 +124,25 @@ export async function waitForSourceVerification(sha, {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (!process.env.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN with Actions read access is required.");
+    const writeToken = process.env.GITHUB_TOKEN;
+    const readToken = process.env.GITHUB_READ_TOKEN || writeToken;
+    if (!readToken) throw new Error("GITHUB_TOKEN with Actions read access is required.");
     // One deadline for both layers: the reader stops retrying when the poll it
     // serves is out of time, instead of extending the wait past its timeout.
     // Long enough for a deferred full run plus two runner-loss retries.
     const timeoutMs = 90 * 60_000;
     const deadline = Date.now() + timeoutMs;
-    const api = createActionsReader({ token: process.env.GITHUB_TOKEN, tokenSource: process.env.GITHUB_TOKEN_SOURCE, deadlineAt: () => deadline, maxRetryAfterMs: timeoutMs });
-    const canonical = process.env.GITHUB_REPOSITORY === repository && process.env.GITHUB_REF === "refs/heads/master";
-    const rerun = canonical ? createReleaseRerunner(process.env.GITHUB_TOKEN) : undefined;
-    const retryRunnerLoss = canonical ? createRunnerLossRetry({ token: process.env.GITHUB_TOKEN }) : undefined;
+    const api = createActionsReader({
+      token: readToken,
+      tokenSource: process.env.GITHUB_TOKEN_SOURCE,
+      fallbackToken: writeToken && writeToken !== readToken ? writeToken : undefined,
+      fallbackTokenSource: "github.token",
+      deadlineAt: () => deadline,
+      maxRetryAfterMs: timeoutMs,
+    });
+    const canonical = process.env.GITHUB_REPOSITORY === repository && process.env.GITHUB_REF === "refs/heads/master" && Boolean(writeToken);
+    const rerun = canonical ? createReleaseRerunner(writeToken) : undefined;
+    const retryRunnerLoss = canonical ? createRunnerLossRetry({ token: writeToken, readToken }) : undefined;
     const proof = await waitForSourceVerification(process.argv[2], { api, timeoutMs, rerun, retryRunnerLoss });
     const message = `Source verification passed for ${proof.sha}: https://github.com/${repository}/actions/runs/${proof.runId}/attempts/${proof.attempt} (job ${proof.jobId}).`;
     console.log(message);

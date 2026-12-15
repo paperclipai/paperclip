@@ -1,4 +1,5 @@
 import { userDisplayName } from "../services/user-display-name.js";
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -2849,6 +2850,7 @@ export function accessRoutes(
       ) {
         throw unauthorized("Sign in before approving CLI access");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
       if (
         req.actor.source !== "session" &&
         req.actor.source !== "cloud_tenant" &&
@@ -2956,6 +2958,7 @@ export function accessRoutes(
       if (req.actor.type !== "board" || !req.actor.userId) {
         throw unauthorized("User authentication required");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
 
       const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
       if (targetCompanyId) {
@@ -3442,6 +3445,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -3498,6 +3502,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCanGenerateOpenClawInvitePrompt(req, companyId);
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,

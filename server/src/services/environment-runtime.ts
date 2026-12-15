@@ -77,7 +77,7 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -1253,7 +1253,20 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         throw new Error(`Expected SSH environment config for driver "${input.environment.driver}".`);
       }
 
-      const { remoteCwd } = await ensureSshWorkspaceReady(parsed.config);
+      let remoteCwd: string;
+      try {
+        ({ remoteCwd } = await ensureSshWorkspaceReady(parsed.config));
+      } catch (err) {
+        // The workspace probe cannot exit 255 itself, so a transport failure
+        // here means the host was unreachable or dropped the session before
+        // any agent work. The closed errno lets lease acquisition retry it
+        // like any other environment provider outage.
+        if (!isSshTransportFailure(err)) throw err;
+        throw Object.assign(
+          new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
+          { code: "CONNECTION_FAILED" },
+        );
+      }
       return await environmentsSvc.acquireLease({
         companyId: input.companyId,
         environmentId: input.environment.id,
