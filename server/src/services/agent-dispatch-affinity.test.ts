@@ -71,7 +71,7 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-agent-dispatch-affinity-");
     db = createDb(temporary.connectionString);
-  }, 30_000);
+  }, 60_000);
 
   afterEach(async () => {
     vi.useRealTimers();
@@ -80,7 +80,7 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
 
   afterAll(async () => {
     await temporary?.cleanup();
-  });
+  }, 60_000);
 
   async function insertWorker(input: {
     bootId: string;
@@ -324,5 +324,62 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
       localProcessSpace: "local-viewer-space",
     });
     expect(afterDrain).toEqual(["cohort-busy"]);
+  });
+
+  it("lazily demotes an unresponsive crashed remote cohort peer and restores it automatically if it renews an active lease", async () => {
+    let nowMs = 1_000_000;
+    await insertWorker({ bootId: "remote-live", processSpace: "remote-1|cohort:cohort-fail", dispatchLeaseMs: 20_000, leaseMs: 60_000 });
+    await insertWorker({ bootId: "remote-crashed-idle", processSpace: "remote-2|cohort:cohort-fail", dispatchLeaseMs: -60_000, leaseMs: -60_000 });
+
+    let agentForDeadPeer = "";
+    for (let i = 0; i < 200; i += 1) {
+      const candidate = `agent-dead-remote-${i}`;
+      if (selectPreferredDispatchBootId(candidate, ["remote-live", "remote-crashed-idle"]) === "remote-crashed-idle") {
+        agentForDeadPeer = candidate;
+        break;
+      }
+    }
+    expect(agentForDeadPeer).not.toBe("");
+
+    const affinity = createAgentDispatchAffinity({
+      db,
+      bootId: "remote-live",
+      cohortId: "cohort-fail",
+      localProcessSpace: "remote-1",
+      cacheTtlMs: 2_000,
+      unresponsiveCooldownMs: 60_000,
+      now: () => nowMs,
+    });
+
+    // Initially eligible as an idle remote cohort sibling, marked with preferredLeaseActive: false.
+    const before = await affinity.resolve(agentForDeadPeer);
+    expect(before).toMatchObject({
+      preferredBootId: "remote-crashed-idle",
+      isLocal: false,
+      preferredLeaseActive: false,
+    });
+
+    // After surviving worker takes over and reports the unleased peer unresponsive, failover is immediate (0 SQL).
+    affinity.reportPeerUnresponsive("remote-crashed-idle");
+    const afterDemote = await affinity.resolve(agentForDeadPeer);
+    expect(afterDemote).toMatchObject({
+      preferredBootId: "remote-live",
+      isLocal: true,
+      singleWorkerFastPath: true,
+      preferredLeaseActive: true,
+    });
+
+    // If that remote peer was actually alive and renews its lease, it is automatically restored on next refresh.
+    await db
+      .update(controllerInstances)
+      .set({ leaseExpiresAt: sql`now() + interval '60 seconds'` })
+      .where(eq(controllerInstances.bootId, "remote-crashed-idle"));
+    nowMs += 3_000;
+    const afterRenew = await affinity.resolve(agentForDeadPeer);
+    expect(afterRenew).toMatchObject({
+      preferredBootId: "remote-crashed-idle",
+      isLocal: false,
+      preferredLeaseActive: true,
+    });
   });
 });

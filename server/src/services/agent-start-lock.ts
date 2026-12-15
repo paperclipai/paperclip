@@ -9,7 +9,14 @@ export const AGENT_DISPATCH_SOFT_AFFINITY_DEFER_MS = 25;
 const ABORT_RELEASE_FALLBACK_MS = 1_500;
 
 export type AgentDispatchAffinityResolver = {
-  resolve(agentId: string): Promise<{ isLocal: boolean; singleWorkerFastPath: boolean }>;
+  resolve(agentId: string): Promise<{
+    isLocal: boolean;
+    singleWorkerFastPath: boolean;
+    preferredBootId?: string;
+    preferredLeaseActive?: boolean;
+  }>;
+  /** Optional hook to lazily demote an unleased remote peer that missed claiming its preferred agent. */
+  reportPeerUnresponsive?(bootId: string): void;
 };
 
 export type AgentDispatchPass<R, T> = {
@@ -247,8 +254,14 @@ function startPass<R, T>(agentId: string, spec: AgentDispatchPass<R, T>, request
   const runDbLockedPass = async (): Promise<T> => {
     const activeRun: { promise: Promise<{ value: T; settle?: () => Promise<void> }> | null } = { promise: null };
     try {
+      let staggeredRemotePeer: string | null = null;
       if (affinity) {
-        let decision: { isLocal: boolean; singleWorkerFastPath: boolean } | null = null;
+        let decision: {
+          isLocal: boolean;
+          singleWorkerFastPath: boolean;
+          preferredBootId?: string;
+          preferredLeaseActive?: boolean;
+        } | null = null;
         try {
           decision = await raceWithAbort(affinity.resolve(agentId), controller.signal);
         } catch (err) {
@@ -266,12 +279,20 @@ function startPass<R, T>(agentId: string, spec: AgentDispatchPass<R, T>, request
             release();
             return spec.idle;
           }
+          if (decision.preferredBootId && decision.preferredLeaseActive === false) {
+            staggeredRemotePeer = decision.preferredBootId;
+          }
         }
       }
       const lockResult = await tryAcquireAgentDispatchDbLock(
         db!,
         agentId,
         () => {
+          if (staggeredRemotePeer) {
+            // The unleased remote preferred peer failed to claim its own agent during the stagger window:
+            // lazily demote it so surviving workers become preferred without repeating the delay.
+            affinity?.reportPeerUnresponsive?.(staggeredRemotePeer);
+          }
           activeRun.promise = dispatchingAgent.run(agentId, () => spec.run(request, controller.signal));
           return activeRun.promise;
         },

@@ -98,7 +98,7 @@ dbSuite("run-start-handover sibling cohort awareness", () => {
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-run-start-handover-");
     db = createDb(temporary.connectionString);
-  }, 30_000);
+  }, 60_000);
 
   afterEach(async () => {
     vi.unstubAllEnvs();
@@ -113,7 +113,7 @@ dbSuite("run-start-handover sibling cohort awareness", () => {
 
   afterAll(async () => {
     await temporary?.cleanup();
-  });
+  }, 60_000);
 
   function makeHandover(options: {
     bootId?: string;

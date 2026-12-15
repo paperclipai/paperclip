@@ -10,6 +10,8 @@ import {
 } from "./controller-process-identity.js";
 
 export const AGENT_DISPATCH_AFFINITY_CACHE_TTL_MS = 2_000;
+export const AGENT_DISPATCH_UNRESPONSIVE_COOLDOWN_MS = 60_000;
+const MAX_UNRESPONSIVE_PEERS = 256;
 const AFFINITY_HASH_DOMAIN = "paperclip:agent-dispatch-affinity:v1\0";
 const COHORT_PROCESS_SPACE_DELIMITER = "|cohort:";
 
@@ -21,6 +23,8 @@ export type AgentDispatchAffinityDecision = {
   liveBootIds: readonly string[];
   /** True when only local boot (or 0 live boots / DB read fallback) applied. */
   singleWorkerFastPath: boolean;
+  /** True when the preferred boot has an active DB lease (or proven-live local PID / local boot). */
+  preferredLeaseActive: boolean;
 };
 
 export type ListLiveDispatchingBootIdsOptions = {
@@ -47,6 +51,8 @@ export type AgentDispatchAffinityOptions = {
   localProcessSpace?: string;
   isProcessAlive?: (pid: number) => boolean;
   cacheTtlMs?: number;
+  /** Lazy cooldown for remote idle peers that missed claiming their preferred agent (default 60 s). */
+  unresponsiveCooldownMs?: number;
   now?: () => number;
 };
 
@@ -140,27 +146,16 @@ type LiveDispatchCandidateRow = {
   nativeCohortId: string | null;
 };
 
-/**
- * Queries live, non-fenced, non-stopped dispatching `controller_instances` rows.
- *
- * A dispatching worker is considered eligible while:
- * - `stopped_at is null and fenced_at is null`
- * - `dispatching_at is not null` (excludes non-dispatching `web`-only rows)
- * - `dispatch_lease_expires_at is not null` (draining/released workers clear it to NULL)
- * - And one of:
- *   1. It shares this worker's readable local `process_space` and its OS PID is still alive
- *      (keeps healthy idle same-host siblings eligible after leases lapse during DB sleep,
- *      while immediately excluding crashed local PIDs).
- *   2. An explicit `cohortId` filter is active and the row belongs to that cohort
- *      (keeps healthy idle same-cohort remote siblings eligible across idle sleep so they
- *      can transition idle-to-busy without starvation; stops, drains, and fences exclude them).
- *   3. Its handover or controller lease is currently active (`dispatch_lease_expires_at > now()
- *      or lease_expires_at > now()`), expiring out unscoped foreign rows automatically.
- */
-export async function listLiveDispatchingBootIds(
+type LiveDispatchCandidate = {
+  bootId: string;
+  /** True when proven live by an active lease or live local OS PID (false for idle remote cohort peers). */
+  provenLive: boolean;
+};
+
+async function listLiveDispatchingCandidates(
   db: Db,
   options: ListLiveDispatchingBootIdsOptions = {},
-): Promise<string[]> {
+): Promise<LiveDispatchCandidate[]> {
   const cohortFilter = options.cohortId?.trim() || null;
   const processSpaceFilter = options.processSpace?.trim() ? stripCohortSuffix(options.processSpace.trim()) : null;
   const localSpace = options.localProcessSpace ?? currentProcessSpaceHash();
@@ -182,7 +177,7 @@ export async function listLiveDispatchingBootIds(
   ) as unknown as LiveDispatchCandidateRow[];
 
   const excluded = options.excludeBootIds?.length ? new Set(options.excludeBootIds) : null;
-  const result: string[] = [];
+  const result: LiveDispatchCandidate[] = [];
   for (const row of rows) {
     if (!row?.bootId) continue;
     if (excluded?.has(row.bootId)) continue;
@@ -197,30 +192,64 @@ export async function listLiveDispatchingBootIds(
       localSpace !== UNKNOWN_PROCESS_SPACE && rawSpace.length > 0 && rawSpace === localSpace;
     if (isSameLocalSpace) {
       if (!Number.isInteger(row.pid) || row.pid <= 0 || !isAlive(row.pid)) continue;
-      result.push(row.bootId);
+      result.push({ bootId: row.bootId, provenLive: true });
       continue;
     }
 
     if (cohortFilter) {
       // Same explicit cohort in another container: healthy idle siblings stay selectable
-      // until stopped, fenced, or drained (dispatch_lease_expires_at cleared).
-      result.push(row.bootId);
+      // until stopped, fenced, or drained (dispatch_lease_expires_at cleared), while
+      // `provenLive: row.leaseActive` lets soft-affinity takeover demote crashed silent peers.
+      result.push({ bootId: row.bootId, provenLive: Boolean(row.leaseActive) });
       continue;
     }
 
     if (row.leaseActive) {
-      result.push(row.bootId);
+      result.push({ bootId: row.bootId, provenLive: true });
     }
   }
   return result;
 }
 
+/**
+ * Queries live, non-fenced, non-stopped dispatching `controller_instances` rows.
+ *
+ * A dispatching worker is considered eligible while:
+ * - `stopped_at is null and fenced_at is null`
+ * - `dispatching_at is not null` (excludes non-dispatching `web`-only rows)
+ * - `dispatch_lease_expires_at is not null` (draining/released workers clear it to NULL)
+ * - And one of:
+ *   1. It shares this worker's readable local `process_space` and its OS PID is still alive
+ *      (keeps healthy idle same-host siblings eligible after leases lapse during DB sleep,
+ *      while immediately excluding crashed local PIDs).
+ *   2. An explicit `cohortId` filter is active and the row belongs to that cohort
+ *      (keeps healthy idle same-cohort remote siblings eligible across idle sleep so they
+ *      can transition idle-to-busy without starvation; stops, drains, fences, and
+ *      unresponsive-peer demotion exclude dead peers).
+ *   3. Its handover or controller lease is currently active (`dispatch_lease_expires_at > now()
+ *      or lease_expires_at > now()`), expiring out unscoped foreign rows automatically.
+ */
+export async function listLiveDispatchingBootIds(
+  db: Db,
+  options: ListLiveDispatchingBootIdsOptions = {},
+): Promise<string[]> {
+  return (await listLiveDispatchingCandidates(db, options)).map((candidate) => candidate.bootId);
+}
+
 function decideAffinity(
   agentId: string,
   localBootId: string,
-  liveBootIds: readonly string[],
+  candidates: readonly LiveDispatchCandidate[],
 ): AgentDispatchAffinityDecision {
-  const normalized = normalizeBootIds(liveBootIds);
+  const provenByBootId = new Map<string, boolean>();
+  const rawBootIds: string[] = [];
+  for (const candidate of candidates) {
+    const bootId = candidate.bootId.trim();
+    if (!bootId) continue;
+    rawBootIds.push(bootId);
+    provenByBootId.set(bootId, (provenByBootId.get(bootId) ?? false) || candidate.provenLive);
+  }
+  const normalized = normalizeBootIds(rawBootIds);
   if (normalized.length === 0 || (normalized.length === 1 && normalized[0] === localBootId)) {
     return {
       agentId,
@@ -229,16 +258,19 @@ function decideAffinity(
       isLocal: true,
       liveBootIds: normalized.length ? normalized : [localBootId],
       singleWorkerFastPath: true,
+      preferredLeaseActive: true,
     };
   }
   const preferredBootId = selectPreferredDispatchBootId(agentId, normalized) ?? localBootId;
+  const isLocal = preferredBootId === localBootId;
   return {
     agentId,
     localBootId,
     preferredBootId,
-    isLocal: preferredBootId === localBootId,
+    isLocal,
     liveBootIds: normalized,
     singleWorkerFastPath: false,
+    preferredLeaseActive: isLocal || (provenByBootId.get(preferredBootId) ?? true),
   };
 }
 
@@ -252,8 +284,8 @@ export async function resolveAgentDispatchAffinity(
   options: ResolveAgentDispatchAffinityOptions = {},
 ): Promise<AgentDispatchAffinityDecision> {
   const localBootId = options.bootId ?? currentControllerBootId();
-  const liveBootIds = await listLiveDispatchingBootIds(db, options);
-  return decideAffinity(agentId, localBootId, liveBootIds);
+  const candidates = await listLiveDispatchingCandidates(db, options);
+  return decideAffinity(agentId, localBootId, candidates);
 }
 
 /**
@@ -261,7 +293,9 @@ export async function resolveAgentDispatchAffinity(
  *
  * Issues zero background timers and zero SQL while idle. Concurrent callers
  * share a single in-flight read, and transient DB read failures fail open to
- * `localBootId` so dispatch never stalls.
+ * `localBootId` so dispatch never stalls. Remote idle cohort peers that fail
+ * to claim their preferred agent can be lazily demoted via `reportPeerUnresponsive`
+ * until they renew an active lease or the cooldown expires.
  */
 export function createAgentDispatchAffinity(options: AgentDispatchAffinityOptions) {
   const { db } = options;
@@ -271,34 +305,64 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
   const localProcessSpace = options.localProcessSpace;
   const isProcessAlive = options.isProcessAlive;
   const cacheTtlMs = Math.max(0, options.cacheTtlMs ?? AGENT_DISPATCH_AFFINITY_CACHE_TTL_MS);
+  const unresponsiveCooldownMs = Math.max(
+    0,
+    options.unresponsiveCooldownMs ?? AGENT_DISPATCH_UNRESPONSIVE_COOLDOWN_MS,
+  );
   const now = options.now ?? (() => Date.now());
 
-  let cachedBootIds: string[] | null = null;
+  let cachedCandidates: LiveDispatchCandidate[] | null = null;
   let cachedAt = Number.NEGATIVE_INFINITY;
   let cacheGeneration = 0;
-  let inFlight: { generation: number; promise: Promise<string[]> } | null = null;
+  let inFlight: { generation: number; promise: Promise<LiveDispatchCandidate[]> } | null = null;
+  const unresponsiveUntil = new Map<string, number>();
 
-  async function listLiveBootIds(readOptions: { forceRefresh?: boolean } = {}): Promise<string[]> {
+  function pruneUnresponsive(currentMs: number): void {
+    for (const [bootId, expiresAt] of unresponsiveUntil) {
+      if (expiresAt <= currentMs) unresponsiveUntil.delete(bootId);
+    }
+  }
+
+  function filterResponsiveCandidates(candidates: readonly LiveDispatchCandidate[]): LiveDispatchCandidate[] {
+    if (unresponsiveUntil.size === 0) return [...candidates];
+    const currentMs = now();
+    pruneUnresponsive(currentMs);
+    if (unresponsiveUntil.size === 0) return [...candidates];
+    return candidates.filter((candidate) => {
+      if (candidate.bootId === localBootId) return true;
+      if (candidate.provenLive) {
+        unresponsiveUntil.delete(candidate.bootId);
+        return true;
+      }
+      const expiresAt = unresponsiveUntil.get(candidate.bootId);
+      return expiresAt === undefined || expiresAt <= currentMs;
+    });
+  }
+
+  async function loadCandidates(readOptions: { forceRefresh?: boolean } = {}): Promise<LiveDispatchCandidate[]> {
     const force = readOptions.forceRefresh === true;
-    if (!force && cachedBootIds !== null && now() - cachedAt < cacheTtlMs) {
-      return cachedBootIds;
+    if (!force && cachedCandidates !== null && now() - cachedAt < cacheTtlMs) {
+      return cachedCandidates;
     }
     if (!force && inFlight && inFlight.generation === cacheGeneration) {
       return inFlight.promise;
     }
     const generation = cacheGeneration;
-    const promise = listLiveDispatchingBootIds(db, {
+    const promise = listLiveDispatchingCandidates(db, {
       cohortId,
       processSpace,
       localProcessSpace,
       isProcessAlive,
     }).then(
-      (bootIds) => {
+      (candidates) => {
+        for (const candidate of candidates) {
+          if (candidate.provenLive) unresponsiveUntil.delete(candidate.bootId);
+        }
         if (generation === cacheGeneration) {
-          cachedBootIds = bootIds;
+          cachedCandidates = candidates;
           cachedAt = now();
         }
-        return bootIds;
+        return candidates;
       },
       (err) => {
         throw err;
@@ -310,19 +374,35 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
     return promise;
   }
 
+  async function listLiveBootIds(readOptions: { forceRefresh?: boolean } = {}): Promise<string[]> {
+    const candidates = await loadCandidates(readOptions);
+    return filterResponsiveCandidates(candidates).map((candidate) => candidate.bootId);
+  }
+
   return {
     localBootId,
     listLiveBootIds,
+    reportPeerUnresponsive(peerBootId: string): void {
+      const normalized = peerBootId.trim();
+      if (!normalized || normalized === localBootId || unresponsiveCooldownMs <= 0) return;
+      const currentMs = now();
+      pruneUnresponsive(currentMs);
+      if (unresponsiveUntil.size >= MAX_UNRESPONSIVE_PEERS && !unresponsiveUntil.has(normalized)) {
+        const oldest = unresponsiveUntil.keys().next().value;
+        if (oldest !== undefined) unresponsiveUntil.delete(oldest);
+      }
+      unresponsiveUntil.set(normalized, currentMs + unresponsiveCooldownMs);
+    },
     invalidate(): void {
       cacheGeneration += 1;
-      cachedBootIds = null;
+      cachedCandidates = null;
       cachedAt = Number.NEGATIVE_INFINITY;
       inFlight = null;
     },
     async resolve(agentId: string): Promise<AgentDispatchAffinityDecision> {
       try {
-        const liveBootIds = await listLiveBootIds();
-        return decideAffinity(agentId, localBootId, liveBootIds);
+        const candidates = filterResponsiveCandidates(await loadCandidates());
+        return decideAffinity(agentId, localBootId, candidates);
       } catch (err) {
         logger.warn({ err, agentId, localBootId }, "agent dispatch affinity read failed; falling back to local boot");
         return {
@@ -332,6 +412,7 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
           isLocal: true,
           liveBootIds: [localBootId],
           singleWorkerFastPath: true,
+          preferredLeaseActive: true,
         };
       }
     },

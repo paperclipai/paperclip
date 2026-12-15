@@ -176,7 +176,7 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
     workerADb = createDb(temporary.connectionString);
     workerBDb = createDb(temporary.connectionString);
     tightPoolDb = createDb(temporary.connectionString, { maxConnections: 1 });
-  }, 30_000);
+  }, 60_000);
 
   afterEach(() => {
     registerAgentDispatchDb(null);
@@ -188,7 +188,7 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
     registerAgentDispatchDb(null);
     registerAgentDispatchAffinity(null);
     await temporary?.cleanup();
-  });
+  }, 60_000);
 
   it("prevents overlapping dispatch passes for the same agent across independent DB clients (workers)", async () => {
     const agentId = randomUUID();
@@ -455,8 +455,15 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
   it("staggers non-preferred workers via soft affinity so the preferred worker claims first while still taking over if preferred is absent", async () => {
     const agentId = randomUUID();
     registerAgentDispatchDb(workerADb);
+    const reportPeerUnresponsive = vi.fn();
     const nonPreferredAffinity = {
-      resolve: vi.fn(async () => ({ isLocal: false, singleWorkerFastPath: false })),
+      resolve: vi.fn(async () => ({
+        isLocal: false,
+        singleWorkerFastPath: false,
+        preferredBootId: "remote-idle-peer",
+        preferredLeaseActive: false,
+      })),
+      reportPeerUnresponsive,
     };
     registerAgentDispatchAffinity(nonPreferredAffinity, { deferMs: 40 });
     expect(getRegisteredAgentDispatchAffinity()).toBe(nonPreferredAffinity);
@@ -482,10 +489,12 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
     await preferredEntered.opened;
     expect(await nonPreferredPass).toBe("skipped");
     expect(nonPreferredRan).toBe(false);
+    expect(reportPeerUnresponsive).not.toHaveBeenCalled();
     preferredRelease.open();
     expect(await preferredLock).toEqual({ acquired: true, value: "preferred-won" });
 
-    // If preferred worker does NOT claim the lock, non-preferred worker still takes over after deferMs.
+    // If preferred unleased peer does NOT claim the lock, non-preferred worker takes over after deferMs
+    // and reports the unresponsive remote peer so subsequent dispatches do not keep waiting.
     const fallbackResult = await dispatchForAgent(agentId, {
       request: "fallback",
       idle: "skipped",
@@ -495,5 +504,7 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
       },
     });
     expect(fallbackResult).toBe("fallback-ran");
+    expect(reportPeerUnresponsive).toHaveBeenCalledTimes(1);
+    expect(reportPeerUnresponsive).toHaveBeenCalledWith("remote-idle-peer");
   });
 });
