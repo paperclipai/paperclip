@@ -98,12 +98,14 @@ describe("fast response provider", () => {
     expect(result.text).toBeUndefined();
     expect(result.receipt.costStatus).toBe("reported");
   });
-  it.each<[string, string[], boolean, string, boolean]>([
+  it.each<[string, string[] | undefined, boolean, string, boolean]>([
     ["hi", [], false, "Hi, what can I help you with today?", true],
     ["Hello there!", [], false, "Hey, how can I help?", true],
     ["hey", [], false, "Hi, what would you like to work on?", true],
     ["hello", [], false, "Hello. How may I assist you?", true],
     ["hi", [], false, "Hello.", true],
+    ["hi", undefined, false, "Hi, how can I help?", false],
+    ["hi", undefined, false, "Hello.", true],
     ["hello", ["work is already going on"], false, "Hi, what can I help you with today?", false],
     ["hello", ["work is already going on"], false, "Hi, I’m here if you need anything while the work continues.", true],
     ["hey", [], true, "Hey, how can I help?", false],
