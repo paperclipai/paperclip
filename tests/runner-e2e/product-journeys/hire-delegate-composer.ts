@@ -45,8 +45,9 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       await chip.waitFor({ state: "visible", timeout: timeout() });
       if (await chip.getAttribute("href") !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-      // Mention insertion leaves the caret after one editor-added space. The
-      // next source slice provides the exact whitespace.
+      // Mention insertion leaves the caret after one editor-added space. Remove
+      // that space through the normal keyboard path; the next source slice owns
+      // its exact whitespace (including punctuation directly after a mention).
       const hasInsertedSpace = await editable.evaluate(element => {
         const selection = element.ownerDocument.getSelection();
         const node = selection?.anchorNode;
@@ -70,8 +71,6 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       operation = "click-send";
     }));
   } catch (error) {
-    // Keep ownership failures on the existing API diagnostic path. A failed
-    // click may have submitted already, so the caller must never replay it here.
     if (error instanceof JourneyError || operation === "save-intent") throw error;
     const receipt = { operation, cause: error instanceof errors.TimeoutError ? "timeout" : "browser-error" };
     throw new JourneyError("failed", "journey_operation_failed", async directory => {
