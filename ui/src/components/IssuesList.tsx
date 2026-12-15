@@ -56,6 +56,7 @@ import {
   type IssueUpdatedFilter,
 } from "../lib/issue-filters";
 import {
+  collectReferencedExecutionWorkspaceIds,
   DEFAULT_INBOX_ISSUE_COLUMNS,
   getAvailableInboxIssueColumns,
   normalizeInboxIssueColumns,
@@ -1021,12 +1022,35 @@ function StreamlinedIssuesList({
       placeholderData: (previousData: Issue[] | undefined) => previousData,
     })),
   });
+  const boardIssues = useMemo(() => {
+    if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
+    const merged = new Map<string, Issue>();
+    let isPending = false;
+    for (const query of boardIssueQueries) {
+      isPending ||= query.isPending;
+      for (const issue of query.data ?? []) {
+        merged.set(issue.id, issue);
+      }
+    }
+    if (merged.size > 0) return [...merged.values()];
+    return isPending ? issues : [];
+  }, [boardIssueQueries, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
+
+  const referencedExecutionWorkspaceIds = useMemo(
+    () => collectReferencedExecutionWorkspaceIds(issues, searchedIssues, boardIssues ?? []),
+    [boardIssues, issues, searchedIssues],
+  );
+  const referencedExecutionWorkspaceIdsKey = referencedExecutionWorkspaceIds.join(",");
+  const workspaceLookupEnabled =
+    !!selectedCompanyId && isolatedWorkspacesEnabled && referencedExecutionWorkspaceIds.length > 0;
   const { data: executionWorkspaces = [] } = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.executionWorkspaces.summaryList(selectedCompanyId)
-      : ["execution-workspaces", "__disabled__"],
-    queryFn: () => executionWorkspacesApi.listSummaries(selectedCompanyId!),
-    enabled: !!selectedCompanyId && isolatedWorkspacesEnabled,
+    queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
+      ids: referencedExecutionWorkspaceIdsKey,
+    }),
+    queryFn: () => executionWorkspacesApi.listSummariesByIds(selectedCompanyId!, referencedExecutionWorkspaceIds),
+    enabled: workspaceLookupEnabled,
+    placeholderData: (previous, previousQuery) =>
+      workspaceLookupEnabled && previousQuery?.queryKey[1] === selectedCompanyId ? previous : undefined,
   });
 
   const agentName = useCallback((id: string | null) => {
@@ -1215,19 +1239,6 @@ function StreamlinedIssuesList({
     return map;
   }, [issues]);
 
-  const boardIssues = useMemo(() => {
-    if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
-    const merged = new Map<string, Issue>();
-    let isPending = false;
-    for (const query of boardIssueQueries) {
-      isPending ||= query.isPending;
-      for (const issue of query.data ?? []) {
-        merged.set(issue.id, issue);
-      }
-    }
-    if (merged.size > 0) return [...merged.values()];
-    return isPending ? issues : [];
-  }, [boardIssueQueries, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
   const boardColumnLimitReached = useMemo(
     () =>
       viewState.viewMode === "board" &&

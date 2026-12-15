@@ -1,8 +1,8 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { memo, useMemo } from "react";
 import { Link } from "@/lib/router";
-import { useQueries, useQuery } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { ISSUE_SUMMARIES_MAX_IDS, type Issue, type IssueSummary } from "@paperclipai/shared";
 import { heartbeatsApi, type LiveRunForIssue } from "../api/heartbeats";
 import type { TranscriptEntry } from "../adapters";
 import { issuesApi } from "../api/issues";
@@ -22,6 +22,8 @@ const DASHBOARD_MAX_CHUNKS_PER_RUN = 40;
 const EMPTY_TRANSCRIPT: TranscriptEntry[] = [];
 const EMPTY_RUNS: LiveRunForIssue[] = [];
 
+type RunCardIssue = Pick<Issue, "id" | "identifier" | "title" | "status" | "externalConversationState">;
+
 const runStatusLabels: Record<string, string> = {
   running: "Running",
   queued: "Queued",
@@ -31,6 +33,203 @@ const runStatusLabels: Record<string, string> = {
   cancelled: "Cancelled",
   interrupted: "Interrupted",
 };
+
+function isRunCardIssueCandidate(value: unknown): value is Partial<RunCardIssue> & { id: string; title: string } {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return typeof row.id === "string" && typeof row.title === "string";
+}
+
+function collectCachedIssuesById(
+  queryClient: QueryClient,
+  companyId: string,
+  issueIds: readonly string[],
+): Map<string, RunCardIssue> {
+  const wanted = new Set(issueIds);
+  const found = new Map<string, RunCardIssue>();
+  if (!companyId || wanted.size === 0) return found;
+
+  const mergeRow = (row: Partial<RunCardIssue> & { id: string; title: string }) => {
+    if (!wanted.has(row.id)) return;
+    const existing = found.get(row.id);
+    found.set(row.id, {
+      id: row.id,
+      identifier: row.identifier ?? existing?.identifier ?? null,
+      title: row.title,
+      status: (row.status ?? existing?.status ?? "backlog") as Issue["status"],
+      externalConversationState:
+        row.externalConversationState !== undefined
+          ? row.externalConversationState
+          : existing?.externalConversationState,
+    });
+  };
+
+  for (const id of wanted) {
+    const detail = queryClient.getQueryData<unknown>(queryKeys.issues.detail(id));
+    if (isRunCardIssueCandidate(detail)) mergeRow(detail);
+  }
+
+  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.summaries(companyId) })) {
+    if (!Array.isArray(cached)) continue;
+    for (const entry of cached) {
+      if (isRunCardIssueCandidate(entry)) mergeRow(entry);
+    }
+  }
+
+  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.list(companyId) })) {
+    const rows = Array.isArray(cached)
+      ? cached
+      : Array.isArray((cached as { issues?: unknown } | null)?.issues)
+        ? ((cached as { issues: unknown[] }).issues)
+        : null;
+    if (!rows) continue;
+    for (const entry of rows) {
+      if (isRunCardIssueCandidate(entry)) mergeRow(entry);
+    }
+  }
+
+  return found;
+}
+
+async function fetchIssueSummariesInChunks(
+  companyId: string,
+  sortedIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<IssueSummary[]> {
+  if (sortedIds.length === 0) return [];
+  if (sortedIds.length <= ISSUE_SUMMARIES_MAX_IDS) {
+    return issuesApi.summaries(companyId, sortedIds, { signal });
+  }
+  const chunks: string[][] = [];
+  for (let index = 0; index < sortedIds.length; index += ISSUE_SUMMARIES_MAX_IDS) {
+    chunks.push(sortedIds.slice(index, index + ISSUE_SUMMARIES_MAX_IDS));
+  }
+  const pages = await Promise.all(
+    chunks.map((chunk) => issuesApi.summaries(companyId, chunk, { signal })),
+  );
+  return pages.flat();
+}
+
+interface ActiveAgentsQueryConfig {
+  companyId: string;
+  minRunCount?: number;
+  fetchLimit?: number;
+  cardLimit?: number;
+  queryScope?: string;
+  dedupeLinkedTasks?: boolean;
+  enabled?: boolean;
+}
+
+function useActiveAgentsPanelData({
+  companyId,
+  minRunCount = MIN_DASHBOARD_RUNS,
+  fetchLimit,
+  cardLimit = DASHBOARD_RUN_CARD_LIMIT,
+  queryScope = "dashboard",
+  dedupeLinkedTasks = false,
+  enabled = true,
+}: ActiveAgentsQueryConfig) {
+  const queryClient = useQueryClient();
+  const effectiveFetchLimit = fetchLimit;
+  const active = Boolean(enabled && companyId);
+  const liveRunsQueryKey = [
+    ...queryKeys.liveRuns(companyId),
+    queryScope,
+    { minRunCount, fetchLimit: effectiveFetchLimit, dedupeLinkedTasks },
+  ] as const;
+  const sharedLiveRuns = useSharedPollingQuery({
+    companyId: active ? companyId : null,
+    resourceKey: `live-runs:${queryScope}:${minRunCount}:${effectiveFetchLimit ?? "default"}:${dedupeLinkedTasks}`,
+    queryKey: liveRunsQueryKey,
+    enabled: active,
+    leaderOnly: true,
+  });
+  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+    queryKey: liveRunsQueryKey,
+    queryFn: () =>
+      heartbeatsApi.liveRunsForCompany(companyId, {
+        minCount: minRunCount,
+        limit: effectiveFetchLimit,
+        distinctTasks: dedupeLinkedTasks,
+      }),
+    enabled: active && sharedLiveRuns.enabled,
+    staleTime: 5_000,
+  });
+  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
+
+  const runs = liveRuns ?? EMPTY_RUNS;
+  const cardRuns = useMemo(() => {
+    if (!dedupeLinkedTasks) return runs;
+
+    // The endpoint orders active runs first, then recent completed runs. Keep
+    // the first run for each task so an active attempt wins over its history.
+    const seenIssueIds = new Set<string>();
+    return runs.filter((run) => {
+      if (!run.issueId) return true;
+      if (seenIssueIds.has(run.issueId)) return false;
+      seenIssueIds.add(run.issueId);
+      return true;
+    });
+  }, [dedupeLinkedTasks, runs]);
+  const visibleRuns = useMemo(() => cardRuns.slice(0, cardLimit), [cardLimit, cardRuns]);
+  const hiddenRunCount = Math.max(0, cardRuns.length - visibleRuns.length);
+  const sortedVisibleIssueIds = useMemo(
+    () =>
+      [
+        ...new Set(
+          visibleRuns.map((run) => run.issueId).filter((issueId): issueId is string => Boolean(issueId)),
+        ),
+      ].sort(),
+    [visibleRuns],
+  );
+
+  // Observe auth.session passively so standalone tests/stories without an auth
+  // provider still run while authenticated views scope cache keys by userId.
+  const { data: session } = useQuery<{ user?: { id?: string | null } } | null>({
+    queryKey: queryKeys.auth.session,
+    queryFn: async () => null,
+    enabled: false,
+  });
+  const sessionState = queryClient.getQueryState(queryKeys.auth.session);
+  const sessionInitialFetchInFlight =
+    sessionState?.status === "pending" && sessionState.fetchStatus === "fetching";
+  const accountUserId = session?.user?.id ?? null;
+
+  const issueSummariesQuery = useQuery({
+    queryKey: queryKeys.issues.summaryBatch(companyId, accountUserId, sortedVisibleIssueIds),
+    queryFn: ({ signal }) => fetchIssueSummariesInChunks(companyId, sortedVisibleIssueIds, signal),
+    enabled: active && !sessionInitialFetchInFlight && sortedVisibleIssueIds.length > 0,
+    staleTime: 30_000,
+  });
+
+  const issueById = useMemo(() => {
+    const map = collectCachedIssuesById(queryClient, companyId, sortedVisibleIssueIds);
+    for (const summary of issueSummariesQuery.data ?? []) {
+      map.set(summary.id, summary);
+    }
+    return map;
+  }, [companyId, issueSummariesQuery.data, queryClient, sortedVisibleIssueIds]);
+
+  return {
+    runs,
+    visibleRuns,
+    hiddenRunCount,
+    issueById,
+    issueSummariesError: issueSummariesQuery.isError,
+  };
+}
+
+/**
+ * Starts the Dashboard's live-runs and batched task-summaries reads in Wave 1
+ * alongside `dashboardApi.summary` instead of waiting behind the page skeleton.
+ */
+export function useWarmDashboardActiveAgents(companyId: string | null | undefined): void {
+  useActiveAgentsPanelData({
+    companyId: companyId ?? "__none__",
+    dedupeLinkedTasks: true,
+    enabled: Boolean(companyId),
+  });
+}
 
 interface ActiveAgentsPanelProps {
   companyId: string;
@@ -61,63 +260,15 @@ export function ActiveAgentsPanel({
   showTranscripts = false,
   dedupeLinkedTasks = false,
 }: ActiveAgentsPanelProps) {
-  const effectiveFetchLimit = fetchLimit;
-  const liveRunsQueryKey = [...queryKeys.liveRuns(companyId), queryScope, { minRunCount, fetchLimit: effectiveFetchLimit, dedupeLinkedTasks }] as const;
-  const sharedLiveRuns = useSharedPollingQuery({
-    companyId,
-    resourceKey: `live-runs:${queryScope}:${minRunCount}:${effectiveFetchLimit ?? "default"}:${dedupeLinkedTasks}`,
-    queryKey: liveRunsQueryKey,
-    enabled: !!companyId,
-    leaderOnly: true,
-  });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId, {
-      minCount: minRunCount,
-      limit: effectiveFetchLimit,
-      distinctTasks: dedupeLinkedTasks,
-    }),
-    enabled: sharedLiveRuns.enabled,
-  });
-  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
-
-  const runs = liveRuns ?? [];
-  const cardRuns = useMemo(() => {
-    if (!dedupeLinkedTasks) return runs;
-
-    // The endpoint orders active runs first, then recent completed runs. Keep
-    // the first run for each task so an active attempt wins over its history.
-    const seenIssueIds = new Set<string>();
-    return runs.filter((run) => {
-      if (!run.issueId) return true;
-      if (seenIssueIds.has(run.issueId)) return false;
-      seenIssueIds.add(run.issueId);
-      return true;
+  const { runs, visibleRuns, hiddenRunCount, issueById, issueSummariesError } =
+    useActiveAgentsPanelData({
+      companyId,
+      minRunCount,
+      fetchLimit,
+      cardLimit,
+      queryScope,
+      dedupeLinkedTasks,
     });
-  }, [dedupeLinkedTasks, runs]);
-  const visibleRuns = useMemo(() => cardRuns.slice(0, cardLimit), [cardLimit, cardRuns]);
-  const hiddenRunCount = Math.max(0, cardRuns.length - visibleRuns.length);
-  const visibleIssueIds = useMemo(
-    () => [...new Set(visibleRuns.map((run) => run.issueId).filter((issueId): issueId is string => Boolean(issueId)))],
-    [visibleRuns],
-  );
-
-  const issueQueries = useQueries({
-    queries: visibleIssueIds.map((issueId) => ({
-      queryKey: queryKeys.issues.detail(issueId),
-      queryFn: () => issuesApi.get(issueId),
-      staleTime: 30_000,
-    })),
-  });
-
-  const issueById = useMemo(() => {
-    const map = new Map<string, Issue>();
-    for (const query of issueQueries) {
-      const issue = query.data;
-      if (issue) map.set(issue.id, issue);
-    }
-    return map;
-  }, [issueQueries]);
 
   const { transcriptByRun, hasOutputForRun } = useLiveRunTranscripts({
     runs: showTranscripts ? visibleRuns : EMPTY_RUNS,
@@ -139,19 +290,22 @@ export function ActiveAgentsPanel({
         </div>
       ) : (
         <div className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}>
-          {visibleRuns.map((run) => (
-            <AgentRunCard
-              key={run.id}
-              companyId={companyId}
-              run={run}
-              issue={run.issueId ? issueById.get(run.issueId) : undefined}
-              transcript={transcriptByRun.get(run.id) ?? EMPTY_TRANSCRIPT}
-              hasOutput={hasOutputForRun(run.id)}
-              showTranscript={showTranscripts}
-              issueLoadFailed={issueQueries.some((query, index) => visibleIssueIds[index] === run.issueId && query.isError)}
-              className={cardClassName}
-            />
-          ))}
+          {visibleRuns.map((run) => {
+            const issue = run.issueId ? issueById.get(run.issueId) : undefined;
+            return (
+              <AgentRunCard
+                key={run.id}
+                companyId={companyId}
+                run={run}
+                issue={issue}
+                transcript={transcriptByRun.get(run.id) ?? EMPTY_TRANSCRIPT}
+                hasOutput={hasOutputForRun(run.id)}
+                showTranscript={showTranscripts}
+                issueLoadFailed={Boolean(run.issueId && !issue && issueSummariesError)}
+                className={cardClassName}
+              />
+            );
+          })}
         </div>
       )}
       {showMoreLink && runs.length > 0 && (
