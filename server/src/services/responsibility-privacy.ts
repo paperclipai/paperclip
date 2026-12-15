@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { activityLog, issues } from "@paperclipai/db";
 import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
+import { isCloudSupportSession, isSkillTestTaskHiddenFrom } from "./cloud-support-session.js";
 
 const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation", "onboarding_chat"];
 export function isPersonalDashboardConversation(kind: string | null) {
@@ -16,6 +17,7 @@ export type DashboardConversationFields = {
 };
 
 export function dashboardConversationReadable(actor: AuthorizationActor, issue: DashboardConversationFields) {
+  if (isSkillTestTaskHiddenFrom(actor, issue)) return false;
   if (!isPersonalDashboardConversation(issue.originKind ?? null)) return true;
   const ownerId = issue.originKind === "responsibility_dashboard" ? issue.originId : issue.responsibleUserId;
   if (!ownerId) return false;
@@ -35,7 +37,8 @@ export function dashboardConversationCondition(actor: AuthorizationActor) {
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
   // Strictly true or false: callers like approvalReadSqlCondition and
   // executionWorkspaceReadSqlCondition negate issueReadSqlCondition.
-  return sql<boolean>`coalesce(${issues.originKind} not in (${personalConversationKinds}) or (${owner} is not null and ${allowed}), false)`;
+  const personal = sql<boolean>`coalesce(${issues.originKind} not in (${personalConversationKinds}) or (${owner} is not null and ${allowed}), false)`;
+  return isCloudSupportSession(actor) ? sql<boolean>`(${personal} and ${issues.originKind} is distinct from 'skill_test')` : personal;
 }
 
 const entities = ["responsibility", "responsibility_area", "responsibility_dashboard_version"];

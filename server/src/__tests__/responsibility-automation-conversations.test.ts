@@ -9,11 +9,13 @@ import {
   agents,
   companies,
   companyMemberships,
+  companySecrets,
   createDb,
   issueThreadInteractions,
   issues,
   responsibilities,
   responsibilityLinks,
+  routineRevisions,
   routineRuns,
   routineTriggers,
   routines,
@@ -359,6 +361,32 @@ describeEmbeddedPostgres("automation conversations and standing checks", () => {
     expect(trigger).toMatchObject({ kind: "webhook", signingMode: "bearer", enabled: true });
     const automation = row(await read(seeded), seeded.responsibilities.finance.id).automations[0]!;
     expect(automation.start).toMatchObject({ kind: "webhook", webhookUrl: res.body.webhook.url, signingMode: "bearer" });
+  });
+
+  it("saves nothing when a support session accepts a webhook, and leaves the proposal open for the owner", async () => {
+    const seeded = await seed();
+    const { issueId, interactionId } = await proposed(seeded, seeded.tasks.tickets.id, seeded.agents.analyst.id, WEBHOOK);
+    const path = `/api/issues/${issueId}/automation-proposals/${interactionId}/accept`;
+    const saved = async () => ({
+      routines: await db.select().from(routines),
+      revisions: await db.select().from(routineRevisions),
+      triggers: await db.select().from(routineTriggers),
+      secrets: await db.select().from(companySecrets),
+      activity: await actions(seeded.company.id),
+    });
+    const before = await saved();
+    const support = createApp({ ...sessionBoardActor(seeded.company.id, OWNER, "owner"), source: "cloud_tenant", supportSession: true });
+    const refused = await request(support).post(path).send({});
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe("support_session_credentials_restricted");
+    expect(await saved()).toEqual(before);
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+    expect(card).toMatchObject({ status: "pending", result: null });
+
+    const owner = createApp({ ...sessionBoardActor(seeded.company.id, OWNER, "owner"), source: "cloud_tenant" });
+    const accepted = await request(owner).post(path).send({});
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.webhook.secret).toMatch(/^[0-9a-f]{20,}$/);
   });
 
   it("accepts a standing check as a routine that never fires, and stalls it when its agent stops waking", async () => {

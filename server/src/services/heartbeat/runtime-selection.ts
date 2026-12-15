@@ -370,26 +370,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? persistedNativeExecutionInput.binding.executionWorkspaceId
         : persistedExecutionWorkspace?.id ?? run.id;
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
-    const [nativeReview, persistedContract] = await Promise.all([
-      nativeReviewContext ? measureRunPhase("runtime_selection.review", () => getNativeReviewAssignment(db, {
-        companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id,
-        contextSnapshot: nativeReviewContext,
-      })) : Promise.resolve(null),
-      run.completionContractId
-        ? measureRunPhase("runtime_selection.contract_read", () => db
-            .select()
-            .from(completionContracts)
-            .where(
-              and(
-                eq(completionContracts.id, run.completionContractId!),
-                eq(completionContracts.companyId, agent.companyId),
-                eq(completionContracts.issueId, issueRef.id),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null))
-        : Promise.resolve(null),
-    ]);
+    const nativeReview = nativeReviewContext
+      ? await measureRunPhase("runtime_selection.review", () => getNativeReviewAssignment(db, {
+          companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id,
+          contextSnapshot: nativeReviewContext,
+        }))
+      : null;
     if (nativeReviewContext && !nativeReview) throw new Error("native_review_assignment_no_longer_available");
     const nativeReviewRequest = nativeReview
       ? buildNativeReviewRequest({
@@ -462,43 +448,73 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     // Rebuilding a default contract is not a change in user direction.
     // In particular, an upgraded checkpoint may have an intentionally
     // authored contract and no continuation envelope yet.
-    const loadCompletionContract = () =>
-      persistedContract && persistedNativeExecutionInput
-        ? Promise.resolve({
+    const loadCompletionContract = async () => {
+      if (run.completionContractId && persistedNativeExecutionInput) {
+        const persistedContract = await measureRunPhase("runtime_selection.contract_read", () => db
+          .select()
+          .from(completionContracts)
+          .where(
+            and(
+              eq(completionContracts.id, run.completionContractId!),
+              eq(completionContracts.companyId, agent.companyId),
+              eq(completionContracts.issueId, issueRef.id),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null));
+        if (persistedContract) {
+          return {
             row: persistedContract,
             contract: persistedContract.contractJson as never,
-          })
-        : measureRunPhase("runtime_selection.contract_ensure", () => ensureNativeCompletionContract({
-            db,
-            companyId: agent.companyId,
-            issue: issueRef,
-            actorId: agent.id,
-            immediateRequest:
-              nativeReviewRequest ?? (currentHumanResponseId
-                ? null
-                : executionContinuation?.objective ?? safeWakeCommentContext?.body ?? null),
-            // The ordinary initial objective is selected by the server-owned
-            // continuation envelope. Carry its explicit description source
-            // through the singular-request compatibility path; do not infer
-            // provenance for review requests, answers, or wake fallbacks.
-            immediateRequestSource: nativeImmediateObjectiveSource({
-              issueId: issueRef.id,
-              objectiveSource: executionContinuation?.objectiveSource,
-              excluded: Boolean(nativeReviewRequest || currentHumanResponseId),
-            }),
-            humanResponseId: currentHumanResponseId,
-            immediateRequests: immediateCompletion.requests,
-            immediateRequestSources: immediateCompletion.sources,
-          }));
+          };
+        }
+      }
+      return measureRunPhase("runtime_selection.contract_ensure", () => ensureNativeCompletionContract({
+        db,
+        companyId: agent.companyId,
+        issue: issueRef,
+        actorId: agent.id,
+        immediateRequest:
+          nativeReviewRequest ?? (currentHumanResponseId
+            ? null
+            : executionContinuation?.objective ?? safeWakeCommentContext?.body ?? null),
+        immediateRequestSource: nativeImmediateObjectiveSource({
+          issueId: issueRef.id,
+          objectiveSource: executionContinuation?.objectiveSource,
+          excluded: Boolean(nativeReviewRequest || currentHumanResponseId),
+        }),
+        humanResponseId: currentHumanResponseId,
+        immediateRequests: immediateCompletion.requests,
+        immediateRequestSources: immediateCompletion.sources,
+      }));
+    };
     const loadResumeState = async () => {
       const portableLease = activeEnvironmentLease?.lease;
       const runnerTask = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" &&
         executionTarget.leaseId === portableLease?.id ? executionTarget.runnerTask : undefined;
-      // Compatibility for native retry rows created before same-run restart
-      // recovery existed. Only an entirely unused replacement row may
-      // inherit its source checkpoint; any process/provider evidence on the
-      // replacement makes the ownership ambiguous and therefore ineligible.
-      const [portable, legacyRetrySource] = await Promise.all([
+      const needProviderEvidenceKnown = Boolean(run.nativeSessionId || persistedNativeExecutionInput);
+      const speculativeSessionId = isDotRun ? null : (run.nativeSessionId ?? taskResumeSessionId ?? null);
+      const canSpeculateResumeRun = Boolean(speculativeSessionId && isUnusedNativeSessionBootstrap(run, false));
+      const readProviderEvidence = () => measureRunPhase("runtime_selection.resume", () => db
+        .select({ id: heartbeatRunEvents.id })
+        .from(heartbeatRunEvents)
+        .where(
+          and(
+            eq(heartbeatRunEvents.runId, run.id),
+            inArray(heartbeatRunEvents.eventType, [
+              "harness.ready",
+              "session.started",
+              "session.resumed",
+              "session.updated",
+              "turn.started",
+              "provider.event",
+              "provider.rpc_result",
+            ]),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows.length > 0));
+      const [portable, legacyRetrySource, knownProviderEvidence, speculativePreviousNativeRun] = await Promise.all([
         portableLease && runnerTask ? readPortableTaskReseed(db, {
           companyId: agent.companyId, runId: run.id, lease: portableLease, description: pluginTaskDescription,
           runnerTask,
@@ -526,6 +542,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               .limit(1)
               .then((rows) => rows[0] ?? null))
           : Promise.resolve(null),
+        needProviderEvidenceKnown ? readProviderEvidence() : Promise.resolve(false),
+        canSpeculateResumeRun
+          ? measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueRef.id,
+              normalizedSessionId: speculativeSessionId!,
+              currentRunId: run.id,
+              beforeCreatedAt: run.createdAt,
+            }))
+          : Promise.resolve(null),
       ]);
       const reseed = portable?.reseed;
       if (reseed && run.nativeSessionId && (!reseed.previousSessionId || run.nativeSessionId === reseed.previousSessionId ||
@@ -533,29 +560,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_portable_reseed_session_already_attached");
       }
       const reseedPortableSession = Boolean(reseed);
-      const nativeBootstrapHasProviderEvidence =
-        legacyRetrySource ||
-        run.nativeSessionId ||
-        persistedNativeExecutionInput
-          ? await measureRunPhase("runtime_selection.resume", () => db
-              .select({ id: heartbeatRunEvents.id })
-              .from(heartbeatRunEvents)
-              .where(
-                and(
-                  eq(heartbeatRunEvents.runId, run.id),
-                  inArray(heartbeatRunEvents.eventType, [
-                    "harness.ready",
-                    "session.started",
-                    "session.resumed",
-                    "session.updated",
-                    "turn.started",
-                    "provider.event",
-                    "provider.rpc_result",
-                  ]),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows.length > 0))
+      const nativeBootstrapHasProviderEvidence = needProviderEvidenceKnown
+        ? knownProviderEvidence
+        : legacyRetrySource
+          ? await readProviderEvidence()
           : false;
       const compatibleLegacyRetrySource =
         !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
@@ -570,25 +578,25 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const resumableTaskSessionId = reseedPortableSession || isDotRun ? null : taskResumeSessionId ?? legacyRetrySessionId ?? null;
       const requestedNativeSessionId =
         run.nativeSessionId ?? resumableTaskSessionId;
-      // A task-session lastRunId can lag a failed turn or point at an older
-      // normalized session. Find the newest exact-session authority instead.
-      // Rows that already acquired provider authority are progress barriers,
-      // even when they do not contain a usable checkpoint.
-      const previousNativeRun =
+      const needsPreviousNativeRun = Boolean(
         requestedNativeSessionId &&
         isUnusedNativeSessionBootstrap(
           run,
           nativeBootstrapHasProviderEvidence,
-        )
-          ? await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+        ),
+      );
+      const previousNativeRun = !needsPreviousNativeRun
+        ? null
+        : canSpeculateResumeRun && requestedNativeSessionId === speculativeSessionId
+          ? speculativePreviousNativeRun
+          : await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
               companyId: agent.companyId,
               agentId: agent.id,
               issueId: issueRef.id,
-              normalizedSessionId: requestedNativeSessionId,
+              normalizedSessionId: requestedNativeSessionId!,
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
-            }))
-          : null;
+            }));
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
     };
     const executionMode =
@@ -597,6 +605,27 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         : ("default" as const);
     const runnerAdapterConfig = parseObject(agent.adapterConfig);
     const interactionId = readNonEmptyString(context.interactionId);
+    const precomputedCodexModel = (() => {
+      if (persistedNativeExecutionInput || agent.adapterType !== "paperclip_runner" || nativeRuntimeResolution.profile.backend !== "codex_app_server") {
+        return null;
+      }
+      const projected = projectPaperclipRunnerTaskConfig(
+        nativeRuntimeResolution.profile.backend,
+        agent.adapterConfig,
+        issueAssigneeOverrides?.adapterConfig,
+        managedAiRuntime ? readNonEmptyString(resolvedConfig.model) ?? undefined : undefined,
+      );
+      const homeMode = runtimeConfig.homeMode === "preconfigured" && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+        && !supportsPaperclipRunnerPreconfiguredHome(projected, { companyId: agent.companyId })
+        ? "isolated" : runtimeConfig.homeMode;
+      const cfg = homeMode !== undefined ? { ...parseObject(projected), homeMode } : projected;
+      const requested = resolvePaperclipRunnerNativeProviderInput({
+        companyId: agent.companyId,
+        backend: nativeRuntimeResolution.profile.backend,
+        adapterConfig: cfg,
+      });
+      return requested.provider === "codex" ? { model: requested.model } : null;
+    })();
     const loadFreshExecutionInputs = () => Promise.allSettled([
       context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
         ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
@@ -681,6 +710,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
           })
         : Promise.resolve(false as const),
+      precomputedCodexModel
+        ? measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
+            model: precomputedCodexModel.model,
+            target: executionTarget,
+            remoteCodexPath: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH,
+            remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
+          }))
+        : Promise.resolve(null),
     ]);
     const [completionContractResult, resumeStateResult, freshInputsResult] = await Promise.allSettled([
       loadCompletionContract(),
@@ -800,6 +837,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeRuntimeContextResult,
         workspaceMigrationResult,
         antigravitySwarmResult,
+        codexCliVersionResult,
       ] = freshInputsResult.value!;
       const interactionResponses = unwrapSettled(interactionResponsesResult);
       const managedProfile = unwrapSettled(managedProfileResult);
@@ -811,6 +849,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
       const workspaceMigration = unwrapSettled(workspaceMigrationResult);
       const antigravitySwarm = unwrapSettled(antigravitySwarmResult);
+      const preloadedCodexCliVersion = unwrapSettled(codexCliVersionResult);
       if (managedProfile) {
         const rawApiKeyBinding = parseObject(
           runnerAdapterConfig.env,
@@ -864,12 +903,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding,
       });
       const codexCliVersion = agent.adapterType === "paperclip_runner" && requestedNativeProvider.provider === "codex"
-        ? await measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
-            model: requestedNativeProvider.model,
-            target: executionTarget,
-            remoteCodexPath: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH,
-            remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
-          })) : null;
+        ? precomputedCodexModel && requestedNativeProvider.model === precomputedCodexModel.model
+          ? preloadedCodexCliVersion
+          : await measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
+              model: requestedNativeProvider.model,
+              target: executionTarget,
+              remoteCodexPath: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH,
+              remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
+            }))
+        : null;
       const nativeProvider = codexCliVersion
         ? resolvePaperclipRunnerNativeProviderInput({
             companyId: agent.companyId,

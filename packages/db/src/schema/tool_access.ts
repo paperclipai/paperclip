@@ -16,6 +16,7 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import type {
+  ConnectionCredentialDestinations,
   ToolCallProgress,
   ConnectionAgentInstructions,
   ConnectionTokenIssuanceOutcome,
@@ -139,6 +140,8 @@ export const toolConnections = pgTable(
     transportConfig: jsonb("transport_config").$type<Record<string, unknown>>().notNull().default({}),
     credentialRefs: jsonb("credential_refs").$type<McpConnectionCredentialRef[]>().notNull().default([]),
     credentialSecretRefs: jsonb("credential_secret_refs").$type<ToolCredentialSecretRef[]>().notNull().default([]),
+    /** Origins the saved credentials were issued for. Server-written; null until the first credential use. */
+    credentialDestinations: jsonb("credential_destinations").$type<ConnectionCredentialDestinations>(),
     healthStatus: text("health_status").$type<ToolConnectionHealthStatus>().notNull().default("unchecked"),
     healthMessage: text("health_message"),
     healthCheckedAt: timestamp("health_checked_at", { withTimezone: true }),

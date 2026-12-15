@@ -192,6 +192,18 @@ export interface NativeRunSpanScope {
 type NativeRunTraceSink = (event: AdapterRuntimeEvent) => Promise<void>;
 type NativeRunTraceBatchSink = (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
 
+const SPAN_BATCH_MAX_SIZE = 32;
+const SPAN_BATCH_FLUSH_INTERVAL_MS = 250;
+const SPAN_BATCH_MILESTONE_NAMES = new Set([
+  "task.prepare",
+  "runner.session.startup",
+  "task.time_to_first_agent_activity",
+  "task.time_to_first_token",
+  "completion.result_committed",
+  "agent.turn",
+  "task.settle",
+]);
+
 type SpanHandle = ReturnType<StartupTraceContextHandle["tracer"]["startSpan"]>;
 
 interface NativeRunSpanScopeState extends NativeRunSpanScope {
@@ -592,8 +604,23 @@ export function createNativeRunTrace(input: {
         outcome,
         attributes: state.attributes,
       };
-      if (options.deferRunLog) deferRunLogRow(completed);
-      else await emitCompletedSpanEvent(completed);
+      if (options.deferRunLog) {
+        deferRunLogRow(completed);
+      } else if (input.onEventBatch && !SPAN_BATCH_MILESTONE_NAMES.has(state.name)) {
+        if (!ended) deferRunLogRow(completed);
+        else await emitCompletedSpanEvent(completed);
+      } else if (input.onEventBatch && pendingRunLogSpans.length > 0) {
+        pendingRunLogSpans.push(completed);
+        drainRunLogSpans();
+        await runLogRows;
+      } else {
+        if (pendingRunLogSpans.length > 0) {
+          drainRunLogSpans();
+        }
+        const written = runLogRows.then(() => emitCompletedSpanEvent(completed));
+        runLogRows = written;
+        await written;
+      }
     }
     checkSpanBudget(state.name, state.startedAtMs, endedAtMs);
   };
@@ -691,14 +718,23 @@ export function createNativeRunTrace(input: {
   const pendingRunLogSpans: NativeRunHistoricalSpan[] = [];
   let runLogRows: Promise<void> = Promise.resolve();
   let scheduledRunLogFlush: ReturnType<typeof setImmediate> | null = null;
+  let scheduledRunLogTimer: ReturnType<typeof setTimeout> | null = null;
   let flushDeferredPromise: Promise<void> | null = null;
   let resolveFlushDeferred: (() => void) | null = null;
 
-  const drainRunLogSpans = (): void => {
+  const clearScheduledRunLogFlush = (): void => {
     if (scheduledRunLogFlush !== null) {
       clearImmediate(scheduledRunLogFlush);
       scheduledRunLogFlush = null;
     }
+    if (scheduledRunLogTimer !== null) {
+      clearTimeout(scheduledRunLogTimer);
+      scheduledRunLogTimer = null;
+    }
+  };
+
+  const drainRunLogSpans = (): void => {
+    clearScheduledRunLogFlush();
     const resolveWaiter = resolveFlushDeferred;
     flushDeferredPromise = null;
     resolveFlushDeferred = null;
@@ -716,7 +752,11 @@ export function createNativeRunTrace(input: {
   const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
     if (ended) return;
     pendingRunLogSpans.push(span);
-    if (scheduledRunLogFlush === null) {
+    if (pendingRunLogSpans.length >= SPAN_BATCH_MAX_SIZE) {
+      drainRunLogSpans();
+      return;
+    }
+    if (scheduledRunLogFlush === null && scheduledRunLogTimer === null) {
       if (!flushDeferredPromise) {
         flushDeferredPromise = new Promise<void>((resolve) => {
           resolveFlushDeferred = resolve;
@@ -724,7 +764,12 @@ export function createNativeRunTrace(input: {
         const waiter = flushDeferredPromise;
         defer(() => waiter);
       }
-      scheduledRunLogFlush = setImmediate(drainRunLogSpans);
+      if (input.onEventBatch) {
+        scheduledRunLogTimer = setTimeout(drainRunLogSpans, SPAN_BATCH_FLUSH_INTERVAL_MS);
+        scheduledRunLogTimer.unref?.();
+      } else {
+        scheduledRunLogFlush = setImmediate(drainRunLogSpans);
+      }
     }
   };
 
@@ -813,7 +858,10 @@ export function createNativeRunTrace(input: {
     checkRestartRecovery,
     /** Judge a pending restart-recovery check now (the controller is detaching
      * this run for another restart and will not finish the trace). */
-    flushRestartRecovery: () => judgeRestartRecovery(),
+    flushRestartRecovery: () => {
+      judgeRestartRecovery();
+      drainRunLogSpans();
+    },
     start,
     annotate,
     activate,

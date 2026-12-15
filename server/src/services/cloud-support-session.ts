@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { issues, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { googleConnectionIdsSql } from "./tool-access/connections/google-technical-information.js";
@@ -15,9 +15,9 @@ import { runsThatUsedGoogleWorkspace } from "./tool-access/connections/google-co
  */
 export const SUPPORT_SESSION_GOOGLE_DATA_CODE = "support_session_google_data_restricted";
 
-type ActorLike = { type?: string; source?: string; supportSession?: boolean } | undefined;
+export type SupportSessionActor = { type?: string; source?: string; supportSession?: boolean } | null | undefined;
 
-export function isCloudSupportSession(actor: ActorLike): boolean {
+export function isCloudSupportSession(actor: SupportSessionActor): boolean {
   return actor?.type === "board" && actor.source === "cloud_tenant" && actor.supportSession === true;
 }
 
@@ -28,19 +28,37 @@ export function supportSessionGoogleDataRestricted() {
   );
 }
 
-export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_restricted";
+export const SUPPORT_SESSION_RESTRICTED_CODE = "support_session_restricted";
 
 /**
- * A support session must not mint credentials that outlive it or drop its
- * marker: API keys, CLI access, agent keys and invites would all act as the
- * owner without the support restrictions.
+ * Refuses a support session an output that carries what agents wrote but does
+ * not say which run wrote it: live streams and skill test results.
  */
-export function assertSupportSessionMayMintCredentials(actor: ActorLike) {
+export function assertNotSupportSession(actor: SupportSessionActor) {
   if (!isCloudSupportSession(actor)) return;
-  throw forbidden(
-    "Paperclip support sessions can't create keys, CLI access or invites in this workspace. The workspace owner can.",
-    { code: SUPPORT_SESSION_CREDENTIALS_CODE },
-  );
+  throw forbidden("Paperclip support sessions can't open this. The workspace owner can.", { code: SUPPORT_SESSION_RESTRICTED_CODE });
+}
+
+/** The task that ran a skill test holds the test's whole output, so a support session does not open it. */
+export function isSkillTestTaskHiddenFrom(actor: SupportSessionActor, task: { originKind?: string | null }): boolean {
+  return task.originKind === "skill_test" && isCloudSupportSession(actor);
+}
+
+export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_restricted";
+
+export const SUPPORT_SESSION_CREDENTIALS_MESSAGE =
+  "Paperclip support sessions can't create or approve keys, sign-ins, invites or other lasting access in this workspace. The workspace owner can.";
+
+/**
+ * A support session must not create or approve access that outlives it or
+ * drops its marker: keys, invites, assistant sign-ins, gateway tokens, webhook
+ * secrets and linked chat accounts would all act without the support
+ * restrictions. `support-session-lasting-credentials.test.ts` lists every place
+ * that creates one, and fails when a new place is missing from that list.
+ */
+export function assertSupportSessionMayMintCredentials(actor: SupportSessionActor) {
+  if (!isCloudSupportSession(actor)) return;
+  throw forbidden(SUPPORT_SESSION_CREDENTIALS_MESSAGE, { code: SUPPORT_SESSION_CREDENTIALS_CODE });
 }
 
 /** The subset of `connectionIds` (in one company) that are Google Workspace connections. */
@@ -68,7 +86,7 @@ export async function googleConnectionIdsAmong(
  */
 export async function assertSupportSessionMayUseConnections(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string | null | undefined,
   resources: readonly { connectionId?: string | null; provider?: string | null }[],
 ): Promise<void> {
@@ -84,7 +102,7 @@ export async function assertSupportSessionMayUseConnections(
 /** Drops rows tied to a Google Workspace connection when the actor is a support session. */
 export async function withoutGoogleRowsForSupportSession<T>(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   rows: T[],
   connectionIdOf: (row: T) => string | null | undefined,
@@ -101,7 +119,7 @@ export async function withoutGoogleRowsForSupportSession<T>(
 /** Refuses a support session a run's transcript, log or events when the run used Google Workspace. */
 export async function assertSupportSessionMayReadRun(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   run: { id: string; companyId: string },
 ): Promise<void> {
   if (!isCloudSupportSession(actor)) return;
@@ -112,7 +130,7 @@ export async function assertSupportSessionMayReadRun(
 /** The runs in `runIds` whose content a support session must not see. Empty for every other actor, without a query. */
 export async function runsHiddenFromSupportSession(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   runIds: readonly (string | null | undefined)[],
 ): Promise<Set<string>> {
@@ -167,7 +185,7 @@ function withoutRunContent<T extends object>(row: T): T {
 /** Leaves only the safe fields of runs that used Google Workspace, and keeps the rows. */
 export async function withoutGoogleRunContentForSupportSession<T extends object>(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   rows: T[],
   runIdOf: (row: T) => string | null | undefined,
@@ -180,7 +198,7 @@ export async function withoutGoogleRunContentForSupportSession<T extends object>
 /** The same for the active run that each row of a task list carries. */
 export async function withoutGoogleActiveRunsForSupportSession<T extends { activeRun?: { id: string } | null }>(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   tasks: T[],
 ): Promise<T[]> {
@@ -195,43 +213,56 @@ export async function withoutGoogleActiveRunsForSupportSession<T extends { activ
  * is named. No pointer proves where their text came from, so a support session
  * only ever sees the safe fields. The text of a readable run is on the run.
  */
-export function withoutSavedRunTextForSupportSession<T extends object>(actor: ActorLike, row: T): T {
+export function withoutSavedRunTextForSupportSession<T extends object>(actor: SupportSessionActor, row: T): T {
   return isCloudSupportSession(actor) ? withoutRunContent(row) : row;
 }
 
 /** The same for an agent's own error text, which names no run. The status stays. */
-export function withoutAgentErrorForSupportSession<T extends { errorReason?: string | null }>(actor: ActorLike, agent: T): T {
+export function withoutAgentErrorForSupportSession<T extends { errorReason?: string | null }>(actor: SupportSessionActor, agent: T): T {
   return isCloudSupportSession(actor) && agent.errorReason ? { ...agent, errorReason: null } : agent;
 }
 
 const HIDDEN_TEXT = "Not shown in a Paperclip support session.";
 
 /** A session goal's own words, which a run writes before and after any run is named. Its status and usage stay. */
-export function withoutGoalTextForSupportSession<T extends { goal: { objective: string; lastReason: string | null } | null }>(actor: ActorLike, projection: T): T {
+export function withoutGoalTextForSupportSession<T extends { goal: { objective: string; lastReason: string | null } | null }>(actor: SupportSessionActor, projection: T): T {
   if (!isCloudSupportSession(actor) || !projection.goal) return projection;
   return { ...projection, goal: { ...projection.goal, objective: HIDDEN_TEXT, lastReason: null } };
 }
 
 /** The free text of a recovery action, which can quote the failed run. Its cause, status and owner stay. */
-export function withoutRecoveryTextForSupportSession<T extends { nextAction: string; resolutionNote?: string | null; evidence: unknown } | null | undefined>(actor: ActorLike, action: T): T {
+export function withoutRecoveryTextForSupportSession<T extends { nextAction: string; resolutionNote?: string | null; evidence: unknown } | null | undefined>(actor: SupportSessionActor, action: T): T {
   return isCloudSupportSession(actor) && action ? { ...action, nextAction: HIDDEN_TEXT, resolutionNote: null, evidence: {} } : action;
 }
 
 /** The progress that a finished run reported, which can quote its work. */
-export function withoutHandoffTextForSupportSession<T extends { detectedProgressSummary: string | null }>(actor: ActorLike, states: Map<string, T>): Map<string, T> {
+export function withoutHandoffTextForSupportSession<T extends { detectedProgressSummary: string | null }>(actor: SupportSessionActor, states: Map<string, T>): Map<string, T> {
   if (!isCloudSupportSession(actor)) return states;
   return new Map([...states].map(([id, state]) => [id, { ...state, detectedProgressSummary: null }]));
 }
 
 /** Why a lease failed, which is often the error of the run that held it. */
-export function withoutLeaseErrorForSupportSession<T extends { failureReason?: string | null }>(actor: ActorLike, lease: T): T {
+export function withoutLeaseErrorForSupportSession<T extends { failureReason?: string | null }>(actor: SupportSessionActor, lease: T): T {
   return isCloudSupportSession(actor) && lease.failureReason ? { ...lease, failureReason: null } : lease;
+}
+
+/** The words of a commentary entry that a run which used Google Workspace wrote. The entry stays. */
+export async function withoutGoogleCommentaryForSupportSession<T extends { runId: string; preview: string; body?: string }>(
+  db: Pick<Db, "select">,
+  actor: SupportSessionActor,
+  companyId: string,
+  entries: T[],
+): Promise<T[]> {
+  const hidden = await runsHiddenFromSupportSession(db, actor, companyId, entries.map((entry) => entry.runId));
+  if (hidden.size === 0) return entries;
+  return entries.map((entry) => hidden.has(entry.runId)
+    ? { ...entry, preview: HIDDEN_TEXT, ...(entry.body === undefined ? {} : { body: HIDDEN_TEXT }) } : entry);
 }
 
 /** Removes the app views and call progress of Google Workspace connections, and of the runs that used them. */
 export async function withoutGoogleToolRowsForSupportSession<T extends { runId: string | null; connectionId?: string | null }>(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   rows: T[],
 ): Promise<T[]> {
@@ -252,7 +283,7 @@ type OperationSource = { id: string; heartbeatRunId: string | null; metadata: Re
 /** The operations that carry the work of a run that used Google Workspace, or that name no run at all. */
 export async function operationsHiddenFromSupportSession(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   operations: readonly OperationSource[],
 ): Promise<Set<string>> {
@@ -270,7 +301,7 @@ export async function operationsHiddenFromSupportSession(
 /** Leaves only the safe fields of those operations, and keeps the rows. */
 export async function withoutGoogleOperationsForSupportSession<T extends OperationSource>(
   db: Pick<Db, "select">,
-  actor: ActorLike,
+  actor: SupportSessionActor,
   companyId: string,
   operations: T[],
 ): Promise<T[]> {
@@ -285,7 +316,7 @@ export async function withoutGoogleOperationsForSupportSession<T extends Operati
  * and an audit entry can quote the comment it is about. An entry is shown in
  * full only when its source is known: a run that did not use Google, a
  * connection that is not Google, or a person's own action. Anything in it that
- * names a hidden run, or a Google connection or call, hides it.
+ * names a hidden run, a skill test's task, or a Google connection or call, hides it.
  */
 export async function withoutGoogleActivityDetailsForSupportSession<T extends {
   runId: string | null;
@@ -293,27 +324,30 @@ export async function withoutGoogleActivityDetailsForSupportSession<T extends {
   entityId: string;
   action: string;
   details?: unknown;
-}>(db: Pick<Db, "select">, actor: ActorLike, companyId: string, rows: T[]): Promise<T[]> {
+}>(db: Pick<Db, "select">, actor: SupportSessionActor, companyId: string, rows: T[]): Promise<T[]> {
   if (!isCloudSupportSession(actor) || rows.length === 0) return rows;
-  const named = rows.map((row) => [...new Set([row.runId, row.entityId, JSON.stringify(row.details ?? null)]
+  const named = rows.map((row) => [...new Set([row.runId, row.entityId, JSON.stringify([row.details, (row as { entity?: unknown }).entity])]
     .flatMap((value) => value?.toLowerCase().match(UUID_PATTERN) ?? []))]);
   const ids = [...new Set(named.flat())];
   const calls = ids.length ? await db.select({ id: toolInvocations.id, connectionId: toolInvocations.connectionId })
     .from(toolInvocations).where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, ids))) : [];
   const connectionByCall = new Map(calls.map((call) => [call.id, call.connectionId]));
-  const [google, runs, connections] = await Promise.all([
+  const [google, runs, connections, skillTests] = await Promise.all([
     googleConnectionIdsAmong(db, companyId, [...ids, ...connectionByCall.values()]),
     runsHiddenFromSupportSession(db, actor, companyId, ids),
     ids.length ? db.select({ id: toolConnections.id }).from(toolConnections)
       .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids))) : [],
+    ids.length ? db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, ids), eq(issues.originKind, "skill_test"))) : [],
   ]);
+  const hiddenTasks = new Set(skillTests.map((task) => task.id));
   const known = new Set(connections.map((connection) => connection.id));
   return rows.map((row, index) => {
     const sources = named[index]!;
-    const quotesGoogle = sources.some((id) => runs.has(id) || google.has(id) || google.has(connectionByCall.get(id) ?? ""));
+    const isHidden = sources.some((id) => runs.has(id) || hiddenTasks.has(id) || google.has(id) || google.has(connectionByCall.get(id) ?? ""));
     const hasKnownSource = Boolean(row.runId) || sources.some((id) => known.has(id) || connectionByCall.get(id))
       || (row.actorType === "user" && !row.action.startsWith("tool"));
-    return quotesGoogle || !hasKnownSource ? withoutActivityContent(row) : row;
+    return isHidden || !hasKnownSource ? withoutActivityContent(row) : row;
   });
 }
 
@@ -339,7 +373,7 @@ const RUN_CONTENT_FIELDS = ["resultJson", "stdoutExcerpt", "stderrExcerpt", "con
  */
 export async function withoutNestedRunText(
   db: Pick<Db, "select">,
-  actor: ActorLike & { companyIds?: string[] },
+  actor: SupportSessionActor & { companyIds?: string[] },
   answer: unknown,
 ): Promise<unknown> {
   if (!isCloudSupportSession(actor) || !answer || typeof answer !== "object") return answer;
@@ -362,6 +396,7 @@ export async function withoutNestedRunText(
     if ("sessionParamsJson" in row || "stateJson" in row || "goalJson" in row) clear(row, ["sessionParamsJson", "stateJson", "goalJson", "lastError"]);
     if ("errorReason" in row && "adapterType" in row) clear(row, ["errorReason"]);
     clear(row, ["detectedProgressSummary"]);
+    if ("outputSnapshot" in row) clear(row, ["outputSnapshot", "outputBody", "error"]);
     if (RUN_CONTENT_FIELDS.some((field) => row[field] != null)) {
       const runId = "heartbeatRunId" in row ? row.heartbeatRunId : row.runId ?? row.id;
       runs.push({ row, runId: typeof runId === "string" ? runId : null });

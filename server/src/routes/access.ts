@@ -4323,6 +4323,7 @@ export function accessRoutes(
   router.post(
     "/companies/:companyId/join-requests/:requestId/approve",
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const companyId = req.params.companyId as string;
       const requestId = req.params.requestId as string;
       await assertCompanyPermission(req, companyId, "joins:approve");
@@ -4523,6 +4524,7 @@ export function accessRoutes(
     "/join-requests/:requestId/claim-api-key",
     validate(claimJoinRequestApiKeySchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const requestId = req.params.requestId as string;
       const presentedClaimSecretHash = hashToken(req.body.claimSecret);
       const joinRequest = await db
