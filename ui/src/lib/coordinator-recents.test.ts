@@ -212,6 +212,35 @@ describe("CoordinatorSidebar Recents ordering", () => {
       expect(sorted[index - 1]!.time).toBeGreaterThanOrEqual(sorted[index]!.time);
     }
 
+    const largePinnedKeys = new Set<string>();
+    for (let index = 0; index < 150; index += 2) {
+      largePinnedKeys.add(`task:company-1:task-${index}`);
+      largePinnedKeys.add(`agent-chat:company-1:agent-${index}`);
+      largePinnedKeys.add(`project:company-1:proj-${index}`);
+    }
+
+    reads = 0;
+    const filtered = buildCoordinatorRecents({
+      agents: bounded(agents),
+      chats: bounded(chats),
+      recentTasks: bounded(recentTasks),
+      projects: bounded(projects),
+      projectVisits,
+      scope,
+      pinnedKeys: largePinnedKeys,
+    });
+    expect(filtered).toHaveLength(225);
+    expect(reads).toBeLessThanOrEqual(maxReads);
+    expect(filtered[0]).toMatchObject({ kind: "project", id: "proj-149" });
+    expect(filtered.at(-1)).toMatchObject({ kind: "chat", id: "chat-1" });
+    for (const item of filtered) {
+      const index = Number(item.id.split("-")[1]);
+      expect(index % 2).toBe(1);
+    }
+    for (let index = 1; index < filtered.length; index += 1) {
+      expect(filtered[index - 1]!.time).toBeGreaterThanOrEqual(filtered[index]!.time);
+    }
+
     const wrongScope = buildCoordinatorRecents({
       agents,
       chats: [],
