@@ -9,7 +9,7 @@ import type {
   HarnessSession,
   PersistedHarnessSession,
 } from "../contracts/harness-driver.js";
-import { OpenCodeServerDriver } from "../drivers/opencode/opencode-server-driver.js";
+import { OpenCodeServerDriver, openCodeSessionNewestTurnPage } from "../drivers/opencode/opencode-server-driver.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
 import {
   openCodeProxyCompletionContract,
@@ -124,6 +124,9 @@ async function open(
     commandFd: launchBinding.commandFd,
     commandLifecycle: launchBinding.commandLifecycle,
     runtimeDirectory: runtimeDirectory(),
+    ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+      ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+      : {}),
     environment: withoutAmbientOpenCodeCommand(process.env),
     runnerInstanceId:
       process.env.PAPERCLIP_RUNNER_INSTANCE_ID ?? "paperclip-runnerd-opencode",
@@ -165,6 +168,11 @@ async function open(
       runId: activeRunId,
       normalizedSessionId:
         process.env.PAPERCLIP_NORMALIZED_SESSION_ID ?? threadId,
+      // runnerd keeps no snapshot of its own for this proxy, so the resumed
+      // session is read from the directory runnerd launched it with.
+      ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+        ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+        : {}),
       activeTurnId: null,
       lastSourceSequence: 0,
     };
@@ -433,6 +441,12 @@ async function handle(message: RpcMessage): Promise<void> {
             : [],
         },
       };
+      break;
+    case "thread/turns/list":
+      // runnerd asks only after a resume, to prove that a turn start whose
+      // outcome a timeout or a process loss hid never reached OpenCode.
+      if (!session) throw new Error("OpenCode thread is not open");
+      result = await openCodeSessionNewestTurnPage(session);
       break;
     default:
       throw new Error(`Unsupported OpenCode proxy method ${message.method}`);

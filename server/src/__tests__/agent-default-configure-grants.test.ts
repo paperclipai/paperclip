@@ -169,7 +169,7 @@ describeDatabase("new agent configuration defaults", () => {
     for (const row of rows) {
       if (row.status === "pending_approval") {
         await expect(agentService(db).update(row.id, { title: "Updated existing agent" }))
-          .rejects.toThrow("Pending approval agent configuration cannot be changed before board approval");
+          .rejects.toThrow("Pending approval agent configuration cannot be changed before approval");
       } else {
         await agentService(db).update(row.id, { title: "Updated existing agent" });
       }

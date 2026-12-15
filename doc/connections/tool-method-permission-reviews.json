@@ -3,6 +3,65 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "21st-dev",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and retrieve components, themes, templates and logos; manage bookmarks, team libraries and profile data; generate and iterate UI when hosted AI is enabled for the account.",
+      "evidence": [
+        "https://github.com/21st-dev/magic-mcp/blob/main/README.md",
+        "https://github.com/21st-dev/magic-mcp/blob/main/llms-install.md",
+        "https://21st.dev/mcp"
+      ],
+      "reviewedAt": "2026-10-03",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a fresh API key for the account agents should use at https://21st.dev/mcp. The account controls component retrieval, library/profile changes and hosted AI access. Check get_usage.aiGenerationEnabled before generation; Paperclip cannot enable paid capabilities or increase a key’s permissions.",
+      "evidenceLimit": "Official setup documentation and unauthenticated protocol metadata verified; authenticated tool inventory and account-bound read/write proof remain outstanding."
+    },
+    {
+      "app": "linkedin",
+      "method": "managed",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "w_member_social"
+      ],
+      "capability": "write",
+      "supportedActions": "Verify connected member identity (linkedin_get_profile) and publish or delete personal LinkedIn posts (linkedin_create_post, linkedin_delete_post) via the reviewed REST adapter. Company Page management, post reading (r_member_social), analytics, and DMs are excluded in v1.",
+      "evidence": [
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2",
+        "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api"
+      ],
+      "reviewedAt": "2026-12-01",
+      "liveProof": "not-run"
+    },
+    {
+      "app": "linkedin",
+      "method": "oauth-own-app",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "w_member_social"
+      ],
+      "capability": "write",
+      "supportedActions": "Verify connected member identity (linkedin_get_profile) and publish or delete personal LinkedIn posts (linkedin_create_post, linkedin_delete_post) using a customer-owned LinkedIn Developer App with OIDC Sign In and Share on LinkedIn enabled.",
+      "evidence": [
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+        "https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow"
+      ],
+      "reviewedAt": "2026-12-01",
+      "liveProof": "not-run"
+    },
+    {
       "app": "google-workspace",
       "method": "paperclip-workspace",
       "auth": "oauth",
@@ -63,6 +122,36 @@
       "liveProof": "not-run"
     },
     {
+      "app": "google-workspace-closed-beta",
+      "method": "customer-workspace-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/documents.readonly",
+        "https://www.googleapis.com/auth/documents",
+        "https://www.googleapis.com/auth/spreadsheets.readonly",
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/presentations.readonly",
+        "https://www.googleapis.com/auth/presentations",
+        "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        "https://www.googleapis.com/auth/calendar.events.freebusy",
+        "https://www.googleapis.com/auth/calendar.events.readonly",
+        "https://www.googleapis.com/auth/calendar.events"
+      ],
+      "capability": "write",
+      "supportedActions": "Self-managed customer OAuth grant for selected Gmail, Drive (Docs, Sheets, Slides), and Calendar services. Uses the same read/write selection allowlist as google-workspace while the official Paperclip Google app is in review.",
+      "evidence": [
+        "https://developers.google.com/workspace/guides/configure-mcp-servers",
+        "https://developers.google.com/identity/protocols/oauth2/resources/granular-permissions"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "not-run"
+    },
+    {
       "app": "airtable",
       "method": "mcp-oauth",
       "auth": "oauth",
@@ -100,7 +189,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Actions depend on the operator-supplied API and key; grant read/write on the required resources at the provider. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions.",
+      "keyPermissions": "Actions depend on the operator-supplied API and key; grant read/write on the required resources at the provider. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions.",
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
@@ -205,7 +294,7 @@
       ],
       "reviewedAt": "2026-10-09",
       "liveProof": "not-run",
-      "keyPermissions": "A Bitly API token from Settings \u2192 API is documented for MCP bearer auth, but no restriction scope is documented; treat it as capable of the full MCP catalog under that account. Paperclip cannot narrow the token."
+      "keyPermissions": "A Bitly API token from Settings → API is documented for MCP bearer auth, but no restriction scope is documented; treat it as capable of the full MCP catalog under that account. Paperclip cannot narrow the token."
     },
     {
       "app": "box",
@@ -273,7 +362,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Create/stop browser sessions and run browser tasks under the API key. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Create/stop browser sessions and run browser tasks under the API key. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "candid",
@@ -347,7 +436,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Cloudflare API actions selected at provider consent or on the API token. Identity scopes alone do not grant account writes. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Cloudflare API actions selected at provider consent or on the API token. Identity scopes alone do not grant account writes. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "cloudinary",
@@ -403,7 +492,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Modify documents/tables permitted by the account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Modify documents/tables permitted by the account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "cognee",
@@ -418,7 +507,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Add/process knowledge and manage authorized datasets. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Add/process knowledge and manage authorized datasets. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "composio",
@@ -612,7 +701,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Use an API key for an account with write access to the meetings your agents need to share, rename, move or turn into soundbites. Paperclip cannot increase the key\u2019s permissions."
+      "keyPermissions": "Use an API key for an account with write access to the meetings your agents need to share, rename, move or turn into soundbites. Paperclip cannot increase the key’s permissions."
     },
     {
       "app": "circleback",
@@ -633,6 +722,26 @@
       "reviewedAt": "2026-11-12",
       "liveProof": "not-run",
       "evidenceLimit": "Public metadata and the provider's tool reference only. Circleback documents scope=user user:write as its default grant and scope=user as read-only; write tools then fail and ask the user to reconnect. The unauthenticated 401 challenge also names scope=\"user user:write\". No Paperclip account connection, discovery, governed write or revocation was run."
+    },
+    {
+      "app": "kitful",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Read the account's sites, articles, article runs and Google Search Console data (10 read tools); add a site, save a draft article and host an image (3 write tools); start an article, which spends 20 credits, and publish an article to the site's connected destination (2 destructive tools). Both destructive tools first return the cost or the destination and act only when the call repeats it in confirm_credits or confirm_article_id. There are no delete tools. Access is bounded by the signed-in user's Kitful account.",
+      "evidence": [
+        "https://kitful.ai/docs/integrations/mcp",
+        "https://kitful.ai/.well-known/oauth-protected-resource/mcp",
+        "https://kitful.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-03",
+      "liveProof": "Isolated local instance, 2026-12-03. DCR registered a public client and browser consent connected a Kitful test account with exactly mcp:read mcp:write. Discovery found 15 actions: 10 read, 3 write, 2 destructive. list_sites passed through Permissions Test. write_article without confirm_credits returned the 20-credit cost with nothing spent; set to Ask first, the same call waited for approval and was cancelled. Catalog refresh kept 15 actions and the Ask first setting. A forced token refresh rotated the access and refresh tokens, and list_sites passed again. Removal archived the connection and deleted both token secrets; the next call failed with tool_not_found.",
+      "evidenceLimit": "No article was started, saved or published, and no image was uploaded. Removal did not call Kitful's revocation endpoint, so provider-side revocation was not run. No run-scoped agent gateway call ran because the instance had no agent runtime. Redaction was checked structurally across seven API responses and the server log; tokens were not decrypted for an exact-value scan. Client ID metadata documents are not supported."
     },
     {
       "app": "gauge",
@@ -697,7 +806,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Repository contents, issues, pull requests and other granted toolsets; selected repos and installation/PAT permissions apply. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions.",
+      "keyPermissions": "Repository contents, issues, pull requests and other granted toolsets; selected repos and installation/PAT permissions apply. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions.",
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
@@ -1429,7 +1538,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Launch/manage browsers, profiles, apps and browser automation. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Launch/manage browsers, profiles, apps and browser automation. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "linear",
@@ -1518,7 +1627,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Add/update/delete memories under the API key account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Add/update/delete memories under the API key account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "miro",
@@ -1633,7 +1742,7 @@
       ],
       "reviewedAt": "2026-10-02",
       "liveProof": "not-run",
-      "keyPermissions": "Project, branch, compute, snapshot, SQL and schema changes within the key\u2019s reach. A project-scoped key limits access to one project with Editor rights; personal and organization keys reach every project they can access. Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Project, branch, compute, snapshot, SQL and schema changes within the key’s reach. A project-scoped key limits access to one project with Editor rights; personal and organization keys reach every project they can access. Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "notion",
@@ -1715,7 +1824,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "pagerduty",
@@ -1730,7 +1839,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "planetscale",
@@ -1801,7 +1910,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Analytics objects, feature flags, experiments, error triage and other enabled product actions. readonly/feature/tool filters remain enforced. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Analytics objects, feature flags, experiments, error triage and other enabled product actions. readonly/feature/tool filters remain enforced. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "postman",
@@ -1869,7 +1978,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "postman",
@@ -1886,7 +1995,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "postman",
@@ -1903,7 +2012,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "railway",
@@ -1957,7 +2066,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Provider-authorized payment/account tools; financial policy gates remain. Live verification outstanding. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions.",
+      "keyPermissions": "Provider-authorized payment/account tools; financial policy gates remain. Live verification outstanding. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions.",
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
@@ -2012,7 +2121,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Edit content permitted by project role; global is MCP authorization, not a bypass of project ACLs. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Edit content permitted by project role; global is MCP authorization, not a bypass of project ACLs. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "sentry",
@@ -2175,7 +2284,7 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run",
-      "keyPermissions": "Account- and sandbox-specific writes selected during Stripe consent; financial approvals and restricted-key permissions remain. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Account- and sandbox-specific writes selected during Stripe consent; financial approvals and restricted-key permissions remain. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "supabase",
@@ -2220,7 +2329,7 @@
       ],
       "reviewedAt": "2026-10-22",
       "liveProof": "not-run",
-      "keyPermissions": "Use a scoped personal access token (sbp_...) with permissions for the enabled MCP tools and selected projects. Project publishable, anon, service_role and secret API keys are not supported. Project creation needs account access; Paperclip cannot increase an issued token\u2019s permissions."
+      "keyPermissions": "Use a scoped personal access token (sbp_...) with permissions for the enabled MCP tools and selected projects. Project publishable, anon, service_role and secret API keys are not supported. Project creation needs account access; Paperclip cannot increase an issued token’s permissions."
     },
     {
       "app": "superagent",
@@ -2474,7 +2583,7 @@
         "offline_access"
       ],
       "capability": "read",
-      "supportedActions": "Run public web search and extract content from public pages using the account\u2019s Tavily API key and credit allowance. These are read/search operations; no provider business-record write action is exposed.",
+      "supportedActions": "Run public web search and extract content from public pages using the account’s Tavily API key and credit allowance. These are read/search operations; no provider business-record write action is exposed.",
       "evidence": [
         "https://docs.tavily.com/documentation/mcp",
         "https://mcp.tavily.com/.well-known/oauth-protected-resource/mcp",
@@ -2552,7 +2661,7 @@
       ],
       "reviewedAt": "2026-10-08",
       "liveProof": "not-run",
-      "keyPermissions": "Create an API key for the intended Firecrawl team with access to the search, scrape, parse, and any job tools you intend to use. Jobs can consume credits; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "Create an API key for the intended Firecrawl team with access to the search, scrape, parse, and any job tools you intend to use. Jobs can consume credits; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "firecrawl",
@@ -2655,7 +2764,7 @@
       ],
       "reviewedAt": "2026-10-08",
       "liveProof": "not-run",
-      "keyPermissions": "At key creation, choose read-only or read/write according to the approved task. Read/write keys can reach URL-submission and related provider actions; Paperclip cannot increase an existing key\u2019s permissions."
+      "keyPermissions": "At key creation, choose read-only or read/write according to the approved task. Read/write keys can reach URL-submission and related provider actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
       "app": "airtable",
@@ -2860,7 +2969,7 @@
       "reviewedAt": "2026-10-21",
       "liveProof": "not-run",
       "evidenceLimit": "Public provider documentation and OAuth metadata only. Account-bound connect, discovery, read/write execution, run-scoped gateway, refresh/reconnect, removal, and secret handling remain to be qualified for this method.",
-      "keyPermissions": "Create a Braintrust API key in Settings \u2192 API keys for the account and organization whose data agents should access. The key must authorize the reads and writes you intend to allow; Paperclip cannot increase or narrow its provider permissions. Evaluations and Topics processing can incur costs. Dataset edits can permanently delete rows; automation activation can enable retention or delivery."
+      "keyPermissions": "Create a Braintrust API key in Settings → API keys for the account and organization whose data agents should access. The key must authorize the reads and writes you intend to allow; Paperclip cannot increase or narrow its provider permissions. Evaluations and Topics processing can incur costs. Dataset edits can permanently delete rows; automation activation can enable retention or delivery."
     },
     {
       "app": "braintrust",
@@ -2897,7 +3006,7 @@
       "reviewedAt": "2026-10-21",
       "liveProof": "not-run",
       "evidenceLimit": "Public provider documentation and OAuth metadata only. Account-bound connect, discovery, read/write execution, run-scoped gateway, refresh/reconnect, removal, and secret handling remain to be qualified for this method.",
-      "keyPermissions": "Create a Braintrust API key in Settings \u2192 API keys for the account and organization whose data agents should access. The key must authorize the reads and writes you intend to allow; Paperclip cannot increase or narrow its provider permissions. Evaluations and Topics processing can incur costs. Dataset edits can permanently delete rows; automation activation can enable retention or delivery."
+      "keyPermissions": "Create a Braintrust API key in Settings → API keys for the account and organization whose data agents should access. The key must authorize the reads and writes you intend to allow; Paperclip cannot increase or narrow its provider permissions. Evaluations and Topics processing can incur costs. Dataset edits can permanently delete rows; automation activation can enable retention or delivery."
     },
     {
       "app": "unikraft",
@@ -2939,7 +3048,7 @@
       ],
       "reviewedAt": "2026-10-22",
       "liveProof": "2026-10-22: Approved 24-hour project-scoped PAT connected through the real Apps UI and discovered 11 native actions. Actual process-agent gateway calls changed and read back Auth and Data API settings, wrote a synthetic function secret with redacted responses, deployed an ACTIVE Edge Function, and received HTTP200 with the expected marker and secretConfigured:true. A failed cleanup response was preserved; read-only reconciliation confirmed restored original settings, then a successful cleanup run deleted the function and confirmed absence. Dashboard project deletion removed its secret; the temporary PAT and local connections were removed. Forced refresh/reconnect were not live-tested.",
-      "keyPermissions": "Create a scoped Supabase personal access token for the selected project. Set Project Settings, Auth Config, Data API Config, Edge Functions, and Edge Function Secrets to Read-write. Leave API Key Secrets, Auth Signing Keys, and Data API JWT Secret at None. Use a short expiration. Project API keys are not supported; Paperclip cannot increase an issued token\u2019s permissions."
+      "keyPermissions": "Create a scoped Supabase personal access token for the selected project. Set Project Settings, Auth Config, Data API Config, Edge Functions, and Edge Function Secrets to Read-write. Leave API Key Secrets, Auth Signing Keys, and Data API JWT Secret at None. Use a short expiration. Project API keys are not supported; Paperclip cannot increase an issued token’s permissions."
     },
     {
       "app": "vercel",
@@ -3011,6 +3120,262 @@
       "reviewedAt": "2026-11-18",
       "liveProof": "2026-11-18 spike in the Paperclip dev AWS account (doc/plans/2026-11-17-aws-connector-and-minted-credentials.md, Spike findings): a Paperclip-signed connection token assumed its role, another connection's token was denied, the bearer exchange and tools/list passed, and run_script read and wrote. A read-only session read and AWS refused its write. Both access-key paths obtained a bearer. The production connector path itself is not yet live-tested.",
       "keyPermissions": "Use a dedicated IAM user for this connection. It needs AWSMCPSignInOAuthAccessPolicy, sts:GetFederationToken, and the permissions agents should have; Paperclip cannot raise them."
+    },
+    {
+      "app": "spreadjam",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Read AI search visibility analytics, prompts, citations, brand profiles, plan actions, content, and credits; run research requests, update prompts and actions, and manage or publish content under the signed-in user's Jam workspace role.",
+      "providerDefaultReason": "SpreadJam's OAuth authorization server advertises no scopes_supported and documents that there are no OAuth scopes; an OAuth grant inherits the signed-in user's Jam workspace permissions, and individual tools are governed by Paperclip's action policies.",
+      "evidence": [
+        "https://docs.spreadjam.com/api-reference/mcp",
+        "https://docs.spreadjam.com/onboard-with-your-agent/other-clients",
+        "https://api.spreadjam.com/.well-known/oauth-protected-resource",
+        "https://api.spreadjam.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public MCP and OAuth metadata, official docs, and local non-registering preflight verified. No live SpreadJam account token, tool execution, or revocation run was completed in this change."
+    },
+    {
+      "app": "spreadjam",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Full SpreadJam workspace MCP tool surface (visibility analytics, prompts, citations, research, actions, content, credits, and webhooks) matching the API key creator's workspace role. Keys cannot create new keys and can only revoke themselves.",
+      "evidence": [
+        "https://docs.spreadjam.com/api-reference/mcp",
+        "https://docs.spreadjam.com/api-reference/overview",
+        "https://docs.spreadjam.com/onboard-with-your-agent/other-clients"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a workspace API key in SpreadJam under Settings → Developer → Create API key (keys start with sk_ and are shown once). Keys act with their creator's workspace role on live data; Paperclip cannot narrow an existing key. Keep publishing, deleting, and credit-spending tools on Ask first before agents run unattended.",
+      "evidenceLimit": "Public API documentation and schema validation only; no live API key call was executed in this change."
+    },
+    {
+      "app": "okara",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect SEO audits, Search Console and analytics performance, AI search citations, brand voice, and Reddit threads; draft posts, articles, replies, and paused campaign plans across projects accessible to the signed-in Okara user. External publishing (mcp:publish) and paid ad spend (mcp:spend) are intentionally omitted from default OAuth scopes.",
+      "evidence": [
+        "https://okara.ai/mcp",
+        "https://okara.ai/.well-known/oauth-protected-resource",
+        "https://okara.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public MCP and OAuth metadata and local non-registering preflight verified. mcp:publish and mcp:spend are intentionally withheld from default OAuth scopes so external publishing and ad spend stay opt-in. No live Okara account token, tool discovery, or governed write run was completed in this change."
+    },
+    {
+      "app": "buffer",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Full Buffer MCP server tool surface (organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, post templates, tags, and assets) for the Buffer account that created the personal API key.",
+      "evidence": [
+        "https://developers.buffer.com/guides/integrations/mcp.html",
+        "https://developers.buffer.com/guides/integrations/other-ai-tools.html",
+        "https://developers.buffer.com/guides/authentication.html",
+        "https://developers.buffer.com/guides/post-metrics.html"
+      ],
+      "reviewedAt": "2026-12-10",
+      "liveProof": "2026-12-10: Connected a personal Buffer API key live on paperclip.staging.paperclip.app against https://mcp.buffer.com/mcp (organization connection available to Any agent), discovering all 24 Buffer MCP actions with Allowed defaults. Verified 3 live agent tool executions via the Buffer connection: get_account, list_channels, and get_aggregated_post_metrics (confirming insights:read analytics work over personal API keys).",
+      "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
+      "evidenceLimit": "Sole active Buffer connection method across hosted and self-hosted Paperclip deployments. Buffer's DCR OAuth endpoint rejects non-allowlisted HTTPS callback domains and https://mcp.buffer.com/mcp rejects Buffer App Client OAuth tokens with HTTP 401, so both managed and mcp-oauth methods are retired from new setup while remaining server-side compatible for already-persisted connections."
+    },
+    {
+      "app": "trello",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Trello member profile, boards, lists, and cards, and create, update, move, and comment on cards via the reviewed Trello REST adapter.",
+      "evidence": [
+        "https://developer.atlassian.com/cloud/trello/rest/",
+        "https://trello.com/power-ups/admin"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Trello API v1 (`members/me` verified as `@dottab`), discovered 10 tools (6 read, 4 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live member, board, and card records. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Provide a Trello Power-Up 32-character API key and a member API token authorized for read/write board access."
+    },
+    {
+      "app": "customer-io",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "Customer.io hosted MCP authorization server advertises scopes_supported: null and grants workspace-scoped MCP access through its OAuth consent screen without explicit OAuth scope strings.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect and manage Customer.io workspaces, segments, campaigns, broadcasts, and customer profiles via Customer.io hosted MCP.",
+      "evidence": [
+        "https://mcp.customer.io/mcp",
+        "https://docs.customer.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.customer.io/mcp`, discovered 10 MCP tools (7 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live segments and customer profile data.",
+      "evidenceLimit": "Live verification matrix (local Paperclip test-drive + Chrome, base 5f11f83e7): OAuth DCR consent=pass; MCP tool discovery (10 tools: 7 read, 3 write)=pass; live read calls (workspace 244166, 9 segments, person c6f30e000001)=pass; write execution=not run (avoiding live customer broadcast side effects); token refresh/reconnect & disconnect=not run; denied-call & secret-redaction checks=covered by unit suites."
+    },
+    {
+      "app": "figma",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Figma user profile, files, nodes, version history, rendered node images, project files, and read/post file comments via the reviewed Figma REST adapter.",
+      "evidence": [
+        "https://www.figma.com/developers/api",
+        "https://www.figma.com/developers/api#access-tokens"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Figma REST API v1 (`GET /v1/me` verified), discovered 8 tools (7 read, 1 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live user and Figma file metadata. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Figma Personal Access Token (figd_...) in Settings -> Security -> Personal access tokens with current_user:read, file_content:read, file_comments:read/write, and folders:read scopes."
+    },
+    {
+      "app": "hubspot",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect HubSpot portal info and list, search, create, and update CRM contacts, companies, deals, and notes via the reviewed HubSpot REST adapter.",
+      "evidence": [
+        "https://developers.hubspot.com/docs/api/crm/understanding-the-crm",
+        "https://developers.hubspot.com/docs/api/private-apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against HubSpot CRM v3 (`account-info/v3/details` verified), discovered 10 tools (5 read, 5 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live portal, contact, and company records. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with crm.objects.contacts, crm.objects.companies, and crm.objects.deals scopes."
+    },
+    {
+      "app": "dropbox",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Dropbox account info and storage usage, list/search folders and metadata, create folders, move files, and create shared links via the reviewed Dropbox REST adapter.",
+      "evidence": [
+        "https://www.dropbox.com/developers/documentation/http/documentation",
+        "https://www.dropbox.com/developers/apps"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live against Dropbox API v2 (`POST /2/users/get_current_account` verified), discovered 8 tools (5 read, 3 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and root folder listings. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Generate a Dropbox Scoped Access app token in the Dropbox App Console (Settings -> OAuth 2 -> Generated access token) with account_info.read, files.metadata.read/write, files.content.read/write, and sharing.write."
+    },
+    {
+      "app": "attio",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "offline_access",
+        "mcp",
+        "email"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and manage Attio CRM records, lists, notes, tasks, and workspace objects via Attio hosted MCP.",
+      "evidence": [
+        "https://mcp.attio.com/mcp",
+        "https://docs.attio.com/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.attio.com/mcp`, discovered 62 MCP tools (39 read, 23 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live CRM objects, companies, and people."
+    },
+    {
+      "app": "canva",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "profile:read",
+        "design:meta:read",
+        "design:content:read",
+        "design:content:write",
+        "folder:read",
+        "folder:write",
+        "asset:read",
+        "asset:write",
+        "comment:read",
+        "comment:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Search, inspect, create, export, and comment on Canva designs, folders, and assets via Canva hosted MCP.",
+      "evidence": [
+        "https://mcp.canva.com/mcp",
+        "https://www.canva.dev/docs/connect/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.canva.com/mcp`, discovered 40 MCP tools (20 read, 20 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live account and design records. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "otter-ai",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "profile:read",
+        "conversations:read"
+      ],
+      "capability": "read",
+      "supportedActions": "Search and read Otter.ai meeting transcripts, summaries, and action items via Otter.ai hosted MCP.",
+      "evidence": [
+        "https://mcp.otter.ai/mcp",
+        "https://otter.ai/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.otter.ai/mcp`, discovered 8 MCP tools all defaulted to Allowed, and executed a real Paperclip agent task returning live user info, meetings, and verbatim transcript text. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "apollo",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read_user_profile",
+        "app_scopes",
+        "mcp_scope"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and enrich Apollo.io contacts, accounts, sequences, and outreach data via Apollo hosted MCP.",
+      "evidence": [
+        "https://mcp.apollo.io/mcp",
+        "https://docs.apollo.io/"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)"
+    },
+    {
+      "app": "apollo",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and enrich Apollo.io contacts and accounts via Apollo hosted MCP using an Apollo API key.",
+      "evidence": [
+        "https://mcp.apollo.io/mcp",
+        "https://docs.apollo.io/docs/create-api-key"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via `x-api-key` against `https://mcp.apollo.io/mcp`, discovered 107 MCP tools (43 read, 64 write) all defaulted to Allowed, and executed a real Paperclip agent task receiving a live Apollo MCP response. (write mutations and token refresh not separately exercised in automated run)",
+      "keyPermissions": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
     }
   ]
 }

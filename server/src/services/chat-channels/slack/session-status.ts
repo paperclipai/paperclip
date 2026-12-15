@@ -35,7 +35,9 @@ import {
 import { logger } from "../../../middleware/logger.js";
 
 import {
+  setSlackAssistantThreadStatus,
   setSlackSessionStatus,
+  slackAssistantThreadStatusText,
   slackSessionStatusForPublication,
 } from "../../chat-slack-sessions.js";
 import {
@@ -300,7 +302,17 @@ export function createSlackSessionStatus(db: Db, options: SlackSessionStatusOpti
               )
               .returning({ id: chatActions.id });
             await lease.assertOwned(tx);
-            return claimed.length ? { endpoint, conversation, status } : null;
+            return claimed.length
+              ? {
+                  endpoint,
+                  conversation,
+                  status,
+                  assistantStatus: slackAssistantThreadStatusText(
+                    publication.payload,
+                    status,
+                  ),
+                }
+              : null;
           });
           if (!claim) return;
           ownsAttempt = true;
@@ -312,6 +324,19 @@ export function createSlackSessionStatus(db: Db, options: SlackSessionStatusOpti
             status: claim.status,
             fetch: fetchImpl,
           });
+          try {
+            await setSlackAssistantThreadStatus({
+              botToken: credentials.botToken,
+              threadId: claim.conversation.externalThreadId,
+              status: claim.assistantStatus,
+              fetch: fetchImpl,
+            });
+          } catch (assistantError) {
+            logger.debug(
+              { err: redactError(assistantError), conversationId: claim.conversation.id },
+              "Best-effort Slack assistant thread status update failed",
+            );
+          }
           await db.transaction(async (tx) => {
             await lease.assertOwned(tx);
             // Refresh long work before Slack's one-hour processing timeout.

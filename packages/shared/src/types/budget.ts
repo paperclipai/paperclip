@@ -28,6 +28,15 @@ export interface BudgetPolicy {
   updatedAt: Date;
 }
 
+export interface BudgetAttemptBreakdown {
+  manual: number;
+  scheduled: number;
+  delegated: number;
+  webhook: number;
+  retried: number;
+  preLeaseFailed: number;
+}
+
 export interface BudgetPolicySummary {
   policyId: string;
   companyId: string;
@@ -42,6 +51,9 @@ export interface BudgetPolicySummary {
   observedAmountExact?: string;
   unpricedEventCount: number;
   pendingRunCount: number;
+  unpricedUsageBlocked?: boolean;
+  attemptBreakdown?: BudgetAttemptBreakdown;
+  oldestAttemptExpiresAt?: Date | null;
   remainingAmount: number;
   utilizationPercent: number;
   warnPercent: number;

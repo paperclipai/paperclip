@@ -281,6 +281,10 @@ reapplies the selection to new page targets, and serializes updates. Browser
 default clears the override while retaining the selected mode. Mode and ownership
 are shared by viewers on the same server process and reset on server/CDP restart.
 Unsupported older browsers retain their existing size and show an actionable error.
+A tab that closes or detaches during a resize is dropped; a protocol error from a
+tab that is still listed fails the resize. Each failure keeps the same message
+for the viewer and records only the failed step (address, discovery, socket, CDP
+method and Chromium's protocol error text) as its non-secret cause for logs and Sentry.
 
 The iframe stays mounted across resizing. Only the visible pane observes and
 renews ownership; it debounces changes for 250 ms and coalesces pending updates.

@@ -24,7 +24,7 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageService } from "../storage/types.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority,
   clearRemoteWorkspaceLocationForReleasedLease, createRemoteWorkspaceGitAuth, prepareRemoteWorkspaceRepository,
-  reserveRemoteWorkspace, saveRemoteWorkspace, shouldUseRemoteWorkspaces } from "./remote-workspaces.js";
+  RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, saveRemoteWorkspace, shouldUseRemoteWorkspaces } from "./remote-workspaces.js";
 import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -300,6 +300,56 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       if (remoteRoot) expect(await fs.readFile(path.join(remoteRoot, "saved.txt"), "utf8")).toBe("keep prior files\n");
     });
 
+  it.each(["archived", "cleanup_failed"] as const)("refuses a task workspace in %s status with a stable conflict code", async status => {
+    const reserved = await reserve({ kind: "empty" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+    await db.update(executionWorkspaces).set({ status }).where(eq(executionWorkspaces.id, reserved.id));
+    const nextRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRun, companyId: ids.company, agentId: ids.agent,
+      nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    await expect(reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: nextRun, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } })).rejects.toMatchObject({
+      status: 409, message: "Workspace ownership changed.", details: { code: "remote_workspace_retired" } });
+  });
+
+  it("refuses to move a writer's unsaved workspace to another sandbox with a stable conflict code", async () => {
+    const reserved = await reserve({ kind: "empty" });
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: await target("unsaved-first-sandbox") });
+    expect(readRemoteWorkspaceAuthority(prepared.workspace.metadata)).toMatchObject({ dirty: true, writerRunId: ids.run,
+      location: { providerLeaseId: `allocation-${ids.lease}` } });
+    const nextLeaseId = randomUUID();
+    const [nextLease] = await db.insert(environmentLeases).values({ id: nextLeaseId, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: ids.run, issueId: ids.issue,
+      provider: "daytona", providerLeaseId: `allocation-${nextLeaseId}`, status: "active" }).returning();
+    await expect(prepareRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: nextLease as EnvironmentLease, target: { ...await target("unsaved-second-sandbox"), leaseId: nextLeaseId } }))
+      .rejects.toMatchObject({ status: 409, message: "The prior workspace has unsaved work; recover it before replacing its allocation.",
+        details: { code: "remote_workspace_prior_allocation_unsaved" } });
+  });
+
+  it.each(["archived", "cleanup_failed"] as const)("replaces a task's binding to its own %s workspace when no workspace is requested", async status => {
+    const reserved = await reserve({ kind: "empty" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+    const [retired] = await db.update(executionWorkspaces).set({ status }).where(eq(executionWorkspaces.id, reserved.id)).returning();
+    const [before] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(before.executionWorkspaceId).toBe(retired.id);
+    const nextRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRun, companyId: ids.company, agentId: ids.agent,
+      nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    const replacement = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: nextRun, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: null, source: { kind: "empty" } });
+    expect(replacement.id).not.toBe(retired.id);
+    expect(replacement).toMatchObject({ status: "active", sourceIssueId: ids.issue,
+      metadata: { remoteWorkspace: { epoch: 1, snapshotId: null, writerRunId: nextRun } } });
+    const [after] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(after).toMatchObject({ executionWorkspaceId: replacement.id, workspaceBindingRevision: before.workspaceBindingRevision + 1 });
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retired.id));
+    expect(unchanged).toMatchObject({ status, metadata: retired.metadata });
+  });
+
   it.each(["initial", "follow-up"] as const)("edits and cold-restores both an anchor and a referenced project's task copy (%s attachment)", async attachment => {
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC", "true");
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC_REMOTE", "true");
@@ -407,7 +457,7 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
     }
   }, 60_000);
 
-  it.each(["same root", "different root", "destroyed allocation", "occupied root", "missing object", "stalled download", "transient restore", "full sandbox disk", "restore lock busy"] as const)(
+  it.each(["same root", "different root", "destroyed allocation", "occupied root", "missing object", "stalled download", "transient restore", "full sandbox disk", "full reused sandbox disk", "restore lock busy"] as const)(
     "preserves the published workspace path and files on a cold restore (%s)", async mode => {
     const reserved = await reserve({ kind: "empty" }), first = await target("sandbox-A");
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: first });
@@ -464,10 +514,23 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       expect(await fs.lstat(expectedRemoteRoot).catch(() => null)).toBeNull();
       vi.mocked(second.runner!.execute).mockRestore();
     }
-    if (mode === "full sandbox disk") {
+    if (mode === "full reused sandbox disk") {
+      // Staging 2026-11-24: an earlier run filled this reusable sandbox, and the
+      // next runs resumed it and failed the same way until the task was blocked.
+      await db.insert(environmentLeases).values({ id: randomUUID(), companyId: ids.company, environmentId: ids.environment,
+        heartbeatRunId: ids.run, issueId: ids.issue, provider: "daytona", providerLeaseId: newLease.providerLeaseId,
+        leasePolicy: "reuse_by_environment", status: "expired" });
+      await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment",
+        metadata: { ...newLease.metadata, agentId: ids.agent, reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } } })
+        .where(eq(environmentLeases.id, nextLease));
+      Object.assign(newLease, (await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease)))[0]!);
+    }
+    if (mode === "full sandbox disk" || mode === "full reused sandbox disk") {
       // The sandbox cannot hold even one copy: every restored file write fails
-      // with ENOSPC. That repeats on every automatic retry, so it is named and
-      // goes to the board, whose Retry works once the sandbox has space.
+      // with ENOSPC. A new sandbox has the same disk, so on a sandbox made for
+      // this run that is named and goes to the board. A reused sandbox may be
+      // full of an earlier run's files: it leaves reuse, and the bounded retry
+      // restores on a new sandbox.
       const preload = path.join(root, "full-disk.cjs");
       await fs.writeFile(preload, `const fs=require('node:fs'),open=fs.promises.open;
 fs.promises.open=async(...args)=>{const handle=await open.apply(fs.promises,args);
@@ -479,10 +542,39 @@ require('node:module').syncBuiltinESMExports();`);
         ? { ...command, env: { ...command.env, NODE_OPTIONS: `--require ${preload}` } } : command));
       const full = await prepareRemoteWorkspace({ db, storage, workspace: reservedAgain, runId: nextRun, lease: newLease, target: second })
         .then(() => null, (error: unknown) => error as RemoteWorkspaceRestoreError);
-      expect(full).toMatchObject({ step: "sandbox_restore", retryable: false, message: "remote_workspace_restore_failed: step=sandbox_restore; "
+      const reused = mode === "full reused sandbox disk";
+      expect(full).toMatchObject({ step: "sandbox_restore", retryable: reused, message: "remote_workspace_restore_failed: step=sandbox_restore; "
         + "remote_workspace_operation_failed: operation=restore exit=1; remote_workspace_restore_failed: stage=extract reason=sandbox_disk_full" });
+      const [after] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease));
+      if (reused) {
+        expect(after!.metadata).not.toHaveProperty("reusableSandboxLease");
+        expect(after!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({ reason: "sandbox_disk_full", supersededByRunId: nextRun,
+          reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } });
+      } else expect(after!.metadata).toEqual(newLease.metadata);
       expect(await fs.lstat(expectedRemoteRoot).catch(() => null)).toBeNull();
       vi.mocked(second.runner!.execute).mockRestore();
+      if (reused) {
+        // The bounded retry is a new run on a new sandbox. The full sandbox
+        // stays as it was, and the retry restores the saved files.
+        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, nextRun));
+        const [ended] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease));
+        await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: { ...ended!.metadata,
+          remoteExecutionTermination: remoteTerminationReceipt(ended as EnvironmentLease, { providerLeaseId: ended!.providerLeaseId, state: "stopped" }) } })
+          .where(eq(environmentLeases.id, nextLease));
+        const retryRun = randomUUID(), retryLease = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: retryRun, companyId: ids.company, agentId: ids.agent, nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+        const [fresh] = await db.insert(environmentLeases).values({ id: retryLease, companyId: ids.company, environmentId: ids.environment,
+          heartbeatRunId: retryRun, issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${retryLease}`,
+          leasePolicy: "reuse_by_environment", status: "active" }).returning();
+        const retryWorkspace = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: retryRun,
+          agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+        const newSandbox = await target("sandbox-C");
+        const retried = await prepareRemoteWorkspace({ db, storage, workspace: retryWorkspace, runId: retryRun, lease: fresh as EnvironmentLease, target: newSandbox });
+        expect(retried.remoteRoot.startsWith(newSandbox.remoteCwd)).toBe(true);
+        expect(await fs.readFile(path.join(retried.remoteRoot, "report.md"), "utf8")).toBe("useful saved result\n");
+        expect(await fs.readFile(path.join(retried.remoteRoot, "binary.bin"))).toEqual(Buffer.from([0, 1, 255]));
+        return;
+      }
     }
     if (mode === "restore lock busy") {
       const lockDirectory = path.join(path.dirname(expectedRemoteRoot), ".paperclip-runtime", "workspace-restore-locks");
@@ -1260,6 +1352,103 @@ require('node:module').syncBuiltinESMExports();`);
     const operations = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, ids.run),
       eq(workspaceOperations.phase, "remote_workspace_snapshot")));
     expect(operations.at(-1)).toMatchObject({ status: "succeeded" });
+  }, 60_000);
+
+  it("proactively retires a reusable sandbox after final save when read-only fallback or low free space occurs, and keeps it reusable on checkpoint or failed saves", async () => {
+    // 1. Final save via read-only fallback retires the reusable lease with sandbox_disk_full.
+    const reservedFallback = await reserve({ kind: "empty" }), remoteFallback = await target("reusable-fallback");
+    const reusableMeta = { reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } };
+    await db.update(environmentLeases)
+      .set({ leasePolicy: "reuse_by_environment", metadata: reusableMeta })
+      .where(eq(environmentLeases.id, ids.lease));
+    const reusableLease = await lease();
+    const preparedFallback = await prepareRemoteWorkspace({ db, storage, workspace: reservedFallback, runId: ids.run, lease: reusableLease, target: remoteFallback });
+    await fs.writeFile(path.join(preparedFallback.remoteRoot, "saved.txt"), "fallback saved work\n");
+
+    const executeFallback = remoteFallback.runner!.execute.bind(remoteFallback.runner);
+    vi.spyOn(remoteFallback.runner!, "execute").mockImplementation(input => {
+      if (input.args?.some(arg => arg.endsWith("/archive.cjs"))) {
+        return Promise.resolve({ exitCode: 1, stdout: "", stderr: "remote_workspace_sandbox_disk_full: the sandbox disk is full; free space in the sandbox before saving the workspace",
+          timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() });
+      }
+      return executeFallback(input);
+    });
+    const syncOutFallback = remoteFallback.runner!.syncOut!;
+    remoteFallback.runner!.syncOut = async (operations, options) => {
+      if (!operations.some(operation => operation.files.some(file => file.kind === "directory"))) return syncOutFallback(operations, options);
+      for (const operation of operations) for (const mapping of operation.files) {
+        await fs.cp(mapping.sourcePath, mapping.targetPath, { recursive: true, verbatimSymlinks: true,
+          filter: source => !(mapping.exclude ?? []).some(excluded => {
+            const relative = path.relative(mapping.sourcePath, source).split(path.sep).join("/");
+            return relative === excluded || relative.startsWith(`${excluded}/`);
+          }) });
+      }
+      return { operations: [] };
+    };
+
+    // Non-final checkpoint save must NOT retire the reusable lease.
+    await saveRemoteWorkspace({ db, storage, workspace: preparedFallback.workspace, runId: ids.run,
+      lease: reusableLease, target: remoteFallback, boundary: "checkpoint", assertOwned: async () => undefined });
+    const [afterCheckpoint] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, ids.lease));
+    expect(afterCheckpoint!.metadata).toHaveProperty("reusableSandboxLease");
+    expect(afterCheckpoint!.metadata).not.toHaveProperty("reusableSandboxLeaseSuperseded");
+
+    // Final save via read-only fallback DOES retire the reusable lease.
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(reservedFallback.id), runId: ids.run,
+      lease: reusableLease, target: remoteFallback, boundary: "final", assertOwned: async () => undefined });
+    const [afterFallbackFinal] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, ids.lease));
+    expect(afterFallbackFinal!.metadata).not.toHaveProperty("reusableSandboxLease");
+    expect(afterFallbackFinal!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "sandbox_disk_full",
+      supersededByRunId: ids.run,
+    });
+
+    // 2. Final save with low reported free space (< 2 GiB) retires the reusable lease with sandbox_low_space,
+    //    while a failed save leaves the lease untouched.
+    const lowRun = randomUUID(), lowLeaseId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: lowRun, companyId: ids.company, agentId: ids.agent, nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    const [lowLeaseRow] = await db.insert(environmentLeases).values({
+      id: lowLeaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: lowRun,
+      issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${lowLeaseId}`,
+      leasePolicy: "reuse_by_environment", status: "active", metadata: reusableMeta,
+    }).returning();
+    const lowLease = lowLeaseRow as EnvironmentLease;
+    const reservedLow = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: lowRun,
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
+    const remoteLow = await target("reusable-low-space");
+    const preparedLow = await prepareRemoteWorkspace({ db, storage, workspace: reservedLow, runId: lowRun, lease: lowLease, target: remoteLow });
+    await fs.writeFile(path.join(preparedLow.remoteRoot, "notes.txt"), "low space work\n");
+
+    const executeLow = remoteLow.runner!.execute.bind(remoteLow.runner);
+    let failCaptureOnce = true;
+    vi.spyOn(remoteLow.runner!, "execute").mockImplementation(async input => {
+      if (input.args?.some(arg => arg.endsWith("/archive.cjs")) && input.args?.[1]?.includes("readPair")) {
+        if (failCaptureOnce) {
+          failCaptureOnce = false;
+          return { exitCode: 1, stdout: "", stderr: "remote_workspace_capture_failed: stage=archive exit=1",
+            timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+        }
+        const real = await executeLow(input);
+        const parsed = JSON.parse(real.stdout) as Record<string, unknown>;
+        return { ...real, stdout: JSON.stringify({ ...parsed, availableBytes: 512 * 1024 * 1024 }) };
+      }
+      return executeLow(input);
+    });
+
+    await expect(saveRemoteWorkspace({ db, storage, workspace: preparedLow.workspace, runId: lowRun,
+      lease: lowLease, target: remoteLow, boundary: "final", assertOwned: async () => undefined })).rejects.toThrow();
+    const [afterFailedSave] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lowLeaseId));
+    expect(afterFailedSave!.metadata).toHaveProperty("reusableSandboxLease");
+    expect(afterFailedSave!.metadata).not.toHaveProperty("reusableSandboxLeaseSuperseded");
+
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(reservedLow.id), runId: lowRun,
+      lease: lowLease, target: remoteLow, boundary: "final", assertOwned: async () => undefined });
+    const [afterLowFinal] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lowLeaseId));
+    expect(afterLowFinal!.metadata).not.toHaveProperty("reusableSandboxLease");
+    expect(afterLowFinal!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      reason: "sandbox_low_space",
+      supersededByRunId: lowRun,
+    });
   }, 60_000);
 
   it("rejects a transfer that changed the archive's bytes without storing it, and saves on retry", async () => {
@@ -2195,4 +2384,115 @@ require('node:module').syncBuiltinESMExports();`);
       }
     }, 60_000,
   );
+
+  it("releases an unchanged failed legacy preparation instead of recording a restore hold", async () => {
+    const reserved = await reserve({ kind: "empty" }), first = await target("unchanged-prep-first");
+    const prepared1 = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: first });
+    await fs.writeFile(path.join(prepared1.remoteRoot, "saved.txt"), "from run 1\n");
+    const saved1 = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: await lease(), target: first, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+
+    const run2Id = randomUUID(), lease2Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run2Id, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      invocationSource: "assignment", status: "running", runtimeMode: "legacy", executionStage: "preparing",
+      contextSnapshot: { issueId: ids.issue } });
+    const [lease2] = await db.insert(environmentLeases).values({ id: lease2Id, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: run2Id, issueId: ids.issue, provider: "daytona",
+      providerLeaseId: `allocation-${lease2Id}`, status: "active" }).returning();
+    const reserved2 = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: run2Id, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+    const target2 = { ...await target("unchanged-prep-second"), leaseId: lease2Id, sandboxId: lease2!.providerLeaseId! };
+    const prepared2 = await prepareRemoteWorkspace({ db, storage, workspace: reserved2, runId: run2Id,
+      lease: lease2 as EnvironmentLease, target: target2 });
+    await db.update(heartbeatRuns).set({
+      status: "failed", errorCode: "adapter_failed", error: "Database query failed (40P01)",
+      finishedAt: new Date(),
+      resultJson: { stopReason: "adapter_failed", failureCause: "40P01",
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, run2Id));
+
+    expect(await preserveOrphanedNativeWorkspace(db, prepared2.lease)).toBe(false);
+    expect(await nativeWorkspaceExportPendingForLease(db, prepared2.lease)).toBe(false);
+    const [run2After] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run2Id));
+    expect(run2After?.resultJson).not.toHaveProperty("workspaceRestoreFailure");
+    expect(run2After?.resultJson).not.toHaveProperty("workspaceRestoreRecovery");
+    expect(run2After?.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "saved", epoch: 2, snapshotId: saved1.snapshotId });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: false, writerRunId: null, snapshotId: saved1.snapshotId,
+    });
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, ids.company))).toHaveLength(0);
+    expect(await getExecutionBlocker(db, ids.company, ids.issue)).toBeNull();
+  }, 60_000);
+
+  it("does not let a successor steal an unchanged epoch that already has a workspace restore hold", async () => {
+    const reserved = await reserve({ kind: "empty" }), first = await target("restore-hold-first");
+    const prepared1 = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: first });
+    await fs.writeFile(path.join(prepared1.remoteRoot, "saved.txt"), "from run 1\n");
+    const saved1 = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: await lease(), target: first, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+
+    const run2Id = randomUUID(), lease2Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run2Id, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      invocationSource: "assignment", status: "running", runtimeMode: "legacy", executionStage: "preparing",
+      contextSnapshot: { issueId: ids.issue } });
+    const [lease2] = await db.insert(environmentLeases).values({ id: lease2Id, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: run2Id, issueId: ids.issue, provider: "daytona",
+      providerLeaseId: `allocation-${lease2Id}`, status: "active" }).returning();
+    const reserved2 = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: run2Id, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+    const target2 = { ...await target("restore-hold-second"), leaseId: lease2Id, sandboxId: lease2!.providerLeaseId! };
+    const prepared2 = await prepareRemoteWorkspace({ db, storage, workspace: reserved2, runId: run2Id,
+      lease: lease2 as EnvironmentLease, target: target2 });
+    // Simulate a restore hold already recorded on epoch 2 (e.g. from an older release or shutdown settlement).
+    await db.update(heartbeatRuns).set({
+      status: "failed", errorCode: "adapter_failed", finishedAt: new Date(),
+      resultJson: {
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [lease2Id] },
+      },
+    }).where(eq(heartbeatRuns.id, run2Id));
+
+    const run3Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run3Id, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      invocationSource: "assignment", status: "running", runtimeMode: "native", contextSnapshot: { issueId: ids.issue } });
+    await expect(reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: run3Id, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } })).rejects.toThrow(RemoteWorkspaceWriterActiveError);
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: true, writerRunId: run2Id,
+    });
+
+    // The ownership settler must also keep the held epoch intact instead of abandoning it.
+    const { preparationOnlyWriterCondition, settlePreparationOnlyRemoteWorkspaceEpoch } = await import("./recovery/remote-workspace-unsaved-files-settlement.js");
+    const matchedByCondition = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .where(and(eq(executionWorkspaces.id, reserved.id), preparationOnlyWriterCondition()));
+    expect(matchedByCondition).toHaveLength(0);
+    const settled = await settlePreparationOnlyRemoteWorkspaceEpoch(db, {
+      recordId: reserved.id,
+      companyId: ids.company,
+      issueId: ids.issue,
+      runId: run2Id,
+      updatedAt: new Date(),
+      owner: { kind: "run", runId: run2Id },
+    }, { now: new Date(), proof: { verdict: "gone", reason: "deployment_replaced" } });
+    expect(settled).toEqual({ settled: false, reason: "workspace_recovery_required", watch: false });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: true, writerRunId: run2Id,
+      location: { leaseId: lease2Id, providerLeaseId: lease2!.providerLeaseId },
+    });
+
+    // The recovery save path itself still fast-paths unchanged epoch 2 cleanly.
+    const recovered = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: run2Id,
+      lease: prepared2.lease, target: target2, assertOwned: async () => undefined });
+    expect(recovered).toMatchObject({ snapshotId: saved1.snapshotId, unchanged: true });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: false, writerRunId: null, snapshotId: saved1.snapshotId,
+    });
+  }, 60_000);
 });

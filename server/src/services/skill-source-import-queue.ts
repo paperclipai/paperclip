@@ -1,13 +1,18 @@
-import { and, asc, eq, isNull, isNotNull, notInArray } from 'drizzle-orm';
-import { companies, projectSkillSources, projectWorkspaces, type Db } from '@paperclipai/db';
+import { and, asc, eq, isNull, isNotNull, notInArray, sql } from 'drizzle-orm';
+import { projectSkillSources, projectWorkspaces, type Db } from '@paperclipai/db';
 
 export const MAX_COMPANY_PENDING_SKILL_IMPORTS = 100;
 export const MAX_PROJECT_PENDING_SKILL_IMPORTS = 20;
 export const SKILL_IMPORT_CAPACITY_WAIT = 'Waiting for earlier repository imports to finish.';
 
-/** Call inside the attachment transaction, before locking any binding rows. */
+/**
+ * Call inside the attachment transaction, before locking any binding rows.
+ * The queue has its own transaction lock. Workspace edits take it after their
+ * project lock, and company writers lock the company row before project rows,
+ * so a company row lock here would deadlock with those writers.
+ */
 export async function lockSkillImportQueue(db: Db, companyId: string) {
-  await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for('no key update');
+  await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`paperclip:skill-import-queue:${companyId}`}, 0))`);
   return db.select({ projectId: projectSkillSources.projectId, id: projectSkillSources.id }).from(projectSkillSources)
     .where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.active, true), isNull(projectSkillSources.sourceId)))
     .limit(MAX_COMPANY_PENDING_SKILL_IMPORTS);
