@@ -100,6 +100,18 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     expect(spawnSync("sh", ["-c", buildSshRemoteStopScript(run.pidFile, "SIGKILL", 0)], { env: run.env }).status).toBe(0);
   });
 
+  it("never starts the remote command when the stop arrives before it registers its group", async () => {
+    const home = await tempDir("pc-ssh-stop-");
+    const marker = path.join(home, "started");
+    const run = await startRemoteRun(home, `touch ${marker}; sleep 300`);
+    const early = spawnSync("sh", ["-c", buildSshRemoteStopScript(run.pidFile, "SIGTERM", 1_000)], { env: run.env });
+    expect(early.status).toBe(0);
+    run.child.stdin.end(run.target.stdinPrefix);
+    expect(await run.exited).toBe(143);
+    await expect(stat(marker)).rejects.toThrow();
+    await expect(stat(run.pidFilePath)).rejects.toThrow();
+  });
+
   it("keeps the group reachable after the main command exits and kills a background command that ignores SIGTERM, over ssh", async () => {
     const home = await tempDir("pc-ssh-stop-");
     const bin = await tempDir("pc-fake-ssh-");
