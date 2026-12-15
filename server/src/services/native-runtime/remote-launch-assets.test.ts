@@ -193,6 +193,17 @@ it.each(["missing", "routing"] as const)("removes stale remote authentication wh
   expect(readFileSync(join(f.remote, "config.toml"), "utf8")).toBe(readFileSync(join(f.root, "codex-home", "config.toml"), "utf8"));
 });
 
+it("rebuilds missing codex-home/skills during replacement-sandbox recovery without replacing runtime context", async () => {
+  const f = await filesystemFixture();
+  expect(existsSync(join(f.remote, "skills"))).toBe(false);
+  expect(existsSync(join(f.root, "codex-home", "skills", "test", "SKILL.md"))).toBe(true);
+  await stageRemoteLaunchAssets({ ...f.input, scope: "recovery" });
+  expect(existsSync(join(f.remote, "skills", "test", "SKILL.md"))).toBe(true);
+  expect(readFileSync(join(f.remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+  expect(statSync(join(f.remote, "skills", "test", "SKILL.md")).mode & 0o777).toBe(0o444);
+  expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
+});
+
 describe("remote launch asset staging", () => {
   it("delivers the selected Codex skills to the same discoverable path used by explicit turn input", async () => {
     const f = await filesystemFixture();
