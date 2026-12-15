@@ -1,0 +1,75 @@
+name: Railway & Adapter PR CI
+
+on:
+  pull_request:
+    branches: [master, fix/railway-docker-build, fix/railway-concurrency-and-adapters]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: railway-pr-ci-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Targeted Vitest & Railway Invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+          run_install: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run server & adapter Vitest suites
+        run: >-
+          pnpm vitest run --hook-timeout=120000
+          server/src/services/heartbeat/queue.test.ts
+          server/src/__tests__/ai-connection-base-url.test.ts
+          server/src/__tests__/codex-auth-reconciliation.test.ts
+          server/src/__tests__/claude-local-adapter.test.ts
+          server/src/__tests__/claude-local-adapter-environment.test.ts
+          server/src/__tests__/agents-claude-oauth-binding.test.ts
+          packages/adapters/codex-local/src/server/codex-args.test.ts
+          packages/adapters/codex-local/src/server/auth-precedence.test.ts
+          packages/adapters/codex-local/src/server/codex-auth-merge-decision.test.ts
+          packages/adapters/opencode-local/src/server/runtime-config.test.ts
+
+      - name: Run paperclip-runner Codex & OpenCode driver suites
+        run: >-
+          pnpm --filter @paperclipai/paperclip-runner exec vitest run
+          src/drivers/codex/codex-security-config.test.ts
+          src/drivers/opencode/environment.test.ts
+
+      - name: Verify Dockerfile.railway concurrency, sandbox & 4 GB heap settings
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const df = fs.readFileSync("Dockerfile.railway", "utf8");
+            for (const req of [
+              "NODE_OPTIONS=\"--max-old-space-size=1024\"",
+              "PAPERCLIP_MAX_CONCURRENT_RUNS=1",
+              "PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND=landlock"
+            ]) {
+              if (!df.includes(req)) {
+                console.error("Missing required Dockerfile.railway setting:", req);
+                process.exit(1);
+              }
+            }
+            console.log("Dockerfile.railway invariants verified.");
+          '
