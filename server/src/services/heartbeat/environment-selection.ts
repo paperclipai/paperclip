@@ -149,13 +149,38 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   let requestedExecutionWorkspaceId = controllerOnly ? null :
     persistedNativeExecutionWorkspaceId ??
     readNonEmptyString(issueRef?.executionWorkspaceId);
-  let existingExecutionWorkspace = requestedExecutionWorkspaceId
-    ? await executionWorkspacesSvc.getStoredById(agent.companyId, requestedExecutionWorkspaceId)
-    : null;
-  const localEnvironment = await environmentsSvc.ensureLocalEnvironment(
-    agent.companyId,
+  const lowTrustIssueEnvironmentId = lowTrustIssueEnvironmentIdForResolution(
+    trustPreset.kind,
+    issueContext?.executionWorkspaceSettings,
   );
-  const resolvedInstanceSettings = await instanceSettings.get();
+  const savedEnvironment = parseObject(parseObject(run.contextSnapshot).paperclipEnvironment);
+  const admittedLeaseId = persistedNativeExecutionInput && !controllerOnly
+    ? readNonEmptyString(savedEnvironment.leaseId) ?? readNativeWorkspaceSyncReference(persistedRunnerProfile.nativeWorkspaceSync)?.leaseId
+    : null;
+  const candidateEnvironmentId = !providerApiPlacement && !admittedLeaseId
+    ? (lowTrustIssueEnvironmentId || agent.defaultEnvironmentId || null)
+    : null;
+  const [
+    existingExecutionWorkspaceResult,
+    localEnvironmentResult,
+    resolvedInstanceSettingsResult,
+    admittedLeaseResult,
+    prefetchedCandidateEnvironmentResult,
+  ] = await Promise.allSettled([
+    requestedExecutionWorkspaceId
+      ? executionWorkspacesSvc.getStoredById(agent.companyId, requestedExecutionWorkspaceId)
+      : Promise.resolve(null),
+    environmentsSvc.ensureLocalEnvironment(agent.companyId),
+    instanceSettings.get(),
+    admittedLeaseId ? environmentsSvc.getLeaseById(admittedLeaseId) : Promise.resolve(null),
+    candidateEnvironmentId ? environmentsSvc.getById(candidateEnvironmentId) : Promise.resolve(null),
+  ]);
+  if (existingExecutionWorkspaceResult.status === "rejected") throw existingExecutionWorkspaceResult.reason;
+  if (localEnvironmentResult.status === "rejected") throw localEnvironmentResult.reason;
+  if (resolvedInstanceSettingsResult.status === "rejected") throw resolvedInstanceSettingsResult.reason;
+  let existingExecutionWorkspace = existingExecutionWorkspaceResult.value;
+  const localEnvironment = localEnvironmentResult.value;
+  const resolvedInstanceSettings = resolvedInstanceSettingsResult.value;
   // Managed-sandbox-only policy: a run that would land on the local
   // environment is redirected onto the platform-managed sandbox row, and
   // with no active managed row the resolution fails closed
@@ -163,16 +188,11 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
   const managedSandboxOnly =
-    (await instanceSettings.getExperimental()).enableManagedSandboxOnly ===
-    true;
-  const managedSandboxEnvironment = managedSandboxOnly && !providerApiPlacement
-    ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
-    : null;
-  const savedEnvironment = parseObject(parseObject(run.contextSnapshot).paperclipEnvironment);
-  const admittedLeaseId = persistedNativeExecutionInput && !controllerOnly
-    ? readNonEmptyString(savedEnvironment.leaseId) ?? readNativeWorkspaceSyncReference(persistedRunnerProfile.nativeWorkspaceSync)?.leaseId
-    : null;
-  const admittedLease = admittedLeaseId ? await environmentsSvc.getLeaseById(admittedLeaseId) : null;
+    resolvedInstanceSettings.experimental !== undefined
+      ? resolvedInstanceSettings.experimental.enableManagedSandboxOnly === true
+      : (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+  if (admittedLeaseResult.status === "rejected") throw admittedLeaseResult.reason;
+  const admittedLease = admittedLeaseResult.value;
   if (admittedLeaseId && (!admittedLease?.environmentId || admittedLease.companyId !== agent.companyId
     || admittedLease.heartbeatRunId !== run.id || admittedLease.issueId !== issueId || admittedLease.metadata?.agentId !== agent.id
     || (typeof savedEnvironment.id === "string" && savedEnvironment.id !== admittedLease.environmentId))) {
@@ -180,14 +200,23 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       configurationIncomplete: { reason: "native_recovery_environment_binding_mismatch" },
     });
   }
+  const preliminaryEnvironmentId =
+    lowTrustIssueEnvironmentId ||
+    agent.defaultEnvironmentId ||
+    resolvedInstanceSettings.defaultEnvironmentId ||
+    localEnvironment.id;
+  const managedSandboxEnvironment =
+    managedSandboxOnly &&
+    !providerApiPlacement &&
+    !admittedLease?.environmentId &&
+    preliminaryEnvironmentId === localEnvironment.id
+      ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
+      : null;
   const environmentResolution = providerApiPlacement
     ? { environmentId: null, source: "default" as const }
     : admittedLease?.environmentId ? { environmentId: admittedLease.environmentId, source: "run" as const }
     : resolveExecutionWorkspaceEnvironmentId({
-    lowTrustIssueEnvironmentId: lowTrustIssueEnvironmentIdForResolution(
-      trustPreset.kind,
-      issueContext?.executionWorkspaceSettings,
-    ),
+    lowTrustIssueEnvironmentId,
     agentDefaultEnvironmentId: agent.defaultEnvironmentId,
     instanceDefaultEnvironmentId:
       resolvedInstanceSettings.defaultEnvironmentId ?? null,
@@ -211,8 +240,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     isExecutionForcedToKubernetes(executionPolicy);
   if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
   let selectedEnvironmentId = environmentResolution.environmentId;
+  let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
   if (executionForcedToKubernetes && !providerApiPlacement) {
-    let kubernetesEnvironment =
+    kubernetesEnvironment =
       await environmentsSvc.findKubernetesEnvironment(agent.companyId);
     if (!kubernetesEnvironment) {
       // Lazy recovery for companies created after the startup bootstrap ran
@@ -278,12 +308,23 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     }
     selectedEnvironmentId = kubernetesEnvironment.id;
   }
-  const selectedEnvironmentForConfig =
-    selectedEnvironmentId === localEnvironment.id
-      ? localEnvironment
-      : selectedEnvironmentId
-        ? await environmentsSvc.getById(selectedEnvironmentId)
-        : null;
+  let selectedEnvironmentForConfig;
+  if (selectedEnvironmentId === localEnvironment.id) {
+    selectedEnvironmentForConfig = localEnvironment;
+  } else if (selectedEnvironmentId && selectedEnvironmentId === kubernetesEnvironment?.id) {
+    selectedEnvironmentForConfig = kubernetesEnvironment;
+  } else if (selectedEnvironmentId && selectedEnvironmentId === managedSandboxEnvironment?.id) {
+    selectedEnvironmentForConfig = managedSandboxEnvironment;
+  } else if (selectedEnvironmentId && selectedEnvironmentId === candidateEnvironmentId) {
+    if (prefetchedCandidateEnvironmentResult.status === "rejected") {
+      throw prefetchedCandidateEnvironmentResult.reason;
+    }
+    selectedEnvironmentForConfig = prefetchedCandidateEnvironmentResult.value;
+  } else {
+    selectedEnvironmentForConfig = selectedEnvironmentId
+      ? await environmentsSvc.getById(selectedEnvironmentId)
+      : null;
+  }
   const isNativeCompletionReview =
     !controllerOnly && readNativeReviewAssignmentContext(context) !== null;
   let detachedCrossStorageReview = false;
