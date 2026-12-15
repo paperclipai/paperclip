@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import {
   agents,
   approvals,
+  companyMemberships,
   issues,
   recordIssueLinks,
   recordRequirements,
@@ -17,7 +18,7 @@ import type {
   RequestRecordReviewInput,
   ReviewEventType,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, notFound } from "../../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { notifyApprovalWork } from "../approval-work-notifications.js";
 import {
   queueIssueAssignmentWakeup,
@@ -221,6 +222,7 @@ export async function requestRecordReview(
           };
           await assertDatabasePermission(tx, database, reviewerActor, "read");
           let ownerRespRestricted = false;
+          let ownerRespOwnerUserId: string | null = null;
           if (req.ownerResponsibilityId) {
             const { responsibility: ownerResp } =
               await assertResponsibilityCoordinationAccessInTx({
@@ -231,6 +233,7 @@ export async function requestRecordReview(
                 action: "read",
               });
             ownerRespRestricted = ownerResp.accessMode === "restricted";
+            ownerRespOwnerUserId = ownerResp.ownerUserId;
           }
           const isRestrictedScope =
             database.accessMode === "restricted" || ownerRespRestricted;
@@ -266,6 +269,36 @@ export async function requestRecordReview(
               });
             }
           } else {
+            let restrictedResponsibleUserId: string | null = null;
+            if (isRestrictedScope) {
+              restrictedResponsibleUserId =
+                (database.accessMode === "restricted" ? database.createdByUserId : null) ??
+                (ownerRespRestricted ? ownerRespOwnerUserId : null) ??
+                ownerRespOwnerUserId ??
+                database.createdByUserId ??
+                loadedRecord.row.createdByUserId ??
+                actor?.userId ??
+                null;
+              if (!restrictedResponsibleUserId) {
+                const [fallbackOwner] = await tx
+                  .select({ principalId: companyMemberships.principalId })
+                  .from(companyMemberships)
+                  .where(
+                    and(
+                      eq(companyMemberships.companyId, companyId),
+                      eq(companyMemberships.principalType, "user"),
+                      eq(companyMemberships.status, "active"),
+                      eq(companyMemberships.membershipRole, "owner"),
+                    ),
+                  )
+                  .limit(1);
+                restrictedResponsibleUserId = fallbackOwner?.principalId ?? null;
+              }
+              if (!restrictedResponsibleUserId) {
+                throw unprocessable("Restricted peer review requires a responsible user");
+              }
+            }
+
             const noteLine = input.note ? `\n\nRequest note: ${input.note}` : "";
             const descLine = req.description ? `\n\nGuidance:\n${req.description}` : "";
             const taskTitle = isRestrictedScope
@@ -280,9 +313,8 @@ export async function requestRecordReview(
                 title: taskTitle,
                 description: taskDescription,
                 visibility: isRestrictedScope ? "private" : "open",
-                responsibleUserId: isRestrictedScope
-                  ? (database.createdByUserId ?? actor?.userId ?? null)
-                  : undefined,
+                responsibleUserId: isRestrictedScope ? restrictedResponsibleUserId : undefined,
+                trustExplicitResponsibleUserId: isRestrictedScope ? true : undefined,
                 status: "todo",
                 priority: "medium",
                 assigneeAgentId: reviewerAgentId,

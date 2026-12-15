@@ -1,12 +1,16 @@
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import {
   coordinationDependencyEdges,
   issueRequirementLinks,
   issues,
+  recordColumns,
+  recordDatabasePermissions,
+  recordDatabases,
   recordRelations,
   recordRequirements,
   records,
   requirements,
+  responsibilities,
   type Db,
   type RecordRequirementRow,
   type RequirementRow,
@@ -15,16 +19,26 @@ import {
   evaluateCelBoolean,
   evaluateCoordinationPredicate,
   extractRequirementWatchDescriptors,
+  inspectAndValidateCelExpression,
   type CanonicalIssueView,
   type CanonicalRecordView,
+  type CoordinationPredicate,
   type IssueStatus,
   type RecordReviewPhase,
   type RequirementOutcome,
 } from "@paperclipai/shared";
-import { HttpError } from "../../errors.js";
+import { forbidden, HttpError } from "../../errors.js";
+import { issueReadSqlCondition } from "../authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
-import type { DbOrTx } from "../records/common.js";
+import {
+  assertDatabasePermission,
+  evaluateEffectivePermissions,
+  toAuthorizationActorForRecords,
+  type DbOrTx,
+  type RecordServiceActor,
+} from "../records/common.js";
+import { resolveDatabaseOrThrow } from "../records/databases.js";
 import {
   CollectionLimitExceededError,
   isApprovedSnapshotStale,
@@ -33,6 +47,7 @@ import {
   loadOneHopRelationsInTx,
 } from "./canonical-record.js";
 import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
+import { assertResponsibilityCoordinationAccessInTx } from "./responsibility-access.js";
 
 export interface RecordRequirementBlockerSummary {
   recordRequirementId: string;
@@ -224,6 +239,86 @@ export async function evaluateRecordRequirementLiveInTx(params: {
     };
   }
 
+  type DbMeta = { id: string; accessMode: string; createdByUserId: string | null };
+  const dbMetaCache = new Map<string, DbMeta | null>();
+  const permCache = new Map<string, Array<{ principalType: string; principalId: string }>>();
+  const loadDbMeta = async (dbId: string): Promise<DbMeta | null> => {
+    if (dbMetaCache.has(dbId)) return dbMetaCache.get(dbId) ?? null;
+    const [row] = await tx
+      .select({
+        id: recordDatabases.id,
+        accessMode: recordDatabases.accessMode,
+        createdByUserId: recordDatabases.createdByUserId,
+      })
+      .from(recordDatabases)
+      .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.id, dbId)))
+      .limit(1);
+    const val = row ?? null;
+    dbMetaCache.set(dbId, val);
+    return val;
+  };
+  const loadReadGrants = async (dbId: string) => {
+    const cached = permCache.get(dbId);
+    if (cached) return cached;
+    const rows = await tx
+      .select({
+        principalType: recordDatabasePermissions.principalType,
+        principalId: recordDatabasePermissions.principalId,
+      })
+      .from(recordDatabasePermissions)
+      .where(
+        and(
+          eq(recordDatabasePermissions.companyId, companyId),
+          eq(recordDatabasePermissions.databaseId, dbId),
+          eq(recordDatabasePermissions.canRead, true),
+        ),
+      );
+    permCache.set(dbId, rows);
+    return rows;
+  };
+  const scopeDecisionCache = new Map<string, boolean>();
+  const canSubjectReadDatabase = async (targetDbId: string): Promise<boolean> => {
+    if (targetDbId === subjectView!.databaseId) return true;
+    const cached = scopeDecisionCache.get(targetDbId);
+    if (cached !== undefined) return cached;
+    const targetDb = await loadDbMeta(targetDbId);
+    if (!targetDb) {
+      scopeDecisionCache.set(targetDbId, false);
+      return false;
+    }
+    if (targetDb.accessMode !== "restricted") {
+      scopeDecisionCache.set(targetDbId, true);
+      return true;
+    }
+    const subjectDb = await loadDbMeta(subjectView!.databaseId);
+    if (
+      !subjectDb ||
+      subjectDb.accessMode !== "restricted" ||
+      !subjectDb.createdByUserId ||
+      subjectDb.createdByUserId !== targetDb.createdByUserId
+    ) {
+      scopeDecisionCache.set(targetDbId, false);
+      return false;
+    }
+    const [subjectGrants, targetGrants] = await Promise.all([
+      loadReadGrants(subjectDb.id),
+      loadReadGrants(targetDb.id),
+    ]);
+    const hasWildcardTarget = targetGrants.some(
+      (g) => g.principalType === "member_role" && g.principalId === "*",
+    );
+    const targetGrantKeys = new Set(
+      targetGrants.map((g) => `${g.principalType}:${g.principalId.toLowerCase()}`),
+    );
+    const ok = subjectGrants.every((sg) => {
+      if (sg.principalType === "user" && sg.principalId === targetDb.createdByUserId) return true;
+      if (hasWildcardTarget) return true;
+      return targetGrantKeys.has(`${sg.principalType}:${sg.principalId.toLowerCase()}`);
+    });
+    scopeDecisionCache.set(targetDbId, ok);
+    return ok;
+  };
+
   let predResult: Awaited<ReturnType<typeof evaluateCoordinationPredicate>>;
   try {
     predResult = await evaluateCoordinationPredicate(requirement.predicate, {
@@ -232,17 +327,52 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       scopeFinalized: recordRequirement.scopeFinalized,
       resolveRecord: async (recordId) => {
         const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
-        if (!loaded) return { record: null, relations: {} };
+        if (!loaded || !(await canSubjectReadDatabase(loaded.row.databaseId))) {
+          return { record: null, relations: {} };
+        }
+        const allowedColumns = [];
+        for (const col of loaded.activeColumns) {
+          if (
+            col.kind !== "relation" ||
+            !col.relationTargetDatabaseId ||
+            (await canSubjectReadDatabase(col.relationTargetDatabaseId))
+          ) {
+            allowedColumns.push(col);
+          }
+        }
         const relations = await loadOneHopRelationsInTx(
           tx,
           companyId,
           loaded.row.id,
-          loaded.activeColumns,
+          allowedColumns,
         );
         return { record: loaded.view, relations };
       },
-      resolveCollection: async (source) =>
-        loadCollectionCanonicalViewsInTx(tx, companyId, subjectView!.id, source),
+      resolveCollection: async (source) => {
+        if (source.kind === "database") {
+          if (!(await canSubjectReadDatabase(source.databaseId))) return [];
+        } else if (source.fromRecordId !== "self") {
+          const [fromRec] = await tx
+            .select({ databaseId: records.databaseId })
+            .from(records)
+            .where(and(eq(records.companyId, companyId), eq(records.id, source.fromRecordId)))
+            .limit(1);
+          if (!fromRec || !(await canSubjectReadDatabase(fromRec.databaseId))) return [];
+        }
+        const views = await loadCollectionCanonicalViewsInTx(
+          tx,
+          companyId,
+          subjectView!.id,
+          source,
+        );
+        const allowedViews: CanonicalRecordView[] = [];
+        for (const v of views) {
+          if (await canSubjectReadDatabase(v.databaseId)) {
+            allowedViews.push(v);
+          }
+        }
+        return allowedViews;
+      },
       resolveIssue: async (issueId): Promise<CanonicalIssueView | null> => {
         const [iss] = await tx
           .select({
@@ -251,11 +381,29 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             title: issues.title,
             status: issues.status,
             assigneeAgentId: issues.assigneeAgentId,
+            visibility: issues.visibility,
+            responsibleUserId: issues.responsibleUserId,
           })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
           .limit(1);
         if (!iss) return null;
+        if (iss.visibility === "private") {
+          const subjectDb = await loadDbMeta(subjectView!.databaseId);
+          if (
+            !subjectDb ||
+            subjectDb.accessMode !== "restricted" ||
+            !subjectDb.createdByUserId ||
+            iss.responsibleUserId !== subjectDb.createdByUserId
+          ) {
+            return null;
+          }
+          const subjectGrants = await loadReadGrants(subjectDb.id);
+          const hasOtherPrincipal = subjectGrants.some(
+            (g) => !(g.principalType === "user" && g.principalId === subjectDb.createdByUserId),
+          );
+          if (hasOtherPrincipal) return null;
+        }
         return {
           id: iss.id,
           identifier: iss.identifier ?? null,
@@ -269,8 +417,11 @@ export async function evaluateRecordRequirementLiveInTx(params: {
           .select({
             rr: recordRequirements,
             reqTitle: requirements.title,
+            recordDatabaseId: records.databaseId,
+            ownerResponsibilityId: requirements.ownerResponsibilityId,
           })
           .from(recordRequirements)
+          .innerJoin(records, eq(records.id, recordRequirements.recordId))
           .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
           .where(
             and(
@@ -279,7 +430,23 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             ),
           )
           .limit(1);
-        if (!found) return null;
+        if (!found || !(await canSubjectReadDatabase(found.recordDatabaseId))) return null;
+        if (
+          found.ownerResponsibilityId &&
+          found.ownerResponsibilityId !== requirement.ownerResponsibilityId
+        ) {
+          const [respRow] = await tx
+            .select({ accessMode: responsibilities.accessMode })
+            .from(responsibilities)
+            .where(
+              and(
+                eq(responsibilities.companyId, companyId),
+                eq(responsibilities.id, found.ownerResponsibilityId),
+              ),
+            )
+            .limit(1);
+          if (respRow?.accessMode === "restricted") return null;
+        }
         return {
           outcome: found.rr.cachedOutcome,
           resolvedAt: found.rr.resolvedAt ?? found.rr.lastReviewedAt ?? null,

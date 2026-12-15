@@ -9,6 +9,7 @@ import { registerPersonCommentWaitWork } from "./services/native-runtime/native-
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
+import { readIdleCoordinationSchedule } from "./services/coordination/event-triggers.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime/native-runtime-response-delivery.js";
@@ -2141,6 +2142,13 @@ async function startServerWithDatabaseTeardown(
       });
       idleDeadlineOwners.quota = bindIdleDeadlineOwner(scheduled.monitors.reconciliationSnapshot, readIdleQuotaSchedule,
         snapshot => ({ issueWaits: snapshot.issueWaits }));
+      if (scheduled.coordination) {
+        idleDeadlineOwners.coordination = bindIdleDeadlineOwner(
+          scheduled.coordination.reconciliationSnapshot,
+          readIdleCoordinationSchedule,
+          () => ({ coverage: { kind: "coordination_deadlines" } }),
+        );
+      }
       trackHeartbeatSchedulerWork(Promise.all([
         scheduled.timers.ready,
         scheduled.monitors.ready,

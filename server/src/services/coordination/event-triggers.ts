@@ -22,7 +22,13 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import {
+  idleDeadlineRowLimit,
+  isFutureIdleDeadline,
+  type IdleDeadlineSnapshot,
+} from "../idle-deadline-types.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import {
   assertDatabasePermission,
@@ -210,6 +216,28 @@ export async function upsertRoutineEventTrigger(
         .returning();
       if (!updated) throw notFound("Routine event trigger not found");
       saved = updated;
+      if (saved.enabled) {
+        let hasPendingFlush = saved.nextFlushAt !== null;
+        if (!hasPendingFlush) {
+          const [buffered] = await tx
+            .select({ id: routineTriggerEventBuffer.id })
+            .from(routineTriggerEventBuffer)
+            .where(eq(routineTriggerEventBuffer.triggerId, saved.id))
+            .limit(1);
+          if (buffered) {
+            const [withFlush] = await tx
+              .update(routineEventTriggers)
+              .set({ nextFlushAt: now, updatedAt: now })
+              .where(eq(routineEventTriggers.id, saved.id))
+              .returning();
+            if (withFlush) saved = withFlush;
+            hasPendingFlush = true;
+          }
+        }
+        if (hasPendingFlush) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, routine.companyId);
+        }
+      }
     } else {
       const [inserted] = await tx
         .insert(routineEventTriggers)
@@ -499,6 +527,100 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
       now,
     });
   }
+}
+
+export async function readIdleCoordinationSchedule(
+  tx: Pick<Db, "select">,
+  now: number,
+  owner: () => DeadlineReconciliationSnapshot,
+): Promise<IdleDeadlineSnapshot> {
+  const before = owner();
+  if (!before.reconciled || !Number.isFinite(now)) {
+    return { blocked: true, state: before, deadlines: [] };
+  }
+
+  const reqRows = await tx
+    .select({
+      id: recordRequirements.id,
+      companyId: recordRequirements.companyId,
+      companyStatus: companies.status,
+      revision: sql<string>`${recordRequirements}.xmin::text`,
+      nextEvalAt: recordRequirements.nextEvalAt,
+    })
+    .from(recordRequirements)
+    .innerJoin(companies, eq(companies.id, recordRequirements.companyId))
+    .where(isNotNull(recordRequirements.nextEvalAt))
+    .orderBy(asc(recordRequirements.id))
+    .limit(idleDeadlineRowLimit + 1);
+
+  const trigRows = await tx
+    .select({
+      id: routineEventTriggers.id,
+      companyId: routineEventTriggers.companyId,
+      companyStatus: companies.status,
+      routineStatus: routines.status,
+      revision: sql<string>`${routineEventTriggers}.xmin::text`,
+      enabled: routineEventTriggers.enabled,
+      nextFlushAt: routineEventTriggers.nextFlushAt,
+      hasBufferedEvents: sql<boolean>`EXISTS (
+        SELECT 1 FROM ${routineTriggerEventBuffer}
+        WHERE ${routineTriggerEventBuffer.triggerId} = ${routineEventTriggers.id}
+      )`,
+    })
+    .from(routineEventTriggers)
+    .innerJoin(companies, eq(companies.id, routineEventTriggers.companyId))
+    .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
+    .where(eq(routineEventTriggers.enabled, true))
+    .orderBy(asc(routineEventTriggers.id))
+    .limit(idleDeadlineRowLimit + 1);
+
+  const rawState = { requirements: reqRows, triggers: trigRows };
+  if (reqRows.length > idleDeadlineRowLimit || trigRows.length > idleDeadlineRowLimit) {
+    return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+  }
+
+  const deadlines: number[] = [];
+  for (const row of reqRows) {
+    if (!["active", "paused", "archived"].includes(row.companyStatus)) {
+      return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+    }
+    if (row.companyStatus !== "active") continue;
+    const at = row.nextEvalAt?.getTime() ?? NaN;
+    if (!isFutureIdleDeadline(at, now)) {
+      return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+    }
+    deadlines.push(at);
+  }
+
+  for (const row of trigRows) {
+    if (!["active", "paused", "archived"].includes(row.companyStatus)) {
+      return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+    }
+    if (!["active", "paused", "archived"].includes(row.routineStatus)) {
+      return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+    }
+    if (row.companyStatus !== "active" || row.routineStatus !== "active" || !row.enabled) {
+      continue;
+    }
+    if (row.nextFlushAt === null) {
+      if (row.hasBufferedEvents) {
+        return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+      }
+      continue;
+    }
+    const at = row.nextFlushAt.getTime();
+    if (!isFutureIdleDeadline(at, now)) {
+      return { blocked: true, state: { owner: before, ...rawState }, deadlines: [] };
+    }
+    deadlines.push(at);
+  }
+
+  const after = owner();
+  return {
+    blocked: !after.reconciled || after.revision !== before.revision,
+    state: { owner: before, ...rawState },
+    deadlines,
+  };
 }
 
 export function coordinationDeadlinesService(

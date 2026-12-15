@@ -18,6 +18,13 @@ import { z } from "zod";
 import { forbidden, notFound, unauthorized } from "../errors.js";
 import {
   accessService,
+  heartbeatService,
+  issueService,
+  logActivity,
+  resolveRecordServiceActor,
+  routineService,
+} from "../services/index.js";
+import {
   attachDatabaseToResponsibility,
   createCoordinatedTasks,
   decideRecordReview,
@@ -25,25 +32,20 @@ import {
   detachDatabaseFromResponsibility,
   getRequirement,
   getResponsibilityCoordinationOverview,
-  heartbeatService,
   inspectWorkFrontier,
-  issueService,
   listDatabaseRequirementRules,
   listRecordRequirements,
   listRequirements,
   listRoutineEventTriggersForRoutinesInTx,
-  logActivity,
   putDatabaseRequirementRules,
   putResponsibilityPermissions,
   putResponsibilityStandards,
   requestRecordReview,
-  resolveRecordServiceActor,
-  routineService,
   setRecordRequirements,
   updateRequirement,
   upsertRequirement,
   upsertRoutineEventTrigger,
-} from "../services/index.js";
+} from "../services/coordination/index.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";

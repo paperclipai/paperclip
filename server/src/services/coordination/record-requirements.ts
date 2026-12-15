@@ -1,6 +1,8 @@
 import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import {
   databaseRequirementRules,
+  issues,
+  recordColumns,
   recordRequirements,
   records,
   requirements,
@@ -11,7 +13,9 @@ import {
 } from "@paperclipai/db";
 import {
   humanizeCelFragment,
+  inspectAndValidateCelExpression,
   segmentsToPlainText,
+  type CoordinationPredicate,
   type DatabaseRequirementRuleDto,
   type PutDatabaseRequirementRulesInput,
   type RecordRequirementDto,
@@ -19,9 +23,11 @@ import {
   type SetRecordRequirementsInput,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../../errors.js";
+import { issueReadSqlCondition } from "../authorization.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import {
   assertDatabasePermission,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "../records/common.js";
@@ -44,6 +50,169 @@ import {
   filterReadableDatabaseIdsInTx,
   filterReadableResponsibilityIdsInTx,
 } from "./responsibility-access.js";
+
+export async function assertPredicateReferencedResourcesReadableInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  predicate: CoordinationPredicate | null | undefined;
+  subjectDatabaseIds?: ReadonlyArray<string | null | undefined>;
+  actor?: RecordServiceActor;
+}): Promise<void> {
+  const { tx, companyId, predicate, actor } = params;
+  if (!predicate || !actor) return;
+
+  const checkedDbIds = new Set<string>();
+  const ensureDbReadable = async (dbRef: string) => {
+    if (checkedDbIds.has(dbRef)) return;
+    const dbRow = await resolveDatabaseOrThrow(tx, companyId, dbRef, { includeArchived: true });
+    if (!checkedDbIds.has(dbRow.id)) {
+      await assertDatabasePermission(tx, dbRow, actor, "read");
+      checkedDbIds.add(dbRow.id);
+    }
+    checkedDbIds.add(dbRef);
+  };
+
+  const ensureRelationColsReadable = async (dbIds: readonly string[], relKeys: readonly string[]) => {
+    if (dbIds.length === 0 || relKeys.length === 0) return;
+    const cols = await tx
+      .select({ relationTargetDatabaseId: recordColumns.relationTargetDatabaseId })
+      .from(recordColumns)
+      .where(
+        and(
+          eq(recordColumns.companyId, companyId),
+          inArray(recordColumns.databaseId, [...dbIds]),
+          eq(recordColumns.kind, "relation"),
+          inArray(recordColumns.key, [...relKeys]),
+          isNull(recordColumns.archivedAt),
+        ),
+      );
+    for (const col of cols) {
+      if (col.relationTargetDatabaseId) {
+        await ensureDbReadable(col.relationTargetDatabaseId);
+      }
+    }
+  };
+
+  const subjectDbIds = [
+    ...new Set((params.subjectDatabaseIds ?? []).filter((id): id is string => Boolean(id))),
+  ];
+
+  const visit = async (pred: CoordinationPredicate): Promise<void> => {
+    switch (pred.kind) {
+      case "record": {
+        let targetDbIds = subjectDbIds;
+        if (pred.recordId !== "self") {
+          const [rec] = await tx
+            .select({ databaseId: records.databaseId })
+            .from(records)
+            .where(and(eq(records.companyId, companyId), eq(records.id, pred.recordId)))
+            .limit(1);
+          if (rec) {
+            await ensureDbReadable(rec.databaseId);
+            targetDbIds = [rec.databaseId];
+          }
+        }
+        const inspected = inspectAndValidateCelExpression(pred.cel);
+        if (inspected.referencedRelationKeys.length > 0) {
+          await ensureRelationColsReadable(targetDbIds, inspected.referencedRelationKeys);
+        }
+        return;
+      }
+      case "collection": {
+        if (pred.source.kind === "database") {
+          await ensureDbReadable(pred.source.databaseId);
+        } else {
+          let fromDbIds = subjectDbIds;
+          if (pred.source.fromRecordId !== "self") {
+            const [fromRec] = await tx
+              .select({ databaseId: records.databaseId })
+              .from(records)
+              .where(
+                and(eq(records.companyId, companyId), eq(records.id, pred.source.fromRecordId)),
+              )
+              .limit(1);
+            if (fromRec) {
+              await ensureDbReadable(fromRec.databaseId);
+              fromDbIds = [fromRec.databaseId];
+            }
+          }
+          await ensureRelationColsReadable(fromDbIds, [pred.source.columnKey]);
+        }
+        return;
+      }
+      case "task": {
+        const readCond = await issueReadSqlCondition(
+          tx as unknown as Db,
+          toAuthorizationActorForRecords(actor, companyId),
+        );
+        const [iss] = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, pred.issueId)))
+          .limit(1);
+        if (iss) {
+          const [allowed] = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.companyId, companyId), eq(issues.id, pred.issueId), readCond))
+            .limit(1);
+          if (!allowed) {
+            throw forbidden("Referenced task is outside actor read permissions");
+          }
+        }
+        return;
+      }
+      case "requirement": {
+        const [found] = await tx
+          .select({
+            databaseId: records.databaseId,
+            ownerResponsibilityId: requirements.ownerResponsibilityId,
+          })
+          .from(recordRequirements)
+          .innerJoin(records, eq(records.id, recordRequirements.recordId))
+          .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+          .where(
+            and(
+              eq(recordRequirements.companyId, companyId),
+              eq(recordRequirements.id, pred.recordRequirementId),
+            ),
+          )
+          .limit(1);
+        if (found) {
+          await ensureDbReadable(found.databaseId);
+          if (found.ownerResponsibilityId) {
+            await assertResponsibilityCoordinationAccessInTx({
+              tx,
+              responsibilityId: found.ownerResponsibilityId,
+              companyId,
+              actor,
+              action: "read",
+            });
+          }
+        }
+        return;
+      }
+      case "time": {
+        if (pred.afterRequirement) {
+          await visit({
+            kind: "requirement",
+            recordRequirementId: pred.afterRequirement.recordRequirementId,
+          });
+        }
+        return;
+      }
+      case "all":
+      case "any":
+        for (const child of pred.predicates) await visit(child);
+        return;
+      case "not":
+        await visit(pred.predicate);
+        return;
+    }
+  };
+
+  await visit(predicate);
+}
 
 export async function listRecordRequirements(
   db: Db,
@@ -257,6 +426,13 @@ export async function setRecordRequirements(
           .returning();
         targetRr = updatedRr!;
       } else {
+        await assertPredicateReferencedResourcesReadableInTx({
+          tx,
+          companyId,
+          predicate: reqRow.predicate,
+          subjectDatabaseIds: [database.id],
+          actor,
+        });
         const [insertedRr] = await tx
           .insert(recordRequirements)
           .values({
@@ -479,11 +655,20 @@ export async function putDatabaseRequirementRules(
     if (input.rules.length > 0) {
       const reqIds = [...new Set(input.rules.map((r) => r.requirementId))];
       const foundReqs = await tx
-        .select({ id: requirements.id })
+        .select({ id: requirements.id, predicate: requirements.predicate })
         .from(requirements)
         .where(and(eq(requirements.companyId, companyId), inArray(requirements.id, reqIds)));
       if (foundReqs.length !== reqIds.length) {
         throw notFound("One or more referenced requirements were not found in this company");
+      }
+      for (const req of foundReqs) {
+        await assertPredicateReferencedResourcesReadableInTx({
+          tx,
+          companyId,
+          predicate: req.predicate,
+          subjectDatabaseIds: [database.id],
+          actor,
+        });
       }
 
       const respIds = [

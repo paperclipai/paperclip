@@ -24,7 +24,14 @@ import { coordinationRoutes } from "../routes/coordination.js";
 import { recordRoutes } from "../routes/records.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { approvalService } from "../services/approvals.js";
-import { coordinationDeadlinesService } from "../services/coordination/index.js";
+import {
+  coordinationDeadlinesService,
+  readIdleCoordinationSchedule,
+} from "../services/coordination/index.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
+import { bindIdleDeadlineOwner } from "../services/idle-deadline-owner.js";
+import { routineService } from "../services/routines.js";
 import { callCoordinationTool } from "../services/routine-tools.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
@@ -1585,10 +1592,304 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .from(issues)
       .where(eq(issues.originId, secretPeerRrId));
     expect(secretPeerTask?.visibility).toBe("private");
+    expect(secretPeerTask?.responsibleUserId).toBe(ownerUserId);
     expect(secretPeerTask?.title).not.toContain("VP Engineering Offer Package");
     expect(secretPeerTask?.description).not.toContain("VP Engineering Offer Package");
     expect(secretPeerTask?.description).not.toContain("hr/confidential-comp");
     expect(secretPeerTask?.description).not.toContain("Sensitive salary figures");
     expect(secretPeerTask?.description).not.toContain("Secret comp band rubric");
+
+    // 16. Agent caller requesting peer review on a restricted record still succeeds with
+    // responsibleUserId pinned to the restricted database creator via trustExplicitResponsibleUserId.
+    const secretCompRec2 = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${restrictedPeerDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "comp-staff", title: "Staff Engineer Offer Package" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${restrictedPeerDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: reviewerAgentId,
+            canRead: true,
+            canCreate: false,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const agentPeerRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${secretCompRec2.body.record.id}/reviews/request`)
+      .set("authorization", `Bearer ${reviewerAgentToken}`)
+      .send({ requirementKeys: ["comp_peer_audit"] })
+      .expect(200);
+    const agentPeerRrId = agentPeerRes.body.requirements[0].id as string;
+    const [agentPeerTask] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.originId, agentPeerRrId));
+    expect(agentPeerTask?.visibility).toBe("private");
+    expect(agentPeerTask?.responsibleUserId).toBe(ownerUserId);
+
+    // 17. Predicates referencing restricted records fail closed on unauthorized creation (403)
+    // AND never expose restricted titles or column outcomes on open databases!
+    const openProbeDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "ops/public-probes", name: "Public Probes", columns: [] })
+      .expect(201);
+    const openProbeRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openProbeDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "probe-1", title: "Public Probe Record" })
+      .expect(201);
+    // Unauthorized agent (unprivAgentToken has NO read grant on restrictedPeerDb) cannot create a requirement
+    // referencing secretCompRec.body.record.id!
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("authorization", `Bearer ${unprivAgentToken}`)
+      .send({
+        scope: "record_local",
+        localRecordId: openProbeRec.body.record.id,
+        key: "exfil_probe",
+        title: "Probe restricted record",
+        kind: "state",
+        strength: "expected",
+        predicate: {
+          kind: "record",
+          recordId: secretCompRec.body.record.id,
+          cel: 'r.title == "VP Engineering Offer Package"',
+        },
+      })
+      .expect(403);
+    // Even if the owner creates a requirement on an open record referencing a restricted record,
+    // evaluation on the open record treats the cross-scope restricted target as not found (zero title/value leak)!
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: openProbeRec.body.record.id,
+        key: "owner_cross_scope_ref",
+        title: "Cross-scope reference",
+        kind: "state",
+        strength: "expected",
+        predicate: {
+          kind: "record",
+          recordId: secretCompRec.body.record.id,
+          cel: 'r.title == "VP Engineering Offer Package"',
+        },
+      })
+      .expect(201);
+    const openProbeReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${openProbeRec.body.record.id}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    expect(openProbeReqs.body.requirements[0].outcome).toBe("unmet");
+    expect(openProbeReqs.body.requirements[0].reason).not.toContain("VP Engineering Offer Package");
+
+    // 18. Shared responsibility edits & deletes honor responsibility_permissions when enableRecords === true
+    const sharedRespRes = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Shared Launch Coordination", status: "active" })
+      .expect(201);
+    const sharedRespId = sharedRespRes.body.id as string;
+    await request(app)
+      .put(`/api/responsibilities/${sharedRespId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: memberUserId,
+            canRead: true,
+            canEdit: true,
+            canManage: false,
+          },
+        ],
+      })
+      .expect(200);
+    // Granted editor (memberUserId) can edit title and status via PATCH /api/responsibilities/:id!
+    const patchedByMember = await request(app)
+      .patch(`/api/responsibilities/${sharedRespId}`)
+      .set("x-test-user-id", memberUserId)
+      .send({ title: "Shared Launch Coordination (Edited)", status: "let_go" })
+      .expect(200);
+    expect(patchedByMember.body.title).toBe("Shared Launch Coordination (Edited)");
+    expect(patchedByMember.body.status).toBe("let_go");
+    // Editor without canManage cannot delete (403); viewerUserId without read grant gets 403!
+    await request(app)
+      .delete(`/api/responsibilities/${sharedRespId}`)
+      .set("x-test-user-id", memberUserId)
+      .expect(403);
+    await request(app)
+      .patch(`/api/responsibilities/${sharedRespId}`)
+      .set("x-test-user-id", viewerUserId)
+      .send({ title: "Unauthorized Edit" })
+      .expect(403);
+    // Grant canManage to memberUserId -> DELETE /api/responsibilities/:id succeeds!
+    await request(app)
+      .put(`/api/responsibilities/${sharedRespId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: memberUserId,
+            canRead: true,
+            canEdit: true,
+            canManage: true,
+          },
+        ],
+      })
+      .expect(200);
+    await request(app)
+      .delete(`/api/responsibilities/${sharedRespId}`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+
+    // 19. Re-enabling a routine event trigger (and resuming a paused routine) notifies coordinationDeadlines,
+    // and idle sleep safety accounts for pending coordination deadlines!
+    const [resumeRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Event Trigger Resume Routine",
+        description: "Test resume wakeup",
+        assigneeAgentId: writerAgentId,
+        status: "active",
+        priority: "medium",
+        createdByUserId: ownerUserId,
+        responsibleUserId: ownerUserId,
+      })
+      .returning();
+    const trigCreated = await request(app)
+      .post(`/api/routines/${resumeRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "record_event",
+        enabled: true,
+        watchDatabaseId: openProbeDb.body.id,
+        eventTypes: ["created"],
+        batchWindowSeconds: 60,
+        maxBatchSize: 10,
+      })
+      .expect(201);
+    // Buffer an event while enabled, then disable the trigger
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openProbeDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "probe-2", title: "Buffered While Active" })
+      .expect(201);
+    await request(app)
+      .post(`/api/routines/${resumeRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        triggerId: trigCreated.body.trigger.id,
+        kind: "record_event",
+        enabled: false,
+        watchDatabaseId: openProbeDb.body.id,
+        eventTypes: ["created"],
+        batchWindowSeconds: 60,
+        maxBatchSize: 10,
+      })
+      .expect(201);
+
+    let coordNotifyCount = 0;
+    const unsubCoord = subscribeDeliveryWork(db, DELIVERY_QUEUES.coordinationDeadlines, () => {
+      coordNotifyCount += 1;
+    });
+    try {
+      // Re-enabling trigger with buffered events notifies coordinationDeadlines!
+      await request(app)
+        .post(`/api/routines/${resumeRoutine!.id}/event-triggers`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          triggerId: trigCreated.body.trigger.id,
+          kind: "record_event",
+          enabled: true,
+          watchDatabaseId: openProbeDb.body.id,
+          eventTypes: ["created"],
+          batchWindowSeconds: 60,
+          maxBatchSize: 10,
+        })
+        .expect(201);
+      expect(coordNotifyCount).toBeGreaterThanOrEqual(1);
+
+      // Pause then resume routine via routineService.update -> notifies coordinationDeadlines!
+      const routinesSvc = routineService(db);
+      await routinesSvc.update(
+        resumeRoutine!.id,
+        { status: "paused" },
+        { userId: ownerUserId },
+      );
+      const beforeResumeCount = coordNotifyCount;
+      await routinesSvc.update(
+        resumeRoutine!.id,
+        { status: "active" },
+        { userId: ownerUserId },
+      );
+      expect(coordNotifyCount).toBeGreaterThan(beforeResumeCount);
+    } finally {
+      unsubCoord();
+    }
+
+    // Idle sleep safety: readIdleCoordinationSchedule reports future deadline when reconciled,
+    // and blocks when overdue; readIdleSleepSafety blocks when pending coordination deadlines exist without owner proof!
+    const snapshotFuture = await readIdleCoordinationSchedule(
+      db,
+      Date.now() - 5_000,
+      () => ({ revision: "rev-1", reconciled: true }),
+    );
+    expect(snapshotFuture.blocked).toBe(false);
+    expect(snapshotFuture.deadlines.length).toBeGreaterThanOrEqual(1);
+
+    const snapshotOverdue = await readIdleCoordinationSchedule(
+      db,
+      Date.now() + 120_000,
+      () => ({ revision: "rev-1", reconciled: true }),
+    );
+    expect(snapshotOverdue.blocked).toBe(true);
+
+    const holdOwnerId = randomUUID();
+    const drainNow = Date.now();
+    const drainHold = () => ({
+      ownerId: holdOwnerId,
+      draining: true,
+      startedAt: new Date(drainNow - 1_000),
+      expiresAt: new Date(drainNow + 300_000),
+      activeRuns: 0,
+      pendingWakes: 0,
+    });
+    const sleepWithoutOwner = await readIdleSleepSafety(
+      db,
+      drainHold,
+      () => drainNow,
+      holdOwnerId,
+      async () => "none",
+      undefined,
+      undefined,
+      false,
+      false,
+      {
+        deadlineOwners: {
+          coordination: bindIdleDeadlineOwner(
+            () => ({ revision: "rev-1", reconciled: true }),
+            readIdleCoordinationSchedule,
+            () => ({ coverage: { kind: "coordination_deadlines" } }),
+          ),
+        },
+      },
+    );
+    expect(sleepWithoutOwner.backgroundWork).toBe("present");
   });
 });

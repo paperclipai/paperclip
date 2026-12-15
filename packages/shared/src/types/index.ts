@@ -1246,4 +1246,3 @@ export * from "./agent-lifecycle.js";
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
 export * from "./records.js";
-export * from "./coordination.js";

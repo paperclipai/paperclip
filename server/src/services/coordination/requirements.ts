@@ -36,6 +36,7 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { assertPredicateReferencedResourcesReadableInTx } from "./record-requirements.js";
 import {
   assertAgentCannotWeakenProtectedRequirement,
   defaultRequirementScopeFinalized,
@@ -550,6 +551,13 @@ export async function upsertRequirement(
       blocksWhenCel: input.blocksWhenCel ?? null,
       predicate: input.predicate ?? null,
     });
+    await assertPredicateReferencedResourcesReadableInTx({
+      tx,
+      companyId,
+      predicate: input.predicate,
+      subjectDatabaseIds: [requirementSubjectDbId],
+      actor,
+    });
 
     let existing: RequirementRow | undefined;
     if (input.requirementId) {
@@ -889,6 +897,13 @@ export async function updateRequirement(
           subjectDatabaseIds,
           blocksWhenCel: blocksToCheck,
           predicate: predicateToCheck,
+        });
+        await assertPredicateReferencedResourcesReadableInTx({
+          tx,
+          companyId,
+          predicate: predicateToCheck,
+          subjectDatabaseIds,
+          actor,
         });
       }
     }

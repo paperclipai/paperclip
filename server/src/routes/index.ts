@@ -8,7 +8,6 @@ export { folderRoutes } from "./folders.js";
 export { summarySlotRoutes } from "./summary-slots.js";
 export { statusCardRoutes } from "./status-cards.js";
 export { recordRoutes } from "./records.js";
-export { coordinationRoutes } from "./coordination.js";
 export { teamsCatalogRoutes } from "./teams-catalog.js";
 export { agentRoutes } from "./agents.js";
 export { projectRoutes } from "./projects.js";

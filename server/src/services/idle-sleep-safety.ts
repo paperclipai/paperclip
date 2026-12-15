@@ -213,6 +213,16 @@ const WORK_CHECKS = [
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
     AND (${passiveBoardRecovery('a')}) IS NOT TRUE`),
   workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
+  workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
+    JOIN companies c ON c.id = rr.company_id
+    WHERE c.status <> 'archived' AND rr.next_eval_at IS NOT NULL
+    UNION ALL
+    SELECT 1 FROM routine_event_triggers t
+    JOIN companies c ON c.id = t.company_id
+    JOIN routines r ON r.id = t.routine_id
+    WHERE c.status <> 'archived' AND t.enabled = true AND r.status NOT IN ('paused', 'archived')
+      AND (t.next_flush_at IS NOT NULL OR EXISTS (
+        SELECT 1 FROM routine_trigger_event_buffer b WHERE b.trigger_id = t.id))`),
   workCheck("external_objects", `SELECT 1 FROM external_objects WHERE NOT is_terminal OR next_refresh_at IS NOT NULL`),
   // Login history keeps its provider reference after teardown. A terminal
   // label alone is insufficient: require a finished, unclaimed session and
