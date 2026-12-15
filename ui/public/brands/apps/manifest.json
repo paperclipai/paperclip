@@ -62,6 +62,13 @@
       ]
     },
     {
+      "slug": "apify",
+      "provider": "Apify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/apify.svg",
+      "sourceUrl": "https://docs.apify.com/img/apify_logo.svg"
+    },
+    {
       "slug": "apollo",
       "provider": "Apollo",
       "catalogVisible": true,
@@ -98,6 +105,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/aws.svg",
       "darkAsset": "/brands/apps/aws-dark.svg"
+    },
+    {
+      "slug": "axiom",
+      "provider": "Axiom",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/axiom.svg",
+      "darkAsset": "/brands/apps/axiom-dark.svg"
     },
     {
       "slug": "basecamp",
@@ -164,6 +178,12 @@
       "localAsset": "/brands/apps/browser-use.svg",
       "sourceUrl": "https://browser-use.com/logo-primary.svg",
       "retrievedAt": "2026-09-29"
+    },
+    {
+      "slug": "browserbase",
+      "provider": "Browserbase",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/browserbase.svg"
     },
     {
       "slug": "buffer",
@@ -316,6 +336,12 @@
       "localAsset": "/brands/apps/datadog.png"
     },
     {
+      "slug": "dataforseo",
+      "provider": "DataForSEO",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dataforseo.png"
+    },
+    {
       "slug": "daytona",
       "provider": "Daytona",
       "catalogVisible": true,
@@ -340,6 +366,12 @@
       "provider": "Ditto",
       "catalogVisible": true,
       "localAsset": "/brands/apps/ditto.png"
+    },
+    {
+      "slug": "docuseal",
+      "provider": "DocuSeal",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/docuseal.svg"
     },
     {
       "slug": "dovetail",
@@ -371,6 +403,12 @@
       "provider": "Enterpret",
       "catalogVisible": true,
       "localAsset": "/brands/apps/enterpret.png"
+    },
+    {
+      "slug": "eventbrite",
+      "provider": "Eventbrite",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/eventbrite.png"
     },
     {
       "slug": "exa",
@@ -552,6 +590,18 @@
       "localAsset": "/brands/apps/gsc-wizard.png"
     },
     {
+      "slug": "gumroad",
+      "provider": "Gumroad",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/gumroad.svg"
+    },
+    {
+      "slug": "harvest",
+      "provider": "Harvest",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/harvest.svg"
+    },
+    {
       "slug": "honcho",
       "provider": "Honcho",
       "catalogVisible": true,
@@ -678,6 +728,12 @@
       "localAsset": "/brands/apps/local-falcon.png"
     },
     {
+      "slug": "loops",
+      "provider": "Loops",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/loops.png"
+    },
+    {
       "slug": "lusha",
       "provider": "Lusha",
       "catalogVisible": true,
@@ -710,6 +766,13 @@
       "darkAsset": "/brands/apps/manufact-dark.svg"
     },
     {
+      "slug": "mapbox",
+      "provider": "Mapbox",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mapbox.svg",
+      "darkAsset": "/brands/apps/mapbox-dark.svg"
+    },
+    {
       "slug": "mem0",
       "provider": "Mem0",
       "catalogVisible": true,
@@ -729,6 +792,12 @@
       "aliases": [
         "teams"
       ]
+    },
+    {
+      "slug": "mintlify",
+      "provider": "Mintlify",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mintlify.svg"
     },
     {
       "slug": "miro",
@@ -751,6 +820,12 @@
       "darkAsset": "/brands/apps/monday-dark.png"
     },
     {
+      "slug": "mux",
+      "provider": "Mux",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/mux.png"
+    },
+    {
       "slug": "neon",
       "provider": "Neon",
       "catalogVisible": true,
@@ -770,6 +845,13 @@
       "localAsset": "/brands/apps/new-relic.png"
     },
     {
+      "slug": "ngrok",
+      "provider": "ngrok",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ngrok.svg",
+      "darkAsset": "/brands/apps/ngrok-dark.svg"
+    },
+    {
       "slug": "notion",
       "provider": "Notion",
       "catalogVisible": true,
@@ -781,6 +863,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/okara.svg",
       "darkAsset": "/brands/apps/okara-dark.svg"
+    },
+    {
+      "slug": "onesignal",
+      "provider": "OneSignal",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/onesignal.png",
+      "darkAsset": "/brands/apps/onesignal-dark.png"
     },
     {
       "slug": "openai",
@@ -940,6 +1029,12 @@
       "darkAsset": "/brands/apps/sanity-dark.svg"
     },
     {
+      "slug": "sec-edgar",
+      "provider": "SEC EDGAR",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/sec-edgar.svg"
+    },
+    {
       "slug": "sentry",
       "provider": "Sentry",
       "catalogVisible": true,
@@ -1089,10 +1184,29 @@
       "localAsset": "/brands/apps/todoist.svg"
     },
     {
+      "slug": "toggl",
+      "provider": "Toggl Track",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/toggl.svg"
+    },
+    {
       "slug": "trello",
       "provider": "Trello",
       "catalogVisible": true,
       "localAsset": "/brands/apps/trello.svg"
+    },
+    {
+      "slug": "trigger-dev",
+      "provider": "Trigger.dev",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/trigger-dev.png"
+    },
+    {
+      "slug": "turso",
+      "provider": "Turso",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/turso.svg",
+      "darkAsset": "/brands/apps/turso-dark.svg"
     },
     {
       "slug": "twenty",
@@ -1138,6 +1252,12 @@
       "provider": "Windsor.ai",
       "catalogVisible": true,
       "localAsset": "/brands/apps/windsor-ai.png"
+    },
+    {
+      "slug": "wistia",
+      "provider": "Wistia",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/wistia.svg"
     },
     {
       "slug": "wix",
