@@ -1,5 +1,5 @@
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
-import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -67,10 +67,14 @@ export function registerDeferredReceiptWork(
           chatRetryAt: sql<string | null>`${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`}`,
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
-          interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
-            where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
-              and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-              and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+          interruptedLegacy: kind === "deferred"
+            ? sql<boolean>`(${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
+              or ${agentWakeupRequests.payload}->'executionWait' is not null)
+              and exists (select 1 from heartbeat_runs r
+                where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
+                  and r.runtime_mode = 'legacy' and r.status = 'cancelled'
+                  and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`
+            : sql<boolean>`false`,
         };
         const eligible = and(
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
@@ -78,8 +82,9 @@ export function registerDeferredReceiptWork(
           kind === "native" ? and(
             eq(agentWakeupRequests.requestedByActorType, "system"),
             eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
-            inArray(agentWakeupRequests.status, ["queued", "claimed"]), isNull(agentWakeupRequests.runId),
-          ) : and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
+            isNull(agentWakeupRequests.runId),
+          ) : and(sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
             kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
               sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(
               eq(agentWakeupRequests.reason, "task_retry"),
@@ -124,10 +129,15 @@ export function registerDeferredReceiptWork(
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
-            interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
-              where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
-                and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+            interruptedLegacy: kind === "deferred"
+              ? sql<boolean>`${agentWakeupRequests.status} = 'deferred_issue_execution'
+                and (${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
+                  or ${agentWakeupRequests.payload}->'executionWait' is not null)
+                and exists (select 1 from heartbeat_runs r
+                  where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
+                    and r.runtime_mode = 'legacy' and r.status = 'cancelled'
+                    and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`
+              : sql<boolean>`false`,
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
             eq(agentWakeupRequests.id, entry.id)));
           if (!current) return null;

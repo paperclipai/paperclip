@@ -22,4 +22,16 @@ describe("sandboxed parser worker bootstrap", () => {
   it("does not include the unused parse_batch protocol branch", () => {
     expect(getWorkerBootstrapSource()).not.toContain("parse_batch");
   });
+
+  it("starts in a secure context, where caches and indexedDB are getter-only", () => {
+    const scope = Object.create({
+      get caches() { return {}; },
+      get indexedDB() { return {}; },
+    }) as Record<string, unknown>;
+    const run = new Function("self", getWorkerBootstrapSource());
+    expect(() => run(scope)).not.toThrow();
+    expect(scope.caches).toBeUndefined();
+    expect(scope.indexedDB).toBeUndefined();
+    expect(typeof scope.onmessage).toBe("function");
+  });
 });

@@ -357,12 +357,6 @@ function makeAgent(id: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
-function emptyCaseHandoffQuery() {
-  return { where: vi.fn(() => ({
-    orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-  })) };
-}
-
 function createRunContextDb(
   contextSnapshot: Record<string, unknown> = {},
   runAgentOrRows: string | Record<string, unknown>[] = ownerAgentId,
@@ -450,7 +444,6 @@ function createRunContextDb(
               ? [{ id: "inbox-member" }] : []),
           })) };
         }
-        if (getTableName(table) === "case_handoffs") return emptyCaseHandoffQuery();
         if (emptyWakeQueue && getTableName(table) === "agent_wakeup_requests") {
           return buildQuery({}, false, true);
         }
@@ -3682,7 +3675,7 @@ describe("agent issue mutation checkout ownership", () => {
               || (getTableName(table) === "agents" && Object.keys(selection).sort().join(",") === "companyId,id,permissions")) {
               return policyDb.select(selection).from(table);
             }
-            return getTableName(table) === "case_handoffs" ? emptyCaseHandoffQuery() : buildQuery(selection);
+            return buildQuery(selection);
           }),
         })),
       };

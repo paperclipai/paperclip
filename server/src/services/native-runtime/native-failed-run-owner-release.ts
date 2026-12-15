@@ -78,7 +78,7 @@ function abandonedOwnerCondition() {
   return and(
     eq(heartbeatRuns.runtimeMode, "native"),
     inArray(heartbeatRuns.status, RELEASABLE_RUN_STATUSES),
-    eq(nativeRunFinalizations.phase, "observed"),
+    sql`${nativeRunFinalizations.phase} = 'observed'`,
     isNull(nativeRunFinalizations.resultId),
     isNotNull(nativeRunFinalizations.leaseOwner),
     isNotNull(nativeRunFinalizations.leaseExpiresAt),

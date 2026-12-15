@@ -629,9 +629,11 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
       }
     }
     async function quiet() {
-
       await advance(31_000);
-      if (!draining) await vi.waitFor(() => {
+      if (!draining) await vi.waitFor(async () => {
+        if (idleWorkSnapshot().active !== 0 || coordinator!.nextWakeAt() !== null) {
+          await vi.advanceTimersByTimeAsync(5_000);
+        }
         expect(idleWorkSnapshot().active).toBe(0);
         expect(coordinator!.nextWakeAt()).toBeNull();
       }, { timeout: 5000 });

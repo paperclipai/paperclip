@@ -3,6 +3,7 @@ import {
   slackMessageMentionedBot,
 } from "../slack/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
+import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
@@ -58,8 +59,7 @@ type InboundAdmissionInput = {
   scheduledAt: number | null;
   envelope: Pick<InboundEnvelope, "providerEventId" | "addressed" | "eventKind" | "normalized" | "redactedDestinationNormalized" | "githubAutomatic" | "githubIssue">;
 };
-type GatewayAdmissionState = {
-  lost?: DiscordGatewayOwnership;
+type LeasedReceiverAdmissionState = {
   renewed?: { expiresAt: Date; ownership: DiscordGatewayOwnership };
 };
 type InboundAdmissionOptions = {
@@ -71,11 +71,11 @@ type InboundAdmissionOptions = {
   DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: number;
 };
 export function createInboundAdmission(db: Db, options: InboundAdmissionOptions) {
-  const { runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
+  const { runtimeGeneration, credentialFingerprint, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
   const { admitTeamsDestination } = createTeamsDestinationAdmission({ ensureResource });
   const { admitTelegramDestination } = createTelegramDestinationAdmission({ ensureResource });
   const { admitPhotonDestination } = createPhotonDestinationAdmission({ ensureResource });
-  async function admitInboundMessage(input: InboundAdmissionInput, discordGatewayAdmissionState: GatewayAdmissionState) {
+  async function admitInboundMessage(input: InboundAdmissionInput, leasedReceiverState: LeasedReceiverAdmissionState) {
     const { endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope } = input;
     const { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } = envelope;
     return await db.transaction(async (tx) => {
@@ -121,7 +121,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         !staleActivation;
       if (
         endpointAccepting &&
-        leasedChatProvider(endpoint.provider) &&
+        isLeasedChatEndpoint({
+          provider: endpoint.provider,
+          setup: currentEndpoint.setup,
+        }) &&
         runtimeContext &&
         !admittedDeliveryId
       ) {
@@ -130,19 +133,19 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         // locked so a standby takeover cannot be followed by an obsolete
         // callback write. This renews only the exact token that authenticated
         // the callback; generation and credential checks above remain intact.
-        const gatewayOwnership =
+        const receiverOwnership =
           await renewDiscordGatewayOwnershipForMessageAdmission(
             tx,
             endpoint.id,
             runtimeContext,
           );
-        if (gatewayOwnership.kind === "lost") {
-          if (gatewayOwnership.ownership) {
-            discordGatewayAdmissionState.lost = gatewayOwnership.ownership;
-          }
-          return null;
+        if (receiverOwnership.kind === "lost") {
+          return {
+            kind: "lease_lost" as const,
+            ownership: receiverOwnership.ownership,
+          };
         }
-        discordGatewayAdmissionState.renewed = gatewayOwnership;
+        leasedReceiverState.renewed = receiverOwnership;
       }
       let provisionalTeamsSetupReply = false;
       let destinationAccepting = true;
@@ -421,6 +424,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           .where(eq(chatEndpoints.id, endpoint.id));
       }
       return {
+        kind: "admitted" as const,
         accepting,
         candidate: candidate ?? null,
         provisionalTeamsSetupReply,

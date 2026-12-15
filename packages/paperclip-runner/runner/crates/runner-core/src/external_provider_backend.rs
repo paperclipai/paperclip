@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::durable::{
-    create_private_temporary_file, open_private_regular_file, verify_private_directory, Command,
-    CommandExecution, CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority,
-    PolledEvent,
+    create_private_temporary_file, open_private_regular_file, validate_external_assignment_payload,
+    verify_private_directory, Command, CommandExecution, CommandExecutor, DurableRunnerConfig,
+    DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::provider_bridge::{
     semantic_value_digest, AuthorizedToolSet, ProviderToolBridge, ToolResult,
@@ -901,13 +901,15 @@ impl ExternalCommandExecutor {
                 if s.lifecycle != "open" {
                     return Err(invalid("Dot cannot start another active assignment"));
                 }
+                let assignment = json!({"binding":s.binding(),"text":text,
+                    "instructions":s.descriptor.instructions,"acceptByUnixMs":s.descriptor.accept_by_unix_ms,
+                    "expiresAtUnixMs":s.descriptor.expires_at_unix_ms,"completionContract":s.completion_contract,
+                    "tools":s.tools.authorized_tools().collect::<Vec<_>>()});
+                validate_external_assignment_payload(&assignment, self.config.max_frame_bytes)?;
                 s.tools.prepare_turn().map_err(|e| invalid(e.to_string()))?;
                 s.lifecycle = "offered".to_owned();
                 s.text = Some(text.to_owned());
-                s.push("external_provider.dispatch_requested", json!({"binding":s.binding(),"text":text,
-                    "instructions":s.descriptor.instructions,"acceptByUnixMs":s.descriptor.accept_by_unix_ms,
-                    "expiresAtUnixMs":s.descriptor.expires_at_unix_ms,"completionContract":s.completion_contract,
-                    "tools":s.tools.authorized_tools().collect::<Vec<_>>()}))?;
+                s.push("external_provider.dispatch_requested", assignment)?;
                 Ok(json!({"status":"offered","providerTurnId":s.turn_id}))
             }
             "session.snapshot" => {
@@ -1115,6 +1117,11 @@ mod tests {
         path: &std::path::Path,
         codec: ExternalProviderCodec,
     ) -> ExternalCommandExecutor {
+        let mut executor = open_codec(path, codec);
+        call(&mut executor, "turn.start", json!({"text":"Save a report"}));
+        executor
+    }
+    fn open_codec(path: &std::path::Path, codec: ExternalProviderCodec) -> ExternalCommandExecutor {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1146,9 +1153,43 @@ mod tests {
             "completionContract":{"revision":"contract-1","criterionIds":["criterion-1"]},"authorizedTools":catalog}),
         );
         call(&mut executor, "session.open", json!({}));
-        call(&mut executor, "turn.start", json!({"text":"Save a report"}));
         executor
     }
+
+    #[test]
+    fn oversized_assignment_leaves_the_provider_open_without_a_mailbox_offer() {
+        let temp = TestDirectory::new();
+        let mut executor = open_codec(&temp.0, ExternalProviderCodec::Dot);
+        executor.config.max_frame_bytes = 65_536;
+        executor.state.as_mut().unwrap().descriptor.instructions = "I".repeat(20_000);
+        executor.save().unwrap();
+
+        let rejected = executor
+            .execute(&command("turn.start", json!({"text": "X".repeat(20_000)})))
+            .unwrap_err();
+        assert!(rejected
+            .to_string()
+            .contains("secure transport frame limit"));
+        executor.restore().unwrap();
+        assert_eq!(executor.state.as_ref().unwrap().lifecycle, "open");
+        assert!(!executor
+            .poll_events()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "external_provider.dispatch_requested"));
+
+        call(
+            &mut executor,
+            "turn.start",
+            json!({"text": "A short request"}),
+        );
+        assert!(executor
+            .poll_events()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "external_provider.dispatch_requested"));
+    }
+
     fn accept(executor: &mut DotCommandExecutor) {
         call(
             executor,

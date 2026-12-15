@@ -1,3 +1,4 @@
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -15,7 +16,6 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
-import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -272,7 +272,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableMemoryConnectors: parsed.data.enableMemoryConnectors ?? false,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
-      enableCases: parsed.data.enableCases ?? false,
+      enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
@@ -288,6 +288,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableSummaries: parsed.data.enableSummaries ?? false,
       enableStatusCards: parsed.data.enableStatusCards ?? false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
+      enableRecords: parsed.data.enableRecords ?? false,
       enableDecisions: parsed.data.enableDecisions ?? false,
       enableFastResponses: parsed.data.enableFastResponses ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
@@ -335,8 +336,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMemoryConnectors: false,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
+    enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
-    enableCases: false,
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,
@@ -352,6 +353,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableSummaries: false,
     enableStatusCards: false,
     enableResponsibilities: false,
+    enableRecords: false,
     enableDecisions: false,
     enableFastResponses: false,
     enableGoalsSidebarLink: false,
@@ -466,7 +468,7 @@ export function applyCloudCatalogDefaults(
  *
  * `updateExperimental` persists the whole normalized object, and the schema
  * normalizes an omitted flag to its self-hosted default. Without this step an
- * unrelated experimental write (say, turning on Cases) would store
+ * unrelated experimental write (say, turning on Decisions) would store
  * `enableNativeRunner: true` or `enableChatConnectors: false` on a managed
  * instance whose tenant row had never mentioned the flag; every later read
  * would then treat the stored boolean as an explicit tenant choice and stop
@@ -507,7 +509,7 @@ export function stripCloudCatalogDefaultEchoes(
   return result as Partial<InstanceExperimentalSettings>;
 }
 
-export function instanceSettingsService(db: Db, options: InstanceSettingsServiceOptions = {}) {
+export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
   const managedConfig = getManagedInstanceConfig(options.runtimeEnv ?? process.env);
@@ -698,6 +700,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       const [updated] = await db.transaction(async tx => {
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
+        await notifyPluginAvailability(tx);
         if (patch.enableMcpTasks !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpClientMirror);
@@ -727,7 +730,6 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
           await notifyNativeResultCommit(tx);
           await notifyNativeWorkspaceFinalization(tx);
         }
-        if (patch.enableChatConnectors !== undefined) await notifyVoiceChange(tx);
         await notifyToolConnectionHealth(tx, "*");
         return tx
           .update(instanceSettings)

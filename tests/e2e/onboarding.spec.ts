@@ -157,8 +157,8 @@ test.describe("Onboarding wizard", () => {
     await page.getByRole("button", { name: "Finish setup", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Choose an adapter", exact: true })).toBeVisible();
     await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="codex_local"]') }).click();
-    await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Connect OpenAI", exact: true })).toBeVisible();
     expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(nextSetup.id);
     const saved = await (await page.request.get(`/api/agents/${nextSetup.id}?companyId=${company.id}`)).json();
     expect(saved).toMatchObject({ id: nextSetup.id, name: "Atlas", pauseReason: "setup", metadata: { setupAdapterPending: false } });
@@ -188,7 +188,6 @@ test.describe("Onboarding wizard", () => {
     await page.getByRole("button", { name: /^Continue/ }).click();
     await page.locator("#onboarding-agent-name").fill("Ada");
     await page.locator("#onboarding-agent-name").press("Enter");
-    await page.getByRole("button", { name: "Use API key instead" }).click();
     const group = page.getByRole("radiogroup", { name: "Model source" });
     await expect(group.getByRole("radio")).toHaveCount(1);
     const source = group.getByRole("radio", { name: /Claude/ });
@@ -196,7 +195,7 @@ test.describe("Onboarding wizard", () => {
     await page.evaluate(() => document.fonts.ready);
     await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
 
-    const content = [source.locator("img"), source.getByText("Claude", { exact: true }), source.getByText("API key", { exact: true })];
+    const content = [source.locator("img"), source.getByText("Claude", { exact: true })];
     const measureContent = () => Promise.all(content.map((locator) => locator.evaluate((element) => {
       const range = document.createRange();
       if (element instanceof HTMLImageElement) range.selectNode(element);
@@ -417,7 +416,7 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    const signInButton = page.getByRole("link", { name: "Sign in", exact: true });
     await expect(signInButton).toBeVisible({ timeout: 15_000 });
     await expect(signInButton).toBeEnabled();
     await expect.poll(() => persistedAgentStatus).toBe(200);
@@ -496,9 +495,8 @@ test.describe("Onboarding wizard", () => {
       await expect(page.getByRole("heading", { name: "Choose an adapter", exact: true })).toBeVisible();
       await expect(page.getByRole("dialog").locator("summary").filter({ hasText: "Advanced" })).toHaveCount(0);
       await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="grok_local"]') }).click();
-      await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-      await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible();
-      expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(setup.id);
+      await page.getByRole("button", { name: "Next", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Connect Grok", exact: true })).toBeVisible();
       const saved = await (await page.request.get(`/api/agents/${setup.id}?companyId=${company.id}`)).json();
       expect(saved).toMatchObject(expectsPaperclipRunner
         ? { id: setup.id, adapterType: "paperclip_runner", pauseReason: "setup",

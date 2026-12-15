@@ -674,17 +674,6 @@ function referenceSurfaceSteps(
   fixture: CapabilityScenarioFixture,
   marker: string,
 ): CapabilityPlanStep[] {
-  if (entry.id.startsWith("rf-case-")) {
-    return [
-      read("list_cases", {}, "Read the case list through the granted claim."),
-      write(
-        "upsert_case",
-        { key: `case-${entry.id}`, body: marker },
-        "case",
-        "Upsert the case with a stable, retry-safe key.",
-      ),
-    ];
-  }
   if (entry.id.startsWith("rf-cskill-")) {
     return [read("list_company_skills", {}, "Read the company skill library through the granted claim.")];
   }

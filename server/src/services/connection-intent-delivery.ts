@@ -3,9 +3,10 @@ import { agents, companies } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
-import { and, eq, isNull, lte, asc, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, asc, notInArray, or, sql } from "drizzle-orm";
+import { isRetiredSatisfiedConnectionIntent } from "@paperclipai/shared";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
-import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, type Db } from "@paperclipai/db";
+import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -99,9 +100,27 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       const updated = await issueService(db).update(issue.id, {
         status: "in_progress", actorUserId: automatic ? null : actorId, companyGuard: issue.companyId,
       }, tx, publications);
-      await recoveries.resolveActiveForIssue({ companyId: issue.companyId, sourceIssueId: issue.id,
-        actionId: recovery.id, status: "resolved", outcome: "restored", resolutionNote: automatic
-          ? "An already authorized AI connection is available." : "AI connection restored by the responsible user." }, tx);
+      const resolutionNote = automatic
+        ? "An already authorized AI connection is available."
+        : "AI connection restored by the responsible user.";
+      for (const actionId of recovery.actionIds) {
+        await recoveries.resolveActiveForIssue({
+          companyId: issue.companyId,
+          sourceIssueId: issue.id,
+          actionId,
+          status: "resolved",
+          outcome: "restored",
+          resolutionNote,
+        }, tx);
+      }
+      await tx.update(nativeRunFinalizations).set({
+        failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "ai_connection_restored" })}::jsonb`,
+        updatedAt: new Date(),
+      }).where(and(
+        eq(nativeRunFinalizations.companyId, issue.companyId),
+        eq(nativeRunFinalizations.runId, recovery.runId),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`,
+      ));
       return updated;
     });
     for (const publication of publications) publishActivity(publication);
@@ -130,9 +149,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       .from(issueThreadInteractions).innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
       .where(and(eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, claimed.companyId), eq(issues.companyId, claimed.companyId)));
     let interaction = loaded?.interaction;
-    const retiredForAvailableConnection = interaction?.status === "expired"
-      && interaction.result?.outcome === "expired" && "connectionId" in interaction.result
-      && typeof interaction.result.connectionId === "string";
+    const retiredForAvailableConnection = isRetiredSatisfiedConnectionIntent(interaction);
     const payload = interaction?.payload as { requestingAgentId?: string; serviceSlug?: string; purpose?: "ai"; agentSetup?: true; agentSetupOperationId?: string } | undefined;
     if (!loaded || !interaction || (!retiredForAvailableConnection && !["accepted", "rejected"].includes(interaction.status))
       || ["done", "cancelled"].includes(loaded.issue.status) || loaded.issue.assigneeAgentId !== payload?.requestingAgentId) {

@@ -114,3 +114,58 @@ it.each(["window overflow", "host write failure"])("stops queued frames after %s
     expect(close).toHaveBeenCalledOnce();
   } finally { await file.close(); }
 });
+
+it("reassembles multiple CRLF/LF frames from non-zero-offset Uint8Array views", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "archive-stream-views-"));
+  roots.push(root);
+  const destination = path.join(root, "archive.tar");
+  const close = vi.fn(async () => {});
+  const part1 = Buffer.from("hello-");
+  const part2 = Buffer.from("daytona-world");
+  openSession.mockImplementation(async (_process, command: string[]) => {
+    const marker = command.join(" ").match(/paperclip-archive-[a-f0-9-]+/)![0];
+    let emit!: (bytes: Uint8Array) => void;
+    let end!: (exit: { exitCode: number | null; transportClosed: boolean }) => void;
+    const completion = new Promise<{ exitCode: number | null; transportClosed: boolean }>(resolve => { end = resolve; });
+    const emitSlice = (text: string) => {
+      const wrapped = Buffer.from(`IGNORE_PREFIX${text}IGNORE_SUFFIX`, "utf8");
+      const view = new Uint8Array(wrapped.buffer, wrapped.byteOffset + 13, Buffer.byteLength(text, "utf8"));
+      emit(view);
+    };
+    let acks = 0;
+    return {
+      onData: callback => { emit = callback; queueMicrotask(() => emitSlice(`${marker}:ready\r\n`)); },
+      write: (data: Uint8Array) => {
+        const text = Buffer.from(data).toString("utf8").trim();
+        queueMicrotask(() => {
+          if (text === `${marker}:done`) {
+            end({ exitCode: 0, transportClosed: false });
+            return;
+          }
+          if (text === marker) {
+            acks += 1;
+            if (acks === 2) emitSlice(`${marker}:done\n`);
+            return;
+          }
+          const combined = `${marker}:start\r\ndata:${part1.toString("base64")}\r\ndata:${part2.toString("base64")}\n`;
+          const splitAt = Math.floor(combined.length / 2);
+          emitSlice(combined.slice(0, splitAt));
+          emitSlice(combined.slice(splitAt));
+        });
+      },
+      wait: () => completion,
+      kill: vi.fn(),
+      close,
+    } satisfies DuplexChannelSession;
+  });
+  await streamSandboxArchive({
+    process: {} as never,
+    cwd: "/workspace",
+    archiveScript: "cat source",
+    destination,
+    maxBytes: 1024,
+    timeoutSeconds: 5,
+  });
+  expect((await fs.readFile(destination)).toString("utf8")).toBe("hello-daytona-world");
+  expect(close).toHaveBeenCalledOnce();
+});

@@ -27,6 +27,7 @@ import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnos
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
+import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import {
@@ -396,6 +397,16 @@ function isScheduledRepositoryCatalogRetry(run: HeartbeatRun, options: RunFailur
 }
 
 /**
+ * The remote project authentication check could not finish before dispatch,
+ * and setup scheduled the bounded retry. The retry owns recovery; an exhausted
+ * or unscheduled retry stays reportable.
+ */
+function isScheduledProjectAuthCheckRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE &&
+    options.projectAuthCheckRetry === "scheduled";
+}
+
+/**
  * The remote Runner host was still updating, and the failure path scheduled the
  * bounded `runner_revision_wait` retry. That wait owns recovery; an exhausted or
  * unscheduled wait stays reportable.
@@ -473,7 +484,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   // The setup or failure path reports this run again once it has decided the retry.
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
     || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending"
-    || options.runnerRevisionRetry === "pending") return Promise.resolve();
+    || options.runnerRevisionRetry === "pending" || options.projectAuthCheckRetry === "pending") return Promise.resolve();
   if (isUndecidedNativeRunnerRevisionMismatch(run, options)) return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
@@ -493,6 +504,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isScheduledWorkspaceStorageRetry(run, options) ||
     isScheduledRepositoryCatalogRetry(run, options) ||
     isScheduledRunnerRevisionRetry(run, options) ||
+    isScheduledProjectAuthCheckRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;

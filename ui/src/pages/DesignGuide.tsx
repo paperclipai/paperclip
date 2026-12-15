@@ -42,6 +42,8 @@ import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { ComposerAddMenu, ComposerModeChip } from "@/components/task-chat/ComposerAddMenu";
 import type { IssueWorkMode } from "@paperclipai/shared";
 import { TaskTreeControlDialog, TaskTreeControlMenuItems } from "@/components/TaskTreeControls";
+import { AsanaLabelSwatchPicker, UnifiedLabelPill } from "@/components/UnifiedLabels";
+import type { AsanaLabelSwatchId, IssueLabel } from "@paperclipai/shared";
 import { useState } from "react";
 import {
   BookOpen,
@@ -2558,6 +2560,10 @@ export function DesignGuide() {
         <AiConnectionDesignExamples />
       </Section>
 
+      <Section title="Unified Labels & Asana Swatch Picker">
+        <UnifiedLabelsDesignShowcase />
+      </Section>
+
       <Section title="Built-in Agent Lifecycle Chips">
         <p className="text-sm text-muted-foreground">
           A derived lifecycle chip (amber) for attention states. The lifecycle chip is separate from
@@ -2592,4 +2598,32 @@ function SkillSourceTreeShowcase() {
   const [selected, setSelected] = useState(new Set(candidates.map(skill => skill.path)));
   const [excluded, setExcluded] = useState<string[]>([]);
   return <SkillSourceTree candidates={candidates} selected={selected} excludedFolders={excluded} onChange={(paths, folders) => { setSelected(paths); setExcluded(folders); }} />;
+}
+
+function UnifiedLabelsDesignShowcase() {
+  const [swatch, setSwatch] = useState<AsanaLabelSwatchId>("emerald");
+  const sampleCatalog: IssueLabel[] = [
+    { id: "dg-bug", companyId: "dg", name: "Bug", labelKey: "bug", labelValue: null, color: "coral", createdAt: new Date(0), updatedAt: new Date(0) },
+    { id: "dg-review", companyId: "dg", name: "Needs Review", labelKey: "needs-review", labelValue: null, color: "amber", createdAt: new Date(0), updatedAt: new Date(0) },
+    { id: "dg-stage", companyId: "dg", name: "stage=verified", labelKey: "stage", labelValue: "verified", color: swatch, createdAt: new Date(0), updatedAt: new Date(0) },
+  ];
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted-foreground">
+        Tags are stored as empty-string values in <span className="font-mono">issues.kv_labels</span> alongside structured key-values. Both tags and individual <span className="font-mono">key=value</span> options can carry an Asana-style 16-swatch color.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <UnifiedLabelPill labelKey="bug" value="" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="needs-review" value="" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="smoke-tested" value="" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="stage" value="verified" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="worker" value="codex-2" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="paperclip.source" value="sentry" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="stage" value="verified" catalog={sampleCatalog} size="compact" />
+      </div>
+      <div className="max-w-xs rounded-md border border-border bg-popover p-3">
+        <AsanaLabelSwatchPicker value={swatch} onChange={setSwatch} targetLabel="stage=verified" scopeHint="Option color" />
+      </div>
+    </div>
+  );
 }

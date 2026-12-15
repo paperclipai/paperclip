@@ -508,7 +508,7 @@ fn prepare_payload(directory: &Path, agent: &str) -> Value {
 fn prepare_payload_with_mode(directory: &Path, agent: &str, mode: &str) -> Value {
     let operations = Vec::new();
     let (runtime_package, runtime_version) = if agent == "codex" {
-        (json!("@openai/codex"), json!("0.170.0"))
+        (json!("@openai/codex"), json!("0.177.4"))
     } else {
         (Value::Null, Value::Null)
     };
@@ -2609,6 +2609,61 @@ fn settled_opencode_session_continues_after_a_controller_proxy_rebuild() {
         .execute(&command(5, "session.snapshot", json!({})))
         .unwrap();
     again.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn settled_opencode_session_rebinds_across_moved_launch_profile_paths() {
+    let directory = temporary_directory("opencode-settled-moved-paths");
+    let config = opencode_config(&directory);
+    let mut first = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    first
+        .execute(&command(
+            1,
+            "run.prepare",
+            opencode_prepare_payload(&directory),
+        ))
+        .unwrap();
+    first
+        .execute(&command(2, "session.open", json!({})))
+        .unwrap();
+    acknowledge_delivered_events(&mut first);
+    drop(first);
+
+    // Next run stages the same OpenCode release under a new pack/artifact root path.
+    let moved_dir = directory.join("moved-pack");
+    fs::create_dir_all(&moved_dir).unwrap();
+    let moved_cmd = moved_dir.join("qualified-opencode-proxy-command");
+    let moved_proxy = moved_dir.join("qualified-opencode-proxy-script");
+    fs::copy(
+        directory.join("qualified-opencode-proxy-command"),
+        &moved_cmd,
+    )
+    .unwrap();
+    fs::copy(
+        directory.join("qualified-opencode-proxy-script"),
+        &moved_proxy,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    for path in [&moved_cmd, &moved_proxy] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let mut moved = config.clone();
+    let moved_profile = moved.opencode_launch_profile.as_mut().unwrap();
+    moved_profile.command = qualified_artifact(moved_cmd.clone());
+    moved_profile.proxy_script = qualified_artifact(moved_proxy.clone());
+
+    let mut attach_payload = opencode_prepare_payload(&directory);
+    attach_payload["provider"]["command"] = json!(moved_cmd);
+    attach_payload["provider"]["args"] = json!([moved_proxy]);
+
+    let mut recovered = NativeProviderCommandExecutor::with_runner_config(&directory, &moved);
+    recovered
+        .execute(&command(3, "run.attach", attach_payload))
+        .expect("settled OpenCode session should rebind when launch profile paths move with the same release");
+    recovered.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
 

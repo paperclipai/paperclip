@@ -763,15 +763,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, other.handoff.id))).toEqual([other.handoff]);
     });
 
-    it.each(["sourceId", "targetId"] as const)("preserves history and explains why its %s cannot be purged", async role => {
-      const f = await caseFixture();
+    it.each(["sourceId", "targetId"] as const)("purges a terminated %s by removing its dormant case handoffs while preserving the case record", async role => {
+      const f = await caseFixture(), other = await caseFixture();
 
-      await expect(createAgentLifecycle(db).purgeAgent(f[role])).rejects.toMatchObject({ status: 409,
-        details: { code: "agent_case_history_retained" } });
+      expect(await createAgentLifecycle(db).purgeAgent(f[role])).toMatchObject({ id: f[role] });
 
-      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toEqual([f.handoff]);
-      expect(await db.select().from(issues).where(eq(issues.id, f.issue.id))).toEqual([f.issue]);
-      expect(await db.select().from(agents).where(eq(agents.id, f[role]))).toMatchObject([{ lifecycleState: "terminated" }]);
+      expect(await db.select().from(agents).where(eq(agents.id, f[role]))).toHaveLength(0);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toHaveLength(0);
+      expect(await db.select().from(cases).where(eq(cases.id, f.record.id))).toEqual([f.record]);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, other.handoff.id))).toEqual([other.handoff]);
     });
 
     it("still purges an unrelated terminated agent without deleting case history", async () => {

@@ -274,8 +274,9 @@ test("source proof requires every source check and does not wait on image public
   const readiness = readWorkflow("cloud-readiness.yml");
   const proof = readiness.split("  source_verified:\n")[1];
   assert.match(proof, /name: Cloud source verified v1/);
-  assert.match(proof, /needs: \[verify\]/);
+  assert.match(proof, /needs: \[admission, verify\]/);
   assert.match(proof, /node --test scripts\/cloud-source-verification.test.mjs/);
+  assert.match(proof, /packages\/paperclip-runner\/scripts\/render-runner-workflow-evalbook\.test\.mjs/);
   assert.match(proof, /SOURCE_SHA: \$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(proof, /always\(\)|continue-on-error|needs:.*(?:image|artifacts)/);
   assert.doesNotMatch(readiness, /^  (?:image|artifacts|ready):/m);
@@ -379,7 +380,7 @@ test("published canaries are confirmed, tagged and onboarding-smoked outside the
   assert.match(smoke, /name: Smoke exact published canary through onboarding\n\s+env:\n\s+PAPERCLIP_CANARY_SMOKE_SERVER_LOG: \$\{\{ runner\.temp \}\}\/canary-onboarding-server\.log/);
   assert.match(smoke, /uses: actions\/upload-artifact@[0-9a-f]{40} # v7/);
   assert.match(smoke, /tests\/canary-onboarding\/playwright-report/);
-  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "180"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
+  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "450"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
 });
 
 test("canary smoke consumes its publisher's source-bound lockfile before frozen installation", () => {
@@ -609,7 +610,7 @@ test("release verification builds native test binaries in a required Rust-cached
   // await that result without an override that can certify a failed native lane.
   const cloud = readWorkflow("cloud-readiness.yml");
   assert.match(cloud, /verify:[\s\S]*?uses: \.\/\.github\/workflows\/release-verify\.yml/);
-  assert.match(cloud, /source_verified:[\s\S]*?needs: \[verify\]/);
+  assert.match(cloud, /source_verified:[\s\S]*?needs: \[admission, verify\]/);
   assert.doesNotMatch(cloud, /continue-on-error|always\(\)/);
 });
 
@@ -1818,4 +1819,39 @@ test("cancellation reaps a config process and its descendant that ignore SIGTERM
     assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
   }
   assert.match(result.output, /stopped by SIGTERM/);
+});
+
+test("release verification workflows mint read-only GitHub App tokens on canonical master with github.token fallback", () => {
+  const pinnedAction = "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0";
+  const cases = [
+    { file: "cloud-readiness.yml", job: "admission", next: "verify", splitWrite: false, checksRead: false },
+    { file: "cloud-readiness.yml", job: "source_verified", next: null, splitWrite: false, checksRead: false },
+    { file: "cloud-migrator-artifacts.yml", job: "admission", next: "build", splitWrite: false, checksRead: false },
+    { file: "docker.yml", job: "source_verification", next: "reuse_canary_image", splitWrite: true, checksRead: true },
+    { file: "docker.yml", job: "publication_verification", next: "merge-and-push", splitWrite: true, checksRead: true },
+    { file: "docker.yml", job: "merge-and-push", next: "promote_canary_channel", splitWrite: false, checksRead: false },
+    { file: "release.yml", job: "verify_canary", next: "release_runner_source", splitWrite: true, checksRead: true },
+  ];
+
+  for (const { file, job, next, splitWrite, checksRead } of cases) {
+    const workflow = readWorkflow(file);
+    assert.doesNotMatch(workflow, /^\s+if:.*secrets\./m, `${file} must not reference secrets directly in if: conditionals`);
+    const afterJob = workflow.split(`  ${job}:\n`)[1];
+    assert.ok(afterJob, `missing job ${job} in ${file}`);
+    const block = next ? afterJob.split(`\n  ${next}:\n`)[0] : afterJob;
+    assert.ok(block.includes(pinnedAction), `${file}/${job} must use pinned create-github-app-token`);
+    assert.match(block, /id: release_reader_config\n\s+if: .*github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.ref == 'refs\/heads\/master'/);
+    assert.match(block, /app-id: \$\{\{ secrets\.RELEASE_CI_READER_APP_ID \}\}/);
+    assert.match(block, /private-key: \$\{\{ secrets\.RELEASE_CI_READER_APP_PRIVATE_KEY \}\}/);
+    assert.match(block, /permission-actions: read/);
+    assert.match(block, /permission-metadata: read/);
+    if (checksRead) assert.match(block, /permission-checks: read/);
+    assert.doesNotMatch(block, /permission-[a-z-]+: write/);
+    assert.match(block, /GITHUB_TOKEN_SOURCE: \$\{\{ steps\.release_reader_token\.outputs\.token != '' && 'release-ci-reader' \|\| 'github\.token' \}\}/);
+    if (splitWrite) {
+      assert.match(block, /GITHUB_TOKEN: \$\{\{ github\.token \}\}\n\s+GITHUB_READ_TOKEN: \$\{\{ steps\.release_reader_token\.outputs\.token \|\| github\.token \}\}/);
+    } else {
+      assert.match(block, /GITHUB_TOKEN: \$\{\{ steps\.release_reader_token\.outputs\.token \|\| github\.token \}\}/);
+    }
+  }
 });
