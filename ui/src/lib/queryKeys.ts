@@ -350,6 +350,9 @@ export const queryKeys = {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
     detail: (issueId: string, viewId: string) => ["mcp-app-views", issueId, "detail", viewId] as const,
   },
+  pluginChatEmbeds: {
+    list: (issueId: string) => ["plugin-chat-embeds", issueId] as const,
+  },
   toolCallProgress: (issueId: string) => ["tool-call-progress", issueId] as const,
   cloudInference: {
     status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,

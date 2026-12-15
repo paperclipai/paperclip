@@ -87,6 +87,8 @@ export type AuthorizationActor =
     keyScope?: AgentApiKeyScope | null;
     runId?: string | null;
     onBehalfOfUserId?: string | null;
+    /** A Paperclip support session in a customer's workspace. */
+    supportSession?: boolean;
     /** Pinned, server-derived external authorizer; never an agent-selected principal. */
     authorizingUserId?: string | null;
     source?:
