@@ -32,7 +32,11 @@ import { SummarySlotCard } from "../components/SummarySlotCard";
 import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { StarToggle } from "../components/StarToggle";
-import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
+import {
+  buildProjectWorkspaceSummaries,
+  resolveProjectWorkspacesTabRoute,
+  selectProjectTabExecutionWorkspaceIds,
+} from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
@@ -410,20 +414,23 @@ export function ProjectDetail() {
   const needsFallbackWorkspaceProbe =
     Boolean(project) && isolatedWorkspacesEnabled && !intrinsicWorkspaceTab && activeTab !== "workspaces";
   const canReuseTasksTabForWorkspaceProbe = activeTab === "list" && showAgentCreatedTasks;
-  const workspaceTabExecutionWorkspacesQuery = useQuery<Array<ExecutionWorkspace | ExecutionWorkspaceSummary>>({
-    queryKey: resolvedProjectId && resolvedCompanyId
-      ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }) : ([...queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }), "summary"] as const))
-      : ["execution-workspaces", "__workspace-tab__", "disabled"],
-    queryFn: ({ signal }) => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }, { signal }),
+  const workspaceTabExecutionWorkspaceRecordsEnabled = Boolean(
+    resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe),
+  );
+  // Summaries drive the fallback probe and pick which full records the Workspaces
+  // tab needs. Shared records on the primary workspace can number in the tens of
+  // thousands and are never displayed here. When no tab needs them, the observer
+  // moves to the disabled key so leaving the Workspaces tab unsubscribes from
+  // (and aborts) a pending summaries request, as upstream does for the full list.
+  const workspaceTabExecutionWorkspaceSummariesQuery = useQuery<ExecutionWorkspaceSummary[]>({
+    queryKey: workspaceTabExecutionWorkspaceRecordsEnabled && resolvedProjectId && resolvedCompanyId
+      ? ([...queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }), "summary"] as const)
+      : ["execution-workspaces", "__workspace-tab__", "summaries", "disabled"],
+    queryFn: ({ signal }) => executionWorkspacesApi.listSummaries(resolvedCompanyId!, { projectId: resolvedProjectId! }, { signal }),
     staleTime: PROJECT_ISSUES_STALE_TIME_MS,
     refetchOnWindowFocus: false,
-    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe)),
+    enabled: workspaceTabExecutionWorkspaceRecordsEnabled,
   });
-  const {
-    data: workspaceTabExecutionWorkspaces = EMPTY_PROJECT_EXECUTION_WORKSPACES,
-    isLoading: isWorkspaceTabExecutionWorkspacesLoading,
-  } = workspaceTabExecutionWorkspacesQuery;
-  const workspaceTabExecutionWorkspacesView = useQueryView(workspaceTabExecutionWorkspacesQuery);
   // Only fetch the unfiltered project issues list on the Workspaces tab itself, or when a
   // project has non-primary project workspaces whose visibility depends on issue links.
   const shouldFetchUnfilteredWorkspaceIssues =
@@ -440,6 +447,40 @@ export function ProjectDetail() {
   const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
     ? workspaceTabIssues
     : (projectIssuesQuery.data ?? EMPTY_PROJECT_ISSUES);
+  // null until the summaries and issues the selection reads have loaded.
+  const workspaceTabExecutionWorkspaceIds = useMemo(
+    () => needsFullWorkspaceSummaries && project && workspaceTabIssuesQuery.data && workspaceTabExecutionWorkspaceSummariesQuery.data
+      ? selectProjectTabExecutionWorkspaceIds({
+          project,
+          issues: workspaceTabIssuesQuery.data,
+          summaries: workspaceTabExecutionWorkspaceSummariesQuery.data,
+        })
+      : null,
+    [needsFullWorkspaceSummaries, project, workspaceTabIssuesQuery.data, workspaceTabExecutionWorkspaceSummariesQuery.data],
+  );
+  const workspaceTabExecutionWorkspacesQuery = useQuery<ExecutionWorkspace[]>({
+    queryKey: resolvedProjectId && resolvedCompanyId
+      ? queryKeys.executionWorkspaces.list(resolvedCompanyId, {
+          projectId: resolvedProjectId,
+          projectTabIds: workspaceTabExecutionWorkspaceIds?.join(",") ?? "",
+        })
+      : ["execution-workspaces", "__workspace-tab__", "disabled"],
+    queryFn: ({ signal }) => workspaceTabExecutionWorkspaceIds && workspaceTabExecutionWorkspaceIds.length > 0
+      ? executionWorkspacesApi.listByIds(resolvedCompanyId!, workspaceTabExecutionWorkspaceIds, { signal })
+      : Promise.resolve([]),
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    enabled: workspaceTabExecutionWorkspaceRecordsEnabled && needsFullWorkspaceSummaries && workspaceTabExecutionWorkspaceIds !== null,
+  });
+  // The Workspaces tab renders the selected full records; other tabs probe with summaries.
+  const workspaceTabExecutionWorkspaces: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> = needsFullWorkspaceSummaries
+    ? (workspaceTabExecutionWorkspacesQuery.data ?? EMPTY_PROJECT_EXECUTION_WORKSPACES)
+    : (workspaceTabExecutionWorkspaceSummariesQuery.data ?? EMPTY_PROJECT_EXECUTION_WORKSPACES);
+  const workspaceTabExecutionWorkspaceSummariesView = useQueryView(workspaceTabExecutionWorkspaceSummariesQuery);
+  const workspaceTabExecutionWorkspacesView = useQueryView(workspaceTabExecutionWorkspacesQuery);
+  const isWorkspaceTabExecutionWorkspaceRecordsLoading =
+    workspaceTabExecutionWorkspaceSummariesQuery.isLoading
+    || (needsFullWorkspaceSummaries && workspaceTabExecutionWorkspacesQuery.isLoading);
   const workspaceSummaries = useMemo(() => {
     if (!project || !isolatedWorkspacesEnabled) return [];
     return buildProjectWorkspaceSummaries({
@@ -448,9 +489,10 @@ export function ProjectDetail() {
       executionWorkspaces: workspaceTabExecutionWorkspaces as ExecutionWorkspace[],
     });
   }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
-  const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
   const workspaceTabReconnecting =
-    workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
+    workspaceTabIssuesView.kind === "reconnecting"
+    || workspaceTabExecutionWorkspaceSummariesView.kind === "reconnecting"
+    || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
   const fallbackIssuesLoading = shouldFetchUnfilteredWorkspaceIssues
     ? isWorkspaceTabIssuesLoading
     : activeTab === "list" && hasNonPrimaryProjectWorkspaces
@@ -459,17 +501,26 @@ export function ProjectDetail() {
   const workspaceTabDecisionLoaded = needsFullWorkspaceSummaries
     ? experimentalSettingsQuery.isFetched &&
       (!isolatedWorkspacesEnabled ||
-        (!isWorkspaceTabIssuesLoading && !isWorkspaceTabExecutionWorkspacesLoading && !workspaceTabReconnecting))
+        (!isWorkspaceTabIssuesLoading && !isWorkspaceTabExecutionWorkspaceRecordsLoading && !workspaceTabReconnecting))
     : experimentalSettingsQuery.isFetched &&
       (!isolatedWorkspacesEnabled ||
         intrinsicWorkspaceTab ||
-        (!isWorkspaceTabExecutionWorkspacesLoading && !fallbackIssuesLoading && !workspaceTabReconnecting));
+        (!isWorkspaceTabExecutionWorkspaceRecordsLoading && !fallbackIssuesLoading && !workspaceTabReconnecting));
   // Only a real failure shows an error; loaded summaries stay through an outage.
   const workspaceTabFailure = workspaceTabIssuesView.kind === "error"
     ? workspaceTabIssuesView
-    : workspaceTabExecutionWorkspacesView.kind === "error"
-      ? workspaceTabExecutionWorkspacesView
-      : null;
+    : workspaceTabExecutionWorkspaceSummariesView.kind === "error"
+      ? workspaceTabExecutionWorkspaceSummariesView
+      : workspaceTabExecutionWorkspacesView.kind === "error"
+        ? workspaceTabExecutionWorkspacesView
+        : null;
+  const workspaceTabRoute = resolveProjectWorkspacesTabRoute({
+    decisionLoaded: workspaceTabDecisionLoaded,
+    failed: isolatedWorkspacesEnabled && workspaceTabFailure !== null,
+    hasSummaries: isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0),
+  });
+  // A failed load keeps the tab so its Retry stays reachable.
+  const showWorkspacesTab = workspaceTabRoute === "show" || workspaceTabRoute === "error";
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
@@ -725,7 +776,7 @@ export function ProjectDetail() {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
-  if (activeTab === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
+  if (activeTab === "workspaces" && workspaceTabRoute === "redirect") {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
@@ -747,10 +798,10 @@ export function ProjectDetail() {
     if (cachedTab === "plugin-operations" && project?.managedByPlugin) {
       return <Navigate to={`/projects/${canonicalProjectRef}/plugin-operations`} replace />;
     }
-    if (cachedTab === "workspaces" && workspaceTabDecisionLoaded && showWorkspacesTab) {
+    if (cachedTab === "workspaces" && showWorkspacesTab) {
       return <Navigate to={`/projects/${canonicalProjectRef}/workspaces`} replace />;
     }
-    if (cachedTab === "workspaces" && !workspaceTabDecisionLoaded) {
+    if (cachedTab === "workspaces" && workspaceTabRoute === "pending") {
       return <PageSkeleton variant="detail" />;
     }
     if (isProjectPluginTab(cachedTab)) {
@@ -932,7 +983,7 @@ export function ProjectDetail() {
       )}
 
       {activeTab === "workspaces" ? (
-        workspaceTabDecisionLoaded ? (
+        workspaceTabRoute !== "pending" ? (
           workspaceTabFailure ? (
             <QueryErrorState
               error={workspaceTabFailure.error}

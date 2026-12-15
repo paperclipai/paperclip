@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace, WorkspaceRuntimeService } from "@paperclipai/shared";
-import { buildProjectWorkspaceSummaries } from "./project-workspaces-tab";
+import {
+  buildProjectWorkspaceSummaries,
+  resolveProjectWorkspacesTabRoute,
+  selectProjectTabExecutionWorkspaceIds,
+} from "./project-workspaces-tab";
 
 function createProjectWorkspace(overrides: Partial<ProjectWorkspace>): ProjectWorkspace {
   return {
@@ -428,5 +432,113 @@ describe("buildProjectWorkspaceSummaries", () => {
     expect(bulk?.issues[COUNT - 1]?.updatedAt.getTime()).toBe(baseMs);
     // Single-pass sort reads updatedAt O(N log N) times (~35k), vs >1M for O(N^2 log N).
     expect(updatedAtReads).toBeLessThan(COUNT * 40);
+  });
+});
+
+describe("selectProjectTabExecutionWorkspaceIds", () => {
+  function toSummary(workspace: ExecutionWorkspace) {
+    return {
+      id: workspace.id,
+      mode: workspace.mode,
+      status: workspace.status,
+      projectWorkspaceId: workspace.projectWorkspaceId ?? null,
+    } as const;
+  }
+
+  function scenario(project: Parameters<typeof buildProjectWorkspaceSummaries>[0]["project"]) {
+    const executionWorkspaces = [
+      createExecutionWorkspace({ id: "isolated", mode: "isolated_workspace", projectWorkspaceId: "workspace-default" }),
+      createExecutionWorkspace({ id: "shared-primary", mode: "shared_workspace", projectWorkspaceId: "workspace-default" }),
+      createExecutionWorkspace({ id: "shared-secondary", mode: "shared_workspace", projectWorkspaceId: "workspace-secondary" }),
+      { ...createExecutionWorkspace({ id: "shared-unlinked", mode: "shared_workspace" }), projectWorkspaceId: null },
+      { ...createExecutionWorkspace({ id: "shared-unlinked-issue-secondary", mode: "shared_workspace" }), projectWorkspaceId: null },
+      createExecutionWorkspace({ id: "archived", mode: "isolated_workspace", status: "archived" }),
+      createExecutionWorkspace({ id: "unreferenced", mode: "isolated_workspace" }),
+    ];
+    const issues = [
+      createIssue({ id: "i1", executionWorkspaceId: "isolated" }),
+      createIssue({ id: "i2", executionWorkspaceId: "shared-primary" }),
+      createIssue({ id: "i3", executionWorkspaceId: "shared-secondary" }),
+      createIssue({ id: "i4", executionWorkspaceId: "shared-unlinked" }),
+      createIssue({ id: "i5", executionWorkspaceId: "shared-unlinked-issue-secondary", projectWorkspaceId: "workspace-secondary" }),
+      createIssue({ id: "i6", executionWorkspaceId: "archived" }),
+      createIssue({ id: "i7", executionWorkspaceId: "isolated" }),
+      createIssue({ id: "i8", executionWorkspaceId: "missing" }),
+    ];
+    return { executionWorkspaces, issues };
+  }
+
+  const projects = {
+    withPrimary: {
+      workspaces: [
+        createProjectWorkspace({ id: "workspace-default", isPrimary: true }),
+        createProjectWorkspace({ id: "workspace-secondary", isPrimary: false }),
+      ],
+      primaryWorkspace: null,
+    },
+    withoutWorkspaces: { workspaces: [], primaryWorkspace: null },
+  } as const;
+
+  for (const [label, project] of Object.entries(projects)) {
+    it(`builds the same tab from selected full records as from every record (${label})`, () => {
+      const { executionWorkspaces, issues } = scenario(project as never);
+      const ids = selectProjectTabExecutionWorkspaceIds({
+        project: project as never,
+        issues,
+        summaries: executionWorkspaces.map(toSummary),
+      });
+      const selected = executionWorkspaces.filter((workspace) => ids.includes(workspace.id));
+
+      expect(buildProjectWorkspaceSummaries({ project: project as never, issues, executionWorkspaces: selected }))
+        .toEqual(buildProjectWorkspaceSummaries({ project: project as never, issues, executionWorkspaces }));
+      expect(ids).not.toContain("archived");
+      // Upstream shows non-shared, non-archived workspaces even with no linked task.
+      expect(ids).toContain("unreferenced");
+    });
+  }
+
+  it("skips shared records without a project workspace when the project has none", () => {
+    const { executionWorkspaces, issues } = scenario(projects.withoutWorkspaces as never);
+    const ids = selectProjectTabExecutionWorkspaceIds({
+      project: projects.withoutWorkspaces as never,
+      issues,
+      summaries: executionWorkspaces.map(toSummary),
+    });
+    expect(ids).not.toContain("shared-unlinked");
+    expect(ids).toEqual(["isolated", "shared-primary", "shared-secondary", "shared-unlinked-issue-secondary", "unreferenced"]);
+  });
+
+  it("skips shared records on the primary workspace and keeps unlinked ones the tab shows", () => {
+    const { executionWorkspaces, issues } = scenario(projects.withPrimary as never);
+    expect(selectProjectTabExecutionWorkspaceIds({
+      project: projects.withPrimary as never,
+      issues,
+      summaries: executionWorkspaces.map(toSummary),
+    })).toEqual(["isolated", "shared-secondary", "shared-unlinked", "shared-unlinked-issue-secondary", "unreferenced"]);
+  });
+});
+
+describe("resolveProjectWorkspacesTabRoute", () => {
+  it("waits while the decision is loading", () => {
+    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: false, failed: false, hasSummaries: false })).toBe("pending");
+  });
+
+  it("redirects only on a successful empty result", () => {
+    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: false })).toBe("redirect");
+    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: true })).toBe("show");
+  });
+
+  it("keeps the route on a failed request with no rows, so Retry renders", () => {
+    // Isolated workspaces on, no primary workspace, summary request failed:
+    // zero rows must not read as "nothing to show".
+    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: true, hasSummaries: false })).toBe("error");
+  });
+
+  it("recovers through Retry to the loaded tab or, if still empty, the redirect", () => {
+    const failed = { decisionLoaded: true, failed: true, hasSummaries: false };
+    const retrying = { decisionLoaded: true, failed: true, hasSummaries: false };
+    expect([failed, retrying].map(resolveProjectWorkspacesTabRoute)).toEqual(["error", "error"]);
+    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: true })).toBe("show");
+    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: false })).toBe("redirect");
   });
 });
