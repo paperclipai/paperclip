@@ -35,7 +35,7 @@
       ],
       "whenToUse": "Connect a Convex deployment using its deployment name and Deploy Key.",
       "defaults": {
-        "serverUrl": "https://{deployment}.convex.cloud"
+        "serverUrlTemplate": "https://{deployment}.convex.cloud"
       },
       "guidanceMd": "Enter your Convex deployment name (the subdomain from `https://<deployment>.convex.cloud`) and paste a Deploy Key from Convex Dashboard → Settings → URL & Deploy Key. Paperclip stores the Deploy Key in its encrypted vault. All discovered tools start Allowed and can be narrowed anytime on Permissions.",
       "warnings": [

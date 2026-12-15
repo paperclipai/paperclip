@@ -33,7 +33,7 @@
       ],
       "whenToUse": "Connect with a vaulted Deepgram project API key from the Deepgram Console.",
       "defaults": {
-        "apiBaseUrl": "https://api.deepgram.com/v1"
+        "serverUrl": "https://api.deepgram.com/v1"
       },
       "credentialFields": [
         {

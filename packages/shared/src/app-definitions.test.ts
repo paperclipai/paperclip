@@ -2937,7 +2937,7 @@ it("exposes Convex in the app store with deployment scoping, agent instructions,
   expect(app!.branding?.logoUrl).toBe("/brands/apps/convex.png");
   expect(app!.agentInstructions?.id).toBe("convex-default-v1");
   expect(app!.methods[0]?.transport).toBe("rest_api");
-  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://{deployment}.convex.cloud");
+  expect(app!.methods[0]?.defaults?.serverUrlTemplate).toBe("https://{deployment}.convex.cloud");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
@@ -2952,7 +2952,7 @@ it("exposes WorkOS in the app store with reviewed REST adapter and Allowed read/
     key: "rest-api-key",
     transport: "rest_api",
     auth: "api_key",
-    defaults: { apiBaseUrl: "https://api.workos.com" },
+    defaults: { serverUrl: "https://api.workos.com" },
     keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
   });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
@@ -3039,7 +3039,7 @@ it("exposes Pinecone in the app store with reviewed REST adapter and Allowed rea
     key: "rest-api-key",
     transport: "rest_api",
     auth: "api_key",
-    defaults: { apiBaseUrl: "https://api.pinecone.io" },
+    defaults: { serverUrl: "https://api.pinecone.io" },
     keyPlacement: { location: "header", name: "Api-Key" },
   });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
@@ -3125,7 +3125,7 @@ it("exposes Deepgram in the app store with reviewed REST adapter and Allowed rea
     key: "rest-api-key",
     transport: "rest_api",
     auth: "api_key",
-    defaults: { apiBaseUrl: "https://api.deepgram.com/v1" },
+    defaults: { serverUrl: "https://api.deepgram.com/v1" },
     keyPlacement: { location: "header", name: "Authorization", prefix: "Token " },
   });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });

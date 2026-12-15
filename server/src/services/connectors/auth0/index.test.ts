@@ -311,4 +311,28 @@ describe("auth0 connector", () => {
       details: { code: "auth0_output_limit" },
     });
   });
+
+  it("deduplicates concurrent client_credentials token exchanges for the same cacheKey", async () => {
+    const dedupUrl = `https://cid_dedup:csec_dedup@${TEST_DOMAIN}`;
+    let tokenCalls = 0;
+    let releaseToken!: () => void;
+    const tokenGate = new Promise<void>(resolve => {
+      releaseToken = resolve;
+    });
+    const req = async (url: string) => {
+      if (url.endsWith("/oauth/token")) {
+        tokenCalls++;
+        await tokenGate;
+        return jsonResponse({ access_token: "tok_dedup_123", expires_in: 3600 });
+      }
+      return jsonResponse({ clients: [], total: 0 });
+    };
+    const c1 = auth0Client({ Authorization: `Bearer ${dedupUrl}` }, req);
+    const c2 = auth0Client({ Authorization: `Bearer ${dedupUrl}` }, req);
+    const p1 = c1.probe();
+    const p2 = c2.probe();
+    releaseToken();
+    await Promise.all([p1, p2]);
+    expect(tokenCalls).toBe(1);
+  });
 });

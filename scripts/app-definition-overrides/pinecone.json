@@ -34,7 +34,7 @@
       ],
       "whenToUse": "Connect with a vaulted Pinecone project API key from the Pinecone Console.",
       "defaults": {
-        "apiBaseUrl": "https://api.pinecone.io"
+        "serverUrl": "https://api.pinecone.io"
       },
       "credentialFields": [
         {

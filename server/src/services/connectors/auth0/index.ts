@@ -23,6 +23,7 @@ const AUTH0_DOMAIN_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,32})*\.auth0\.com$/;
 
 const tokenCache = new Map<string, { accessToken: string; expiresAt: number }>();
+const pendingTokenExchanges = new Map<string, Promise<string>>();
 
 function tokenCacheKey(creds: ParsedAuth0Credentials): string {
   return createHash("sha256")
@@ -502,7 +503,10 @@ export function auth0Client(
     const cached = getCachedAccessToken(cacheKey);
     if (cached) return cached;
 
-    return transport.withinDeadline(async () => {
+    const inFlight = pendingTokenExchanges.get(cacheKey);
+    if (inFlight) return transport.withinDeadline(() => inFlight);
+
+    const exchange = transport.withinDeadline(async () => {
       let response: Response;
       try {
         response = await request(creds.tokenUrl, {
@@ -566,6 +570,14 @@ export function auth0Client(
       setCachedAccessToken(cacheKey, record.access_token, Date.now() + ttlMs);
       return record.access_token;
     });
+    pendingTokenExchanges.set(cacheKey, exchange);
+    try {
+      return await exchange;
+    } finally {
+      if (pendingTokenExchanges.get(cacheKey) === exchange) {
+        pendingTokenExchanges.delete(cacheKey);
+      }
+    }
   }
 
   function sanitize<T>(value: T): T {

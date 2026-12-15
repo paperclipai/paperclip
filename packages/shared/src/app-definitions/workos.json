@@ -32,7 +32,7 @@
       ],
       "whenToUse": "Connect with a vaulted WorkOS environment API key from the WorkOS Dashboard.",
       "defaults": {
-        "apiBaseUrl": "https://api.workos.com"
+        "serverUrl": "https://api.workos.com"
       },
       "credentialFields": [
         {
