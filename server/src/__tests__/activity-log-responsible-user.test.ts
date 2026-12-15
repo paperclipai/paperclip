@@ -374,14 +374,20 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
       : { companyId, actorId: agentId, agentId, runId, action: "agent.updated", entityType: "agent", entityId,
         details: { changedTopLevelKeys: ["adapterConfig"] } }), publications);
     const settled = write.then(() => null, (error: unknown) => error);
-    await vi.waitFor(async () => {
-      const [waiting] = await db.execute<{ count: number }>(sql`
-        select count(*)::int as count from pg_stat_activity
-        where datname = current_database() and wait_event_type = 'Lock'
-          and query ilike 'insert into "activity_log"%'`);
-      expect(waiting?.count).toBe(1);
-    }, { timeout: 10_000, interval: 25 });
-    activityBlocked();
+    try {
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+            and query ilike 'insert into "activity_log"%'`);
+        expect(waiting?.count).toBe(1);
+      }, { timeout: 10_000, interval: 25 });
+    } finally {
+      // Release the competitor even when the wait check fails, so no
+      // transaction keeps its row locks into later tests.
+      activityBlocked();
+      await Promise.allSettled([competitor, settled]);
+    }
     await competitor;
 
     expect(await settled).toBeNull();
