@@ -1,3 +1,4 @@
+import { lockConnectionAddress } from "../../connection-credential-destination.js";
 import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
@@ -87,25 +88,22 @@ export function createAgentGrantStore(db: Db) {
   /** Upsert the one active agent grant; a grant for another agent is a conflict. */
   async function upsertConnectAgentGrant(input: {
     companyId: string;
-    connectionId: string;
+    connection: typeof toolConnections.$inferSelect;
     subjectAgentId: string;
     credentialSecretRefs: CreateToolConnection["credentialSecretRefs"];
     actor?: ActorInfo;
   }): Promise<{ previous: ConnectionGrant | null; current: ConnectionGrant }> {
+    const connectionId = input.connection.id;
     return db.transaction(async (tx) => {
       // Lock the connection first: with no grant rows yet, locking grants
       // alone would let two concurrent connects each add a different agent.
-      await tx
-        .select({ id: toolConnections.id })
-        .from(toolConnections)
-        .where(and(eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId)))
-        .for("update");
+      await lockConnectionAddress(tx, input.connection);
       const grants = await tx
         .select()
         .from(connectionGrants)
         .where(and(
           eq(connectionGrants.companyId, input.companyId),
-          eq(connectionGrants.connectionId, input.connectionId),
+          eq(connectionGrants.connectionId, connectionId),
           eq(connectionGrants.kind, "agent"),
         ))
         .for("update");
@@ -137,7 +135,7 @@ export function createAgentGrantStore(db: Db) {
             .insert(connectionGrants)
             .values({
               companyId: input.companyId,
-              connectionId: input.connectionId,
+              connectionId,
               kind: "agent",
               subjectAgentId: input.subjectAgentId,
               credentialSecretRefs: input.credentialSecretRefs,
@@ -150,7 +148,7 @@ export function createAgentGrantStore(db: Db) {
       if (!current) throw new Error("Failed to save the agent connection grant");
       await tx.insert(toolAccessAuditEvents).values({
         companyId: input.companyId,
-        connectionId: input.connectionId,
+        connectionId,
         actorType: input.actor?.actorType ?? "system",
         actorId: input.actor?.actorId ?? null,
         action: previous ? "connection_grant.updated" : "connection_grant.created",

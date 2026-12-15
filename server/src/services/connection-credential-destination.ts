@@ -345,9 +345,14 @@ export async function destinationsAfterSettingsChange(
   db: DestinationDb,
   connectionId: string,
   next: Settings,
+  refs: { supplied: SecretRef[]; kept: SecretRef[] },
 ): Promise<ConnectionCredentialDestinations | null> {
   const [existing] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId)).for("update");
   if (!existing) return null;
+  const held = new Set([...existing.credentialRefs, ...existing.credentialSecretRefs].map((ref) => ref.secretId));
+  // A kept reference that another request has since removed would be attached again by this write.
+  await assertSecretsIssuedForAddress(db, existing.companyId, { connectionId, config: next.config },
+    [...refs.supplied, ...refs.kept.filter((ref) => !held.has(ref.secretId))]);
   if (keepsAddress(existing, next)) return existing.credentialDestinations;
   if (!(await holdsCredential(db, existing))) return null;
   // Putting a catalog connection back on its catalog address repairs it.
@@ -409,12 +414,32 @@ export async function assertSignInServerUnchanged(db: DestinationDb, connection:
   }
 }
 
+/**
+ * Every write that attaches a credential to an existing connection calls this
+ * first, in its own transaction. It locks the connection, so the address cannot
+ * change before the credential is saved, and refuses when the address is no
+ * longer the one the credential was entered or issued for.
+ */
+export async function lockConnectionAddress(
+  tx: DestinationDb, expected: Pick<Connection, "id" | "companyId" | "config">,
+): Promise<Connection | null> {
+  const [locked] = await tx.select().from(toolConnections)
+    .where(and(eq(toolConnections.id, expected.id), eq(toolConnections.companyId, expected.companyId))).for("update");
+  if (!locked) return null;
+  if (!sameDestinations(credentialDestinations(expected.config), credentialDestinations(locked.config))) {
+    throw conflict("This app's address changed while you were connecting it, so nothing was saved. Check the address and try again.", {
+      code: CREDENTIAL_DESTINATION_CHANGED, connectionId: expected.id,
+    });
+  }
+  return locked;
+}
+
 type SecretRef = { secretId: string };
 
 /**
  * A saved credential keeps the address of the connection it was saved for, even
  * when another connection refers to it. Check references a caller supplies before
- * they are stored. References the connection already has are unchanged.
+ * they are stored, in the transaction that stores them.
  */
 export async function assertSecretsIssuedForAddress(
   db: DestinationDb,
@@ -423,7 +448,10 @@ export async function assertSecretsIssuedForAddress(
   refs: SecretRef[],
 ): Promise<void> {
   const destinations = credentialDestinations(target.config);
-  for (const secretId of new Set(refs.map((ref) => ref.secretId))) {
+  for (const secretId of [...new Set(refs.map((ref) => ref.secretId))].sort()) {
+    // Two connections that take up the same secret at once check it one after the other.
+    const [secret] = await db.select({ purpose: companySecrets.systemPurpose, key: companySecrets.key }).from(companySecrets)
+      .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId))).for("no key update");
     const uses = (column: typeof toolConnections.credentialRefs | typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs) =>
       sql<boolean>`${column} @> ${JSON.stringify([{ secretId }])}::jsonb`;
     const users = await db.select().from(toolConnections).where(and(
@@ -432,13 +460,11 @@ export async function assertSecretsIssuedForAddress(
         db.select({ id: connectionGrants.connectionId }).from(connectionGrants)
           .where(and(eq(connectionGrants.companyId, companyId), uses(connectionGrants.credentialSecretRefs))))),
     ));
-    if (users.some((user) => user.id === target.connectionId)) continue;
-    const [secret] = await db.select({ purpose: companySecrets.systemPurpose, key: companySecrets.key }).from(companySecrets)
-      .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId)));
+    const own = users.some((user) => user.id === target.connectionId);
     // Once no connection uses a credential that setup saved, nothing says where it may go.
     const orphaned = users.length === 0 && secret?.key.startsWith(CONNECTION_SECRET_KEY_PREFIX);
     const addresses = await Promise.all(users.map((user) => issuedFor(db, user)));
-    if (secret?.purpose || orphaned || addresses.some((address) => !address || !sameDestinations(address, destinations))) {
+    if ((secret?.purpose && !own) || orphaned || addresses.some((address) => !address || !sameDestinations(address, destinations))) {
       throw conflict("This credential was saved for another app. Enter a credential for this app instead.", {
         code: CREDENTIAL_DESTINATION_CHANGED, connectionId: target.connectionId ?? null,
       });

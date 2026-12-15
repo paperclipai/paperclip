@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents, authUsers, companies, companySecrets, connectionGrants, createDb, toolApplications, toolConnections, toolPolicies, type Db,
@@ -419,6 +419,61 @@ const CASES: Case[] = [
     expect(misdirected()).toEqual([]);
   });
 
+  /** Move the connection while the request waits for its lock, as a settings change that won the race would. */
+  async function moveDuring(id: string, config: Record<string, unknown>, start: () => PromiseLike<request.Response>) {
+    let pending!: Promise<request.Response>;
+    await db.transaction(async (tx) => {
+      await tx.select().from(toolConnections).where(eq(toolConnections.id, id)).for("update");
+      pending = Promise.resolve(start());
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+        expect(waiting!.n).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 20 });
+      await tx.update(toolConnections).set({ config, transportConfig: config, credentialDestinations: null }).where(eq(toolConnections.id, id));
+    });
+    return pending;
+  }
+  async function emptyConnection(companyId: string, applicationId: string, url: string) {
+    const [created] = await db.insert(toolConnections).values({
+      companyId, applicationId, name: `Empty ${randomUUID()}`, uid: randomUUID(), transport: "mcp_remote", authKind: "api_key",
+      credentialPolicy: "shared", status: "active", enabled: true, config: { url }, transportConfig: { url },
+    }).returning();
+    return created!;
+  }
+  const grantsOf = (id: string) => db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, id));
+
+  it("does not add an installation to a connection that moves while the request runs", async () => {
+    const { connection, companyId, other, ref } = await seed(CASES[6]!);
+    const empty = await emptyConnection(companyId, connection.applicationId, CASES[6]!.url);
+    const response = await moveDuring(empty.id, { url: OTHER }, () => request(app()).post(`/api/tool-connections/${empty.id}/grants/installations`)
+      .set({ "x-test-session": other }).send({ credentialSecretRefs: [ref] }));
+    expect(response.status).toBe(409);
+    expect(await grantsOf(empty.id)).toEqual([]);
+  });
+
+  it("does not save a new key to a connection that moves while the request runs", async () => {
+    const { connection, companyId, other } = await seed(CASES[6]!);
+    const empty = await emptyConnection(companyId, connection.applicationId, CASES[6]!.url);
+    const secrets = () => db.select().from(companySecrets).where(eq(companySecrets.companyId, companyId));
+    const before = await secrets();
+    const response = await moveDuring(empty.id, { url: OTHER }, () => request(app()).post(`/api/tool-connections/${empty.id}/reconnect`)
+      .set({ "x-test-session": other }).send({ credentialValues: { "credentials.authorization": "fixture-new-key" } }));
+    expect(response.status).toBe(409);
+    expect(await secrets()).toEqual(before);
+    await exercise(empty.id, other);
+    expect(misdirected()).toEqual([]);
+  });
+
+  it("checks a key's address even when the connection already has the key on a grant", async () => {
+    const { connection, companyId, other, ref } = await seed(CASES[6]!);
+    const moved = await emptyConnection(companyId, connection.applicationId, OTHER);
+    await db.insert(connectionGrants).values({ companyId, connectionId: moved.id, kind: "organization", isDefault: true, status: "active", credentialSecretRefs: [ref] });
+    const header = { name: "credentials.authorization", secretId: ref.secretId, version: "latest", placement: "header", key: "Authorization", prefix: "Bearer " };
+    expect((await patch(moved.id, other, { credentialRefs: [header] })).status).toBe(409);
+    await exercise(moved.id, other);
+    expect(misdirected()).toEqual([]);
+  });
+
   it("adds no query to a tool call once the address is recorded", async () => {
     const { connection } = await seed(CASES[0]!);
     const untouched = new Proxy({}, { get: () => { throw new Error("The address check queried the database"); } }) as never;
@@ -562,5 +617,27 @@ describe("addresses that a gallery connection may have by design", () => {
   it.each([["datadog", "rest_api"], ["svix", "rest_api"], ["typeform", "rest_api"], ["github", "mcp_remote"]])("refuses %s at an unknown address", async (slug, transport) => {
     await expect(check(slug, transport, { url: OTHER })).rejects.toMatchObject({ status: 422 });
     await expect(check(slug, transport, { url: "https://api.eu.example.test/api/v1" })).rejects.toMatchObject({ status: 422 });
+  });
+});
+
+describe("code that attaches a credential to a connection", () => {
+  // These store only a credential for a fixed provider, renew one the connection already holds, remove one, or only read the references.
+  const REVIEWED = new Set([
+    "access.ts", "chat-channels.ts", "chat-channels/endpoints.ts", "chat-channels/github/installation-lifecycle.ts", "tool-access/token-broker/service.ts",
+    "ai-connections.ts", "antigravity-access-removal.ts", "email-channels.ts", "email-connections.ts", "smoke-lab.ts", "tool-oauth-legacy-backfill.ts",
+    "chat-channels/credentials.ts", "connectors/slack-search-oauth.ts", "tool-access/connections/removal.ts",
+    "tool-access/oauth/connection-refresh.ts", "tool-access/oauth/grant-refresh.ts",
+  ]);
+
+  it("locks the connection and checks its address", () => {
+    const root = path.resolve(import.meta.dirname, "../services");
+    const unchecked = readdirSync(root, { recursive: true, encoding: "utf8" })
+      .filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"))
+      .filter((file) => {
+        const source = readFileSync(path.join(root, file), "utf8");
+        return /\.(insert|update)\((connectionGrants|toolConnections)\)/.test(source) && /credentialSecretRefs(:|,\n)/.test(source)
+          && !/lockConnectionAddress\(|lockConnectionForSignIn\(/.test(source);
+      });
+    expect(unchecked.filter((file) => !REVIEWED.has(file))).toEqual([]);
   });
 });
