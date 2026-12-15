@@ -712,6 +712,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     allowRecovery: boolean,
     cancellation: AbortSignal | undefined,
     readFromDirectory: (root: string, signal: AbortSignal) => Promise<T>,
+    allowPublishedRetry = true,
   ): Promise<T> {
     const directory = skillPackagePaths(row.companyId, row.id).directory;
     const cached = await withPackageIo(
@@ -859,11 +860,32 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       });
       if (outcome.published) {
         releaseStagingWaiter();
-        return await withPackageIo(
-          signal => readFromDirectory(directory, signal),
+        const publishedRead = await withActiveSkillPackage(
+          directory,
+          () => withPackageIo(
+            signal => readFromDirectory(directory, signal).catch(() => null),
+            cancellation,
+            inventoryIo,
+            PACKAGE_IO_DEADLINE_MS,
+          ),
+        );
+        cancellation?.throwIfAborted();
+        if (publishedRead !== null) return publishedRead;
+        releaseSubscriber();
+        if (allowPublishedRetry) {
+          return readFromPackageOrFallback(row, manifest, allowRecovery, cancellation, readFromDirectory, false);
+        }
+        return withPackageIo(
+          () => readIsolatedPackage(
+            row,
+            manifest,
+            (root, _manifest, signal) => readFromDirectory(root, signal),
+            allowRecovery,
+            cancellation,
+            true,
+          ),
           cancellation,
-          inventoryIo,
-          PACKAGE_IO_DEADLINE_MS,
+          coldResponses,
         );
       }
       try {

@@ -707,6 +707,20 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     }
   });
 
+  it("recovers joined cold readers when the published cache directory is evicted before they read", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementationOnce(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const [first, second] = await Promise.all([
+      f.store.readVersionFile(f.skills[0]!.version, "SKILL.md"),
+      f.store.readVersionFile(f.skills[1]!.version, "SKILL.md"),
+    ]);
+    expect(first).toMatchObject({ content: files[0]!.content });
+    expect(second).toMatchObject({ content: files[1]!.content });
+  });
+
   it("shares a cold manifest while allowing one caller to cancel without aborting another", async () => {
     const f = await fixture();
     const get = storage.getObject.bind(storage);
