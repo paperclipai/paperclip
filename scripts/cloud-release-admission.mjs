@@ -21,11 +21,29 @@ function trusted(run, sha, workflow) {
     Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
 }
 
+const workflowCache = new WeakMap();
+
+async function resolveWorkflow(file, api) {
+  let byFile = workflowCache.get(api);
+  let workflow = byFile?.get(file);
+  if (!workflow) {
+    workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
+    if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) {
+      throw new Error("Release workflow identity mismatch.");
+    }
+    if (!byFile) {
+      byFile = new Map();
+      workflowCache.set(api, byFile);
+    }
+    byFile.set(file, workflow);
+  }
+  return workflow;
+}
+
 async function producer(file, sha, api, { status, listingAttempts = 1, sleep = delay } = {}) {
   assertSha(sha);
   if (!workflows.has(file)) throw new Error("Unknown release workflow.");
-  const workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
-  if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) throw new Error("Release workflow identity mismatch.");
+  const workflow = await resolveWorkflow(file, api);
   for (let attempt = 1; ; attempt++) {
     const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&head_sha=${sha}&per_page=100${status ? `&status=${status}` : ""}`);
     if (!Array.isArray(list.workflow_runs) || !Number.isSafeInteger(list.total_count) || list.total_count < 0 ||

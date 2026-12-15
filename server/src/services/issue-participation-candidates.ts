@@ -88,7 +88,14 @@ export function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean
     AND translate(${expr}, '0123456789abcdef', '') = '----'`;
 }
 
-export function buildBoundedRecentCutoffCtes(companyId: string, canonicalLogFilter: SQL): SQL {
+export function buildBoundedRecentCutoffCtes(
+  companyId: string,
+  canonicalLogFilter: SQL,
+  options?: { enforceUpperBound?: boolean },
+): SQL {
+  const upperBoundClause = options?.enforceUpperBound === false
+    ? sql``
+    : sql`AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}`;
   return sql`
       remaining_stats AS MATERIALIZED (
         SELECT count(*)::int AS cnt FROM remaining_eligible
@@ -99,7 +106,7 @@ export function buildBoundedRecentCutoffCtes(companyId: string, canonicalLogFilt
           ${issueComments.createdAt} AS created_at
         FROM ${issueComments}
         WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-          AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+          ${upperBoundClause}
           AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
           AND ${issueComments.companyId} = ${companyId}
           AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
@@ -112,7 +119,7 @@ export function buildBoundedRecentCutoffCtes(companyId: string, canonicalLogFilt
           ${activityLog.createdAt} AS created_at
         FROM ${activityLog}
         WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-          AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+          ${upperBoundClause}
           AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
           AND ${canonicalLogFilter}
           AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
@@ -122,11 +129,11 @@ export function buildBoundedRecentCutoffCtes(companyId: string, canonicalLogFilt
       recent_cutoff_flags AS MATERIALIZED (
         SELECT
           (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+            ${upperBoundClause}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
             AND (SELECT count(*) FROM recent_company_comments) <= ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP} AS use_recent_comments,
           (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+            ${upperBoundClause}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
             AND (SELECT count(*) FROM recent_company_logs) <= ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP} AS use_recent_logs
       ),
@@ -553,7 +560,9 @@ export async function selectParticipationCandidates(
   });
 
   const priorityRangeGuard = usePriorityCutoff
-    ? sql`AND ((SELECT boundary_rank FROM priority_bounds) IS NULL OR e.priority_rank <= (SELECT boundary_rank FROM priority_bounds))`
+    ? inboxArchivedByUserId
+      ? sql`AND ((SELECT boundary_rank FROM priority_bounds) IS NULL OR e.priority_rank <= (SELECT boundary_rank FROM priority_bounds))`
+      : sql`AND ((SELECT boundary_rank FROM priority_bounds) IS NULL OR e.priority_rank = (SELECT boundary_rank FROM priority_bounds))`
     : sql``;
   const hasAboveBoundaryRemaining = usePriorityCutoff && Boolean(inboxArchivedByUserId);
   const aboveBoundaryExpr = hasAboveBoundaryRemaining
@@ -718,29 +727,7 @@ export async function selectParticipationCandidates(
           ${priorityRangeGuard}
           ${remainingVisibilityGuard}
       ),
-      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter)},
-      bulk_comments AS MATERIALIZED (
-        SELECT
-          ${issueComments.issueId} AS issue_id,
-          MAX(${issueComments.createdAt}) AS latest_comment_at
-        FROM ${issueComments}
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
-        GROUP BY ${issueComments.issueId}
-      ),
-      bulk_logs AS MATERIALIZED (
-        SELECT
-          ${activityLog.entityId} AS entity_id,
-          MAX(${activityLog.createdAt}) AS latest_log_at
-        FROM ${activityLog}
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-          AND ${canonicalLogFilter}
-          AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
-        GROUP BY ${activityLog.entityId}
-      ),
+      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, { enforceUpperBound: false })},
       remaining_probed AS (
         SELECT
           e.id,
@@ -787,8 +774,7 @@ export async function selectParticipationCandidates(
           ORDER BY ${activityLog.createdAt} DESC
           LIMIT 1
         ) ll ON TRUE
-        WHERE (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (
+        WHERE (
             (SELECT t_cutoff FROM cutoff) IS NULL
             ${hasAboveBoundaryRemaining ? sql`OR ${aboveBoundaryExpr}` : sql``}
             OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
@@ -796,54 +782,6 @@ export async function selectParticipationCandidates(
             OR lc.latest_comment_at IS NOT NULL
             OR rl.latest_log_at IS NOT NULL
             OR ll.latest_log_at IS NOT NULL
-          )
-        UNION ALL
-        SELECT
-          e.id,
-          e.parent_id,
-          e.updated_at,
-          e.completed_at,
-          e.status,
-          e.priority_rank,
-          e.archived_at,
-          e.needs_archive_check,
-          COALESCE(bc.latest_comment_at, lc_fallback.latest_comment_at) AS latest_comment_at,
-          COALESCE(bl.latest_log_at, ll_fallback.latest_log_at) AS latest_log_at,
-          GREATEST(
-            e.updated_at,
-            COALESCE(bc.latest_comment_at, lc_fallback.latest_comment_at, to_timestamp(0)),
-            COALESCE(bl.latest_log_at, ll_fallback.latest_log_at, to_timestamp(0))
-          ) AS canonical_at
-        FROM remaining_eligible e
-        LEFT JOIN bulk_comments bc
-          ON ${hasAboveBoundaryRemaining ? sql`NOT ${aboveBoundaryExpr} AND ` : sql``}bc.issue_id = e.id
-        LEFT JOIN LATERAL (
-          SELECT ${issueComments.createdAt} AS latest_comment_at
-          FROM ${issueComments}
-          WHERE ((SELECT t_cutoff FROM cutoff) IS NULL${hasAboveBoundaryRemaining ? sql` OR ${aboveBoundaryExpr}` : sql``})
-            AND ${issueComments.companyId} = ${companyId}
-            AND ${issueComments.issueId} = e.id
-          ORDER BY ${issueComments.createdAt} DESC
-          LIMIT 1
-        ) lc_fallback ON TRUE
-        LEFT JOIN bulk_logs bl
-          ON ${hasAboveBoundaryRemaining ? sql`NOT ${aboveBoundaryExpr} AND ` : sql``}bl.entity_id = e.id::text
-        LEFT JOIN LATERAL (
-          SELECT ${activityLog.createdAt} AS latest_log_at
-          FROM ${activityLog}
-          WHERE ((SELECT t_cutoff FROM cutoff) IS NULL${hasAboveBoundaryRemaining ? sql` OR ${aboveBoundaryExpr}` : sql``})
-            AND ${canonicalLogFilter}
-            AND ${activityLog.entityId} = e.id::text
-          ORDER BY ${activityLog.createdAt} DESC
-          LIMIT 1
-        ) ll_fallback ON TRUE
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (
-            (SELECT t_cutoff FROM cutoff) IS NULL
-            ${hasAboveBoundaryRemaining ? sql`OR ${aboveBoundaryExpr}` : sql``}
-            OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
-            OR bc.latest_comment_at IS NOT NULL
-            OR bl.latest_log_at IS NOT NULL
           )
       ),
       ranked AS MATERIALIZED (

@@ -6633,19 +6633,26 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       } });
     }
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
-    const out: PaperclipSkillEntry[] = [];
-    for (const { skill, selection, installedResolution } of selected) {
-      if (admitted && !admitted.has(selection.key)) continue;
-      const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
-        ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
-        versionSelections: new Map([[selection.key, selection.versionId]]),
-      });
-      if (!sourceResolution) continue;
-      out.push({ key: selection.key, runtimeName: selection.runtimeName, versionId: selection.versionId,
-        currentVersionId: selection.currentVersionId, source: sourceResolution.source,
-        sourceStatus: sourceResolution.status,
-        missingDetail: sourceResolution.status === "missing" ? sourceResolution.detail : null });
-    }
+    const admittedItems = selected.filter(({ selection }) => !admitted || admitted.has(selection.key));
+    const resolvedEntries = await Promise.all(
+      admittedItems.map(async ({ skill, selection, installedResolution }): Promise<PaperclipSkillEntry | null> => {
+        const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
+          ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
+          versionSelections: new Map([[selection.key, selection.versionId]]),
+        });
+        if (!sourceResolution) return null;
+        return {
+          key: selection.key,
+          runtimeName: selection.runtimeName,
+          versionId: selection.versionId,
+          currentVersionId: selection.currentVersionId,
+          source: sourceResolution.source,
+          sourceStatus: sourceResolution.status,
+          missingDetail: sourceResolution.status === "missing" ? sourceResolution.detail : null,
+        };
+      }),
+    );
+    const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
     out.sort((left, right) => left.key.localeCompare(right.key));
     return out;
   }

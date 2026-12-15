@@ -707,9 +707,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }),
       );
       const outputSecretStore = createRunOutputSecretStore(db);
-      await outputSecretStore.registerAll(run.companyId, run.id,
-        identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
-      identityRedactor.addSecretValues(await outputSecretStore.valuesForRun(run.companyId, run.id));
+      identityRedactor.addSecretValues(await outputSecretStore.registerAndResolveAll(
+        run.companyId,
+        run.id,
+        identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0),
+      ));
       const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
         && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
       const guardedDispatch =
