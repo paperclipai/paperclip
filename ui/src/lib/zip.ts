@@ -109,7 +109,7 @@ function inferBinaryContentType(pathValue: string) {
   return binaryContentTypeByExtension[normalized.slice(extensionIndex).toLowerCase()] ?? null;
 }
 
-function bytesToBase64(bytes: Uint8Array) {
+export function bytesToBase64(bytes: Uint8Array) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
