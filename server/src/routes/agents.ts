@@ -1,4 +1,4 @@
-import { hostWorkspaceCommandUnavailable, managedSandboxFloorActive } from "../services/managed-sandbox-host-floor.js";
+import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
@@ -2770,7 +2770,7 @@ export function agentRoutes(
     existing?: Parameters<typeof agentInstructionsBundleMode>[0],
   ) {
     assertExternalInstructionsAdmin(req, proposed);
-    if (agentInstructionsBundleMode(proposed) !== "external" || !(await managedSandboxFloorActive(instanceSettings))) return;
+    if (agentInstructionsBundleMode(proposed) !== "external" || !(await hostCommandsRestricted())) return;
     const before = asRecord(existing?.adapterConfig) ?? {}, after = asRecord(proposed.adapterConfig) ?? {};
     if (existing && KNOWN_INSTRUCTIONS_BUNDLE_KEYS.every((key) => before[key] === after[key]) && before.cwd === after.cwd) return;
     throw unprocessable("This instance keeps agent instructions in managed storage.");
@@ -5489,7 +5489,7 @@ export function agentRoutes(
     assertExternalInstructionsAdmin(req, existing);
     if (req.body.mode === "external") {
       assertInstanceAdmin(req);
-      if (await managedSandboxFloorActive(instanceSettings)) throw unprocessable("This instance keeps agent instructions in managed storage.");
+      if (await hostCommandsRestricted()) throw unprocessable("This instance keeps agent instructions in managed storage.");
     }
 
     const actor = getActorInfo(req);
@@ -6939,7 +6939,7 @@ export function agentRoutes(
       return;
     }
 
-    if (await managedSandboxFloorActive(instanceSettings)) throw hostWorkspaceCommandUnavailable();
+    if (await hostCommandsRestricted()) throw hostWorkspaceCommandUnavailable();
 
     const config = asRecord(agent.adapterConfig) ?? {};
     // Persisted agent: default declared mode; consumerId = agent.id matches the
