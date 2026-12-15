@@ -657,6 +657,44 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return bytes;
     } finally { await handle.close(); }
   }
+  async function readFromPackageOrFallback<T>(
+    companyId: string,
+    id: string,
+    allowRecovery: boolean,
+    cancellation: AbortSignal | undefined,
+    readFromDirectory: (root: string, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const directory = skillPackagePaths(companyId, id).directory;
+    const cached = await withPackageIo(
+      signal => readFromDirectory(directory, signal).catch(() => null),
+      cancellation,
+      inventoryIo,
+      PACKAGE_IO_DEADLINE_MS,
+    );
+    if (cached !== null) return cached;
+    cancellation?.throwIfAborted();
+    await sharedFlight(
+      cacheOwner,
+      `package-fill:${companyId}:${id}:${allowRecovery}`,
+      cancellation,
+      signal => withIsolatedPackage(companyId, id, async () => undefined, allowRecovery, signal, true),
+    );
+    const filled = await withPackageIo(
+      signal => readFromDirectory(directory, signal).catch(() => null),
+      cancellation,
+      inventoryIo,
+      PACKAGE_IO_DEADLINE_MS,
+    );
+    if (filled !== null) return filled;
+    return withIsolatedPackage(
+      companyId,
+      id,
+      (root, _manifest, signal) => readFromDirectory(root, signal),
+      allowRecovery,
+      cancellation,
+      true,
+    );
+  }
   async function versionFiles(version: StoredSkillVersion, allowRecovery = true, cancellation?: AbortSignal): Promise<CompanySkillVersionFileInventoryEntry[]> {
     cancellation?.throwIfAborted();
     if (!version.packageSnapshotId) {
@@ -691,10 +729,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return result;
     }
     cancellation?.throwIfAborted();
-    const acquire = async () => {
-      const cached = await withPackageIo(signal => read(root, signal).catch(() => null), cancellation, inventoryIo, PACKAGE_IO_DEADLINE_MS);
-      return cached ?? withIsolatedPackage(version.companyId, id, (root, _manifest, signal) => read(root, signal), allowRecovery, cancellation, true);
-    };
+    const acquire = () => readFromPackageOrFallback(version.companyId, id, allowRecovery, cancellation, read);
     return cancellation ? acquire() : flight(db, `version-read:${version.companyId}:${version.id}:${allowRecovery}`, acquire);
   }
   async function readVersionFile(version: StoredSkillVersion, relativePath: string, allowRecovery = true, maxBytes = Number.MAX_SAFE_INTEGER) {
@@ -733,10 +768,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return withPackage(version.companyId, id, (root) => read(root, new AbortController().signal));
     }
     return flight(db, `file-read:${version.companyId}:${version.id}:${relativePath}:${allowRecovery}`,
-      async () => {
-        const cached = await withPackageIo(signal => read(directory, signal).catch(() => null), undefined, inventoryIo, PACKAGE_IO_DEADLINE_MS);
-        return cached ?? withIsolatedPackage(version.companyId, id, (root, _manifest, signal) => read(root, signal), allowRecovery, undefined, true);
-      });
+      () => readFromPackageOrFallback(version.companyId, id, allowRecovery, undefined, read));
   }
   async function versionInventory(version: StoredSkillVersion): Promise<Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }>> {
     if (version.packageSnapshotId) {
