@@ -466,11 +466,55 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       liveCandidateCount: 1,
     });
 
-    // Clear dispatching_at to also test explicit excludeBootIds + post-migration process_role.
+    // 0b. Explicit excludeBootIds / eligibleBootIds are applied BEFORE dispatching_at
+    // narrowing: excluding the sole dispatching controller must NOT strip valid
+    // non-dispatching workers down to an empty candidate set (no split-brain fallback).
+    const otherWorkerBoot = await insertControllerInstance({
+      liveForMs: 90_000,
+      epoch: 3,
+      dispatching: false,
+    });
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
+        strategy: "lowest_epoch",
+        excludeBootIds: [workerBoot],
+      }),
+    ).toBe(webBoot);
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
+        strategy: "lowest_epoch",
+        eligibleBootIds: [webBoot, otherWorkerBoot],
+      }),
+    ).toBe(webBoot);
+
+    // 0c. In a split `role=worker` deployment on a pre-migration schema without
+    // `process_role`, untagged non-dispatching rows (like a live `web` boot) are
+    // never elected when `requireExplicitWorkerEligibility` is active (default for role=worker).
+    await db.delete(controllerInstances).where(eq(controllerInstances.bootId, otherWorkerBoot));
     await db
       .update(controllerInstances)
       .set({ dispatchingAt: null })
       .where(eq(controllerInstances.bootId, workerBoot));
+
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
+        strategy: "lowest_epoch",
+        requireExplicitWorkerEligibility: true,
+      }),
+    ).toBeNull();
+    const splitWorkerElector = createSingletonLeaderElector(workerDbB, {
+      bootId: workerBoot,
+      processRole: "worker",
+      strategy: "lowest_epoch",
+    });
+    expect(
+      await splitWorkerElector.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+    ).toMatchObject({
+      isLeader: true,
+      leaderBootId: workerBoot,
+      reason: "standalone_no_live_peers",
+      liveCandidateCount: 0,
+    });
 
     // 1. Explicit excludeBootIds works even without dispatching_at or process_role.
     expect(

@@ -112,6 +112,16 @@ export interface ResolveSingletonLeaderOptions {
    * known `web`-only boots in deployments without a `process_role` column).
    */
   excludeBootIds?: readonly string[];
+  /**
+   * When true, excludes untagged non-dispatching rows (`process_role is null`
+   * and `dispatching_at is null`) unless explicitly listed in `eligibleBootIds`,
+   * guaranteeing a live `web` process cannot win leadership on pre-migration
+   * schemas where `controller_instances.process_role` is not yet populated.
+   * Automatically defaults to `true` when `PAPERCLIP_PROCESS_ROLE=worker`.
+   */
+  requireExplicitWorkerEligibility?: boolean;
+  /** Environment map used to infer `PAPERCLIP_PROCESS_ROLE` when not explicitly passed. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface WithSingletonLeadershipOptions {
@@ -132,9 +142,19 @@ export interface CreateSingletonLeaderElectorOptions {
   /**
    * Process role for this instance (`"all" | "web" | "worker"`). When `"web"`,
    * this elector is never eligible to hold singleton leadership and short-circuits
-   * with zero SQL statements. Defaults to `"all"` when omitted.
+   * with zero SQL statements. Defaults to `PAPERCLIP_PROCESS_ROLE` from `env`
+   * (`"all"` when unset).
    */
   processRole?: SingletonLeaderProcessRole;
+  /** Environment map used when `processRole` is omitted (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /**
+   * When true, excludes untagged non-dispatching rows (`process_role is null`
+   * and `dispatching_at is null`) unless listed in `eligibleBootIds`. Defaults
+   * to `true` when `processRole === "worker"` so live `web` rows cannot win
+   * leadership on pre-migration schemas.
+   */
+  requireExplicitWorkerEligibility?: boolean;
   /** Start disarmed so calls short-circuit with zero SQL until `arm()` is called. */
   startDisarmed?: boolean;
   /**
@@ -345,34 +365,66 @@ function isRowRoleEligible(row: Pick<ControllerCandidateRow, "processRole">): bo
   return row.processRole !== "web";
 }
 
+function resolveElectorProcessRole(
+  explicitRole?: SingletonLeaderProcessRole,
+  env: NodeJS.ProcessEnv = process.env,
+): SingletonLeaderProcessRole {
+  if (explicitRole) return explicitRole;
+  const raw = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase();
+  if (raw === "web" || raw === "worker" || raw === "all") return raw;
+  return "all";
+}
+
 /**
- * Selects singleton-eligible live candidates consistently across both election
+ * Selects singleton-eligible live candidates symmetrically across both election
  * queries (`resolveSingletonLeaderBootId` and `evaluateLeadership`).
  *
  * 1. Any row explicitly tagged `process_role = 'web'` is excluded.
- * 2. When `process_role` is absent on all live rows (pre-migration schema) and
- *    at least one live row is actively dispatching (`dispatching_at is not null`),
- *    non-dispatching rows (`dispatching_at is null`, such as `web` processes that
- *    never run `run-start-handover`) are excluded so a live `web` row cannot win
- *    leadership over active workers.
- * 3. Optional caller-supplied `eligibleBootIds` / `excludeBootIds` filters apply.
+ * 2. Caller-supplied `eligibleBootIds` / `excludeBootIds` filters apply BEFORE
+ *    any `dispatching_at` narrowing so an excluded controller cannot remove
+ *    valid non-dispatching workers from the candidate set.
+ * 3. When `requireExplicitWorkerEligibility` is true (default for split
+ *    `role = "worker"` deployments), untagged non-dispatching rows
+ *    (`process_role is null` and `dispatching_at is null`) are excluded unless
+ *    explicitly allowed via `eligibleBootIds`, ensuring live `web` rows cannot
+ *    win leadership even on pre-migration schemas.
+ * 4. Otherwise, when `process_role` is absent on all remaining candidates and
+ *    at least one remaining candidate is dispatching (`dispatching_at is not null`),
+ *    narrow to dispatching candidates.
  */
 function selectEligibleLiveCandidates(
   rows: readonly Pick<ControllerCandidateRow, "bootId" | "epoch" | "processRole" | "dispatching">[],
-  eligibleBootIds?: readonly string[],
-  excludeBootIds?: readonly string[],
+  options: {
+    eligibleBootIds?: readonly string[];
+    excludeBootIds?: readonly string[];
+    requireExplicitWorkerEligibility?: boolean;
+  } = {},
 ): SingletonLeaderCandidate[] {
   const nonWeb = rows.filter((row) => isRowRoleEligible(row));
-  const hasExplicitRoles = rows.some((row) => row.processRole !== null);
-  const narrowed =
-    !hasExplicitRoles && nonWeb.some((row) => row.dispatching)
-      ? nonWeb.filter((row) => row.dispatching)
-      : nonWeb;
-  return filterEligibleCandidates(
-    narrowed.map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) })),
-    eligibleBootIds,
-    excludeBootIds,
+  const explicitlyAllowed = filterEligibleCandidates(
+    nonWeb,
+    options.eligibleBootIds,
+    options.excludeBootIds,
   );
+  if (explicitlyAllowed.length === 0) return [];
+
+  if (options.requireExplicitWorkerEligibility) {
+    const explicitAllowSet = options.eligibleBootIds ? new Set(options.eligibleBootIds) : null;
+    const provenEligible = explicitlyAllowed.filter(
+      (row) =>
+        row.processRole !== null
+        || row.dispatching
+        || (explicitAllowSet !== null && explicitAllowSet.has(row.bootId)),
+    );
+    return provenEligible.map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) }));
+  }
+
+  const hasExplicitRoles = explicitlyAllowed.some((row) => row.processRole !== null);
+  const narrowed =
+    !hasExplicitRoles && explicitlyAllowed.some((row) => row.dispatching)
+      ? explicitlyAllowed.filter((row) => row.dispatching)
+      : explicitlyAllowed;
+  return narrowed.map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) }));
 }
 
 function evaluateRows(
@@ -383,14 +435,15 @@ function evaluateRows(
   allowStandaloneFallback: boolean,
   eligibleBootIds?: readonly string[],
   excludeBootIds?: readonly string[],
+  requireExplicitWorkerEligibility = false,
 ): SingletonLeadershipEvaluation {
   const ownRow = rows.find((row) => row.bootId === bootId);
   const liveRows = rows.filter((row) => !row.stopped && !row.fenced && row.live);
-  const liveCandidates = selectEligibleLiveCandidates(
-    liveRows,
+  const liveCandidates = selectEligibleLiveCandidates(liveRows, {
     eligibleBootIds,
     excludeBootIds,
-  );
+    requireExplicitWorkerEligibility,
+  });
   const elected = selectSingletonLeaderBootId(liveCandidates, normalizedScope, strategy);
 
   const ownFilteredOut =
@@ -503,11 +556,14 @@ export async function resolveSingletonLeaderBootId(
     )
     .orderBy(asc(controllerInstances.epoch), asc(controllerInstances.bootId));
 
-  const eligible = selectEligibleLiveCandidates(
-    rows,
-    options.eligibleBootIds,
-    options.excludeBootIds,
-  );
+  const requireExplicitWorkerEligibility =
+    options.requireExplicitWorkerEligibility
+    ?? (resolveElectorProcessRole(undefined, options.env) === "worker");
+  const eligible = selectEligibleLiveCandidates(rows, {
+    eligibleBootIds: options.eligibleBootIds,
+    excludeBootIds: options.excludeBootIds,
+    requireExplicitWorkerEligibility,
+  });
   return selectSingletonLeaderBootId(
     eligible,
     normalizedScope,
@@ -528,7 +584,12 @@ export function createSingletonLeaderElector(
 ): SingletonLeaderElector {
   const bootId = options.bootId?.trim() || currentControllerBootId();
   const strategy: SingletonLeaderElectionStrategy = options.strategy ?? "rendezvous";
-  const processRole: SingletonLeaderProcessRole = options.processRole ?? "all";
+  const processRole: SingletonLeaderProcessRole = resolveElectorProcessRole(
+    options.processRole,
+    options.env,
+  );
+  const requireExplicitWorkerEligibility =
+    options.requireExplicitWorkerEligibility ?? (processRole === "worker");
   const allowStandaloneFallback = options.allowStandaloneFallback ?? true;
   const defaultRequireElectedLeader = options.requireElectedLeader ?? false;
   let armed = !(options.startDisarmed ?? false);
@@ -580,6 +641,7 @@ export function createSingletonLeaderElector(
       allowStandaloneFallback,
       resolveBootIdFilter(options.eligibleBootIds),
       resolveBootIdFilter(options.excludeBootIds),
+      requireExplicitWorkerEligibility,
     );
   }
 
@@ -602,6 +664,7 @@ export function createSingletonLeaderElector(
         strategy,
         eligibleBootIds: resolveBootIdFilter(options.eligibleBootIds),
         excludeBootIds: resolveBootIdFilter(options.excludeBootIds),
+        requireExplicitWorkerEligibility,
       });
     },
     evaluateLeadership,
@@ -638,6 +701,7 @@ export function createSingletonLeaderElector(
             allowStandaloneFallback,
             eligibleBootIds,
             excludeBootIds,
+            requireExplicitWorkerEligibility,
           );
           if (!evaluation.isLeader) {
             const skipReason: SingletonLeadershipSkipReason =
