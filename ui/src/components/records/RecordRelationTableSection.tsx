@@ -25,7 +25,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { RecordColumnIcon } from "./RecordPrimitives";
+import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordTableView } from "./RecordTableView";
 import {
   normalizeRecordViewSettings,
@@ -485,14 +485,48 @@ export function RecordRelationTableSection({
   const resolvedTargetPath = targetDb?.path ?? targetDbPath;
   const targetDbLabel =
     targetDb?.name ?? column.relationTargetDatabaseName ?? column.name;
-  const columnContainerClass = fullBleed ? "mx-auto w-full max-w-3xl" : undefined;
+
+  const tableView = (
+    <RecordTableView
+      databaseId={targetDb ? `rel:${record.databaseId}:${column.id}:${targetDb.id}` : undefined}
+      companyId={companyId}
+      records={resolvedRecords}
+      columns={tableColumns}
+      primaryTitleLabel={targetDb?.singularName || "Name"}
+      wrapContent={viewSettings.wrapContent}
+      scrollable={!fullBleed}
+      sorts={effectiveSorts}
+      readOnly={targetReadOnly}
+      userLabels={userLabels}
+      agentLabels={agentLabels}
+      nextCursor={linkedRecordsQuery.hasNextPage ? "more" : null}
+      loadingMore={linkedRecordsQuery.isFetchingNextPage}
+      onLoadMore={
+        linkedRecordsQuery.hasNextPage
+          ? () => {
+              void linkedRecordsQuery.fetchNextPage();
+            }
+          : undefined
+      }
+      uploadingFiles={uploadFilesMutation.isPending}
+      onSortColumn={targetDb ? handleSortColumn : undefined}
+      onOpenRecord={handleOpenRecord}
+      onUpdateProperty={handleUpdateProperty}
+      onLinkRelation={handleLinkNestedRelation}
+      onUnlinkRelation={handleUnlinkNestedRelation}
+      onUploadFiles={handleUploadFiles}
+      onRemoveAttachment={handleRemoveAttachment}
+      onOptionIndexEntry={onOptionIndexEntry}
+      onRowRender={onRowRender}
+    />
+  );
 
   return (
     <div
       aria-label={`${column.name} related records`}
       className="space-y-1.5"
     >
-      <div className={cn("flex items-center justify-between gap-2 px-1", columnContainerClass)}>
+      <div className="record-page-column flex items-center justify-between gap-2 px-1">
         <div className="flex min-w-0 items-center gap-1.5">
           {visibleItems.length > 0 ? (
             <button
@@ -602,13 +636,13 @@ export function RecordRelationTableSection({
       </div>
 
       {mutationError ? (
-        <div className={cn("rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive", columnContainerClass)}>
+        <div className="record-page-column rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive">
           {mutationError}
         </div>
       ) : null}
 
       {readErrorView ? (
-        <div className={columnContainerClass}>
+        <div className="record-page-column">
           <QueryErrorState
             size="inline"
             error={readErrorView.error}
@@ -620,7 +654,7 @@ export function RecordRelationTableSection({
       ) : null}
 
       {hasOnlyRedactedItems ? (
-        <div className={cn("flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground", columnContainerClass)}>
+        <div className="record-page-column flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
           <Lock className="size-3 shrink-0" aria-hidden="true" />
           <span>
             Private database · {items.length}{" "}
@@ -628,51 +662,26 @@ export function RecordRelationTableSection({
           </span>
         </div>
       ) : visibleItems.length === 0 ? (
-        <p className={cn("px-2 text-xs text-muted-foreground/60", columnContainerClass)}>
+        <p className="record-page-column px-2 text-xs text-muted-foreground/60">
           No linked {column.name.toLowerCase()}
         </p>
       ) : collapsed ? null : isTableLoading && fallbackRecords.length === 0 ? (
-        <div className={cn("space-y-1.5 py-1", columnContainerClass)}>
+        <div className="record-page-column space-y-1.5 py-1">
           <Skeleton className="h-7 w-full" />
           <Skeleton className="h-8 w-full" />
         </div>
       ) : (
         <div className={cn(isTableLoading && "opacity-75 transition-opacity")}>
-          <RecordTableView
-            databaseId={targetDb ? `rel:${record.databaseId}:${column.id}:${targetDb.id}` : undefined}
-            companyId={companyId}
-            records={resolvedRecords}
-            columns={tableColumns}
-            primaryTitleLabel={targetDb?.singularName || "Name"}
-            wrapContent={viewSettings.wrapContent}
-            fullBleed={fullBleed}
-            sorts={effectiveSorts}
-            readOnly={targetReadOnly}
-            userLabels={userLabels}
-            agentLabels={agentLabels}
-            nextCursor={linkedRecordsQuery.hasNextPage ? "more" : null}
-            loadingMore={linkedRecordsQuery.isFetchingNextPage}
-            onLoadMore={
-              linkedRecordsQuery.hasNextPage
-                ? () => {
-                    void linkedRecordsQuery.fetchNextPage();
-                  }
-                : undefined
-            }
-            uploadingFiles={uploadFilesMutation.isPending}
-            onSortColumn={targetDb ? handleSortColumn : undefined}
-            onOpenRecord={handleOpenRecord}
-            onUpdateProperty={handleUpdateProperty}
-            onLinkRelation={handleLinkNestedRelation}
-            onUnlinkRelation={handleUnlinkNestedRelation}
-            onUploadFiles={handleUploadFiles}
-            onRemoveAttachment={handleRemoveAttachment}
-            onOptionIndexEntry={onOptionIndexEntry}
-            onRowRender={onRowRender}
-          />
+          {fullBleed ? (
+            <RecordHorizontalScrollArea className="record-page-bleed">
+              <div className="record-page-bleed-track">{tableView}</div>
+            </RecordHorizontalScrollArea>
+          ) : (
+            tableView
+          )}
 
           {redactedCount > 0 ? (
-            <p className={cn("mt-1 flex items-center gap-1 px-1.5 text-xs text-muted-foreground", columnContainerClass)}>
+            <p className="record-page-column mt-1 flex items-center gap-1 px-1.5 text-xs text-muted-foreground">
               <Lock className="size-3 shrink-0" aria-hidden="true" />
               <span>
                 +{redactedCount} private{" "}

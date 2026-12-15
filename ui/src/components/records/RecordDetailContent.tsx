@@ -397,10 +397,8 @@ export function RecordDetailContent({
     </DropdownMenu>
   ) : null;
 
-  const pageColumnClass = mode === "page" ? "mx-auto w-full max-w-3xl" : undefined;
-
   return (
-    <div className="space-y-5">
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -424,7 +422,7 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <div className={cn("space-y-2", pageColumnClass)}>
+      <div className="record-page-column space-y-2">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             {!canUpdate ? (
@@ -508,7 +506,7 @@ export function RecordDetailContent({
       </div>
 
       {error ? (
-        <div className={cn("flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive", pageColumnClass)}>
+        <div className="record-page-column flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <span>{error}</span>
           {conflictError && onReloadConflict ? (
             <Button type="button" variant="outline" size="xs" onClick={onReloadConflict}>
@@ -518,7 +516,7 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <section aria-label="Record properties" className={cn("space-y-0.5", pageColumnClass)}>
+      <section aria-label="Record properties" className="record-page-column space-y-0.5">
         {scalarColumns.map((col) => (
           <div
             key={col.id}
@@ -564,7 +562,7 @@ export function RecordDetailContent({
 
       {relationColumns.length > 0 ? (
         <section aria-label="Related records">
-          <div aria-hidden="true" className={cn("border-t border-border/60", pageColumnClass)} />
+          <div aria-hidden="true" className="record-page-column border-t border-border/60" />
           <div className="space-y-5 pt-4">
             {relationColumns.map((col) => (
               <RecordRelationTableSection
@@ -584,7 +582,7 @@ export function RecordDetailContent({
         </section>
       ) : null}
 
-      <div className={cn("border-t border-border/60 pt-4", pageColumnClass)}>
+      <div className="record-page-column border-t border-border/60 pt-4">
         <RecordDocumentSection
           recordId={record.id}
           body={record.body}

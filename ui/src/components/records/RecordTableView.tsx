@@ -65,7 +65,7 @@ export interface RecordTableViewProps {
   companyId?: string;
   primaryTitleLabel?: string;
   wrapContent?: boolean;
-  fullBleed?: boolean;
+  scrollable?: boolean;
   sorts?: readonly RecordSortClause[];
   selectedRecordId?: string | null;
   readOnly?: boolean;
@@ -278,7 +278,7 @@ export function RecordTableView({
   companyId,
   primaryTitleLabel = "Name",
   wrapContent = false,
-  fullBleed = false,
+  scrollable = true,
   sorts = [],
   selectedRecordId,
   readOnly = false,
@@ -514,17 +514,10 @@ export function RecordTableView({
       </table>
   );
 
-  return (
-    <RecordHorizontalScrollArea
-      className={cn(fullBleed && "record-relation-bleed-scroll")}
-      data-full-bleed={fullBleed ? "true" : undefined}
-    >
-      {fullBleed ? (
-        <div className="record-relation-bleed-inner">{tableElement}</div>
-      ) : (
-        tableElement
-      )}
-    </RecordHorizontalScrollArea>
+  return scrollable ? (
+    <RecordHorizontalScrollArea>{tableElement}</RecordHorizontalScrollArea>
+  ) : (
+    tableElement
   );
 }
 

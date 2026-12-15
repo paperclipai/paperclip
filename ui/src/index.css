@@ -399,9 +399,6 @@
   --sz-record-drawer-default: 672px;
   --sz-record-drawer-min: 400px;
   --sz-record-drawer-viewport-margin: 48px;
-  --sz-record-page-max-w: 48rem;
-  --sz-record-page-gutter: 1rem;
-  --sz-record-page-gutter-md: 1.5rem;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
@@ -1248,24 +1245,34 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: var(--scrollbar-thumb-hover);
 }
 
-.record-relation-bleed-scroll {
-  --record-bleed-gutter: var(--sz-record-page-gutter);
-  margin-inline: calc(var(--record-bleed-gutter) * -1);
-}
-
-@media (min-width: 48rem) {
-  .record-relation-bleed-scroll {
-    --record-bleed-gutter: var(--sz-record-page-gutter-md);
+#main-content {
+  --main-content-gutter: calc(var(--spacing) * 4);
+  @variant md {
+    --main-content-gutter: calc(var(--spacing) * 6);
   }
 }
 
-.record-relation-bleed-inner {
+.record-page-layout {
+  --record-page-max-w: var(--container-3xl);
+}
+
+.record-page-layout .record-page-column {
+  width: 100%;
+  max-width: var(--record-page-max-w);
+  margin-inline: auto;
+}
+
+.record-page-layout .record-page-bleed {
+  margin-inline: calc(var(--main-content-gutter, calc(var(--spacing) * 4)) * -1);
+}
+
+.record-page-layout .record-page-bleed-track {
   box-sizing: border-box;
   width: max-content;
   min-width: 100%;
   padding-inline: max(
-    var(--record-bleed-gutter),
-    calc((100% - var(--sz-record-page-max-w)) / 2)
+    var(--main-content-gutter, calc(var(--spacing) * 4)),
+    calc((100% - var(--record-page-max-w)) / 2)
   );
 }
 

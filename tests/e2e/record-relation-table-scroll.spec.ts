@@ -170,60 +170,64 @@ test("referenced record tables on record pages scroll full-bleed without page ov
   ).toBeVisible();
   await expect(relatedSection.getByText("Initial")).toBeVisible();
 
-  const metrics = await page.evaluate(() => {
-    const main = document.querySelector<HTMLElement>("#main-content")!;
-    const properties = document.querySelector<HTMLElement>('section[aria-label="Record properties"]')!;
-    const scrollers = Array.from(
-      document.querySelectorAll<HTMLElement>('section[aria-label="Related records"] [data-full-bleed="true"]'),
-    );
-    const wideScroller = scrollers.find((node) => node.textContent?.includes("Launch Day Announcement Post"))!;
-    const narrowScroller = scrollers.find((node) => node.textContent?.includes("Wave 1"))!;
-    const wideTable = wideScroller.querySelector<HTMLTableElement>("table")!;
-    const narrowTable = narrowScroller.querySelector<HTMLTableElement>("table")!;
+  const measureLayout = async () =>
+    page.evaluate(() => {
+      const main = document.querySelector<HTMLElement>("#main-content")!;
+      const properties = document.querySelector<HTMLElement>('section[aria-label="Record properties"]')!;
+      const tables = Array.from(
+        document.querySelectorAll<HTMLTableElement>('section[aria-label="Related records"] table'),
+      );
+      const wideTable = tables.find((node) => node.textContent?.includes("Launch Day Announcement Post"))!;
+      const narrowTable = tables.find((node) => node.textContent?.includes("Wave 1"))!;
+      const wideScroller = wideTable.closest<HTMLElement>(".overflow-x-auto")!;
+      const narrowScroller = narrowTable.closest<HTMLElement>(".overflow-x-auto")!;
 
-    const readOverflow = () => ({
-      docScrollWidth: document.documentElement.scrollWidth,
-      docClientWidth: document.documentElement.clientWidth,
-      mainScrollWidth: main.scrollWidth,
-      mainClientWidth: main.clientWidth,
+      const readOverflow = () => ({
+        docScrollWidth: document.documentElement.scrollWidth,
+        docClientWidth: document.documentElement.clientWidth,
+        mainScrollWidth: main.scrollWidth,
+        mainClientWidth: main.clientWidth,
+      });
+
+      wideScroller.scrollLeft = 0;
+      const mainRect = main.getBoundingClientRect();
+      const propertiesRect = properties.getBoundingClientRect();
+      const wideScrollerRect = wideScroller.getBoundingClientRect();
+      const narrowScrollerRect = narrowScroller.getBoundingClientRect();
+      const wideTableAtRest = wideTable.getBoundingClientRect();
+      const narrowTableAtRest = narrowTable.getBoundingClientRect();
+      const overflowAtRest = readOverflow();
+
+      wideScroller.scrollLeft = 260;
+      const midScrollLeft = wideScroller.scrollLeft;
+      const wideTableMid = wideTable.getBoundingClientRect();
+      const overflowMid = readOverflow();
+
+      wideScroller.scrollLeft = wideScroller.scrollWidth;
+      const endScrollLeft = wideScroller.scrollLeft;
+      const wideTableEnd = wideTable.getBoundingClientRect();
+      const overflowEnd = readOverflow();
+
+      return {
+        mainRect: { left: mainRect.left, right: mainRect.left + main.clientWidth },
+        propertiesRect: { left: propertiesRect.left, right: propertiesRect.right },
+        wideScrollerRect: { left: wideScrollerRect.left, right: wideScrollerRect.right },
+        narrowScrollerRect: { left: narrowScrollerRect.left, right: narrowScrollerRect.right },
+        wideScrollableDelta: wideScroller.scrollWidth - wideScroller.clientWidth,
+        narrowScrollableDelta: narrowScroller.scrollWidth - narrowScroller.clientWidth,
+        wideTableAtRest: { left: wideTableAtRest.left, right: wideTableAtRest.right },
+        narrowTableAtRest: { left: narrowTableAtRest.left, right: narrowTableAtRest.right },
+        midScrollLeft,
+        wideTableMid: { left: wideTableMid.left, right: wideTableMid.right },
+        endScrollLeft,
+        wideTableEnd: { left: wideTableEnd.left, right: wideTableEnd.right },
+        overflowAtRest,
+        overflowMid,
+        overflowEnd,
+      };
     });
 
-    const mainRect = main.getBoundingClientRect();
-    const propertiesRect = properties.getBoundingClientRect();
-    const wideScrollerRect = wideScroller.getBoundingClientRect();
-    const narrowScrollerRect = narrowScroller.getBoundingClientRect();
-    const wideTableAtRest = wideTable.getBoundingClientRect();
-    const narrowTableAtRest = narrowTable.getBoundingClientRect();
-    const overflowAtRest = readOverflow();
-
-    wideScroller.scrollLeft = 260;
-    const midScrollLeft = wideScroller.scrollLeft;
-    const wideTableMid = wideTable.getBoundingClientRect();
-    const overflowMid = readOverflow();
-
-    wideScroller.scrollLeft = wideScroller.scrollWidth;
-    const endScrollLeft = wideScroller.scrollLeft;
-    const wideTableEnd = wideTable.getBoundingClientRect();
-    const overflowEnd = readOverflow();
-
-    return {
-      mainRect: { left: mainRect.left, right: mainRect.left + main.clientWidth },
-      propertiesRect: { left: propertiesRect.left, right: propertiesRect.right },
-      wideScrollerRect: { left: wideScrollerRect.left, right: wideScrollerRect.right },
-      narrowScrollerRect: { left: narrowScrollerRect.left, right: narrowScrollerRect.right },
-      wideScrollableDelta: wideScroller.scrollWidth - wideScroller.clientWidth,
-      narrowScrollableDelta: narrowScroller.scrollWidth - narrowScroller.clientWidth,
-      wideTableAtRest: { left: wideTableAtRest.left, right: wideTableAtRest.right },
-      narrowTableAtRest: { left: narrowTableAtRest.left, right: narrowTableAtRest.right },
-      midScrollLeft,
-      wideTableMid: { left: wideTableMid.left, right: wideTableMid.right },
-      endScrollLeft,
-      wideTableEnd: { left: wideTableEnd.left, right: wideTableEnd.right },
-      overflowAtRest,
-      overflowMid,
-      overflowEnd,
-    };
-  });
+  const metrics = await measureLayout();
 
   expect(metrics.overflowAtRest.docScrollWidth).toBe(metrics.overflowAtRest.docClientWidth);
   expect(metrics.overflowAtRest.mainScrollWidth).toBeLessThanOrEqual(metrics.overflowAtRest.mainClientWidth + 1);
@@ -250,4 +254,16 @@ test("referenced record tables on record pages scroll full-bleed without page ov
 
   expect(metrics.endScrollLeft).toBeGreaterThan(metrics.midScrollLeft);
   expect(Math.abs(metrics.wideTableEnd.right - metrics.propertiesRect.right)).toBeLessThanOrEqual(2);
+
+  await page.setViewportSize({ width: 640, height: 900 });
+  const mobileMetrics = await measureLayout();
+
+  expect(mobileMetrics.overflowAtRest.docScrollWidth).toBe(mobileMetrics.overflowAtRest.docClientWidth);
+  expect(mobileMetrics.overflowAtRest.mainScrollWidth).toBeLessThanOrEqual(mobileMetrics.overflowAtRest.mainClientWidth + 1);
+  expect(mobileMetrics.overflowMid.docScrollWidth).toBe(mobileMetrics.overflowMid.docClientWidth);
+  expect(mobileMetrics.overflowEnd.docScrollWidth).toBe(mobileMetrics.overflowEnd.docClientWidth);
+  expect(Math.abs(mobileMetrics.wideScrollerRect.left - mobileMetrics.mainRect.left)).toBeLessThanOrEqual(2);
+  expect(Math.abs(mobileMetrics.wideScrollerRect.right - mobileMetrics.mainRect.right)).toBeLessThanOrEqual(2);
+  expect(Math.abs(mobileMetrics.wideTableAtRest.left - mobileMetrics.propertiesRect.left)).toBeLessThanOrEqual(2);
+  expect(Math.abs(mobileMetrics.wideTableEnd.right - mobileMetrics.propertiesRect.right)).toBeLessThanOrEqual(2);
 });

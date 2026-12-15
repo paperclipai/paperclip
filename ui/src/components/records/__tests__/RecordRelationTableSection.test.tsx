@@ -574,15 +574,15 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       expect(relatedSection?.textContent).toContain("D+0");
     });
 
-    const propertiesSection = container.querySelector('section[aria-label="Record properties"]')!;
-    expect(propertiesSection.className).toContain("max-w-3xl");
+    expect(container.querySelector(".record-page-layout")).not.toBeNull();
 
     const relatedSection = container.querySelector('section[aria-label="Related records"]')!;
-    const bleedScroller = relatedSection.querySelector('[data-full-bleed="true"]');
-    expect(bleedScroller).not.toBeNull();
-    expect(bleedScroller?.className).toContain("record-relation-bleed-scroll");
-    expect(bleedScroller?.className).toContain("overflow-x-auto");
-    expect(bleedScroller?.querySelector(".record-relation-bleed-inner > table")).not.toBeNull();
+    const pageTable = relatedSection.querySelector("table")!;
+    const pageScroller = pageTable.closest(".overflow-x-auto");
+    expect(pageScroller).not.toBeNull();
+    expect(pageScroller?.className).toContain("record-page-bleed");
+    expect(pageScroller?.querySelectorAll(".overflow-x-auto").length).toBe(0);
+    expect(pageTable.closest(".record-page-column")).toBeNull();
 
     await render(
       <RecordDetailContent
@@ -607,8 +607,12 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       expect(drawerRelated?.textContent).toContain("D+0");
     });
 
+    expect(container.querySelector(".record-page-layout")).toBeNull();
     const drawerRelated = container.querySelector('section[aria-label="Related records"]')!;
-    expect(drawerRelated.querySelector('[data-full-bleed="true"]')).toBeNull();
-    expect(drawerRelated.querySelector(".record-relation-bleed-inner")).toBeNull();
+    const drawerTable = drawerRelated.querySelector("table")!;
+    const drawerScroller = drawerTable.closest(".overflow-x-auto");
+    expect(drawerScroller).not.toBeNull();
+    expect(drawerRelated.querySelector(".record-page-bleed")).toBeNull();
+    expect(drawerRelated.querySelector(".record-page-bleed-track")).toBeNull();
   });
 });
