@@ -3,12 +3,10 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   chmod,
-  cp,
   lstat,
   mkdir,
   open,
   readdir,
-  readFile,
   rename,
   rm,
   writeFile,
@@ -18,6 +16,41 @@ import { parse as parseToml } from "smol-toml";
 import { codexObservabilityToml } from "./agent-observability.js";
 
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
+
+const SKILL_MATERIALIZATION_CONCURRENCY = 8;
+const TREE_WALK_CONCURRENCY = 8;
+const LARGE_FILE_COPY_THRESHOLD_BYTES = 2 * 1024 * 1024;
+const LARGE_FILE_COPY_CHUNK_BYTES = 256 * 1024;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  let failed = false;
+  const runWorker = async () => {
+    while (!failed) {
+      const current = nextIndex;
+      if (current >= items.length) return;
+      nextIndex = current + 1;
+      try {
+        await worker(items[current]!);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()));
+  if (failed) throw firstError;
+}
 
 async function assertSafeTree(root: string, child = ""): Promise<void> {
   const directory = child ? join(root, child) : root;
@@ -30,7 +63,8 @@ async function assertSafeTree(root: string, child = ""): Promise<void> {
   if (!directoryStat.isDirectory()) {
     throw new Error("runtime context asset root must be a directory");
   }
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  await runWithConcurrency(entries, TREE_WALK_CONCURRENCY, async (entry) => {
     const childRelative = child ? `${child}/${entry.name}` : entry.name;
     const stat = await lstat(join(root, childRelative));
     if (stat.isSymbolicLink()) {
@@ -44,7 +78,7 @@ async function assertSafeTree(root: string, child = ""): Promise<void> {
         `runtime context asset contains an unsupported file: ${childRelative}`,
       );
     }
-  }
+  });
 }
 
 function safeMaterializationTarget(root: string, runtimeName: string): string {
@@ -88,31 +122,23 @@ function yamlNameValue(name: string): string {
   return /^[A-Za-z0-9._-]+$/u.test(name) ? name : JSON.stringify(name);
 }
 
-async function alignSkillRuntimeName(
-  skillRoot: string,
+function alignSkillRuntimeNameContent(
+  markdown: string,
   runtimeName: string,
-): Promise<void> {
-  const skillFile = join(skillRoot, "SKILL.md");
-  const markdown = await readFile(skillFile, "utf8").catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT" || error.code === "EISDIR") return null;
-      throw error;
-    },
-  );
-  if (markdown === null) return;
+): string {
   const opening = /^---\r?\n/u.exec(markdown);
-  if (!opening) return;
+  if (!opening) return markdown;
   const rest = markdown.slice(opening[0].length);
   const closing = /^---(?:\r?\n|$)/mu.exec(rest);
-  if (!closing) return;
+  if (!closing) return markdown;
   const lines = rest.slice(0, closing.index).match(/[^\n]*\n|[^\n]+$/gu) ?? [];
   const firstField = lines.find((line) => line.trim() && !line.trimStart().startsWith("#"));
-  if (!firstField) return;
+  if (!firstField) return markdown;
   const indent = firstField.match(/^ */u)![0];
   const nameIndex = lines.findIndex((line) =>
     line.startsWith(indent) && /^name[ \t]*:/u.test(line.slice(indent.length)),
   );
-  if (nameIndex < 0) return;
+  if (nameIndex < 0) return markdown;
   let nameEnd = nameIndex + 1;
   for (let index = nameEnd; index < lines.length; index += 1) {
     const line = lines[index]!;
@@ -122,10 +148,145 @@ async function alignSkillRuntimeName(
   }
   const eol = lines[nameIndex]!.endsWith("\r\n") ? "\r\n" : "\n";
   lines.splice(nameIndex, nameEnd - nameIndex, `${indent}name: ${yamlNameValue(runtimeName)}${eol}`);
-  const aligned = opening[0] + lines.join("") + rest.slice(closing.index);
-  if (aligned === markdown) return;
-  await chmod(skillFile, 0o644);
-  await writeFile(skillFile, aligned, { mode: 0o644 });
+  return opening[0] + lines.join("") + rest.slice(closing.index);
+}
+
+async function sealDirectory(directoryPath: string): Promise<void> {
+  const handle = await open(
+    directoryPath,
+    constants.O_RDONLY
+      | (constants.O_NOFOLLOW ?? 0)
+      | (constants.O_DIRECTORY ?? 0),
+  );
+  try {
+    const opened = await handle.stat();
+    if (!opened.isDirectory()) {
+      throw new Error("staged runtime context root must be a directory");
+    }
+    // Seal directories only after their descendants. Traversal needs execute
+    // permission, but provider processes must not be able to rewrite assigned
+    // skills after the immutable snapshot has been published.
+    await handle.chmod(0o555);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function copyAndSealSafeFile(
+  sourceFile: string,
+  targetFile: string,
+  childRelative: string,
+  runtimeName: string,
+): Promise<void> {
+  const sourceHandle = await open(
+    sourceFile,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ELOOP") {
+      throw new Error(`runtime context asset contains a symlink: ${childRelative}`);
+    }
+    throw error;
+  });
+  try {
+    const openedSource = await sourceHandle.stat();
+    if (!openedSource.isFile()) {
+      throw new Error(
+        `runtime context asset contains an unsupported file: ${childRelative}`,
+      );
+    }
+    const targetHandle = await open(
+      targetFile,
+      constants.O_WRONLY
+        | constants.O_CREAT
+        | constants.O_EXCL
+        | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      let sealedMode = openedSource.mode & 0o555;
+      if (childRelative === "SKILL.md") {
+        const raw = await sourceHandle.readFile();
+        const markdown = raw.toString("utf8");
+        const aligned = alignSkillRuntimeNameContent(markdown, runtimeName);
+        if (aligned !== markdown) {
+          await targetHandle.writeFile(aligned, "utf8");
+          sealedMode = 0o444;
+        } else {
+          await targetHandle.writeFile(raw);
+        }
+      } else if (openedSource.size <= LARGE_FILE_COPY_THRESHOLD_BYTES) {
+        const raw = await sourceHandle.readFile();
+        await targetHandle.writeFile(raw);
+      } else {
+        const chunk = Buffer.allocUnsafe(LARGE_FILE_COPY_CHUNK_BYTES);
+        let readOffset = 0;
+        for (;;) {
+          const { bytesRead } = await sourceHandle.read(chunk, 0, chunk.length, readOffset);
+          if (bytesRead === 0) break;
+          let writtenTotal = 0;
+          while (writtenTotal < bytesRead) {
+            const { bytesWritten } = await targetHandle.write(
+              chunk,
+              writtenTotal,
+              bytesRead - writtenTotal,
+              readOffset + writtenTotal,
+            );
+            writtenTotal += bytesWritten;
+          }
+          readOffset += bytesRead;
+        }
+      }
+      await targetHandle.chmod(sealedMode);
+    } finally {
+      await targetHandle.close();
+    }
+  } finally {
+    await sourceHandle.close();
+  }
+}
+
+async function copyAndSealSafeTree(
+  sourceRoot: string,
+  targetRoot: string,
+  runtimeName: string,
+): Promise<void> {
+  const rootStat = await lstat(sourceRoot);
+  if (rootStat.isSymbolicLink()) {
+    throw new Error("runtime context asset contains a symlink: .");
+  }
+  if (!rootStat.isDirectory()) {
+    throw new Error("runtime context asset root must be a directory");
+  }
+  await mkdir(dirname(targetRoot), { recursive: true, mode: 0o700 });
+  await mkdir(targetRoot, { mode: 0o700 });
+
+  async function visit(sourceDir: string, targetDir: string, childPrefix: string): Promise<void> {
+    const entries = await readdir(sourceDir, { withFileTypes: true });
+    await runWithConcurrency(entries, TREE_WALK_CONCURRENCY, async (entry) => {
+      const childRelative = childPrefix ? `${childPrefix}/${entry.name}` : entry.name;
+      const sourceChild = join(sourceDir, entry.name);
+      const targetChild = join(targetDir, entry.name);
+      const entryStat = await lstat(sourceChild);
+      if (entryStat.isSymbolicLink()) {
+        throw new Error(
+          `runtime context asset contains a symlink: ${childRelative}`,
+        );
+      }
+      if (entryStat.isDirectory()) {
+        await mkdir(targetChild, { mode: 0o700 });
+        await visit(sourceChild, targetChild, childRelative);
+      } else if (entryStat.isFile()) {
+        await copyAndSealSafeFile(sourceChild, targetChild, childRelative, runtimeName);
+      } else {
+        throw new Error(
+          `runtime context asset contains an unsupported file: ${childRelative}`,
+        );
+      }
+    });
+    await sealDirectory(targetDir);
+  }
+
+  await visit(sourceRoot, targetRoot, "");
 }
 
 function portableRuntimeNameKey(runtimeName: string): string {
@@ -140,47 +301,6 @@ function portableRuntimeNameKey(runtimeName: string): string {
     .map((segment) => segment.replace(/[ .]+$/u, ""))
     .join("/")
     .toLowerCase();
-}
-
-async function protectStagedTree(root: string): Promise<void> {
-  const rootHandle = await open(
-    root,
-    constants.O_RDONLY
-      | (constants.O_NOFOLLOW ?? 0)
-      | (constants.O_DIRECTORY ?? 0),
-  );
-  try {
-    const opened = await rootHandle.stat();
-    if (!opened.isDirectory()) {
-      throw new Error("staged runtime context root must be a directory");
-    }
-    for (const entry of await readdir(root, { withFileTypes: true })) {
-      const child = join(root, entry.name);
-      if (entry.isDirectory()) {
-        await protectStagedTree(child);
-        continue;
-      }
-      const childHandle = await open(
-        child,
-        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-      );
-      try {
-        const openedChild = await childHandle.stat();
-        if (!openedChild.isFile()) {
-          throw new Error("staged runtime context asset must be a regular file");
-        }
-        await childHandle.chmod(openedChild.mode & 0o555);
-      } finally {
-        await childHandle.close();
-      }
-    }
-    // Seal directories only after their descendants. Traversal needs execute
-    // permission, but provider processes must not be able to rewrite assigned
-    // skills after the immutable snapshot has been published.
-    await rootHandle.chmod(0o555);
-  } finally {
-    await rootHandle.close();
-  }
 }
 
 async function unprotectMaterializedTree(root: string): Promise<void> {
@@ -198,11 +318,12 @@ async function unprotectMaterializedTree(root: string): Promise<void> {
     // Restore directory mutation before descending so every child can be
     // unlinked. Handles plus O_NOFOLLOW keep cleanup inside the sealed tree.
     await rootHandle.chmod(0o700);
-    for (const entry of await readdir(root, { withFileTypes: true })) {
+    const entries = await readdir(root, { withFileTypes: true });
+    await runWithConcurrency(entries, TREE_WALK_CONCURRENCY, async (entry) => {
       const child = join(root, entry.name);
       if (entry.isDirectory()) {
         await unprotectMaterializedTree(child);
-        continue;
+        return;
       }
       const childHandle = await open(
         child,
@@ -217,7 +338,7 @@ async function unprotectMaterializedTree(root: string): Promise<void> {
       } finally {
         await childHandle.close();
       }
-    }
+    });
   } finally {
     await rootHandle.close();
   }
@@ -281,9 +402,6 @@ export async function materializeNativeRuntimeSkills(
         }
       }
     }
-    for (const skill of context.skills) {
-      await assertSafeTree(skill.bundle.rootPath);
-    }
   }
 
   const skillsHomeExists = await lstat(skillsHome).then(
@@ -294,6 +412,16 @@ export async function materializeNativeRuntimeSkills(
     },
   );
   if (skillsHomeExists) {
+    // Preserve error precedence: unsafe source trees still report before
+    // rejecting an existing destination, without paying an extra walk on
+    // the normal fresh-destination path.
+    if (context) {
+      await runWithConcurrency(
+        context.skills,
+        SKILL_MATERIALIZATION_CONCURRENCY,
+        (skill) => assertSafeTree(skill.bundle.rootPath),
+      );
+    }
     throw new Error(
       "runtime context skills home must be a fresh destination",
     );
@@ -306,19 +434,16 @@ export async function materializeNativeRuntimeSkills(
   await chmod(parent, 0o700);
   await mkdir(stagingHome, { mode: 0o700 });
   try {
-    for (const skill of context?.skills ?? []) {
-      const target = safeMaterializationTarget(stagingHome, skill.runtimeName);
-      await cp(skill.bundle.rootPath, target, {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-        dereference: false,
-        verbatimSymlinks: true,
-      });
-      await assertSafeTree(target);
-      await alignSkillRuntimeName(target, skill.runtimeName);
-      await protectStagedTree(target);
-    }
+    // Single TOCTOU-safe pass per skill (validate + copy + align SKILL.md + seal)
+    // with bounded concurrency across skills and directory entries.
+    await runWithConcurrency(
+      context?.skills ?? [],
+      SKILL_MATERIALIZATION_CONCURRENCY,
+      async (skill) => {
+        const target = safeMaterializationTarget(stagingHome, skill.runtimeName);
+        await copyAndSealSafeTree(skill.bundle.rootPath, target, skill.runtimeName);
+      },
+    );
 
     // The caller supplies a new isolated home for each provider launch. Never
     // move an existing assignment out of its canonical path: a failed bounded
