@@ -925,7 +925,7 @@ export class WorkspaceGitOperationScheduler {
     try {
       const raw = await fs.readFile(lease.slotPath, "utf8");
       const record = parseContainerPermitRecord(raw);
-      if (record && record.token !== lease.token) return;
+      if (!record || record.token !== lease.token) return;
       await fs.unlink(lease.slotPath);
     } catch {
       // Permit slot was already removed or reclaimed.
