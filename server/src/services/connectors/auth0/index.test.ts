@@ -335,4 +335,43 @@ describe("auth0 connector", () => {
     await Promise.all([p1, p2]);
     expect(tokenCalls).toBe(1);
   });
+
+  it("isolates per-caller deadlines when sharing a pending token exchange", async () => {
+    const splitUrl = `https://cid_split:csec_split@${TEST_DOMAIN}`;
+    let tokenCalls = 0;
+    let releaseToken!: () => void;
+    const tokenGate = new Promise<void>(resolve => {
+      releaseToken = resolve;
+    });
+    const req = async (url: string) => {
+      if (url.endsWith("/oauth/token")) {
+        tokenCalls++;
+        await tokenGate;
+        return jsonResponse({ access_token: "tok_split_456", expires_in: 3600 });
+      }
+      return jsonResponse({ clients: [], total: 0 });
+    };
+    const shortClient = auth0Client(
+      { Authorization: `Bearer ${splitUrl}` },
+      req,
+      new AbortController().signal,
+      Date.now() + 25,
+    );
+    const longClient = auth0Client(
+      { Authorization: `Bearer ${splitUrl}` },
+      req,
+      new AbortController().signal,
+      Date.now() + 5_000,
+    );
+    const shortPromise = shortClient.probe();
+    const longPromise = longClient.probe();
+
+    await expect(shortPromise).rejects.toMatchObject({
+      status: 504,
+      details: { code: "auth0_deadline_exceeded" },
+    });
+    releaseToken();
+    await expect(longPromise).resolves.toMatchObject({ connected: true, totalClients: 0 });
+    expect(tokenCalls).toBe(1);
+  });
 });

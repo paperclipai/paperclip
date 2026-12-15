@@ -503,81 +503,112 @@ export function auth0Client(
     const cached = getCachedAccessToken(cacheKey);
     if (cached) return cached;
 
-    const inFlight = pendingTokenExchanges.get(cacheKey);
-    if (inFlight) return transport.withinDeadline(() => inFlight);
-
-    const exchange = transport.withinDeadline(async () => {
-      let response: Response;
-      try {
-        response = await request(creds.tokenUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            "User-Agent": "Paperclip",
-          },
-          body: JSON.stringify({
-            grant_type: "client_credentials",
-            client_id: creds.clientId,
-            client_secret: creds.clientSecret,
-            audience: creds.audience,
-          }),
-          signal,
-        });
-      } catch (error) {
-        if (signal.aborted || Date.now() >= deadlineAt) {
-          throw new HttpError(504, "Auth0 request exceeded its deadline.", {
-            code: "auth0_deadline_exceeded",
-          });
-        }
-        if (error instanceof HttpError) throw error;
-        throw new HttpError(502, "Auth0 token request failed with a transport error.", {
-          code: "auth0_upstream_error",
-        });
-      }
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        throw auth0HttpError(response.status);
-      }
-      let parsed: unknown;
-      try {
-        parsed = await readBoundedJson(response);
-      } catch (error) {
-        if (signal.aborted || Date.now() >= deadlineAt) {
-          throw new HttpError(504, "Auth0 request exceeded its deadline.", {
-            code: "auth0_deadline_exceeded",
-          });
-        }
-        if (error instanceof HttpError) throw error;
-        throw new HttpError(502, "Auth0 returned invalid token JSON.", {
-          code: "auth0_invalid_response",
-        });
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new HttpError(502, "Auth0 returned a malformed token response.", {
-          code: "auth0_invalid_response",
-        });
-      }
-      const record = parsed as Record<string, unknown>;
-      if (typeof record.access_token !== "string" || !record.access_token.trim()) {
-        throw new HttpError(502, "Auth0 token response was missing access_token.", {
-          code: "auth0_invalid_response",
-        });
-      }
-      const expiresInSec =
-        typeof record.expires_in === "number" && Number.isFinite(record.expires_in) ? record.expires_in : 3600;
-      const ttlMs = Math.max(0, (expiresInSec - 60) * 1000);
-      setCachedAccessToken(cacheKey, record.access_token, Date.now() + ttlMs);
-      return record.access_token;
-    });
-    pendingTokenExchanges.set(cacheKey, exchange);
-    try {
-      return await exchange;
-    } finally {
-      if (pendingTokenExchanges.get(cacheKey) === exchange) {
-        pendingTokenExchanges.delete(cacheKey);
-      }
+    if (signal.aborted || Date.now() >= deadlineAt) {
+      throw new HttpError(504, "Auth0 request exceeded its deadline.", {
+        code: "auth0_deadline_exceeded",
+      });
     }
+
+    let exchange = pendingTokenExchanges.get(cacheKey);
+    if (!exchange) {
+      const exchangeController = new AbortController();
+      const exchangeTimer = setTimeout(() => exchangeController.abort(), 15_000);
+      exchange = (async () => {
+        try {
+          let response: Response;
+          try {
+            response = await request(creds.tokenUrl, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                "User-Agent": "Paperclip",
+              },
+              body: JSON.stringify({
+                grant_type: "client_credentials",
+                client_id: creds.clientId,
+                client_secret: creds.clientSecret,
+                audience: creds.audience,
+              }),
+              signal: exchangeController.signal,
+            });
+          } catch (error) {
+            if (exchangeController.signal.aborted || signal.aborted || Date.now() >= deadlineAt) {
+              throw new HttpError(504, "Auth0 request exceeded its deadline.", {
+                code: "auth0_deadline_exceeded",
+              });
+            }
+            if (error instanceof HttpError) throw error;
+            throw new HttpError(502, "Auth0 token request failed with a transport error.", {
+              code: "auth0_upstream_error",
+            });
+          }
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
+            throw auth0HttpError(response.status);
+          }
+          let parsed: unknown;
+          try {
+            parsed = await readBoundedJson(response);
+          } catch (error) {
+            if (exchangeController.signal.aborted || signal.aborted || Date.now() >= deadlineAt) {
+              throw new HttpError(504, "Auth0 request exceeded its deadline.", {
+                code: "auth0_deadline_exceeded",
+              });
+            }
+            if (error instanceof HttpError) throw error;
+            throw new HttpError(502, "Auth0 returned invalid token JSON.", {
+              code: "auth0_invalid_response",
+            });
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new HttpError(502, "Auth0 returned a malformed token response.", {
+              code: "auth0_invalid_response",
+            });
+          }
+          const record = parsed as Record<string, unknown>;
+          if (typeof record.access_token !== "string" || !record.access_token.trim()) {
+            throw new HttpError(502, "Auth0 token response was missing access_token.", {
+              code: "auth0_invalid_response",
+            });
+          }
+          const expiresInSec =
+            typeof record.expires_in === "number" && Number.isFinite(record.expires_in) ? record.expires_in : 3600;
+          const ttlMs = Math.max(0, (expiresInSec - 60) * 1000);
+          setCachedAccessToken(cacheKey, record.access_token, Date.now() + ttlMs);
+          return record.access_token;
+        } finally {
+          clearTimeout(exchangeTimer);
+          if (pendingTokenExchanges.get(cacheKey) === exchange) {
+            pendingTokenExchanges.delete(cacheKey);
+          }
+        }
+      })();
+      exchange.catch(() => {});
+      pendingTokenExchanges.set(cacheKey, exchange);
+    }
+
+    return transport.withinDeadline(() => {
+      const remainingMs = Math.max(1, deadlineAt - Date.now());
+      return new Promise<string>((resolve, reject) => {
+        const onAbort = () =>
+          reject(new HttpError(504, "Auth0 request exceeded its deadline.", { code: "auth0_deadline_exceeded" }));
+        const callerTimer = setTimeout(onAbort, remainingMs);
+        signal.addEventListener("abort", onAbort, { once: true });
+        exchange!.then(
+          token => {
+            clearTimeout(callerTimer);
+            signal.removeEventListener("abort", onAbort);
+            resolve(token);
+          },
+          err => {
+            clearTimeout(callerTimer);
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    });
   }
 
   function sanitize<T>(value: T): T {
