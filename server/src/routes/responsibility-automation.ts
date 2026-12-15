@@ -260,6 +260,7 @@ export function responsibilityAutomationRoutes(
       const accepted = await conversations.accept(issue, req.params.interactionId as string, req.body, {
         userId: boardUserId(req),
         runId: req.actor.runId ?? null,
+        requester: req.actor,
       });
       const sourceIssueId = accepted.interaction.payload.sourceIssueId;
       await log(req, {

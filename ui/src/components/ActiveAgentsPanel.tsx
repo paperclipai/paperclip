@@ -1,11 +1,12 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { memo, useMemo } from "react";
 import { Link } from "@/lib/router";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type Issue, type IssueSummary } from "@paperclipai/shared";
 import { heartbeatsApi, type LiveRunForIssue } from "../api/heartbeats";
 import type { TranscriptEntry } from "../adapters";
 import { issuesApi } from "../api/issues";
+import { collectCachedIssuesById } from "../lib/cached-issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, relativeTime } from "../lib/utils";
 import { Clock3 } from "lucide-react";
@@ -35,70 +36,7 @@ const runStatusLabels: Record<string, string> = {
   interrupted: "Interrupted",
 };
 
-export function collectCachedIssuesById(
-  queryClient: QueryClient,
-  companyId: string,
-  issueIds: readonly string[],
-): Map<string, RunCardIssue> {
-  const found = new Map<string, RunCardIssue>();
-  if (!companyId || issueIds.length === 0) return found;
-
-  const wanted = new Set(issueIds);
-  const needsConversationState = new Set(issueIds);
-
-  const mergeCandidate = (value: unknown) => {
-    if (!value || typeof value !== "object") return;
-    const row = value as Record<string, unknown>;
-    const id = row.id;
-    if (typeof id !== "string" || !wanted.has(id)) return;
-    const title = row.title;
-    if (typeof title !== "string") return;
-    const existing = found.get(id);
-    const hasConversationState = row.externalConversationState !== undefined;
-    found.set(id, {
-      id,
-      identifier: (typeof row.identifier === "string" ? row.identifier : null) ?? existing?.identifier ?? null,
-      title,
-      status: ((typeof row.status === "string" ? row.status : null) ?? existing?.status ?? "backlog") as Issue["status"],
-      externalConversationState: hasConversationState
-        ? (row.externalConversationState as RunCardIssue["externalConversationState"])
-        : existing?.externalConversationState,
-    });
-    if (hasConversationState) {
-      needsConversationState.delete(id);
-    }
-  };
-
-  for (const id of wanted) {
-    mergeCandidate(queryClient.getQueryData<unknown>(queryKeys.issues.detail(id)));
-  }
-  if (needsConversationState.size === 0) return found;
-
-  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.summaries(companyId) })) {
-    if (!Array.isArray(cached)) continue;
-    for (const entry of cached) {
-      mergeCandidate(entry);
-      if (needsConversationState.size === 0) return found;
-    }
-  }
-
-  if (found.size === wanted.size) return found;
-
-  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.list(companyId) })) {
-    const rows = Array.isArray(cached)
-      ? cached
-      : Array.isArray((cached as { issues?: unknown } | null)?.issues)
-        ? (cached as { issues: unknown[] }).issues
-        : null;
-    if (!rows) continue;
-    for (const entry of rows) {
-      mergeCandidate(entry);
-      if (found.size === wanted.size) return found;
-    }
-  }
-
-  return found;
-}
+export { collectCachedIssuesById };
 
 async function fetchIssueSummariesInChunks(
   companyId: string,

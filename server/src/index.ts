@@ -179,6 +179,7 @@ import {
   createManagedEnvironmentRecovery,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
+  recordExistingCredentialDestinations,
   tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
   environmentCustomImageService,
@@ -875,6 +876,10 @@ async function startServerWithDatabaseTeardown(
   const toolOAuthBackfill = await backfillLegacyToolOAuthTokens(db as any);
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
+  }
+  const recordedDestinations = await recordExistingCredentialDestinations(db as any);
+  if (recordedDestinations > 0) {
+    logger.info({ recordedDestinations }, "Recorded the addresses saved connection credentials belong to");
   }
   const taggedConnectionTokens = await tagConnectionOAuthTokenSecrets(db as any);
   if (taggedConnectionTokens > 0) {
