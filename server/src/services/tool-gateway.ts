@@ -1,6 +1,6 @@
 import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
-import { googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
   AwsMcpCredentialError,
   isAwsMcpConnection,
@@ -9959,6 +9959,7 @@ export function createToolGatewayService(
   }
 
   async function insertNamedGatewayToken(input: NamedGatewayTokenInput, pendingReveal: boolean) {
+    assertSupportSessionMayMintCredentials(input.managementContext?.actor);
     await input.managementContext?.reauthorize();
     const [gateway] = await db
       .select()

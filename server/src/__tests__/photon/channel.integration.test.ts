@@ -329,10 +329,12 @@ describe("iMessage Photon channel control plane", () => {
         endpoint.id,
         principal.principalId,
         1800,
+        null,
       );
       await service.confirmIdentityLink(
         new URL(intent.confirmationUrl).searchParams.get("token")!,
         person,
+        null,
       );
     };
     const start = async () => {
