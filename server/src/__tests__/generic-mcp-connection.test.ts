@@ -867,9 +867,6 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       const policy = toolAccessPolicyService(db);
       const entry = refreshed.catalog.find((item) => item.toolName === "fireflies_share_meeting")!;
       // Re-authentication must retain both Off and Ask first selections.
-      // Fireflies declares reviewedTools with quarantineNewEntries: true and
-      // unlisted: "write", so newly discovered unreviewed tools must be quarantined
-      // as write-risk pending review and blocked until an operator approves them.
       availableTools.push({ name: "fixture_new_read", annotations: { readOnlyHint: true } });
       if (methodKey === "mcp-oauth") {
         const actor = { actorType: "user" as const, actorId: "board-user" };
