@@ -151,6 +151,30 @@ describe("AgentInstructionFileView", () => {
     }
   });
 
+  it("decodes percent-encoded relative image paths without allowing bundle traversal", () => {
+    const { container, cleanup } = renderView({
+      filePath: "docs/AGENTS.md",
+      kind: "markdown",
+      mode: "raw",
+      value: [
+        "![Diagram](../assets/my%20diagram.png)",
+        "![Escaped](..%2F..%2Fsecret.png)",
+      ].join("\n\n"),
+      resolveRelativeAssetUrl: (rel) => `/api/agents/a1/instructions-bundle/file?path=${encodeURIComponent(rel)}&raw=true`,
+    });
+
+    try {
+      const images = Array.from(container.querySelectorAll("img"));
+      expect(images).toHaveLength(2);
+      expect(images[0]?.getAttribute("src")).toBe(
+        "/api/agents/a1/instructions-bundle/file?path=assets%2Fmy%20diagram.png&raw=true",
+      );
+      expect(images[1]?.getAttribute("src")).toBe("..%2F..%2Fsecret.png");
+    } finally {
+      cleanup();
+    }
+  });
+
   it("mounts the rich MarkdownEditor with formatting toolbar for .md files in edit mode", async () => {
     const { container, cleanup } = renderView({
       filePath: "AGENTS.md",

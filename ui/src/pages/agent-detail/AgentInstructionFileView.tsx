@@ -88,8 +88,17 @@ function resolveBundleRelativePath(currentFilePath: string, assetSrc: string): s
   if (!trimmed || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(trimmed)) return null;
   const cleanSrc = trimmed.split(/[?#]/, 1)[0] ?? "";
   if (!cleanSrc) return null;
+  let decodedSrc: string;
+  try {
+    decodedSrc = decodeURIComponent(cleanSrc);
+  } catch {
+    return null;
+  }
+  if (!decodedSrc || decodedSrc.startsWith("/") || decodedSrc.includes("\\") || decodedSrc.includes("\0")) {
+    return null;
+  }
   const baseSegments = currentFilePath.split("/").slice(0, -1);
-  for (const segment of cleanSrc.split("/")) {
+  for (const segment of decodedSrc.split("/")) {
     if (!segment || segment === ".") continue;
     if (segment === "..") {
       if (baseSegments.length === 0) return null;
