@@ -3431,8 +3431,151 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return updated;
   }
 
+  async function prefetchForListing(
+    input: {
+      companyId: string;
+      actorType?: "agent" | "user" | "system" | "plugin";
+      agentId?: string | null;
+      connectionIds: readonly string[];
+      applicationIds?: readonly string[];
+    },
+    cache: ToolAccessDecisionCache,
+  ): Promise<void> {
+    const cacheState = getDecisionCacheState(cache);
+    const uniqueConnectionIds = [...new Set(input.connectionIds.filter(Boolean))];
+    const missingConnectionIds = uniqueConnectionIds.filter((id) => !cache.has(`connection:${id}`));
+    const knownConnections = new Map<string, { transport: string | null; agentAccessConfigured: boolean }>();
+    const discoveredApplicationIds = new Set((input.applicationIds ?? []).filter(Boolean));
+
+    if (missingConnectionIds.length > 0) {
+      const connectionsPromise = db
+        .select({
+          id: toolConnections.id,
+          companyId: toolConnections.companyId,
+          applicationId: toolConnections.applicationId,
+          enabled: toolConnections.enabled,
+          status: toolConnections.status,
+          transport: toolConnections.transport,
+          agentAccessConfigured: agentAccessConfiguredSql(),
+        })
+        .from(toolConnections)
+        .where(inArray(toolConnections.id, missingConnectionIds))
+        .then((rows) => new Map(rows.map((row) => [row.id, row])));
+
+      for (const id of missingConnectionIds) {
+        const key = `connection:${id}`;
+        const entryPromise = connectionsPromise.then((byId) => {
+          const row = byId.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationId: row.applicationId,
+                enabled: row.enabled,
+                status: row.status,
+                transport: row.transport,
+                agentAccessConfigured: row.agentAccessConfigured,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+
+      const byId = await connectionsPromise;
+      for (const [id, row] of byId.entries()) {
+        if (row.companyId === input.companyId) {
+          knownConnections.set(id, {
+            transport: row.transport,
+            agentAccessConfigured: Boolean(row.agentAccessConfigured),
+          });
+          if (row.applicationId) discoveredApplicationIds.add(row.applicationId);
+        }
+      }
+    }
+
+    const missingApplicationIds = [...discoveredApplicationIds].filter((id) => !cache.has(`application:${id}`));
+    const boundaryAgentId = input.actorType === "agent" ? (input.agentId ?? null) : null;
+    const missingBoundaryIds = input.actorType === "agent"
+      ? uniqueConnectionIds.filter((id) => !cache.has(`connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`))
+      : [];
+
+    const tasks: Array<Promise<unknown>> = [];
+    if (missingApplicationIds.length > 0) {
+      const appsPromise = db
+        .select({
+          id: toolApplications.id,
+          companyId: toolApplications.companyId,
+          applicationKey: toolApplications.applicationKey,
+          status: toolApplications.status,
+          type: toolApplications.type,
+        })
+        .from(toolApplications)
+        .where(inArray(toolApplications.id, missingApplicationIds))
+        .then((rows) => new Map(rows.map((row) => [row.id, row])));
+
+      for (const id of missingApplicationIds) {
+        const key = `application:${id}`;
+        const entryPromise = appsPromise.then((byId) => {
+          const row = byId.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationKey: row.applicationKey,
+                status: row.status,
+                type: row.type,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      tasks.push(appsPromise);
+    }
+
+    if (missingBoundaryIds.length > 0) {
+      const boundariesPromise = readConnectionAccessBoundaries(db, {
+        companyId: input.companyId,
+        agentId: boundaryAgentId,
+        connectionIds: missingBoundaryIds,
+        ...(knownConnections.size > 0 ? { knownConnections } : {}),
+      });
+      for (const id of missingBoundaryIds) {
+        const key = `connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`;
+        const entryPromise = boundariesPromise.then((boundaries) => {
+          const value = boundaries.get(id) ?? null;
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      tasks.push(boundariesPromise);
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
   return {
     decide,
+    prefetchForListing,
     admitInvocation,
     writeAudit,
     recordInvocation,
