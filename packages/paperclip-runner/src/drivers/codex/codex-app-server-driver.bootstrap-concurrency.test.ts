@@ -291,4 +291,117 @@ describe("CodexAppServerDriver bootstrap concurrency", () => {
       second.calls.some((call) => call.method === "thread/goal/get"),
     ).toBe(false);
   });
+
+  it("awaits in-flight lazy ownership persistence before settling failed openSession and recoverSession cleanup", async () => {
+    // openSession: plan negotiation rejects while lazy onSpawn is still pending.
+    const openTransport = new FakeCodexTransport();
+    openTransport.confirmCollaborationMode = false;
+    Object.assign(openTransport, {
+      processInfo: () => ({
+        pid: openTransport.calls.some((call) => call.method === "thread/start")
+          ? 71_030
+          : null,
+        processGroupId: 71_030,
+        startedAt: "2026-08-18T18:03:00.000Z",
+        exited: false,
+        exitCode: null,
+        signal: null,
+      }),
+    });
+    let releaseOpenSpawn!: () => void;
+    let openSpawnStarted!: () => void;
+    const openSpawnReady = new Promise<void>((resolve) => {
+      openSpawnStarted = resolve;
+    });
+    const openCloseSpy = vi.spyOn(openTransport, "close");
+    let openSettled = false;
+    const openPromise = makeDriver([openTransport], {
+      requestedCollaborationMode: "plan",
+      onSpawn: async () => {
+        openSpawnStarted();
+        await new Promise<void>((resolve) => {
+          releaseOpenSpawn = resolve;
+        });
+      },
+    })
+      .openSession({
+        runId: "run-open-ownership-cleanup",
+        normalizedSessionId: "normalized-open-ownership-cleanup",
+        workingDirectory: WORKSPACE,
+      })
+      .then(
+        () => ({ ok: true as const, error: null }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      .finally(() => {
+        openSettled = true;
+      });
+    await openSpawnReady;
+    await vi.waitFor(() => expect(openCloseSpy).toHaveBeenCalledOnce());
+    await Promise.resolve();
+    expect(openSettled).toBe(false);
+    releaseOpenSpawn();
+    const openOutcome = await openPromise;
+    expect(openOutcome.ok).toBe(false);
+    expect(openOutcome.error).toMatchObject({
+      name: "PlanningModeUnsupportedError",
+    });
+
+    // recoverSession: thread/turns/list rejects while lazy onSpawn is still pending.
+    const first = new FakeCodexTransport();
+    const original = await makeDriver([first]).openSession({
+      runId: "run-recover-ownership-cleanup",
+      normalizedSessionId: "normalized-recover-ownership-cleanup",
+      workingDirectory: WORKSPACE,
+    });
+    const snapshot = await original.snapshot();
+    await original.close({ reason: "prepare recovery ownership cleanup" });
+
+    const recoveryTransport = new FakeCodexTransport();
+    recoveryTransport.rejectMethods.set(
+      "thread/turns/list",
+      new Error("turns read failed"),
+    );
+    Object.assign(recoveryTransport, {
+      processInfo: () => ({
+        pid: recoveryTransport.calls.some((call) => call.method === "thread/read")
+          ? 71_031
+          : null,
+        processGroupId: 71_031,
+        startedAt: "2026-08-18T18:04:00.000Z",
+        exited: false,
+        exitCode: null,
+        signal: null,
+      }),
+    });
+    let releaseRecoverSpawn!: () => void;
+    let recoverSpawnStarted!: () => void;
+    const recoverSpawnReady = new Promise<void>((resolve) => {
+      recoverSpawnStarted = resolve;
+    });
+    const recoverCloseSpy = vi.spyOn(recoveryTransport, "close");
+    let recoverSettled = false;
+    const recoverPromise = makeDriver([recoveryTransport], {
+      onSpawn: async () => {
+        recoverSpawnStarted();
+        await new Promise<void>((resolve) => {
+          releaseRecoverSpawn = resolve;
+        });
+      },
+    })
+      .recoverSession(snapshot)
+      .finally(() => {
+        recoverSettled = true;
+      });
+    await recoverSpawnReady;
+    await vi.waitFor(() => expect(recoverCloseSpy).toHaveBeenCalledOnce());
+    await Promise.resolve();
+    expect(recoverSettled).toBe(false);
+    releaseRecoverSpawn();
+    const recoverOutcome = await recoverPromise;
+    expect(recoverOutcome).toMatchObject({
+      recovered: false,
+      reason: expect.stringContaining("turns read failed"),
+    });
+  });
 });
