@@ -261,11 +261,7 @@ export async function putResponsibilityStandards(
     let responsibility: typeof responsibilities.$inferSelect;
 
     if (actor?.actorType === "agent") {
-      const [respRow] = await tx
-        .select()
-        .from(responsibilities)
-        .where(eq(responsibilities.id, responsibilityId))
-        .limit(1);
+      const [respRow] = await tx.select().from(responsibilities).where(eq(responsibilities.id, responsibilityId)).limit(1);
       if (!respRow) throw notFound("Responsibility not found");
       responsibility = respRow;
 
@@ -286,6 +282,13 @@ export async function putResponsibilityStandards(
           );
         }
       } else {
+        await assertResponsibilityCoordinationAccessInTx({
+          tx,
+          responsibilityId,
+          companyId: responsibility.companyId,
+          actor,
+          action: "edit",
+        });
         if (responsibility.status === "active") {
           throw forbidden(
             "On an active responsibility an undirected agent run cannot modify Standards; a board user or a run directed by the responsibility owner must update Standards",
@@ -298,15 +301,12 @@ export async function putResponsibilityStandards(
           });
         }
         const ownsProposal = Boolean(
-          actor.agentId &&
-            (responsibility.proposedByAgentId === actor.agentId ||
-              responsibility.runByAgentId === actor.agentId),
+          actor.agentId && (responsibility.proposedByAgentId === actor.agentId || responsibility.runByAgentId === actor.agentId),
         );
         if (!ownsProposal) {
-          throw forbidden(
-            "Only the agent that proposed or runs this responsibility can update its Standards",
-            { code: "responsibility_standards_agent_denied" },
-          );
+          throw forbidden("Only the agent that proposed or runs this responsibility can update its Standards", {
+            code: "responsibility_standards_agent_denied",
+          });
         }
       }
     } else {

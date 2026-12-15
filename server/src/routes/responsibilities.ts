@@ -446,6 +446,16 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
           `Only the person who owns this responsibility can change it, and this agent's run does not act for such a person. ${AGENT_PERSON_RULE}.`,
         );
       }
+      if ((await settings.getExperimental()).enableRecords === true) {
+        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+        await assertResponsibilityCoordinationAccessInTx({
+          tx: db,
+          responsibilityId: row.id,
+          companyId: row.companyId,
+          actor: coordActor,
+          action: "edit",
+        });
+      }
     }
     const { areaTitle, ...patch } = req.body as typeof req.body & { areaTitle?: string };
     if (areaTitle && patch.areaId !== undefined) throw unprocessable("Send areaId or areaTitle, not both");

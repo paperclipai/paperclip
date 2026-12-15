@@ -2996,6 +2996,34 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .send({ status: "dismissed" })
       .expect(403);
 
+    // Proposing agent can draft Standards while company_open, but NOT once restricted without edit grant
+    await request(app)
+      .put(`/api/responsibilities/${ownerProposed!.id}/standards`)
+      .set("Authorization", `Bearer ${reviewerAgentToken}`)
+      .send({ markdown: "# Initial Draft Standards" })
+      .expect(200);
+    await request(app)
+      .put(`/api/responsibilities/${ownerProposed!.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: reviewerAgentId,
+            canRead: true,
+            canEdit: false,
+            canManage: false,
+          },
+        ],
+      })
+      .expect(200);
+    await request(app)
+      .put(`/api/responsibilities/${ownerProposed!.id}/standards`)
+      .set("Authorization", `Bearer ${reviewerAgentToken}`)
+      .send({ markdown: "# Revoked Agent Overwrite" })
+      .expect(403);
+
     const openTaskLink = await request(app)
       .post(`/api/responsibilities/${openRespId}/links`)
       .set("x-test-user-id", ownerUserId)
