@@ -234,7 +234,7 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
     const [application] = await db.insert(toolApplications).values({ companyId, name: "GitHub", type: "mcp_http" }).returning();
     const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "GitHub", uid: "github", transport: "mcp_remote" }).returning();
     const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, provider: "github", assignedAgentId: agentId, publicId: randomUUID(),
-      displayName: "GitHub", createdByUserId: userId }).returning();
+      sponsorUserId: userId }).returning();
     const chat = `/chat-endpoints/${endpoint!.id}`;
     const requests: [string, unknown][] = [
       [`/execution-workspaces/${randomUUID()}/login-handoff`, {}],
