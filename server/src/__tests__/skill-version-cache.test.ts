@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -684,5 +684,33 @@ describePostgres("immutable skill version cache", () => {
     expect([publishedA, publishedB].filter(Boolean)).toHaveLength(1);
     expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
     await fs.rm(parent, { recursive: true, force: true });
+  });
+
+  it("keeps the repair lock alive across a slow verification check under a short idle_in_transaction_session_timeout", async () => {
+    const parent = await fs.mkdtemp(path.join(home, "repair-keepalive-"));
+    const target = path.join(parent, "target");
+    const staging = path.join(parent, ".staging");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "corrupt");
+    await fs.mkdir(staging);
+    await fs.writeFile(path.join(staging, "SKILL.md"), "valid-repaired-content");
+
+    const [{ name: dbName }] = await db.execute<{ name: string }>(sql`select current_database() as name`);
+    const dbIdent = sql.identifier(dbName);
+    try {
+      await db.execute(sql`alter database ${dbIdent} set idle_in_transaction_session_timeout = '200ms'`);
+      let checks = 0;
+      const published = await publishSkillDirectoryAtomically(db, staging, target, async () => {
+        checks += 1;
+        // Second check runs inside the repair transaction; outlast the 200ms timeout.
+        if (checks === 2) await new Promise(resolve => setTimeout(resolve, 450));
+        return false;
+      });
+      expect(published).toBe(true);
+      expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
+    } finally {
+      await db.execute(sql`alter database ${dbIdent} reset idle_in_transaction_session_timeout`).catch(() => undefined);
+      await fs.rm(parent, { recursive: true, force: true });
+    }
   });
 });

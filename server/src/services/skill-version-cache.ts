@@ -104,33 +104,38 @@ export async function publishSkillDirectoryAtomically(
     return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
       const repairKey = `skill_dir_repair:${path.resolve(directory)}`;
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${repairKey}, 0))`);
-      // Recheck under the cross-process repair lock so a delayed publisher
-      // never moves a peer's freshly repaired valid directory to stale.
-      if (await verifyTarget()) return false;
-      const stale = `${directory}.${randomUUID()}.stale`;
-      let moved = false;
-      try {
-        await fs.rename(directory, stale);
-        moved = true;
-      } catch (renameErr) {
-        if ((renameErr as NodeJS.ErrnoException).code !== "ENOENT") {
-          if (await verifyTarget()) return false;
-          throw renameErr;
+      const settings = await tx.execute<{ idle_timeout_ms: string }>(
+        sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
+      );
+      return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms), async () => {
+        // Recheck under the cross-process repair lock so a delayed publisher
+        // never moves a peer's freshly repaired valid directory to stale.
+        if (await verifyTarget()) return false;
+        const stale = `${directory}.${randomUUID()}.stale`;
+        let moved = false;
+        try {
+          await fs.rename(directory, stale);
+          moved = true;
+        } catch (renameErr) {
+          if ((renameErr as NodeJS.ErrnoException).code !== "ENOENT") {
+            if (await verifyTarget()) return false;
+            throw renameErr;
+          }
         }
-      }
-      try {
-        await fs.rename(staging, directory);
-        return true;
-      } catch (publishErr) {
-        const pubCode = (publishErr as NodeJS.ErrnoException).code;
-        if ((pubCode === "EEXIST" || pubCode === "ENOTEMPTY" || pubCode === "EACCES") && await verifyTarget()) {
-          return false;
+        try {
+          await fs.rename(staging, directory);
+          return true;
+        } catch (publishErr) {
+          const pubCode = (publishErr as NodeJS.ErrnoException).code;
+          if ((pubCode === "EEXIST" || pubCode === "ENOTEMPTY" || pubCode === "EACCES") && await verifyTarget()) {
+            return false;
+          }
+          if (moved) await fs.rename(stale, directory).catch(() => undefined);
+          throw publishErr;
+        } finally {
+          if (moved) await fs.rm(stale, { recursive: true, force: true }).catch(() => undefined);
         }
-        if (moved) await fs.rename(stale, directory).catch(() => undefined);
-        throw publishErr;
-      } finally {
-        if (moved) await fs.rm(stale, { recursive: true, force: true }).catch(() => undefined);
-      }
+      });
     }));
   }
 }
