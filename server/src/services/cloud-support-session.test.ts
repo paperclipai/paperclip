@@ -9,7 +9,12 @@ import {
   assertSupportSessionMayUseConnections,
   isCloudSupportSession,
   SUPPORT_SESSION_GOOGLE_DATA_CODE,
+  withoutGoogleActiveRunsForSupportSession,
+  withoutGoogleActivityDetailsForSupportSession,
+  withoutGoogleAgentErrorsForSupportSession,
+  withoutGoogleOperationsForSupportSession,
   withoutGoogleRowsForSupportSession,
+  withoutGoogleRunContentForSupportSession,
 } from "./cloud-support-session.js";
 import type { Db } from "@paperclipai/db";
 
@@ -62,6 +67,20 @@ describe("cloud support session", () => {
     await expect(assertSupportSessionMayReadRun(db, support, { id: "run-plain", companyId: "company" })).resolves.toBeUndefined();
     runsThatUsedGoogleWorkspace.mockClear();
     await expect(assertSupportSessionMayReadRun(db, owner, { id: "run-google", companyId: "company" })).resolves.toBeUndefined();
+    expect(runsThatUsedGoogleWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("looks nothing up for an ordinary session, and returns its rows as they are", async () => {
+    const { db, select } = fakeDb([]);
+    const rows = [{ id: "run-google", runId: "run-google", action: "read", details: {}, errorReason: "text", heartbeatRunId: "run-google", metadata: null,
+      activeRun: { id: "run-google" } }];
+    runsThatUsedGoogleWorkspace.mockClear();
+    expect(await withoutGoogleRunContentForSupportSession(db, owner, "company", rows, (row) => row.runId)).toBe(rows);
+    expect(await withoutGoogleActiveRunsForSupportSession(db, owner, "company", rows)).toBe(rows);
+    expect(await withoutGoogleAgentErrorsForSupportSession(db, owner, "company", rows)).toBe(rows);
+    expect(await withoutGoogleOperationsForSupportSession(db, owner, "company", rows)).toBe(rows);
+    expect(await withoutGoogleActivityDetailsForSupportSession(db, owner, "company", rows)).toBe(rows);
+    expect(select).not.toHaveBeenCalled();
     expect(runsThatUsedGoogleWorkspace).not.toHaveBeenCalled();
   });
 

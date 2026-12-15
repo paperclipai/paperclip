@@ -44,6 +44,9 @@ const describePostgres = embedded.supported ? describe : describe.skip;
 /** Text that only a run which used Google Workspace wrote down. */
 const QUOTE = "Reply to the bank";
 
+/** A wait for the next event answers only when one arrives. The event stream returns the same rows. */
+const LONG_POLLS = new Set(["/api/companies/:companyId/events/wait"]);
+
 type Layer = { route?: { path: string | string[]; methods: Record<string, boolean> }; handle: unknown };
 
 /** Every GET path that the app registered, with the prefixes of the routers it sits in. */
@@ -121,11 +124,12 @@ describePostgres("every GET route and a Paperclip support session", () => {
     const content = { error: QUOTE, nextAction: QUOTE, livenessReason: QUOTE, stdoutExcerpt: QUOTE, stderrExcerpt: QUOTE,
       resultJson: { summary: QUOTE, result: QUOTE, message: QUOTE, failureCause: QUOTE },
       contextSnapshot: { issueId, prompt: QUOTE, paperclipContinuationSummary: QUOTE } };
+    // The failed run is the newest, so the inbox lists it too.
     const [failed, running] = await db.insert(heartbeatRuns).values([
       { companyId, agentId, issueId, scopeKind: "issue", invocationSource: "assignment", status: "failed", responsibleUserId: userId,
         startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000), ...content },
       { companyId, agentId, issueId, scopeKind: "issue", invocationSource: "assignment", status: "running", responsibleUserId: userId,
-        startedAt: new Date(), ...content },
+        startedAt: new Date(), createdAt: new Date(Date.now() - 1_000), ...content },
     ]).returning();
     for (const run of [failed!, running!]) {
       googleRunIds.add(run.id);
@@ -163,19 +167,36 @@ describePostgres("every GET route and a Paperclip support session", () => {
 
   /** What a path returns, plain and with the filters that some lists need before they show every row. */
   async function read(path: string, support: boolean): Promise<string> {
-    const filters = [`companyId=${ids.companies}`, `ids=${ids.issues}`, "all=true", "actorScope=all"];
-    return (await Promise.all(["", ...filters].map((query) => readOnce(`${path}?${query}`, support)))).join("\n");
+    const filters = !path.startsWith("/api/companies/") ? [] : [`companyId=${ids.companies}`, `ids=${ids.issues}`, "all=true", "actorScope=all"];
+    const shown: string[] = [];
+    for (const query of ["", ...filters]) shown.push(await readOnce(`${path}?${query}`, support));
+    return shown.join("\n");
   }
 
-  async function readOnce(path: string, support: boolean): Promise<string> {
-    const abort = AbortSignal.timeout(5_000);
+  async function readOnce(path: string, support: boolean, attempts = 5): Promise<string> {
+    const abort = new AbortController();
     let text = "";
+    let isStream = false;
+    let limit = setTimeout(() => abort.abort(), 30_000);
     try {
-      const response = await networkFetch(`${origin}${path}`, { signal: abort, headers: support ? { "x-test-support": "1" } : {} });
-      // An event stream never ends by itself, so keep what arrived before the limit.
+      const response = await networkFetch(`${origin}${path}`, { signal: abort.signal, headers: support ? { "x-test-support": "1" } : {} });
+      // A busy server sheds a read; that answer proves nothing.
+      if ([429, 503].includes(response.status) && attempts > 1) {
+        await response.body?.cancel();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return await readOnce(path, support, attempts - 1);
+      }
+      isStream = response.headers.get("content-type")?.includes("event-stream") ?? false;
+      if (isStream) {
+        // An event stream never ends by itself, so keep what arrives first.
+        clearTimeout(limit);
+        limit = setTimeout(() => abort.abort(), 500);
+      }
       for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) text += chunk;
     } catch (error) {
-      if (!abort.aborted) throw error;
+      if (!isStream) throw new Error(`No answer from ${path}`, { cause: error });
+    } finally {
+      clearTimeout(limit);
     }
     return text;
   }
@@ -184,7 +205,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
     const paths = [...new Set(registeredGetPaths((app as unknown as { router: unknown }).router, prefixOf))];
     // Reading the routes from the app is what makes a new route join this test.
     expect(paths.length).toBeGreaterThan(500);
-    const targets = paths.filter((path) => path.includes(":") || path.startsWith("/api/")).flatMap((path) => {
+    const targets = paths.filter((path) => path.includes(":") || path.startsWith("/api/")).filter((path) => !LONG_POLLS.has(path)).flatMap((path) => {
       const target = filled(path);
       return target ? [{ path, target }] : [];
     });
@@ -197,6 +218,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
         if ((await read(next.target, true)).includes(QUOTE)) shownToSupport.push(next.path);
       }
     }));
+    expect(shownToSupport.sort()).toEqual([]);
     // These prove that the fixture and the filled paths reach the content.
     expect(shownToOwner.sort()).toEqual(expect.arrayContaining([
       "/api/agents/:id", "/api/agents/:id/runtime-state", "/api/agents/:id/task-sessions", "/api/companies/:companyId/activity",
@@ -208,6 +230,5 @@ describePostgres("every GET route and a Paperclip support session", () => {
       "/api/issues/:id/runs", "/api/issues/:issueId/active-run", "/api/issues/:issueId/execution", "/api/issues/:issueId/live-runs",
       "/api/issues/:ref/chat-bootstrap",
     ]));
-    expect(shownToSupport.sort()).toEqual([]);
   }, 180_000);
 });
