@@ -4,7 +4,7 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Issue, type Project } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -81,6 +81,8 @@ function resolveProjectTab(pathname: string, projectId: string): ProjectTab | nu
 /* ── Combined icon + color picker popover (PAP-72 / PAP-68 part 4) ── */
 
 const DEFAULT_PROJECT_ICON = "folder";
+const EMPTY_PROJECT_ISSUES: Issue[] = [];
+const EMPTY_PROJECT_EXECUTION_WORKSPACES: ExecutionWorkspace[] = [];
 
 function ProjectTilePicker({
   color,
@@ -192,26 +194,29 @@ function ProjectTilePicker({
 }
 
 function matchesProjectRef(project: Project, lookupCompanyId: string | undefined, routeProjectRef: string): boolean {
-  if (!routeProjectRef) return false;
-  if (lookupCompanyId && project.companyId !== lookupCompanyId) return false;
+  if (!routeProjectRef || (lookupCompanyId && project.companyId !== lookupCompanyId)) return false;
   if (!lookupCompanyId && !isUuidLike(routeProjectRef)) return false;
   return project.id === routeProjectRef || projectRouteRef(project) === routeProjectRef;
 }
 
 function findCachedProjectPlaceholder(
-  queryClient: ReturnType<typeof useQueryClient>,
-  previous: Project | undefined,
-  lookupCompanyId: string | undefined,
-  routeProjectRef: string,
+  queryClient: ReturnType<typeof useQueryClient>, previous: Project | undefined,
+  lookupCompanyId: string | undefined, routeProjectRef: string,
 ): Project | undefined {
-  if (previous && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) return previous;
+  const normalize = (p: Project) => (Array.isArray(p.workspaces) ? p : { ...p, workspaces: [] });
+  if (previous && previous.id === routeProjectRef && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) return previous;
   if (!lookupCompanyId) return undefined;
+  const slugMatches = new Map<string, Project>();
+  if (previous && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) slugMatches.set(previous.id, previous);
   for (const includeArchived of [true, false]) {
-    const list = queryClient.getQueryData<Project[]>(queryKeys.projects.list(lookupCompanyId, { includeArchived }));
-    const match = list?.find((item) => matchesProjectRef(item, lookupCompanyId, routeProjectRef));
-    if (match) return Array.isArray(match.workspaces) ? match : { ...match, workspaces: [] };
+    for (const item of queryClient.getQueryData<Project[]>(queryKeys.projects.list(lookupCompanyId, { includeArchived })) ?? []) {
+      if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
+      if (item.id === routeProjectRef) return normalize(item);
+      if (!slugMatches.has(item.id)) slugMatches.set(item.id, item);
+      if (slugMatches.size > 1) return undefined;
+    }
   }
-  return undefined;
+  return slugMatches.size === 1 ? normalize([...slugMatches.values()][0]!) : undefined;
 }
 
 function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean {
@@ -407,14 +412,11 @@ export function ProjectDetail() {
       : ["execution-workspaces", "__workspace-tab__", "disabled"],
     queryFn: () => executionWorkspacesApi.list(resolvedCompanyId!, { projectId: workspaceTabProjectId! }),
     enabled: Boolean(
-      resolvedCompanyId &&
-      workspaceTabProjectId &&
-      isolatedWorkspacesEnabled &&
-      (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe),
+      resolvedCompanyId && workspaceTabProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe),
     ),
   });
   const {
-    data: workspaceTabExecutionWorkspaces = [],
+    data: workspaceTabExecutionWorkspaces = EMPTY_PROJECT_EXECUTION_WORKSPACES,
     isLoading: isWorkspaceTabExecutionWorkspacesLoading,
   } = workspaceTabExecutionWorkspacesQuery;
   const workspaceTabExecutionWorkspacesView = useQueryView(workspaceTabExecutionWorkspacesQuery);
@@ -429,18 +431,15 @@ export function ProjectDetail() {
       : ["issues", "__workspace-tab__", "disabled"],
     queryFn: () => issuesApi.list(resolvedCompanyId!, { projectId: workspaceTabProjectId! }),
     enabled: Boolean(
-      resolvedCompanyId &&
-      workspaceTabProjectId &&
-      isolatedWorkspacesEnabled &&
-      shouldFetchUnfilteredWorkspaceIssues,
+      resolvedCompanyId && workspaceTabProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues,
     ),
   });
-  const { data: workspaceTabIssues = [], isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
+  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
   const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
   const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
     ? workspaceTabIssues
     : canReuseTasksTabForWorkspaceProbe
-      ? (projectIssuesQuery.data ?? [])
+      ? (projectIssuesQuery.data ?? EMPTY_PROJECT_ISSUES)
       : workspaceTabIssues;
   const workspaceSummaries = useMemo(() => {
     if (!project || !isolatedWorkspacesEnabled) return [];

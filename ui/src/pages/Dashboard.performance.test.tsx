@@ -319,6 +319,105 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     });
   });
 
+  it("holds page.load content readiness until live-runs and visible agent task summaries settle while leaving background queries out", async () => {
+    let now = 100;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const rafQueue: Array<FrameRequestCallback> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+
+    let frames: Array<() => void> = [];
+    const ended: PageLoadMeasurement[] = [];
+    const recorder = createPageLoadRecorder({
+      now: () => now,
+      requestFrame: (cb) => frames.push(cb),
+      cancelFrame: () => { frames = []; },
+      setTimer: () => 0,
+      clearTimer: () => {},
+      isDocumentHidden: () => false,
+      hasPendingPrimaryData: () => true,
+      readGates: readPageContentGates,
+    });
+    recorder.attachSink({ begin: () => {}, end: (m) => ended.push(m) });
+    recorder.begin({ routeTemplate: "/:companyPrefix/dashboard", loadType: "hard", startTime: 0 });
+
+    const flushPaintAndRecorderFrames = () => {
+      while (rafQueue.length > 0) {
+        const due = rafQueue.splice(0);
+        for (const cb of due) cb(now);
+      }
+      for (let i = 0; i < 3; i++) {
+        const due = frames;
+        frames = [];
+        for (const cb of due) cb();
+      }
+    };
+
+    let resolveDashboard!: (summary: ReturnType<typeof makeDashboardSummary>) => void;
+    let resolveLiveRuns!: (runs: LiveRunForIssue[]) => void;
+    let resolveSummaries!: (rows: IssueSummary[]) => void;
+    api.dashboardSummary.mockImplementation(() => new Promise((resolve) => { resolveDashboard = resolve; }));
+    api.liveRuns.mockImplementation(() => new Promise((resolve) => { resolveLiveRuns = resolve; }));
+    api.issueSummaries.mockImplementation(() => new Promise((resolve) => { resolveSummaries = resolve; }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <PendingAttentionQuery />
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Step 1: dashboard summary finishes while live-runs is still pending -> NOT ready yet.
+    await act(async () => {
+      resolveDashboard(makeDashboardSummary());
+    });
+    now = 220;
+    flushPaintAndRecorderFrames();
+    expect(ended).toHaveLength(0);
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
+
+    // Step 2: live-runs finishes with a run whose task summary is still pending -> STILL NOT ready yet.
+    await act(async () => {
+      resolveLiveRuns([makeRun("run-1", ISSUE_1, 0)]);
+    });
+    await vi.waitFor(() => {
+      expect(api.issueSummaries).toHaveBeenCalledTimes(1);
+    });
+    now = 310;
+    flushPaintAndRecorderFrames();
+    expect(ended).toHaveLength(0);
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
+
+    // Step 3: visible agent task summary settles (while attention, activity, projects, listIndex stay pending) -> READY!
+    await act(async () => {
+      resolveSummaries([
+        {
+          id: ISSUE_1,
+          companyId: COMPANY_ID,
+          identifier: "ACME-101",
+          title: "Settled agent task",
+          status: "in_progress",
+          updatedAt: new Date(),
+          externalConversationState: null,
+        },
+      ]);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Settled agent task");
+    });
+    now = 420;
+    flushPaintAndRecorderFrames();
+
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({
+      outcome: "ready",
+      readySignal: "content",
+      routeTemplate: "/:companyPrefix/dashboard",
+    });
+  });
+
   it("renders 'Task unavailable' and drops stale cached rows when a completed summaries response omits a revoked or hidden task", async () => {
     api.liveRuns.mockResolvedValue([
       makeRun("run-visible", ISSUE_1, 0),

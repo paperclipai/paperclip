@@ -2,7 +2,27 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deriveProjectUrlKey } from "@paperclipai/shared";
+import { errorHandler } from "../middleware/index.js";
+import { projectRoutes } from "../routes/projects.js";
 import { projectService, resolveProjectNameForUniqueShortname } from "../services/projects.ts";
+
+const mockSvc = vi.hoisted(() => ({
+  list: vi.fn(),
+  listUrlKeyCandidates: vi.fn(),
+  getById: vi.fn(),
+}));
+const mockAccess = vi.hoisted(() => ({
+  decide: vi.fn(),
+  decideReads: vi.fn(),
+  getMembership: vi.fn(),
+}));
+
+vi.mock("../services/index.js", () => ({
+  projectService: () => mockSvc,
+  accessService: () => mockAccess,
+  logActivity: vi.fn(),
+  workspaceOperationService: vi.fn(),
+}));
 
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const OPEN_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
@@ -53,17 +73,6 @@ describe("resolveProjectNameForUniqueShortname", () => {
 });
 
 describe("project route slug resolution and getById parallelism", () => {
-  const mockSvc = {
-    list: vi.fn(),
-    listUrlKeyCandidates: vi.fn(),
-    getById: vi.fn(),
-  };
-  const mockAccess = {
-    decide: vi.fn(),
-    decideReads: vi.fn(),
-    getMembership: vi.fn(),
-  };
-
   function buildFullProject(id: string, name: string) {
     return {
       id,
@@ -103,20 +112,7 @@ describe("project route slug resolution and getById parallelism", () => {
     };
   }
 
-  async function createSlugTestApp() {
-    vi.resetModules();
-    vi.doMock("../services/index.js", async () => {
-      const actual = await vi.importActual<typeof import("../services/index.js")>("../services/index.js");
-      return {
-        ...actual,
-        projectService: () => mockSvc,
-        accessService: () => mockAccess,
-      };
-    });
-    const [{ projectRoutes }, { errorHandler: currentErrorHandler }] = await Promise.all([
-      import("../routes/projects.js"),
-      import("../middleware/index.js"),
-    ]);
+  function createSlugTestApp() {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -131,7 +127,7 @@ describe("project route slug resolution and getById parallelism", () => {
       next();
     });
     app.use("/api", projectRoutes({} as never));
-    app.use(currentErrorHandler);
+    app.use(errorHandler);
     return app;
   }
 
@@ -147,7 +143,7 @@ describe("project route slug resolution and getById parallelism", () => {
     mockAccess.decideReads.mockResolvedValue([{ allowed: true }]);
     mockSvc.getById.mockResolvedValue(buildFullProject(OPEN_PROJECT_ID, "Platform Core"));
 
-    const app = await createSlugTestApp();
+    const app = createSlugTestApp();
     const res = await request(app).get(`/api/projects/platform-core?companyId=${COMPANY_ID}`);
 
     expect(res.status).toBe(200);
@@ -172,7 +168,7 @@ describe("project route slug resolution and getById parallelism", () => {
       id === OPEN_PROJECT_ID ? buildFullProject(OPEN_PROJECT_ID, "ops") : null,
     );
 
-    const app = await createSlugTestApp();
+    const app = createSlugTestApp();
     const visibleRes = await request(app).get(`/api/projects/ops?companyId=${COMPANY_ID}`);
     expect(visibleRes.status).toBe(200);
     expect(visibleRes.body.id).toBe(OPEN_PROJECT_ID);
@@ -194,7 +190,7 @@ describe("project route slug resolution and getById parallelism", () => {
     ]);
     mockAccess.decideReads.mockResolvedValue([{ allowed: true }, { allowed: true }]);
 
-    const app = await createSlugTestApp();
+    const app = createSlugTestApp();
     const res = await request(app).get(`/api/projects/ops?companyId=${COMPANY_ID}`);
 
     expect(res.status).toBe(409);

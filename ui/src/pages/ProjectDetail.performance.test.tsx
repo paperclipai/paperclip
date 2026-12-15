@@ -271,6 +271,48 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
   });
 
+  it("does not seed a slug placeholder when multiple cached projects share the route slug, while still seeding an exact UUID match", async () => {
+    const projectA = makeProject({ id: PROJECT_ID, name: "Platform Core", urlKey: "platform-core" });
+    const duplicateProjectId = "33333333-3333-4333-8333-333333333333";
+    const projectB = makeProject({
+      id: duplicateProjectId,
+      name: "Platform Core",
+      urlKey: "platform-core",
+      archivedAt: new Date("2026-04-02T00:00:00.000Z"),
+    });
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [projectA, projectB]);
+    api.getProject.mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Ambiguous slug must wait for server resolution (409) instead of picking the first cached UUID.
+    expect(container.querySelector("[data-page-skeleton='detail']")).not.toBeNull();
+    expect(api.listAllIssues).not.toHaveBeenCalled();
+
+    // Navigating by exact UUID remains unambiguous even when two projects share a slug.
+    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId };
+    route.pathname = `/ACME/projects/${duplicateProjectId}/issues`;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector("[data-page-skeleton]")).toBeNull();
+    expect(api.listAllIssues).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({ projectId: duplicateProjectId }),
+    );
+  });
+
   it("avoids duplicate issues?projectId and execution-workspaces?projectId fetches on the Tasks tab while keeping Workspaces tab visibility accurate", async () => {
     const project = makeProject();
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
