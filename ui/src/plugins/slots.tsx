@@ -45,24 +45,10 @@ import { queryViewKind } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
 import { rememberPluginModuleUrl } from "@/lib/plugin-module-origins";
 import { cn } from "@/lib/utils";
-import {
-  PluginBridgeContext,
-  type PluginHostContext,
-  type PluginRenderEnvironmentContext,
-} from "./bridge";
+import { PluginBridgeContext } from "./bridge";
+import { slotContextToHostContext, type PluginSlotContext } from "./slotContext";
 
-export type PluginSlotContext = {
-  companyId?: string | null;
-  companyPrefix?: string | null;
-  projectId?: string | null;
-  entityId?: string | null;
-  entityType?: PluginUiSlotEntityType | null;
-  /** Parent entity ID for nested slots (e.g. comment annotations within an issue). */
-  parentEntityId?: string | null;
-  projectRef?: string | null;
-  /** Optional host container metadata (e.g. `environment: "hostInline"` for chat embeds). */
-  renderEnvironment?: PluginRenderEnvironmentContext | null;
-};
+export type { PluginSlotContext };
 
 export type ResolvedPluginSlot = PluginUiSlotDeclaration & {
   pluginId: string;
@@ -813,28 +799,6 @@ type PluginSlotMountProps = {
   /** Preserve required host navigation if an optional component is unavailable. */
   fallback?: ReactNode;
 };
-
-/**
- * Maps the slot's `PluginSlotContext` to a `PluginHostContext` for the bridge.
- *
- * The bridge hooks need the full host context shape; the slot context carries
- * the subset available from the rendering location.
- */
-function slotContextToHostContext(
-  pluginSlotContext: PluginSlotContext,
-  userId: string | null,
-): PluginHostContext {
-  return {
-    companyId: pluginSlotContext.companyId ?? null,
-    companyPrefix: pluginSlotContext.companyPrefix ?? null,
-    projectId: pluginSlotContext.projectId ?? (pluginSlotContext.entityType === "project" ? pluginSlotContext.entityId ?? null : null),
-    entityId: pluginSlotContext.entityId ?? null,
-    entityType: pluginSlotContext.entityType ?? null,
-    parentEntityId: pluginSlotContext.parentEntityId ?? null,
-    userId,
-    renderEnvironment: pluginSlotContext.renderEnvironment ?? null,
-  };
-}
 
 /**
  * Wrapper component that sets the active bridge context around plugin renders.

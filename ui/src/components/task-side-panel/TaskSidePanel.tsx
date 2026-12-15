@@ -115,6 +115,8 @@ export interface TaskSidePanelProps {
   /** Explicit user request to return a docked plugin tab to inline chat without closing the remote resource. */
   closePluginPanelRequest?: { panelId: string; requestId: number } | null;
   onClosePluginPanelRequestHandled?: (requestId: number) => void;
+  /** Whether the side panel container is currently visible; hidden panels unmount plugin views so inline chat can own them exclusively. */
+  visible?: boolean;
   /** Reports which plugin panel tab is currently active inside this mounted side panel. */
   onActivePluginPanelChange?: (panelId: string | null) => void;
   openBrowserId?: string | null;
@@ -281,6 +283,7 @@ function TaskSidePanelForScope({
   onPluginPanelRequestHandled,
   closePluginPanelRequest,
   onClosePluginPanelRequestHandled,
+  visible = true,
   onActivePluginPanelChange,
   openBrowserId,
   onBrowserOpened,
@@ -435,22 +438,29 @@ function TaskSidePanelForScope({
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
   const activePluginPanelId = activeKind === "plugin-panel" ? activeTab?.id ?? null : null;
+  const mountedPluginPanelId = visible ? activePluginPanelId : null;
   useLayoutEffect(() => {
-    if (!onActivePluginPanelChange || !activePluginPanelId) return;
-    onActivePluginPanelChange(activePluginPanelId);
+    if (!onActivePluginPanelChange || !mountedPluginPanelId) return;
+    onActivePluginPanelChange(mountedPluginPanelId);
     return () => onActivePluginPanelChange(null);
-  }, [onActivePluginPanelChange, activePluginPanelId]);
+  }, [onActivePluginPanelChange, mountedPluginPanelId]);
   const handledOpenPluginPanelRequestRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!openPluginPanelRequest || handledOpenPluginPanelRequestRef.current === openPluginPanelRequest.requestId) return;
     const panel = pluginPanels.find((candidate) => taskPluginPanelId(candidate) === openPluginPanelRequest.panelId);
-    if (!panel) return;
+    if (!panel) {
+      if (!pluginPanelsLoading) {
+        handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
+        onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
+      }
+      return;
+    }
     handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
     if (coordinatorWorkspaceEnabled) userInteractedRef.current = true;
     setLauncherOpen(false);
     controller.openTab(taskPanelPluginTab(panel));
     onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
-  }, [openPluginPanelRequest, pluginPanels, coordinatorWorkspaceEnabled, controller.openTab, onPluginPanelRequestHandled]);
+  }, [openPluginPanelRequest, pluginPanels, pluginPanelsLoading, coordinatorWorkspaceEnabled, controller.openTab, onPluginPanelRequestHandled]);
   const handledClosePluginPanelRequestRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!closePluginPanelRequest || handledClosePluginPanelRequestRef.current === closePluginPanelRequest.requestId) return;
@@ -867,7 +877,7 @@ function TaskSidePanelForScope({
     content = null; // Mounted below independently of the selected tab.
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
-    content = panel ? (
+    content = panel && visible ? (
       <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: "agent" }} />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {

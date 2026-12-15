@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -37,6 +38,11 @@ export interface PluginChatEmbedGroup {
   latestRecordedAt: string;
 }
 
+interface AllowedSlotBucket {
+  slots: ResolvedPluginSlot[];
+  slotIds: Set<string>;
+}
+
 interface PluginChatEmbedContextValue {
   issueId: string | null;
   companyId: string | null;
@@ -49,6 +55,7 @@ interface PluginChatEmbedContextValue {
   selectSlot: (cardKey: string, slotId: string) => void;
   activateCard: (groupKey: string, runId: string, cardKey: string, slotId?: string) => void;
   toggleCollapse: (cardKey: string) => void;
+  canDockToSidePanel: (agentId: string, slot: ResolvedPluginSlot) => boolean;
   dockToSidePanel: (agentId: string, slot: ResolvedPluginSlot) => void;
 }
 
@@ -68,6 +75,7 @@ const defaultContextValue: PluginChatEmbedContextValue = {
   selectSlot: () => {},
   activateCard: () => {},
   toggleCollapse: () => {},
+  canDockToSidePanel: () => false,
   dockToSidePanel: () => {},
 };
 
@@ -94,6 +102,7 @@ export function PluginChatEmbedProvider({
   issue,
   enabled = true,
   activeSidePanelPluginId = null,
+  dockableSidePanelIds,
   onDockToSidePanel,
   onReturnToChatFromSidePanel,
   children,
@@ -101,6 +110,7 @@ export function PluginChatEmbedProvider({
   issue: Issue | null | undefined;
   enabled?: boolean;
   activeSidePanelPluginId?: string | null;
+  dockableSidePanelIds?: ReadonlySet<string>;
   onDockToSidePanel?: (panelId: string) => void;
   onReturnToChatFromSidePanel?: (panelId: string) => void;
   children: ReactNode;
@@ -125,16 +135,10 @@ export function PluginChatEmbedProvider({
   );
   const slotsReady = savedTask && embedSlots.length > 0 && !errorMessage;
 
-  const embedsQueryKey = queryKeys.pluginChatEmbeds.list(issueId ?? "pending");
-  const { data: embeds = [] } = useQuery({
-    queryKey: embedsQueryKey,
-    queryFn: ({ signal }) => pluginChatEmbedsApi.list(issueId!, { signal }),
-    enabled: slotsReady,
-    staleTime: 15_000,
-    retry: (failures: number, error: Error) =>
-      failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
-    retryDelay: 1000,
-  });
+  const embedsQueryKey = useMemo(
+    () => queryKeys.pluginChatEmbeds.list(issueId ?? "pending"),
+    [issueId],
+  );
 
   const connected = useTaskRunLiveUpdates({
     companyId: slotsReady ? companyId : null,
@@ -228,11 +232,68 @@ export function PluginChatEmbedProvider({
         }
         return changed ? next : previous;
       });
+      for (const slot of matched) {
+        void queryClient.invalidateQueries({
+          queryKey: ["plugin-chat-embed-availability", companyId, issueId, runId, agentId, slot.pluginKey, slot.id],
+        });
+      }
     },
   );
 
+  // Fallback poll while runs are active and the live stream is unhealthy so cards
+  // still appear during a WebSocket outage.
+  const needsDisconnectedFallbackPoll = slotsReady && activeRunIds.length > 0 && (!connected || !stream.healthy);
+  const { data: embeds = [] } = useQuery({
+    queryKey: embedsQueryKey,
+    queryFn: ({ signal }) => pluginChatEmbedsApi.list(issueId!, { signal }),
+    enabled: slotsReady,
+    staleTime: 15_000,
+    refetchInterval: needsDisconnectedFallbackPoll ? 5_000 : false,
+    retry: (failures: number, error: Error) =>
+      failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
+    retryDelay: 1000,
+  });
+
+  // Recover missed embeds on stream reconnection (even if runs finished during an
+  // outage) and whenever a previously running run completes.
+  const prevConnectedRef = useRef<boolean | null>(null);
+  const prevStreamHealthyRef = useRef<boolean | null>(null);
+  const prevStreamEpochRef = useRef<number | null>(null);
+  const prevActiveRunIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!slotsReady || !issueId || !stream.healthy) return;
+    prevConnectedRef.current = null;
+    prevStreamHealthyRef.current = null;
+    prevStreamEpochRef.current = null;
+    prevActiveRunIdsRef.current = new Set();
+  }, [issueId]);
+
+  useEffect(() => {
+    if (!slotsReady || !issueId) return;
+    const prevConnected = prevConnectedRef.current;
+    const prevHealthy = prevStreamHealthyRef.current;
+    const prevEpoch = prevStreamEpochRef.current;
+    const prevActive = prevActiveRunIdsRef.current;
+
+    const currentActive = new Set(activeRunIds);
+    let anyRunCompleted = false;
+    for (const id of prevActive) {
+      if (!currentActive.has(id)) {
+        anyRunCompleted = true;
+        break;
+      }
+    }
+    const reconnected =
+      (prevConnected === false && connected)
+      || (prevHealthy === false && stream.healthy)
+      || (prevEpoch !== null && prevEpoch !== stream.epoch && stream.healthy);
+    const activeStreamHealthy = stream.healthy && activeRunIds.length > 0;
+
+    prevConnectedRef.current = connected;
+    prevStreamHealthyRef.current = stream.healthy;
+    prevStreamEpochRef.current = stream.epoch;
+    prevActiveRunIdsRef.current = currentActive;
+
+    if (!reconnected && !anyRunCompleted && !activeStreamHealthy) return;
     let current = true;
     createLiveQueryRecovery(queryClient, () => current, {
       queryKey: embedsQueryKey,
@@ -241,11 +302,15 @@ export function PluginChatEmbedProvider({
     return () => {
       current = false;
     };
-  }, [slotsReady, issueId, activeRunIdKey, stream.healthy, stream.epoch, queryClient]);
+  }, [slotsReady, issueId, connected, activeRunIdKey, stream.healthy, stream.epoch, queryClient, embedsQueryKey]);
 
   // Resolve environment drivers per distinct agent present in embeds so slot
-  // filtering honors `agentEnvironmentDriver` even on multi-agent tasks.
-  const needsDriverCheck = embedSlots.some((slot) => Boolean(slot.agentEnvironmentDriver));
+  // filtering honors `agentEnvironmentDriver` without O(embeds * agents * envs)
+  // rescans or unstable `useQueries` array dependencies.
+  const needsDriverCheck = useMemo(
+    () => embedSlots.some((slot) => Boolean(slot.agentEnvironmentDriver)),
+    [embedSlots],
+  );
   const uniqueAgentIds = useMemo(
     () => (needsDriverCheck ? [...new Set(embeds.map((item) => item.agentId))].sort() : []),
     [needsDriverCheck, embeds],
@@ -257,52 +322,99 @@ export function PluginChatEmbedProvider({
       enabled: Boolean(slotsReady && companyId && agentId),
     })),
   });
-  const anyAgentInherits = agentQueries.some(
-    (query) =>
-      query.data?.companyId === companyId
-      && queryViewKind(query) !== "error"
-      && query.data.defaultEnvironmentId == null,
-  );
+  let anyAgentInherits = false;
+  const agentEnvEntries: string[] = [];
+  if (needsDriverCheck) {
+    for (let index = 0; index < uniqueAgentIds.length; index += 1) {
+      const agentId = uniqueAgentIds[index]!;
+      const query = agentQueries[index];
+      const valid = Boolean(query && queryViewKind(query) !== "error" && query.data?.companyId === companyId);
+      if (!valid) {
+        agentEnvEntries.push(`${agentId}\t?`);
+      } else if (query!.data!.defaultEnvironmentId == null) {
+        anyAgentInherits = true;
+        agentEnvEntries.push(`${agentId}\t__inherit__`);
+      } else {
+        agentEnvEntries.push(`${agentId}\t${query!.data!.defaultEnvironmentId}`);
+      }
+    }
+  }
+  const agentEnvEntriesKey = agentEnvEntries.join("\n");
+
   const instanceSettings = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
     enabled: Boolean(slotsReady && anyAgentInherits),
   });
+  const instanceDefaultEnvironmentId =
+    queryViewKind(instanceSettings) !== "error"
+      ? (instanceSettings.data?.defaultEnvironmentId ?? null)
+      : null;
+
   const environmentsQuery = useQuery({
     queryKey: queryKeys.environments.list(companyId ?? "pending"),
     queryFn: () => environmentsApi.list(companyId!),
     enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
   });
+  const environmentsData =
+    queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;
 
-  const allowedSlotsForAgent = useCallback(
-    (agentId: string): ResolvedPluginSlot[] => {
-      if (!needsDriverCheck) return embedSlots;
-      const index = uniqueAgentIds.indexOf(agentId);
-      const agentQuery = index >= 0 ? agentQueries[index] : undefined;
-      const agent =
-        agentQuery?.data?.companyId === companyId && queryViewKind(agentQuery) !== "error"
-          ? agentQuery.data
-          : undefined;
-      const inherits = Boolean(agent && agent.defaultEnvironmentId == null);
+  const environmentsById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof environmentsData>[number]>();
+    for (const environment of environmentsData ?? []) {
+      map.set(environment.id, environment);
+    }
+    return map;
+  }, [environmentsData]);
+
+  const slotsByPluginKey = useMemo(() => {
+    const map = new Map<string, AllowedSlotBucket>();
+    for (const slot of embedSlots) {
+      let bucket = map.get(slot.pluginKey);
+      if (!bucket) {
+        bucket = { slots: [], slotIds: new Set<string>() };
+        map.set(slot.pluginKey, bucket);
+      }
+      bucket.slots.push(slot);
+      bucket.slotIds.add(slot.id);
+    }
+    return map;
+  }, [embedSlots]);
+
+  const allowedByAgentAndPlugin = useMemo(() => {
+    const map = new Map<string, AllowedSlotBucket>();
+    if (!needsDriverCheck || !agentEnvEntriesKey) return map;
+    for (const entry of agentEnvEntriesKey.split("\n")) {
+      const separator = entry.indexOf("\t");
+      if (separator <= 0) continue;
+      const agentId = entry.slice(0, separator);
+      const rawEnv = entry.slice(separator + 1);
       const environmentId =
-        agent?.defaultEnvironmentId
-        ?? (inherits && queryViewKind(instanceSettings) !== "error"
-          ? instanceSettings.data?.defaultEnvironmentId
-          : null);
-      const environment =
-        environmentId && queryViewKind(environmentsQuery) !== "error"
-          ? environmentsQuery.data?.find((item) => item.id === environmentId)
-          : undefined;
-      return embedSlots.filter(
-        (slot) =>
+        rawEnv === "?"
+          ? null
+          : rawEnv === "__inherit__"
+            ? instanceDefaultEnvironmentId
+            : rawEnv;
+      const environment = environmentId ? environmentsById.get(environmentId) : undefined;
+      for (const slot of embedSlots) {
+        const permitted =
           !slot.agentEnvironmentDriver
           || (environment?.driver === "plugin"
             && environment.pluginDriver?.pluginKey === slot.pluginKey
-            && environment.pluginDriver?.driverKey === slot.agentEnvironmentDriver),
-      );
-    },
-    [needsDriverCheck, embedSlots, uniqueAgentIds, agentQueries, companyId, instanceSettings, environmentsQuery],
-  );
+            && environment.pluginDriver?.driverKey === slot.agentEnvironmentDriver);
+        if (!permitted) continue;
+        const key = `${agentId}:${slot.pluginKey}`;
+        let bucket = map.get(key);
+        if (!bucket) {
+          bucket = { slots: [], slotIds: new Set<string>() };
+          map.set(key, bucket);
+        }
+        bucket.slots.push(slot);
+        bucket.slotIds.add(slot.id);
+      }
+    }
+    return map;
+  }, [needsDriverCheck, agentEnvEntriesKey, instanceDefaultEnvironmentId, environmentsById, embedSlots]);
 
   // Per-thread UI state resets when switching issues.
   const [selectedRunByGroup, setSelectedRunByGroup] = useState<Record<string, string>>({});
@@ -330,10 +442,10 @@ export function PluginChatEmbedProvider({
     };
     const buckets = new Map<string, Bucket>();
     for (const embed of embeds) {
-      const allowed = allowedSlotsForAgent(embed.agentId).filter(
-        (slot) => slot.pluginKey === embed.pluginKey,
-      );
-      if (!allowed.some((slot) => slot.id === embed.slotId)) continue;
+      const allowed = needsDriverCheck
+        ? allowedByAgentAndPlugin.get(`${embed.agentId}:${embed.pluginKey}`)
+        : slotsByPluginKey.get(embed.pluginKey);
+      if (!allowed || !allowed.slotIds.has(embed.slotId)) continue;
       const cardKey = `${embed.runId}:${embed.pluginKey}`;
       const recordedMs = Date.parse(embed.recordedAt) || 0;
       const existing = buckets.get(cardKey);
@@ -346,7 +458,7 @@ export function PluginChatEmbedProvider({
           latestSeq: embed.lastSeq,
           latestRecordedAt: embed.recordedAt,
           latestRecordedMs: recordedMs,
-          availableSlots: allowed,
+          availableSlots: allowed.slots,
         });
       } else if (
         embed.lastSeq > existing.latestSeq
@@ -401,7 +513,7 @@ export function PluginChatEmbedProvider({
       else byRun.set(bucket.runId, [group]);
     }
     return { groupsByRunId: byRun, latestRunByGroup: latestRunMap };
-  }, [slotsReady, embeds, allowedSlotsForAgent]);
+  }, [slotsReady, embeds, needsDriverCheck, slotsByPluginKey, allowedByAgentAndPlugin]);
 
   // If a newer turn arrives after the user manually focused an earlier card,
   // automatically hand live ownership forward to the newly arriving turn.
@@ -457,6 +569,15 @@ export function PluginChatEmbedProvider({
     setCollapsedCards((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }));
   }, []);
 
+  const canDockToSidePanel = useCallback(
+    (agentId: string, slot: ResolvedPluginSlot) => {
+      if (!slot.taskSidePanel || !onDockToSidePanel) return false;
+      if (!dockableSidePanelIds) return true;
+      return dockableSidePanelIds.has(pluginSidePanelIdFor(slot.pluginKey, slot.id, agentId));
+    },
+    [dockableSidePanelIds, onDockToSidePanel],
+  );
+
   const dockToSidePanel = useCallback(
     (agentId: string, slot: ResolvedPluginSlot) => {
       onDockToSidePanel?.(pluginSidePanelIdFor(slot.pluginKey, slot.id, agentId));
@@ -477,6 +598,7 @@ export function PluginChatEmbedProvider({
       selectSlot,
       activateCard,
       toggleCollapse,
+      canDockToSidePanel,
       dockToSidePanel,
     }),
     [
@@ -491,6 +613,7 @@ export function PluginChatEmbedProvider({
       selectSlot,
       activateCard,
       toggleCollapse,
+      canDockToSidePanel,
       dockToSidePanel,
     ],
   );

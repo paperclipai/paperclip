@@ -27,7 +27,7 @@ import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
 import { isLockedIssueStub, LockedIssueChip } from "@/components/LockedIssueChip";
 import { canManageIssuePrivacy } from "../lib/issuePrivacy";
 import { TextAttachmentContext } from "../context/TextAttachmentContext";
-import { useTaskPluginPanels, taskPluginPanelActivationKey } from "@/hooks/useTaskPluginPanels";
+import { useTaskPluginPanels, taskPluginPanelActivationKey, taskPluginPanelId } from "@/hooks/useTaskPluginPanels";
 import { useTaskBrowsers, useBrowserArrivals } from "@/hooks/useTaskBrowsers";
 import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../components/WorkspaceExportRecovery";
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
@@ -4276,12 +4276,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
   const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled && postPaintReady);
+  const dockablePluginPanelIds = useMemo(
+    () => new Set(pluginPanels.map((panel) => taskPluginPanelId(panel))),
+    [pluginPanels],
+  );
   const [activeSidePanelPluginId, setActiveSidePanelPluginId] = useState<string | null>(null);
+  const nextOpenPluginPanelRequestId = useRef(0);
+  const nextClosePluginPanelRequestId = useRef(0);
   const [openPluginPanelRequest, setOpenPluginPanelRequest] = useState<{ issueId: string; panelId: string; requestId: number } | null>(null);
   const [closePluginPanelRequest, setClosePluginPanelRequest] = useState<{ issueId: string; panelId: string; requestId: number } | null>(null);
   const handleDockPluginPanelToSidePanel = useCallback((panelId: string) => {
     if (!issue?.id) return;
-    setOpenPluginPanelRequest((prev) => ({ issueId: issue.id, panelId, requestId: (prev?.requestId ?? 0) + 1 }));
+    nextOpenPluginPanelRequestId.current += 1;
+    setOpenPluginPanelRequest({ issueId: issue.id, panelId, requestId: nextOpenPluginPanelRequestId.current });
     if (isMobile) setMobilePropsOpen(true);
     else openTaskSidePanel();
   }, [issue?.id, isMobile, openTaskSidePanel]);
@@ -4290,7 +4297,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, []);
   const handleReturnPluginPanelToChat = useCallback((panelId: string) => {
     if (!issue?.id) return;
-    setClosePluginPanelRequest((prev) => ({ issueId: issue.id, panelId, requestId: (prev?.requestId ?? 0) + 1 }));
+    nextClosePluginPanelRequestId.current += 1;
+    setClosePluginPanelRequest({ issueId: issue.id, panelId, requestId: nextClosePluginPanelRequestId.current });
     if (isMobile) setMobilePropsOpen(false);
   }, [issue?.id, isMobile]);
   const handleClosePluginPanelRequestHandled = useCallback((requestId: number) => {
@@ -6653,6 +6661,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             onPluginPanelRequestHandled={handlePluginPanelRequestHandled}
             closePluginPanelRequest={!isMobile && closePluginPanelRequest?.issueId === panelIssue.id ? closePluginPanelRequest : null}
             onClosePluginPanelRequestHandled={handleClosePluginPanelRequestHandled}
+            visible={!isMobile && panelVisible}
             onActivePluginPanelChange={!isMobile ? setActiveSidePanelPluginId : undefined}
             openBrowserId={openBrowserId}
             onBrowserOpened={handleBrowserOpened}
@@ -6687,6 +6696,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     handlePluginPanelRequestHandled,
     closePluginPanelRequest,
     handleClosePluginPanelRequestHandled,
+    panelVisible,
     isMobile,
     taskPanelAccountScope,
     openBrowserId,
@@ -8963,6 +8973,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   issue={issue}
                   enabled={taskChatShellEnabled && postPaintReady}
                   activeSidePanelPluginId={(isMobile ? mobilePropsOpen : panelVisible) ? activeSidePanelPluginId : null}
+                  dockableSidePanelIds={dockablePluginPanelIds}
                   onDockToSidePanel={handleDockPluginPanelToSidePanel}
                   onReturnToChatFromSidePanel={handleReturnPluginPanelToChat}
                 >
@@ -9439,6 +9450,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     onPluginPanelRequestHandled={handlePluginPanelRequestHandled}
                     closePluginPanelRequest={isMobile && closePluginPanelRequest?.issueId === issue.id ? closePluginPanelRequest : null}
                     onClosePluginPanelRequestHandled={handleClosePluginPanelRequestHandled}
+                    visible={isMobile && mobilePropsOpen}
                     onActivePluginPanelChange={isMobile ? setActiveSidePanelPluginId : undefined}
                     openBrowserId={openBrowserId}
                     onBrowserOpened={handleBrowserOpened}

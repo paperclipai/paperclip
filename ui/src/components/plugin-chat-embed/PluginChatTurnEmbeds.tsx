@@ -1,5 +1,7 @@
 import { useMemo } from "react";
-import { AppWindow, ChevronDown, ChevronUp, Globe, Monitor, PanelRight } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { AppWindow, ChevronDown, ChevronUp, Globe, Monitor, PanelRight, RotateCw } from "lucide-react";
+import { api, ApiError } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { PluginSlotMount, type ResolvedPluginSlot } from "@/plugins/slots";
 import type { PluginRenderEnvironmentContext } from "@/plugins/bridge";
@@ -34,6 +36,7 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
     selectSlot,
     activateCard,
     toggleCollapse,
+    canDockToSidePanel,
     dockToSidePanel,
   } = usePluginChatEmbeds();
 
@@ -54,12 +57,40 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
     [companyId, projectId, group.agentId, issueId],
   );
 
-  if (!activeSlot) return null;
-
   const isDockedInSidePanel = dockedSidePanelByGroup.has(group.groupKey);
   const isLiveInlineHost = liveInlineRunByGroup.get(group.groupKey) === group.runId;
   const isCollapsed = Boolean(collapsedCards[group.cardKey]);
-  const showLiveMount = isLiveInlineHost && !isCollapsed && !isDockedInSidePanel;
+  const showLiveMount = Boolean(activeSlot) && isLiveInlineHost && !isCollapsed && !isDockedInSidePanel;
+  const availabilityPath = activeSlot?.chatEmbed?.availabilityPath ?? null;
+
+  const availabilityQuery = useQuery({
+    queryKey: [
+      "plugin-chat-embed-availability",
+      companyId,
+      issueId,
+      group.runId,
+      group.agentId,
+      activeSlot?.pluginKey ?? "",
+      activeSlot?.id ?? "",
+      activeSlot?.pluginVersion ?? "",
+      activeSlot?.pluginId ?? "",
+      availabilityPath ?? "",
+    ],
+    queryFn: ({ signal }) =>
+      api.get<{ available: boolean }>(
+        `/plugins/${encodeURIComponent(activeSlot!.pluginId)}/api${availabilityPath!.replace(":entityId", encodeURIComponent(group.agentId))}?runId=${encodeURIComponent(group.runId)}&issueId=${encodeURIComponent(issueId!)}`,
+        { signal, cache: "no-store" },
+      ),
+    enabled: showLiveMount && Boolean(issueId && activeSlot && availabilityPath),
+    staleTime: 0,
+    retry: (failures: number, error: Error) =>
+      failures < 1 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
+    retryDelay: 1000,
+  });
+
+  if (!activeSlot) return null;
+
+  const canDock = canDockToSidePanel(group.agentId, activeSlot);
 
   if (!showLiveMount) {
     const statusText = isDockedInSidePanel && group.isLatestForGroup
@@ -93,7 +124,7 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
             <ChevronDown className="mr-1 size-3.5" aria-hidden="true" />
             {actionLabel}
           </Button>
-          {!isDockedInSidePanel && activeSlot.taskSidePanel ? (
+          {!isDockedInSidePanel && canDock ? (
             <Button
               type="button"
               variant="ghost"
@@ -109,6 +140,9 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
       </div>
     );
   }
+
+  const isCheckingAvailability = Boolean(availabilityPath) && availabilityQuery.isPending;
+  const isAvailable = !availabilityPath || (!availabilityQuery.isError && availabilityQuery.data?.available === true);
 
   return (
     <section
@@ -153,7 +187,7 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
           </div>
         ) : null}
         <div className="ml-auto flex items-center gap-1">
-          {activeSlot.taskSidePanel ? (
+          {canDock ? (
             <Button
               type="button"
               variant="ghost"
@@ -181,11 +215,38 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
         </div>
       </div>
       <div className="min-w-0 p-2">
-        <PluginSlotMount
-          key={`${activeSlot.pluginId}:${activeSlot.id}:${group.agentId}`}
-          slot={activeSlot}
-          context={slotContext}
-        />
+        {isCheckingAvailability ? (
+          <div
+            data-testid="plugin-chat-embed-checking"
+            className="flex items-center justify-center rounded-lg bg-muted/30 px-4 py-6 text-xs text-muted-foreground"
+          >
+            Checking {activeSlot.displayName}…
+          </div>
+        ) : isAvailable ? (
+          <PluginSlotMount
+            key={`${activeSlot.pluginId}:${activeSlot.id}:${group.agentId}`}
+            slot={activeSlot}
+            context={slotContext}
+          />
+        ) : (
+          <div
+            data-testid="plugin-chat-embed-unavailable"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/30 px-3 py-3 text-xs text-muted-foreground"
+          >
+            <span>{activeSlot.displayName} is not currently available.</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              disabled={availabilityQuery.isFetching}
+              onClick={() => void availabilityQuery.refetch()}
+            >
+              <RotateCw className={cn("mr-1 size-3", availabilityQuery.isFetching && "animate-spin")} aria-hidden="true" />
+              Retry
+            </Button>
+          </div>
+        )}
       </div>
     </section>
   );

@@ -83,11 +83,11 @@ export async function readIssuePluginChatEmbeds(
       plugins.pluginKey,
       plugins.manifestJson,
     )
-    .orderBy(sql`max(${heartbeatRunEvents.createdAt}) asc`, sql`max(${heartbeatRunEvents.seq}) asc`)
+    .orderBy(sql`max(${heartbeatRunEvents.createdAt}) desc`, sql`max(${heartbeatRunEvents.seq}) desc`)
     .limit(256);
 
   const deduped = new Map<string, IssuePluginChatEmbed>();
-  for (const row of rows) {
+  for (const row of [...rows].reverse()) {
     const activity = runtimeActivity(row.payload);
     if (!activity) continue;
     const lastSeq = Number(row.lastSeq) || 0;
