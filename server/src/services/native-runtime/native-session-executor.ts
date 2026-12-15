@@ -11726,6 +11726,10 @@ const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
   "acpx.spawn",
   "acpx.initialize",
   "acpx.session_open",
+  "acpx.ensure_session",
+  "acpx.config_admission",
+  "acpx.plan_mode",
+  "acpx.lifetime_ownership",
   "acpx.runtime_open",
   "acpx.identity",
 ]);
