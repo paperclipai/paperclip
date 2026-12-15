@@ -49,6 +49,11 @@ never start a server or depend on a tenant filesystem.
 | `agent-settings-persistence` | Fresh dedicated native agent with the campaign ID in its name; `agent-settings-write`; no previous runs/proof block; sole paid journey; one work run | Save and reload an instruction edit through the browser, verify a task uses the instruction-only reference, reopen its run-authored document, then restore the original bytes. See [AGENT-SETTINGS.md](product-journeys/AGENT-SETTINGS.md) |
 | `cloud-onboarding` | Signed-in admitted Cloud account; fresh workspace; qualified bounded provider route | Create workspace in the portal, connect API key and native Codex agent in the wizard, complete a task, download and independently check its artifact |
 
+The `task-create` journey waits for the task heading after the reloaded
+document is ready. Unrelated assets can continue to load during readback.
+If the reload or heading check fails, the result records
+`created_task_reload_failed`.
+
 The deployment-targeted Stop journey asks the revision to finish one harmless
 `printf` readiness command, then run `sleep 90` once in a separate shell call
 before changing files. The readiness call lets a provider report its first
