@@ -799,19 +799,20 @@ function readCanonicalSkillKey(frontmatter: Record<string, unknown>, metadata: R
 }
 
 /**
- * The bundled operating skills the default agent instructions assume every
- * lead agent has (coordination, board usage, planning, hiring, memory). A
- * seeded or hired CEO must arrive with these enabled: an agent's runtime only
- * receives skills in its own desired set, so a CEO with an empty set
- * truthfully reports these as not installed while its instructions tell it to
- * use them. Mirrors the repo-root `skills/` bundle that
- * `ensureSkillInventoryCurrent` imports into every company library.
+ * The bundled operating skills every lead agent receives as coordination
+ * plumbing (coordination, board usage, planning, hiring, proactive automation,
+ * memory). A seeded or hired CEO must arrive with these enabled: an agent's
+ * runtime only receives skills in its own desired set, so a CEO with an empty
+ * set truthfully reports these as not installed. Mirrors the repo-root
+ * `skills/` bundle that `ensureSkillInventoryCurrent` imports into every
+ * company library.
  */
 export const PAPERCLIP_CORE_SKILL_KEYS = [
   "paperclipai/paperclip/paperclip",
   "paperclipai/paperclip/paperclip-board",
   "paperclipai/paperclip/paperclip-converting-plans-to-tasks",
   "paperclipai/paperclip/paperclip-create-agent",
+  "paperclipai/paperclip/paperclip-proactive-automation",
   "paperclipai/paperclip/para-memory-files",
 ] as const;
 
@@ -4000,7 +4001,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           fileInventory: version.repositorySnapshotId || version.packageSnapshotId
             ? await packageRuntime.inventory(version) : await packages.versionFiles(version),
         });
-      });
+      }, false, "shared");
     }
     if (skill.sourceType !== "catalog" && skill.sourceType !== "local_path") {
       throw unprocessable("Only local-path and catalog-managed company skills support audit.");
@@ -6553,7 +6554,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (options.admittedVersionsOnly) {
       return withSkillPackageReadScope(db, () => resolve({ ...options, snapshotLatest: false }));
     }
-    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(db, companyId, () => resolve(options)));
+    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(db, companyId, () => resolve(options), false, "shared"));
   }
 
   async function listRuntimeSkillEntriesLocked(
@@ -6633,19 +6634,26 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       } });
     }
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
-    const out: PaperclipSkillEntry[] = [];
-    for (const { skill, selection, installedResolution } of selected) {
-      if (admitted && !admitted.has(selection.key)) continue;
-      const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
-        ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
-        versionSelections: new Map([[selection.key, selection.versionId]]),
-      });
-      if (!sourceResolution) continue;
-      out.push({ key: selection.key, runtimeName: selection.runtimeName, versionId: selection.versionId,
-        currentVersionId: selection.currentVersionId, source: sourceResolution.source,
-        sourceStatus: sourceResolution.status,
-        missingDetail: sourceResolution.status === "missing" ? sourceResolution.detail : null });
-    }
+    const admittedItems = selected.filter(({ selection }) => !admitted || admitted.has(selection.key));
+    const resolvedEntries = await Promise.all(
+      admittedItems.map(async ({ skill, selection, installedResolution }): Promise<PaperclipSkillEntry | null> => {
+        const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
+          ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
+          versionSelections: new Map([[selection.key, selection.versionId]]),
+        });
+        if (!sourceResolution) return null;
+        return {
+          key: selection.key,
+          runtimeName: selection.runtimeName,
+          versionId: selection.versionId,
+          currentVersionId: selection.currentVersionId,
+          source: sourceResolution.source,
+          sourceStatus: sourceResolution.status,
+          missingDetail: sourceResolution.status === "missing" ? sourceResolution.detail : null,
+        };
+      }),
+    );
+    const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
     out.sort((left, right) => left.key.localeCompare(right.key));
     return out;
   }

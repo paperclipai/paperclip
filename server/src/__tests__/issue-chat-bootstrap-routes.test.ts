@@ -350,12 +350,14 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
 
     expect((await request(server).get(url(f.companyId)).query({ ids: task.issueId })).status).toBe(200);
     expect((await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`)).status).toBe(200);
+    // `view=recent` on `/runs` also skips background liveness backfill writes.
+    expect((await request(server).get(`/api/issues/${task.issueId}/runs`).query({ view: "recent" })).status).toBe(200);
     await new Promise((resolve) => setTimeout(resolve, 250));
     const [after] = await ctx.db.select({ livenessState: heartbeatRuns.livenessState }).from(heartbeatRuns).where(eq(heartbeatRuns.id, finishedRunId));
     expect(after!.livenessState).toBeNull();
 
-    // Control: the task page's own runs read still schedules it.
-    expect((await request(server).get(`/api/issues/${task.issueId}/runs`).query({ view: "recent" })).status).toBe(200);
+    // Control: the full `/runs` read still schedules the backfill.
+    expect((await request(server).get(`/api/issues/${task.issueId}/runs`)).status).toBe(200);
     await expect.poll(async () => {
       const [row] = await ctx.db.select({ livenessState: heartbeatRuns.livenessState }).from(heartbeatRuns).where(eq(heartbeatRuns.id, finishedRunId));
       return row!.livenessState;
@@ -603,5 +605,106 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const activeB = await request(server).get(`/api/issues/${issueB}/active-run`).expect(200);
     const bootstrapB = await request(server).get(`/api/issues/${issueB}/chat-bootstrap`).expect(200);
     expect(bootstrapB.body.activeRun).toEqual(activeB.body);
+  });
+
+  it("scopes work-product, document, attachment, and run exhaustion queries by company_id and batches shared chat-bootstrap tables", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "ScopedReads");
+    const foreign = await seedCompanyWithBoardAccess(ctx.db, "ForeignScoped");
+    const tasks = [
+      await seedTask(f.companyId, { userId: f.userId }),
+      await seedTask(f.companyId, { userId: f.userId }),
+      await seedTask(f.companyId, { userId: f.userId }),
+    ];
+    const foreignTask = await seedTask(foreign.companyId, { userId: foreign.userId });
+    const server = app(f.actor);
+
+    const recordStatements = async <T>(work: () => Promise<T>) => {
+      const statements: string[] = [];
+      const client = ctx.db.$client as unknown as { options: { debug?: ((conn: number, query: string) => void) | boolean } };
+      const previousDebug = client.options.debug;
+      client.options.debug = (_conn, query) => { statements.push(query); };
+      try {
+        return { result: await work(), statements };
+      } finally {
+        client.options.debug = previousDebug;
+      }
+    };
+
+    // 1. Single-issue endpoints must scope issue_work_products, issue_documents, issue_attachments,
+    //    and heartbeat_run_events (retry exhaustion) by company_id so composite indexes are used.
+    const single = await recordStatements(async () => {
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}?view=core`).expect(200);
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}/work-products`).expect(200);
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}/attachments`).expect(200);
+      await request(server).get(`/api/issues/${tasks[0]!.identifier}/runs?view=recent`).expect(200);
+    });
+    const workProductReads = single.statements.filter((s) => /from "issue_work_products"/i.test(s));
+    const documentReads = single.statements.filter((s) => /from "issue_documents"/i.test(s));
+    const attachmentReads = single.statements.filter((s) => /from "issue_attachments"/i.test(s));
+    const exhaustionReads = single.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
+    expect(workProductReads.length).toBeGreaterThan(0);
+    expect(workProductReads.every((s) => /"issue_work_products"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(documentReads.length).toBeGreaterThan(0);
+    expect(documentReads.every((s) => /"issue_documents"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(attachmentReads.length).toBeGreaterThan(0);
+    expect(attachmentReads.every((s) => /"issue_attachments"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(exhaustionReads.length).toBeGreaterThan(0);
+    expect(exhaustionReads.every((s) => /"heartbeat_run_events"\."company_id"\s*=/i.test(s))).toBe(true);
+
+    // 2. `/live-runs` and `/active-run` use the lightweight 5-column lookup by UUID and identifier
+    //    (no issue_labels or watchdog queries) and preserve 404 / cross-company access semantics.
+    const liveByUuid = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.issueId}/live-runs`).expect(200));
+    const liveByIdentifier = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.identifier}/live-runs`).expect(200));
+    expect(liveByIdentifier.result.body).toEqual(liveByUuid.result.body);
+    expect(liveByUuid.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+    expect(liveByIdentifier.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+
+    const activeByUuid = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.issueId}/active-run`).expect(200));
+    const activeByIdentifier = await recordStatements(() => request(server).get(`/api/issues/${tasks[0]!.identifier}/active-run`).expect(200));
+    expect(activeByIdentifier.result.body).toEqual(activeByUuid.result.body);
+    expect(activeByUuid.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+    expect(activeByIdentifier.statements.some((s) => /from "issue_labels"/i.test(s))).toBe(false);
+
+    await request(server).get(`/api/issues/${randomUUID()}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${randomUUID()}/active-run`).expect(404);
+    await request(server).get(`/api/issues/${foreignTask.issueId}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${foreignTask.identifier}/active-run`).expect(404);
+
+    // Personal dashboard conversations must stay 404 to non-owners on `/live-runs` and `/active-run`.
+    const personalConversationId = randomUUID();
+    const personalIdentifier = `PERS-${++issueCounter}`;
+    await ctx.db.insert(issues).values({
+      id: personalConversationId,
+      companyId: f.companyId,
+      identifier: personalIdentifier,
+      issueNumber: issueCounter,
+      title: "Private dashboard conversation",
+      status: "in_progress",
+      originKind: "responsibility_dashboard",
+      originId: `other-user-${randomUUID()}`,
+      responsibleUserId: `other-user-${randomUUID()}`,
+    });
+    await request(server).get(`/api/issues/${personalConversationId}/live-runs`).expect(404);
+    await request(server).get(`/api/issues/${personalIdentifier}/active-run`).expect(404);
+
+    // 3. Batch chat-bootstrap resolves mixed UUID + identifier refs in one issues query and batches
+    //    documents, work products, attachments, and interactions into one query per table.
+    const refs = [tasks[0]!.issueId, tasks[1]!.identifier, tasks[2]!.issueId, tasks[0]!.identifier, foreignTask.issueId, randomUUID()];
+    const batch = await recordStatements(() =>
+      request(server).get(url(f.companyId)).query({ ids: refs.join(",") }).expect(200),
+    );
+    expect((batch.result.body.items as Array<{ ref: string }>).map((item) => item.ref)).toEqual([
+      tasks[0]!.issueId,
+      tasks[1]!.identifier,
+      tasks[2]!.issueId,
+      tasks[0]!.identifier,
+    ]);
+    expect(batch.statements.filter((s) => /from "issue_documents"/i.test(s))).toHaveLength(1);
+    expect(batch.statements.filter((s) => /from "issue_work_products"/i.test(s))).toHaveLength(1);
+    expect(batch.statements.filter((s) => /from "issue_attachments"/i.test(s))).toHaveLength(1);
+    expect(batch.statements.filter((s) => /from "issue_thread_interactions".*order by/i.test(s))).toHaveLength(1);
+    for (const item of batch.result.body.items as Array<{ ref: string }>) {
+      expect(item).toEqual({ ref: item.ref, ...(await singleEndpoints(server, item.ref)) });
+    }
   });
 });

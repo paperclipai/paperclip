@@ -19,7 +19,11 @@ import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
-import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import {
+  hasRecoveredCleanupStopReceipt,
+  hasRemoteTerminationReceipt,
+  hasStoppedEphemeralPluginTaskCleanupReceipt,
+} from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
@@ -113,7 +117,16 @@ export async function pendingRunCleanupRunIds(
       .where(and(
         eq(environmentLeases.companyId, companyId),
         inArray(environmentLeases.heartbeatRunId, uniqueIds),
-        sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
+        or(
+          sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
+          and(
+            eq(environmentLeases.leasePolicy, "ephemeral"),
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`${environmentLeases.metadata}->>'runnerTaskLease' = 'true'`,
+            sql`${environmentLeases.metadata}->>'runnerTaskExecutionStopped' = 'true'`,
+            sql`${environmentLeases.metadata}->'remoteExecutionTermination' is not null`,
+          ),
+        ),
       )),
   ]);
   for (const runId of heldRunIds) pending.add(runId);
@@ -122,9 +135,11 @@ export async function pendingRunCleanupRunIds(
   if (remaining.length === 0) return pending;
 
   // Recovery saved the files and re-stopped this sandbox before queueing its
-  // destroy. That destroy is resource cleanup, not a live owner of the run.
+  // destroy, or an ephemeral plugin task already attested executionStopped
+  // while resource teardown / credential writeback retries in pending_cleanup.
+  // That destroy is resource cleanup, not a live owner of the run.
   const recoveredStopped = recoveryLeases
-    .filter(hasRecoveredCleanupStopReceipt)
+    .filter((lease) => hasRecoveredCleanupStopReceipt(lease) || hasStoppedEphemeralPluginTaskCleanupReceipt(lease))
     .map((lease) => lease.id);
 
   // A missing predecessor row owns nothing: deleting a run nulls its leases'

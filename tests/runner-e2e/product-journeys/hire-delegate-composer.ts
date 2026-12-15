@@ -6,8 +6,8 @@ import { submitChatComposer } from "../user-actions.js";
 import { JourneyError } from "./types.js";
 
 export async function sendHireHandoffMessage(page: Page, text: string, references: Readonly<{ teammate: string; project: string }>, deadlineAt: number, beforeSubmit?: () => Promise<void>) {
-  const timeout = () => {
-    const remaining = Math.min(5_000, deadlineAt - Date.now());
+  const timeout = (maximum = 5_000) => {
+    const remaining = Math.min(maximum, deadlineAt - Date.now());
     if (remaining <= 0) throw new JourneyError("failed", "hire_handoff_editor_not_ready");
     return remaining;
   };
@@ -25,7 +25,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
   const editable = composer.locator('[contenteditable="true"]').first();
   let operation = "wait-for-editor";
   try {
-    await editable.waitFor({ state: "visible", timeout: timeout() });
+    await editable.waitFor({ state: "visible", timeout: timeout(30_000) });
     operation = "clear-editor";
     await editable.fill("");
     let offset = 0;

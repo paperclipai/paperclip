@@ -139,6 +139,7 @@ export type AuthorizationResource =
       assigneeUserId?: string | null;
       originKind?: string | null;
       originId?: string | null;
+      responsibleUserId?: string | null;
       status?: string | null;
     };
 
@@ -934,11 +935,29 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return result as Promise<T>;
   }
 
-  async function decideReads(actor: AuthorizationActor, resources: ReadAuthorizationResource[]): Promise<AuthorizationDecision[]> {
-    return (await decideReadsForActors([actor], resources))[0];
+  async function decideReads(
+    actor: AuthorizationActor,
+    resources: ReadAuthorizationResource[],
+    options?: {
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[]> {
+    return (await decideReadsForActors([actor], resources, options))[0];
   }
 
-  async function decideReadsForActors(actors: AuthorizationActor[], resources: ReadAuthorizationResource[]): Promise<AuthorizationDecision[][]> {
+  async function decideReadsForActors(
+    actors: AuthorizationActor[],
+    resources: ReadAuthorizationResource[],
+    options?: {
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[][]> {
     if (!actors.length) return [];
     const memo = new Map<string, Promise<unknown>>();
     const runs: ReadAuthorizationSnapshot["runs"] = new Map();
@@ -953,39 +972,78 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       for (const id of ids) runs.set(id, null);
       const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
         contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
-      }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, ids));
+      }).from(heartbeatRuns).where(ids.length === 1 ? eq(heartbeatRuns.id, ids[0]!) : inArray(heartbeatRuns.id, ids));
       for (const row of rows) runs.set(row.id, row);
     }
+    const allBypassPrivacy = batchActors.every((actor) =>
+      actor.type === "board"
+      && (actor.source === "local_implicit"
+        || (!actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && Boolean(actor.isInstanceAdmin))),
+    );
     const privacyKey = (actor: AuthorizationActor) => JSON.stringify([actor.type, actor.agentId, actor.userId, actor.onBehalfOfUserId]);
     const privacyActors = [...new Map(batchActors.map(actor => [privacyKey(actor), actor])).values()];
     const privacyIndexes = batchActors.map(actor => privacyActors.findIndex(peer => privacyKey(peer) === privacyKey(actor)));
     const issueIds = [...new Set(resources.flatMap(resource => resource.type === "issue" && resource.issueId ? [resource.issueId] : []))];
-    const projectIds = new Set(resources.flatMap(resource => resource.type === "project" && resource.projectId ? [resource.projectId]
+    const initialProjectIds = new Set(resources.flatMap(resource => resource.type === "project" && resource.projectId ? [resource.projectId]
       : resource.type === "issue" && resource.projectId ? [resource.projectId] : []));
-    for (let offset = 0; offset < issueIds.length; offset += 500) {
-      const rows = await db.select({
-        id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
-        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-        checkoutRunId: issues.checkoutRunId,
-        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
-        visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
-        responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
-        readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => issuePrivacyCondition(actor)), sql`, `)}]`,
-      }).from(issues).where(inArray(issues.id, issueIds.slice(offset, offset + 500)));
-      for (const row of rows) {
-        for (let index = 0; index < snapshots.length; index++) snapshots[index].issues.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
-        if (row.projectId) projectIds.add(row.projectId);
+    const loadProjectPrivacyChunks = async (idsToLoad: string[]) => {
+      for (let offset = 0; offset < idsToLoad.length; offset += 500) {
+        const rows = await db.select({ id: projects.id, companyId: projects.companyId,
+          executionWorkspacePolicy: projects.executionWorkspacePolicy, visibility: projects.visibility,
+          readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => projectPrivacyCondition(actor)), sql`, `)}]`,
+        }).from(projects).where(inArray(projects.id, idsToLoad.slice(offset, offset + 500)));
+        for (const row of rows) for (let index = 0; index < snapshots.length; index++) {
+          snapshots[index].projects.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
+        }
       }
-    }
-    const ids = [...projectIds];
-    for (let offset = 0; offset < ids.length; offset += 500) {
-      const rows = await db.select({ id: projects.id, companyId: projects.companyId,
-        executionWorkspacePolicy: projects.executionWorkspacePolicy, visibility: projects.visibility,
-        readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => projectPrivacyCondition(actor)), sql`, `)}]`,
-      }).from(projects).where(inArray(projects.id, ids.slice(offset, offset + 500)));
-      for (const row of rows) for (let index = 0; index < snapshots.length; index++) {
-        snapshots[index].projects.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
+    };
+    if (allBypassPrivacy) {
+      // Local board and instance-admin actors bypass project/issue privacy checks
+      // in decide(), which only still needs dashboardConversationReadable fields
+      // from retained issues. Skip the expensive privacy SQL subqueries and the
+      // projects query entirely.
+      for (let offset = 0; offset < issueIds.length; offset += 500) {
+        const rows = await db.select({
+          id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+          assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+          conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+          checkoutRunId: issues.checkoutRunId,
+          status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+          visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
+          responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+        }).from(issues).where(inArray(issues.id, issueIds.slice(offset, offset + 500)));
+        for (const row of rows) {
+          for (let index = 0; index < snapshots.length; index++) {
+            snapshots[index].issues.set(row.id, { ...row, readable: true });
+          }
+        }
+      }
+    } else {
+      const discoveredProjectIds = new Set<string>();
+      const loadIssuePrivacyChunks = async () => {
+        for (let offset = 0; offset < issueIds.length; offset += 500) {
+          const rows = await db.select({
+            id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+            assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+            conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+            checkoutRunId: issues.checkoutRunId,
+            status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+            visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
+            responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+            readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => issuePrivacyCondition(actor)), sql`, `)}]`,
+          }).from(issues).where(inArray(issues.id, issueIds.slice(offset, offset + 500)));
+          for (const row of rows) {
+            for (let index = 0; index < snapshots.length; index++) snapshots[index].issues.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
+            if (row.projectId && !initialProjectIds.has(row.projectId)) discoveredProjectIds.add(row.projectId);
+          }
+        }
+      };
+      await Promise.all([
+        loadIssuePrivacyChunks(),
+        loadProjectPrivacyChunks([...initialProjectIds]),
+      ]);
+      if (discoveredProjectIds.size > 0) {
+        await loadProjectPrivacyChunks([...discoveredProjectIds]);
       }
     }
     const results: AuthorizationDecision[][] = [];
@@ -995,9 +1053,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // per resource (a low-trust boundary's ancestry and mention grants) run
       // a few at a time, so a long list neither waits on them one by one nor
       // takes every pool connection at once.
-      results.push(await mapWithConcurrency(resources, READ_DECISION_CONCURRENCY, resource => batch.decide({
-        actor: batchActors[index], resource,
-        action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read" })));
+      results.push(await mapWithConcurrency(resources, READ_DECISION_CONCURRENCY, resource => {
+        const runDecision = () => batch.decide({
+          actor: batchActors[index], resource,
+          action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+        });
+        return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
+      }));
     }
     return results;
   }
@@ -3106,6 +3168,39 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const resource = input.resource;
     return measureWorkspaceAuthorization("authorization.task_privacy", async () => {
       const retainedIssue = readSnapshot?.issues.get(resource.issueId!);
+      const bypassesIssuePrivacy =
+        intersectedDecision.reason === "allow_instance_admin"
+        || intersectedDecision.reason === "allow_local_board"
+        || (!input.actor.authorizingUserId && issuePrivacyMode() === "off");
+      if (bypassesIssuePrivacy) {
+        const dashboardIssue = retainedIssue?.companyId === resource.companyId
+          ? retainedIssue
+          : resource.originKind !== undefined
+            ? {
+                originKind: resource.originKind,
+                originId: resource.originId ?? null,
+                responsibleUserId: resource.responsibleUserId ?? null,
+                assigneeAgentId: resource.assigneeAgentId ?? null,
+              }
+            : await db
+                .select({
+                  originKind: issues.originKind,
+                  originId: issues.originId,
+                  responsibleUserId: issues.responsibleUserId,
+                  assigneeAgentId: issues.assigneeAgentId,
+                })
+                .from(issues)
+                .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
+                .then((rows) => rows[0] ?? null);
+        if (dashboardIssue && !dashboardConversationReadable(input.actor, dashboardIssue)) {
+          return deny({
+            action: input.action,
+            reason: "deny_dashboard_conversation_private",
+            explanation: "This personal dashboard conversation is private.",
+          });
+        }
+        return intersectedDecision;
+      }
       const issue = retainedIssue?.companyId === resource.companyId ? retainedIssue : await db
         .select({
           id: issues.id,
@@ -3118,6 +3213,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           assigneeUserId: issues.assigneeUserId,
           assigneeAgentId: issues.assigneeAgentId,
           projectId: issues.projectId,
+          readable: sql<boolean>`(${issuePrivacyCondition(input.actor)})`.mapWith((value) => value === true || value === "t"),
         })
         .from(issues)
         .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
@@ -3129,10 +3225,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "This personal dashboard conversation is private.",
         });
       }
-      if (intersectedDecision.reason === "allow_instance_admin" || intersectedDecision.reason === "allow_local_board"
-        || (!input.actor.authorizingUserId && issuePrivacyMode() === "off")) return intersectedDecision;
-      if (!issue || (retainedIssue?.companyId === resource.companyId
-        ? retainedIssue.readable : await canActorReadIssuePrivacy(db, input.actor, issue))) return intersectedDecision;
+      const readable = typeof issue?.readable === "boolean"
+        ? issue.readable
+        : issue
+          ? await canActorReadIssuePrivacy(db, input.actor, issue)
+          : true;
+      if (!issue || readable) return intersectedDecision;
 
       const denied = deny({
         action: input.action,

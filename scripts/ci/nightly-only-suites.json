@@ -80,6 +80,18 @@
       "measuredMs": 14584
     },
     {
+      "path": "server/src/__tests__/deferred-execution-receipt-work-part-2.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Deferred execution receipt durable recovery soak part 2 (split from deferred-execution-receipt-work.test.ts)",
+      "measuredMs": 115000
+    },
+    {
+      "path": "server/src/__tests__/deferred-execution-receipt-work-part-3.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Deferred execution receipt durable recovery soak part 3 (split from deferred-execution-receipt-work.test.ts)",
+      "measuredMs": 125000
+    },
+    {
       "path": "server/src/__tests__/deferred-execution-receipt-work.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Deferred execution receipt durable recovery soak (36 cases, 292s)",
@@ -246,6 +258,18 @@
       "category": "recovery-idle-maintenance-soak",
       "reason": "Residual live-recovery production matrix soak (36 cases, 208s)",
       "measuredMs": 207953
+    },
+    {
+      "path": "server/src/__tests__/maintenance-server-routes-quiet-empty.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Real-clock 90s idle quiet window soak for empty maintenance server (split from maintenance-server-routes.test.ts)",
+      "measuredMs": 117000
+    },
+    {
+      "path": "server/src/__tests__/maintenance-server-routes-quiet-history.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Real-clock 90s idle quiet window soak for configured terminal history maintenance server (split from maintenance-server-routes.test.ts)",
+      "measuredMs": 119000
     },
     {
       "path": "server/src/__tests__/maintenance-server-routes.test.ts",
@@ -654,6 +678,12 @@
       "category": "workspace-recovery-soak",
       "reason": "Workspace recovery admission & contention soak (65 cases, 220s)",
       "measuredMs": 219865
+    },
+    {
+      "path": "server/src/services/workspace-recovery-warm-handoff-part-2.test.ts",
+      "category": "workspace-recovery-soak",
+      "reason": "Retained workspace warm allocation handoff recovery soak part 2 (split from workspace-recovery-warm-handoff.test.ts)",
+      "measuredMs": 125000
     },
     {
       "path": "server/src/services/workspace-recovery-warm-handoff.test.ts",

@@ -134,7 +134,7 @@ export function seedIssueChatBootstrap(
     // `null` is an answer: the task has no active run.
     seedKey(queryClient, queryKeys.issues.activeRun(ref), item.activeRun, requestedAt, true);
   }
-  // Plan document and work-product projections, filled only where empty.
-  seedIssueDetailProjections(queryClient, item.issue, item.ref);
+  // Plan document and work-product projections, refreshed only when empty or stale and never with older responses.
+  seedIssueDetailProjections(queryClient, item.issue, item.ref, requestedAt);
   return true;
 }

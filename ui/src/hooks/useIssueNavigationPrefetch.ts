@@ -5,7 +5,7 @@ import type { Issue } from "@paperclipai/shared";
 import { prefetchIssueDetailForNavigation } from "@/lib/issueDetailCache";
 
 /** How long a hover rests on a task link before its full chat history is warmed. */
-export const ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS = 120;
+export const ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS = 40;
 
 export interface IssueNavigationPrefetchHandlers {
   onMouseEnter: (event: MouseEvent<HTMLAnchorElement>) => void;

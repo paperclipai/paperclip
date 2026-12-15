@@ -61,6 +61,8 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
   expect(installs).toHaveLength(1);
   const flags = installs[0].slice(installs[0].indexOf("pnpm install")).split(/\s+/);
   expect(flags).toEqual(expect.arrayContaining(["--prod", "--frozen-lockfile", "--offline"]));
+  const ui = JSON.parse(readFileSync(path.join(repoRoot, "ui/package.json"), "utf8"));
+  expect(flags[flags.indexOf("--filter") + 1]).toBe(`'!${ui.name}'`);
   // pnpm does not prune a workspace install in place, so the stage must start
   // from no node_modules at all.
   expect(installs[0].indexOf("rm -rf")).toBeGreaterThanOrEqual(0);
@@ -124,8 +126,19 @@ it("copies the large provider-pack files as a linked layer with fixed timestamps
   const rest = production.search(
     /^COPY --chown=0:0 --from=runner-provider-pack \/provider-pack \/opt\/paperclip-runner\/provider-pack$/m,
   );
+  const transport = production.search(
+    /^COPY --chown=0:0 --from=runner-provider-pack \/provider-pack-transport\/ \/opt\/paperclip-runner\/$/m,
+  );
+  const readabilityCheck = production.indexOf("gosu 65534:65534");
+  const app = production.indexOf("--from=build /app /app");
   expect(large, "large files need --link so the layer does not depend on the app layer").toBeGreaterThanOrEqual(0);
   expect(rest).toBeGreaterThan(large);
+  expect(transport).toBeGreaterThan(rest);
+  expect(readabilityCheck).toBeGreaterThan(transport);
+  // All provider-pack layers and their readability check must sit BEFORE the
+  // per-commit /app copy so overlay2 `docker pull` (CI PID 1 probe and deploys)
+  // reuses the ~2.08 GB of unchanged layers instead of breaking chainID at /app.
+  expect(app, "the per-commit /app copy must come after all runner-provider-pack layers and checks").toBeGreaterThan(readabilityCheck);
 });
 
 function linkedCopyOwners(text: string): string[] {

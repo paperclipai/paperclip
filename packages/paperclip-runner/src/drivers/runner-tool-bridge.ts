@@ -629,7 +629,7 @@ function compileValidators(
 ): Map<string, ValidateFunction> {
   const validators = new Map<string, ValidateFunction>();
   for (const tool of [...offered, ...required]) {
-    const admission = admitToolInputSchema(tool.inputSchema);
+    const admission = admitToolInputSchema(tool.inputSchema, { omitSchema: true });
     if (admission.ok) validators.set(tool.name, admission.validate);
     else if (required.includes(tool)) throw new Error(`Runner tool ${tool.name} has an invalid input schema`);
   }

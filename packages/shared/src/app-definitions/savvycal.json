@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "slug": "savvycal",
+  "name": "SavvyCal",
+  "description": "Inspect scheduling links, review upcoming meetings, and book calendar events via the SavvyCal REST API.",
+  "categories": [
+    "productivity",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/savvycal.png"
+  },
+  "urlPatterns": [
+    "https://api.savvycal.com/*",
+    "https://savvycal.com/*"
+  ],
+  "docsUrl": "https://developers.savvycal.com/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "savvycal_get_link",
+      "savvycal_get_me",
+      "savvycal_list_events",
+      "savvycal_list_links"
+    ],
+    "write": [
+      "savvycal_create_event"
+    ]
+  },
+  "agentInstructions": {
+    "id": "savvycal-default-v1",
+    "version": 1,
+    "text": "When working with SavvyCal: inspect available scheduling links and existing events before booking new meetings, use small page limits with cursor pagination, and include only the invitee details needed for the booking—never secrets or unrelated personal data. If a call fails, report the error honestly without claiming success, and if booking a meeting times out with an unknown outcome, list events first before retrying to avoid double-booking."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Personal Access Token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect using a SavvyCal Personal Access Token from your SavvyCal developer settings.",
+      "defaults": {
+        "serverUrl": "https://api.savvycal.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Personal Access Token",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your SavvyCal Personal Access Token (pt_secret_...)",
+          "helperMd": "Create or copy a Personal Access Token in SavvyCal under Settings -> Integrations -> Personal Access Tokens. Paperclip stores it in the vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create a Personal Access Token in [SavvyCal Settings](https://savvycal.com/). Paperclip connects over HTTPS to `https://api.savvycal.com` for scheduling links and meeting management.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://developers.savvycal.com/",
+        "keys": "https://savvycal.com/"
+      }
+    }
+  ]
+}

@@ -33,7 +33,7 @@ import { logger } from "./logger.js";
 import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
 import { localOperatorCredential, type LocalOperatorCredential } from "./local-operator-credential.js";
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
-import { boardAuthService } from "../services/board-auth.js";
+import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
@@ -108,6 +108,26 @@ const agentAuthenticationStatement = preparedStatement(db =>
 function loadAgentAuthentication(db: Db, agentId: string) {
   return agentAuthenticationStatement(db).execute({ agentId }).then((rows) => rows[0] ?? null);
 }
+
+export function agentApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
+  return db
+    .select({
+      id: agentApiKeys.id,
+      agentId: agentApiKeys.agentId,
+      companyId: agentApiKeys.companyId,
+      responsibleUserId: agentApiKeys.responsibleUserId,
+      scopeConfig: agentApiKeys.scopeConfig,
+      expiresAt: agentApiKeys.expiresAt,
+      revokedAt: agentApiKeys.revokedAt,
+      agentRecord: sql<{ companyId: string; status: string; lifecycleHolds: string[] | null } | null>`(select jsonb_build_object('companyId', ${agents}."company_id", 'status', ${agents}."status", 'lifecycleHolds', ${agents}."lifecycle_holds") from ${agents} where ${agents}."id" = ${agentApiKeys}."agent_id")`,
+    })
+    .from(agentApiKeys)
+    .where(and(eq(agentApiKeys.keyHash, keyHash), isNull(agentApiKeys.revokedAt)));
+}
+
+const agentApiKeyAuthenticationStatement = preparedStatement((db) =>
+  agentApiKeyAuthenticationQuery(db, sql.placeholder("keyHash")).prepare("agent_api_key_authentication"),
+);
 
 export function responsibleUserMembershipsQuery(db: Db, input: { companyId: Bound<string>; userId: Bound<string> }) {
   return db
@@ -293,6 +313,29 @@ const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
+  const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
+    db
+      .update(agentApiKeys)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(agentApiKeys.id, keyId)),
+  );
+  const touchAgentApiKeyInBackground = (keyId: string) => {
+    const finish = beginIdleTrackedWork();
+    void touchAgentApiKey(keyId)
+      .catch((err) => {
+        logger.warn({ err, keyId }, "Failed to update agent API key lastUsedAt");
+      })
+      .finally(finish);
+  };
+  const touchBoardApiKeyInBackground = (keyId: string) => {
+    const finish = beginIdleTrackedWork();
+    void boardAuth
+      .touchBoardApiKey(keyId)
+      .catch((err) => {
+        logger.warn({ err, keyId }, "Failed to update board API key lastUsedAt");
+      })
+      .finally(finish);
+  };
   const localBoundary = opts.deploymentMode === "local_trusted"
     ? opts.localAgentProcessBoundary === undefined ? localAgentProcessBoundary() : opts.localAgentProcessBoundary
     : null;
@@ -404,49 +447,47 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     }
 
     const verifiedClaims = verifyLocalAgentJwt(token);
-    const boardKey = verifiedClaims ? null : await boardAuth.findBoardApiKeyByToken(token);
-    if (boardKey) {
-      const access = await boardAuth.resolveBoardAccess(boardKey.userId);
-      if (access.user) {
-        await boardAuth.touchBoardApiKey(boardKey.id);
-        const scopedCompanyIds = boardKey.companyId
-          ? access.companyIds.filter((id) => id === boardKey.companyId)
-          : access.companyIds;
-        const scopedMemberships = boardKey.companyId
-          ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
-          : access.memberships;
-        const hasKeyRestriction = Boolean(
-          boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
-        );
-        req.actor = {
-          type: "board",
-          userId: boardKey.userId,
-          userName: access.user?.name ?? null,
-          userEmail: access.user?.email ?? null,
-          companyIds: scopedCompanyIds,
-          memberships: scopedMemberships,
-          isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
-          ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
-          keyId: boardKey.id,
-          keyCompanyId: boardKey.companyId ?? null,
-          keyLockedProfile: boardKey.lockedProfile ?? null,
-          keyScopes: boardKey.scopes ?? null,
-          runId: runIdHeader || undefined,
-          source: "board_key",
-        };
-        if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
-          _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
-        }
-        next();
-        return;
+    const authenticatedBoardKey = verifiedClaims ? null : await boardAuth.authenticateBoardApiKey(token);
+    if (authenticatedBoardKey) {
+      const { key: boardKey, access } = authenticatedBoardKey;
+      touchBoardApiKeyInBackground(boardKey.id);
+      const scopedCompanyIds = boardKey.companyId
+        ? access.companyIds.filter((id) => id === boardKey.companyId)
+        : access.companyIds;
+      const scopedMemberships = boardKey.companyId
+        ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
+        : access.memberships;
+      const hasKeyRestriction = Boolean(
+        boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
+      );
+      req.actor = {
+        type: "board",
+        userId: boardKey.userId,
+        userName: access.user.name ?? null,
+        userEmail: access.user.email ?? null,
+        companyIds: scopedCompanyIds,
+        memberships: scopedMemberships,
+        isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
+        ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
+        keyId: boardKey.id,
+        keyCompanyId: boardKey.companyId ?? null,
+        keyLockedProfile: boardKey.lockedProfile ?? null,
+        keyScopes: boardKey.scopes ?? null,
+        runId: runIdHeader || undefined,
+        source: "board_key",
+      };
+      if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
+        _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
       }
+      next();
+      return;
     }
 
-    const key = verifiedClaims ? null : await db
-      .select()
-      .from(agentApiKeys)
-      .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
-      .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
+    const key = verifiedClaims
+      ? null
+      : await agentApiKeyAuthenticationStatement(db)
+          .execute({ keyHash: hashToken(token) })
+          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
 
     if (!key) {
       const claims = verifiedClaims;
@@ -567,12 +608,8 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    await db
-      .update(agentApiKeys)
-      .set({ lastUsedAt: new Date() })
-      .where(eq(agentApiKeys.id, key.id));
-
-    const agentRecord = await loadAgentAuthentication(db, key.agentId);
+    const agentRecord = key.agentRecord;
+    touchAgentApiKeyInBackground(key.id);
 
     if (!agentRecord || agentRecord.companyId !== key.companyId) {
       next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));

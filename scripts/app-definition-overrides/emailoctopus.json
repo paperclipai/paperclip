@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "emailoctopus",
+  "name": "EmailOctopus",
+  "description": "Inspect EmailOctopus subscriber lists, contacts, tags, and campaigns, and add or update contacts.",
+  "categories": [
+    "communication",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/emailoctopus.png"
+  },
+  "urlPatterns": [
+    "https://emailoctopus.com/*",
+    "https://api.emailoctopus.com/*"
+  ],
+  "docsUrl": "https://emailoctopus.com/api-documentation/v2",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://emailoctopus.com/api-documentation/v2",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "emailoctopus_list_lists",
+      "emailoctopus_get_list",
+      "emailoctopus_list_contacts",
+      "emailoctopus_get_contact",
+      "emailoctopus_list_tags",
+      "emailoctopus_list_campaigns"
+    ],
+    "write": [
+      "emailoctopus_create_contact",
+      "emailoctopus_update_contact"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "emailoctopus-default-v1",
+    "version": 1,
+    "title": "EmailOctopus list management guidance",
+    "text": "Inspect subscriber lists and existing contacts before creating or updating contacts. If a write returns an unknown outcome or times out, inspect the target list before retrying to avoid duplicate subscriber updates."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect EmailOctopus",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect EmailOctopus lists, contacts, tags, and campaigns with a REST API v2 key.",
+      "defaults": {
+        "serverUrl": "https://api.emailoctopus.com"
+      },
+      "guidanceMd": "Create a REST API v2 key in EmailOctopus under Integrations & API → API keys (https://emailoctopus.com/api-documentation/v2) and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "EmailOctopus API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your EmailOctopus API key",
+          "secret": true,
+          "helperMd": "Create an API key in EmailOctopus under Integrations & API → API keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://emailoctopus.com/dashboard",
+        "docs": "https://emailoctopus.com/api-documentation/v2"
+      }
+    }
+  ]
+}
