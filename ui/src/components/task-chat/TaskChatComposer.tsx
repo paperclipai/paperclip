@@ -1325,6 +1325,12 @@ export function TaskChatComposer({
   useEffect(() => {
     if (editorReadOnly || pauseHidesComposer) cancelDictation();
   }, [cancelDictation, editorReadOnly, pauseHidesComposer]);
+  // Opening or leaving a queued-message edit, or moving to another task, swaps
+  // the draft in place. Late speech must not land in the replacement draft.
+  const queuedEditId = queuedEdit?.commentId ?? null;
+  useEffect(() => {
+    cancelDictation();
+  }, [cancelDictation, draftKey, queuedEditId]);
 
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
