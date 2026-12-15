@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createActionsReader, readSourceVerification, runnerChaosEvalsJob, sourceVerificationJob, waitForSourceVerification, SourceVerificationDeferred } from "./cloud-source-verification.mjs";
 
-import { releaseAdmitted, deferredProducer, requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
+import { releaseAdmitted, deferredProducer, requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, dockerMasterAdmitJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 
 import { cancelImageRun, runnerWaits, watchReleaseSource } from "./watch-release-source.mjs";
 
@@ -30,6 +30,13 @@ function runAdmissionCli({ active = false, imageOnly = false, repositoryName = "
         if (path.endsWith("/workflows/21/runs")) return Response.json({ total_count: active ? 1 : 0, workflow_runs: active ? [run] : [] });
         if (path.endsWith("/workflows/22/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
         if (path.endsWith("/runs/77")) return Response.json(run);
+        if (path.endsWith("/runs/77/attempts/1/jobs")) {
+          return Response.json({
+            total_count: 1,
+            jobs: [{ id: 88, run_id: 77, run_attempt: 1, head_sha: "a".repeat(40),
+              name: "Admit master image build", status: "completed", conclusion: "success" }],
+          });
+        }
         throw new Error("Unexpected admission request path");
       };
     };
@@ -531,6 +538,35 @@ describe("release candidate admission", () => {
         assert.equal(await releaseAdmitted(sha, f), false, status);
       }
     }
+  });
+
+  test("a docker.yml run waiting in Admit master image build does not admit downstream release checks yet", async () => {
+    const f = fixture();
+    const dockerRun = run("docker.yml");
+    f.runs["docker.yml"] = [dockerRun];
+
+    for (const [status, conclusion] of [
+      ["queued", null],
+      ["in_progress", null],
+      ["completed", "cancelled"],
+      ["completed", "failure"],
+    ]) {
+      f.jobs[dockerRun.id] = [{
+        ...job(dockerRun, dockerMasterAdmitJob, conclusion),
+        status,
+      }];
+      assert.equal(await releaseAdmitted(sha, f), false, `${status}/${conclusion}`);
+      assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), false, `imageOnly ${status}/${conclusion}`);
+    }
+
+    // Once Admit master image build succeeds, downstream release checks are admitted.
+    f.jobs[dockerRun.id] = [job(dockerRun, dockerMasterAdmitJob, "success")];
+    assert.equal(await releaseAdmitted(sha, f), true);
+    assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), true);
+
+    // Backwards compatibility: a legacy in-flight docker.yml run with no admit job still admits.
+    f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "in_progress" }];
+    assert.equal(await releaseAdmitted(sha, f), true);
   });
 
   test("manual and retry requests admit exact source without consumer discovery", async () => {

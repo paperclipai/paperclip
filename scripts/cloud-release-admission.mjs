@@ -8,6 +8,7 @@ const repositoryId = 1170821064;
 const workflows = new Set(["docker.yml", "release.yml", "cloud-readiness.yml", "cloud-migrator-artifacts.yml"]);
 export const sourceAdmissionJob = "Cloud candidate admission v1";
 export const migratorAdmissionJob = "Cloud image candidate admission v1";
+export const dockerMasterAdmitJob = "Admit master image build";
 
 function assertSha(sha) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("Admission requires a full source SHA.");
@@ -69,7 +70,21 @@ export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, i
     const { workflow, run } = await producer(file, sha, api, { status: "in_progress", listingAttempts: 3, sleep });
     if (!run) continue;
     const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
-    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") return true;
+    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") {
+      if (file === "docker.yml") {
+        const jobs = await producerJobs(current, api);
+        const admitJobs = jobs.filter(job =>
+          job.name === dockerMasterAdmitJob &&
+          job.run_id === current.id &&
+          job.run_attempt === current.run_attempt &&
+          job.head_sha === sha,
+        );
+        if (admitJobs.length > 0 && !admitJobs.every(job => job.status === "completed" && job.conclusion === "success")) {
+          continue;
+        }
+      }
+      return true;
+    }
   }
   return false;
 }
