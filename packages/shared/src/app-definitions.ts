@@ -131,6 +131,9 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "trigger-dev",
   "dataforseo",
   "sec-edgar",
+  "mixpanel",
+  "netlify",
+  "mem0",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -148,21 +151,15 @@ export const APP_STORE_HIDDEN_SLUGS = new Set([
   "brex",
   "candid",
   "clickup",
-  "coda",
   "egnyte",
   "embat",
-  "kernel",
   "klaviyo",
-  "local-falcon",
   "manufact",
   "monday",
   "oreilly",
   "planetscale",
   "razorpay",
-  "sanity",
   "similarweb",
-  "ticket-tailor",
-  "ticktick",
   "xero",
 ]);
 

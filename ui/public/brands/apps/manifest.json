@@ -288,7 +288,7 @@
     {
       "slug": "coda",
       "provider": "Coda",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/coda.svg"
     },
     {
@@ -671,8 +671,9 @@
     {
       "slug": "kernel",
       "provider": "Kernel",
-      "catalogVisible": false,
-      "localAsset": "/brands/apps/kernel.svg"
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/kernel.svg",
+      "darkAsset": "/brands/apps/kernel-dark.svg"
     },
     {
       "slug": "kit",
@@ -724,7 +725,7 @@
     {
       "slug": "local-falcon",
       "provider": "Local Falcon",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/local-falcon.png"
     },
     {
@@ -1024,7 +1025,7 @@
     {
       "slug": "sanity",
       "provider": "Sanity",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/sanity.svg",
       "darkAsset": "/brands/apps/sanity-dark.svg"
     },
@@ -1167,14 +1168,14 @@
     {
       "slug": "ticket-tailor",
       "provider": "Ticket Tailor",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/ticket-tailor.svg",
       "darkAsset": "/brands/apps/ticket-tailor-dark.svg"
     },
     {
       "slug": "ticktick",
       "provider": "TickTick",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/ticktick.svg"
     },
     {

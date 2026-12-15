@@ -790,9 +790,8 @@
         "https://circleback.ai/.well-known/oauth-protected-resource/api/mcp",
         "https://circleback.ai/.well-known/oauth-authorization-server"
       ],
-      "reviewedAt": "2026-11-12",
-      "liveProof": "not-run",
-      "evidenceLimit": "Public metadata and the provider's tool reference only. Circleback documents scope=user user:write as its default grant and scope=user as read-only; write tools then fail and ask the user to reconnect. The unauthenticated 401 challenge also names scope=\"user user:write\". No Paperclip account connection, discovery, governed write or revocation was run."
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "clay",
@@ -901,8 +900,8 @@
         "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
         "https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://mcp.cloudflare.com/mcp discovered 12 tools; live Paperclip Runner read-only verification via whoami and docs)"
     },
     {
       "app": "cloudinary",
@@ -924,8 +923,8 @@
         "https://cloudinary.com/documentation/cloudinary_llm_mcp",
         "https://asset-management.mcp.cloudinary.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://asset-management.mcp.cloudinary.com/mcp discovered 45 tools; live Paperclip Runner verification via get-usage-details, list-images, and search-folders)"
     },
     {
       "app": "coda",
@@ -934,14 +933,14 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Modify documents/tables permitted by the account.",
+      "supportedActions": "Search, read, and modify Coda docs, pages, tables, databases, and comments permitted by the MCP-scoped API token.",
       "evidence": [
         "https://help.coda.io/hc/en-us/articles/44722769665549-Security-recommendations-for-the-Coda-MCP",
         "https://coda.io/.well-known/oauth-protected-resource/apis/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
-      "keyPermissions": "Modify documents/tables permitted by the account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (MCP-scoped Bearer API token against https://coda.io/apis/mcp discovered 51 tools; live Paperclip Runner verification via whoami, search, and document_outline)",
+      "keyPermissions": "Modify documents and tables permitted by the account using a Coda API token created with the MCP scope enabled; Paperclip cannot increase an existing key's permissions."
     },
     {
       "app": "coda",
@@ -1103,8 +1102,8 @@
         "https://www.daytona.io/docs/toolbox-openapi.json",
         "https://github.com/daytona/clients/tree/main/cli/mcp"
       ],
-      "reviewedAt": "2026-10-15",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Daytona organization API key against `https://app.daytona.io/api`, discovered 274 actions (108 read, 166 write) all defaulted to Allowed with Track D Agent instructions ON (`daytona-default-v1`), and executed `daytona_api_list_sandboxes` live as `Connector Tester` in 1.1s returning 23 real sandboxes in organization `b9b5b425-4cb7-454d-914b-c82e20d6f337`.",
       "keyPermissions": "Create an organization key with the read, write, and delete permissions for the resources you intend to manage. Daytona toolbox access is available to every valid organization key, even without selected scopes. Some user or administration endpoints require provider user authentication and will reject an API key."
     },
     {
@@ -1407,8 +1406,8 @@
         "https://api.fireflies.ai/.well-known/oauth-protected-resource",
         "https://docs.fireflies.ai/mcp-tools/overview"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Fireflies API key against https://api.fireflies.ai/mcp in Paperclip Chrome UI (25 actions discovered, Read 15 / Write 10 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking fireflies_get_user and fireflies_get_transcripts against the live Fireflies account.",
       "keyPermissions": "Use an API key for an account with write access to the meetings your agents need to share, rename, move or turn into soundbites. Paperclip cannot increase the key’s permissions."
     },
     {
@@ -1477,8 +1476,8 @@
         "https://docs.withgauge.com/help/mcp",
         "https://app.withgauge.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-10-08",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
       "keyPermissions": "Gauge API keys are not scoped: a key reaches every MCP tool in the organization that created it, including publishing to a connected CMS, and requests are attributed to the organization rather than a user. Generate a separate key for Paperclip so it can be deleted independently, and set publish actions to Ask first before agents run unattended. Paperclip cannot narrow an existing key."
     },
     {
@@ -2355,12 +2354,12 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Create peers/sessions and save memory under the API key project.",
+      "supportedActions": "Read and write Honcho workspaces, peers, sessions, scopes, messages, conclusions, and dreams across 42 reviewed MCP tools (26 read, 9 write, 7 destructive) under the configured API key and workspace.",
       "evidence": [
         "https://honcho.dev/docs/v3/guides/integrations/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "honeycomb",
@@ -2520,8 +2519,8 @@
         "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/",
         "https://mcp.atlassian.com/.well-known/oauth-protected-resource/v1/mcp/authv2"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://mcp.atlassian.com/v1/mcp/authv2 discovered 41 tools; live Paperclip Runner verification via atlassianUserInfo, getAccessibleAtlassianResources, getVisibleJiraProjects, and getJiraIssue on KAN-1)"
     },
     {
       "app": "jotform",
@@ -2552,8 +2551,8 @@
         "https://www.kernel.sh/docs/reference/mcp-server/",
         "https://mcp.onkernel.com/.well-known/oauth-protected-resource/mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (2026-12-13, https://mcp.onkernel.com/mcp via Authorization: Bearer API key, 38 tools discovered: 3 read / 5 write / 30 destructive)",
       "keyPermissions": "Launch/manage browsers, profiles, apps and browser automation. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
@@ -2726,6 +2725,23 @@
       ],
       "reviewedAt": "2026-12-01",
       "liveProof": "not-run"
+    },
+    {
+      "app": "local-falcon",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Account-wide Local Falcon API key access over official hosted MCP (63 tools: 40 read, 3 write, 20 destructive; subscription credits apply to scans/campaigns and GBP tools write live to Google).",
+      "evidence": [
+        "https://www.localfalcon.com/mcp",
+        "https://www.localfalcon.com/api/credentials",
+        "https://mcp.localfalcon.com/mcp"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "2026-12-13: Connected Local Falcon live via vaulted API key against https://mcp.localfalcon.com/mcp (with mcpSessionRequired: true) on local Paperclip instance; discovered 63 actions (Reads 40 Allowed, Writes 23 Allowed — 3 write + 20 destructive, zero quarantined) with Track D local-falcon-default-v1 enabled. Real Paperclip agent task CON-39 (Connector Tester on Claude Sonnet 4.6) ran strictly read-only viewLocalFalconAccountInformation, listAllLocalFalconLocations, and listLocalFalconScanReports, returning account key 57b842b45d353cb (dotta@paperclip.ing, Agency, 174 usable credits), 0 saved locations, and 0 scan reports with 0 credits consumed and zero mutations.",
+      "evidenceLimit": "Read-only live proof only; writes, destructive actions, credit-spending scans/campaigns, Google Business Profile mutations, reconnect, and key revocation were not run live."
     },
     {
       "app": "local-falcon",
@@ -2931,8 +2947,8 @@
       "evidence": [
         "https://docs.mem0.ai/platform/mem0-mcp"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Mem0 API key against `https://mcp.mem0.ai/mcp/`, discovered 11 reviewed MCP tools (6 read, 5 destructive matching upstream `destructiveHint: true`, `quarantineNewEntries: true`) all defaulted to Allowed with Agent instructions ON, and executed a strictly read-only Paperclip agent task invoking `list_entities` and `list_events` returning 3 live user entities and 7 live MCP events.",
       "keyPermissions": "Add/update/delete memories under the API key account. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
@@ -2982,8 +2998,8 @@
         "https://help.miro.com/hc/en-us/articles/31625301583890-How-to-enable-Miro-s-MCP-Server-user-guide",
         "https://mcp.miro.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via browser OAuth DCR against https://mcp.miro.com/ in Paperclip Chrome UI (42 actions discovered, Read 20 / Write 22 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking user_who_am_i, content_search, and space_list against the live Miro workspace."
     },
     {
       "app": "mixpanel",
@@ -3022,8 +3038,8 @@
         "https://mixpanel.com/blog/mixpanel-mcp-server/",
         "https://mcp.mixpanel.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser OAuth DCR against `https://mcp.mixpanel.com/mcp`, discovered 90 MCP tools (50 read, 40 write) all defaulted to Allowed with Agent instructions ON, and executed a real Paperclip agent task returning live org Paperclip (`3119161`), project `4058202`, and live events (`$session_start`, `$session_end`)."
     },
     {
       "app": "monday",
@@ -3074,8 +3090,8 @@
         "https://neon.com/docs/manage/api-keys",
         "https://mcp.neon.tech/.well-known/oauth-protected-resource/mcp"
       ],
-      "reviewedAt": "2026-10-02",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via project-scoped Bearer API key against https://mcp.neon.tech/mcp, discovered all 143 MCP tools (60 read, 22 write, 61 destructive) with 0 quarantined and all Read/Write defaulted to Allowed, and executed real Paperclip agent task CON-4 invoking describe_project and list_branches returning live sandbox project paperclip-sandbox (dry-band-66600777) and branches production (br-solitary-bread-be6befts) and paperclip-test (br-wandering-mouse-be82zkfq). (write/SQL mutations not exercised)",
       "keyPermissions": "Project, branch, compute, snapshot, SQL and schema changes within the key’s reach. A project-scoped key limits access to one project with Editor rights; personal and organization keys reach every project they can access. Paperclip cannot increase an existing key’s permissions."
     },
     {
@@ -3094,8 +3110,24 @@
         "https://mcp.neon.tech/.well-known/oauth-protected-resource/mcp",
         "https://mcp.neon.tech/.well-known/oauth-authorization-server"
       ],
-      "reviewedAt": "2026-10-02",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "metadata-verified: Same live-verified https://mcp.neon.tech/mcp endpoint with 143 reviewed tools; browser live proof executed via project-scoped API key to maintain sandbox isolation."
+    },
+    {
+      "app": "netlify",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Official Netlify hosted MCP server (18 reviewed tools: 12 read, 4 write, 2 destructive) covering teams, projects, deploys, observability logs, extensions, and agent runners.",
+      "evidence": [
+        "https://docs.netlify.com/build/build-with-ai/agent-setup-guides/agent-setup-overview/",
+        "https://netlify-mcp.netlify.app/mcp"
+      ],
+      "keyPermissions": "Create a Personal Access Token in Netlify under User settings -> Applications. Access reflects the user account team and site permissions.",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Netlify Personal Access Token against `https://netlify-mcp.netlify.app/mcp`, discovered 18 reviewed MCP tools (12 read, 4 write, 2 destructive, `quarantineNewEntries: true`) all defaulted to Allowed with Agent instructions ON, and executed a strictly read-only Paperclip agent task invoking `netlify-user-services-reader`, `netlify-team-services-reader`, and `netlify-project-services-reader` returning user `dotta@paperclip.ing`, team `Paperclip` (`6a90518697e6efc63094da77`), and site `paperclip-test-site` (`38b80387-6711-48de-8557-e012c59fa5a9`)."
     },
     {
       "app": "netlify",
@@ -3290,12 +3322,13 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Incident and on-call changes require a full-access API key and role access.",
+      "supportedActions": "Read PagerDuty incidents, services, teams, users, escalation policies, schedules, activity, change events, alert grouping, event orchestrations, and status pages, and manage PagerDuty operational resources via the official PagerDuty hosted MCP server (18 reviewed tools: 11 read, 7 write).",
       "evidence": [
+        "https://mcp.pagerduty.com/mcp",
         "https://support.pagerduty.com/main/docs/pagerduty-mcp-server"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (Authorization: Token token=<key>) against https://mcp.pagerduty.com/mcp, synced all 18 hosted MCP tools (11 read, 7 write) all defaulted to Allowed with Track D pagerduty-default-v1 enabled, and ran a strictly read-only Paperclip agent task invoking browse_teams, browse_services, browse_escalation_policies, and browse_incidents against live PagerDuty account data. Not run: reconnect and revocation flows; write actions (manage_*) and EU endpoint (mcp-api-key-eu) were not exercised live.",
       "keyPermissions": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
     },
     {
@@ -3553,8 +3586,8 @@
         "https://mcp.postman.com/.well-known/oauth-protected-resource",
         "https://mcp.postman.com/.well-known/oauth-authorization-server"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (OAuth DCR against https://mcp.postman.com/mcp discovered 223 tools; live Paperclip Runner verification via getAuthenticatedUser, getWorkspaces, and getCollections)",
       "providerDefaultReason": "The official remote MCP setup uses browser sign-in and endpoint-selected minimal/code/full tool catalogs. Its protected-resource and authorization-server metadata publish no scope set; account/workspace rights govern writes."
     },
     {
@@ -3768,13 +3801,13 @@
         "global"
       ],
       "capability": "write",
-      "supportedActions": "Edit content permitted by project role; global is MCP authorization, not a bypass of project ACLs.",
+      "supportedActions": "Query and manage Sanity projects, datasets, schemas, documents, releases, media libraries, and workflows across 76 reviewed MCP tools (37 read, 25 write, 14 destructive); global is MCP authorization, not a bypass of project ACLs.",
       "evidence": [
         "https://www.sanity.io/docs/ai/mcp-server",
         "https://mcp.sanity.io/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
     },
     {
       "app": "sec-edgar",
@@ -3825,8 +3858,8 @@
         "https://github.com/getsentry/sentry-mcp#remote-server",
         "https://docs.sentry.io/account/auth-tokens/"
       ],
-      "reviewedAt": "2026-11-11",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
       "keyPermissions": "Create a user auth token with org:read, project:read, project:write, team:read, team:write and event:write. The token acts as its creator; Paperclip cannot increase an existing token's permissions."
     },
     {
@@ -4291,16 +4324,19 @@
       "app": "ticket-tailor",
       "method": "mcp-oauth",
       "auth": "oauth",
-      "policy": "provider-default",
-      "requestedScopes": [],
-      "capability": "provider-controlled",
-      "supportedActions": "Box-office operations allowed by the API key chosen at provider consent.",
-      "evidence": [
-        "https://developers.tickettailor.com/docs/mcp/authentication/"
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp.access"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
-      "providerDefaultReason": "Hosted authorization controls box-office API-key permissions; do not treat OAuth sign-in as increasing the underlying key permissions. This method requires account-bound proof."
+      "capability": "provider-controlled",
+      "supportedActions": "Box-office operations (events, event series, ticket types, orders, issued tickets, memberships, vouchers, products) allowed by the Ticket Tailor API key entered at provider consent.",
+      "evidence": [
+        "https://developers.tickettailor.com/docs/mcp/authentication/",
+        "https://mcp.tickettailor.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified",
+      "providerDefaultReason": "Hosted authorization requests `mcp.access` and binds to the box-office API key entered at provider consent; do not treat OAuth sign-in as increasing the underlying key permissions."
     },
     {
       "app": "ticktick",
@@ -4312,13 +4348,29 @@
         "tasks:read"
       ],
       "capability": "write",
-      "supportedActions": "Create/update tasks in the authenticated account.",
+      "supportedActions": "Read, create, update, complete, and organize TickTick tasks, projects, columns, tags, habits, focus sessions, comments, and calendars across 63 reviewed MCP tools (33 read, 25 write, 5 destructive).",
       "evidence": [
         "https://help.ticktick.com/articles/7438129581631995904",
         "https://mcp.ticktick.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified"
+    },
+    {
+      "app": "todoist",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Search, inspect, create, update, complete, and organize Todoist tasks, projects, sections, comments, labels, and reminders via Todoist's hosted MCP server (55 tools: 25 read, 15 write, 15 destructive).",
+      "evidence": [
+        "https://developer.todoist.com/",
+        "https://ai.todoist.net/mcp"
+      ],
+      "reviewedAt": "2026-12-12",
+      "liveProof": "Live-verified via Todoist API token against https://ai.todoist.net/mcp in Paperclip Chrome UI (55 actions discovered, Read 25 / Write 30 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking user-info, find-projects, and find-tasks against the live Todoist account.",
+      "keyPermissions": "Copy your Todoist API token from Settings -> Integrations -> Developer."
     },
     {
       "app": "todoist",
@@ -4573,8 +4625,8 @@
         "https://www.wix.com/studio/developers/mcp-server",
         "https://mcp.wix.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run"
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live (2026-12-13, https://mcp.wix.com/mcp via OAuth DCR, 35 tools discovered: 25 read / 6 write / 4 destructive)"
     },
     {
       "app": "workos",
@@ -4629,8 +4681,8 @@
         "https://you.com/docs/build-with-agents/mcp-server",
         "https://api.you.com/.well-known/oauth-protected-resource"
       ],
-      "reviewedAt": "2026-09-30",
-      "liveProof": "not-run",
+      "reviewedAt": "2026-12-12",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against `https://api.you.com/mcp`, discovered all 5 read-only MCP tools (`you-balance`, `you-contents`, `you-discover`, `you-extract`, `you-search`) defaulted to Allowed, and executed a real Paperclip agent task (CON-25) calling `you-balance` (10,000 cents / $100.00 USD) and `you-search` (\"Model Context Protocol\", 3 live results from Anthropic, IBM, JetBrains).",
       "keyPermissions": "None: search, contents and research tools (usage may be billed). A read-only key is sufficient."
     },
     {
