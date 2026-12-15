@@ -539,7 +539,8 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
 
   if (
     input.watchdog.lastReviewedFingerprint === stopFingerprint ||
-    isShrinkOfReviewedSnapshot(currentStopSnapshot, input.watchdog.lastReviewedStopSnapshot)
+    (input.watchdog.lastReviewedStopSnapshot?.fingerprint === input.watchdog.lastReviewedFingerprint &&
+      isShrinkOfReviewedSnapshot(currentStopSnapshot, input.watchdog.lastReviewedStopSnapshot))
   ) {
     return {
       state: "already_reviewed",
