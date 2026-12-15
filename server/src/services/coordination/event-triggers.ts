@@ -330,10 +330,22 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
   recordId: string;
   eventType: RecordEventType;
   beforeView: CanonicalRecordView | null;
+  beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
+  afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterView: CanonicalRecordView;
   now?: Date;
 }): Promise<void> {
-  const { tx, companyId, databaseId, recordId, eventType, beforeView, afterView } = params;
+  const {
+    tx,
+    companyId,
+    databaseId,
+    recordId,
+    eventType,
+    beforeView,
+    beforeRelations,
+    afterRelations,
+    afterView,
+  } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
 
@@ -360,6 +372,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
         ok = evaluateCelBoolean(trigger.filterCel, {
           r: afterView,
           self: afterView,
+          rel: afterRelations ?? {},
           now: nowIso,
         });
       } catch {
@@ -375,6 +388,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
         afterMatches = evaluateCelBoolean(trigger.enteredCel, {
           r: afterView,
           self: afterView,
+          rel: afterRelations ?? {},
           now: nowIso,
         });
         if (!afterMatches) continue;
@@ -383,6 +397,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
           ? evaluateCelBoolean(trigger.enteredCel, {
               r: beforeView,
               self: beforeView,
+              rel: beforeRelations ?? afterRelations ?? {},
               now: nowIso,
             })
           : false;
@@ -573,8 +588,10 @@ export function coordinationDeadlinesService(
             now,
           });
           evaluatedRequirements += 1;
-          if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
-            newlySatisfiedByCompany.push(rr.id);
+          if (previousOutcome !== evaluated.outcome) {
+            if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
+              newlySatisfiedByCompany.push(rr.id);
+            }
             const depRes = await reconcileDependentsForEntityInTx({
               tx,
               companyId: rr.companyId,

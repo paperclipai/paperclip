@@ -323,6 +323,7 @@ export function coordinationRoutes(
       req.params.recordId as string,
       body,
       actor,
+      { heartbeat },
     );
     await logCoordActivity(
       req,

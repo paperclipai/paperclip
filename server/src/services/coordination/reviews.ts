@@ -1,9 +1,13 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import {
+  agents,
   approvals,
+  issues,
+  recordIssueLinks,
   recordRequirements,
   records,
   requirements,
+  responsibilityLinks,
   type Db,
 } from "@paperclipai/db";
 import type {
@@ -15,7 +19,10 @@ import type {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../../errors.js";
 import { notifyApprovalWork } from "../approval-work-notifications.js";
-import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
+import {
+  queueIssueAssignmentWakeup,
+  type IssueAssignmentWakeupDeps,
+} from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
 import {
   assertDatabasePermission,
@@ -42,8 +49,18 @@ export async function requestRecordReview(
   recordId: string,
   input: RequestRecordReviewInput,
   actor?: RecordServiceActor,
+  deps?: {
+    heartbeat?: IssueAssignmentWakeupDeps;
+  },
 ): Promise<RecordRequirementDto[]> {
-  return db.transaction(async (rawTx) => {
+  const peerReviewIssuesToWake: Array<{
+    id: string;
+    companyId: string;
+    assigneeAgentId: string;
+    status: string;
+  }> = [];
+
+  const dtos = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const loadedRecord = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
     if (!loadedRecord) throw notFound("Record not found");
@@ -175,6 +192,105 @@ export async function requestRecordReview(
         now,
       });
 
+      if (
+        req.reviewConfig?.reviewerKind === "agent" &&
+        req.reviewConfig.reviewerAgentId
+      ) {
+        const reviewerAgentId = req.reviewConfig.reviewerAgentId;
+        const [reviewerAgent] = await tx
+          .select({ id: agents.id, status: agents.status })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, reviewerAgentId)))
+          .limit(1);
+        if (
+          reviewerAgent &&
+          reviewerAgent.status !== "terminated" &&
+          reviewerAgent.status !== "archived"
+        ) {
+          const [existingOpenReviewIssue] = await tx
+            .select({
+              id: issues.id,
+              status: issues.status,
+              assigneeAgentId: issues.assigneeAgentId,
+            })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, companyId),
+                eq(issues.originKind, "coordination_peer_review"),
+                eq(issues.originId, rr.id),
+                eq(issues.assigneeAgentId, reviewerAgentId),
+                notInArray(issues.status, ["done", "cancelled"]),
+              ),
+            )
+            .limit(1);
+
+          if (existingOpenReviewIssue) {
+            if (
+              existingOpenReviewIssue.status === "todo" ||
+              existingOpenReviewIssue.status === "backlog"
+            ) {
+              peerReviewIssuesToWake.push({
+                id: existingOpenReviewIssue.id,
+                companyId,
+                assigneeAgentId: reviewerAgentId,
+                status: existingOpenReviewIssue.status,
+              });
+            }
+          } else {
+            const noteLine = input.note ? `\n\nRequest note: ${input.note}` : "";
+            const descLine = req.description ? `\n\nGuidance:\n${req.description}` : "";
+            const createdReviewIssue = await issueService(tx as unknown as Db).create(
+              companyId,
+              {
+                title: `Review: ${req.title} — ${loadedRecord.view.title}`,
+                description: `Peer review requested for requirement **${req.title}** (\`${req.key}\`) on record **${loadedRecord.view.title}** (\`${database.path}\`, recordId: \`${recordId}\`, recordRequirementId: \`${rr.id}\`).${descLine}${noteLine}`,
+                status: "todo",
+                priority: "medium",
+                assigneeAgentId: reviewerAgentId,
+                originKind: "coordination_peer_review",
+                originId: rr.id,
+                createdByUserId: actor?.userId ?? null,
+                createdByAgentId: actor?.agentId ?? null,
+                actorRunId: actor?.runId ?? null,
+              },
+              tx as never,
+            );
+            await tx
+              .insert(recordIssueLinks)
+              .values({
+                companyId,
+                recordId,
+                issueId: createdReviewIssue.id,
+                relationship: "work",
+                createdByUserId: actor?.userId ?? null,
+                createdByAgentId: actor?.agentId ?? null,
+                createdAt: now,
+              })
+              .onConflictDoNothing({
+                target: [recordIssueLinks.recordId, recordIssueLinks.issueId],
+              });
+            if (req.ownerResponsibilityId) {
+              await tx
+                .insert(responsibilityLinks)
+                .values({
+                  companyId,
+                  responsibilityId: req.ownerResponsibilityId,
+                  issueId: createdReviewIssue.id,
+                  createdAt: now,
+                })
+                .onConflictDoNothing();
+            }
+            peerReviewIssuesToWake.push({
+              id: createdReviewIssue.id,
+              companyId,
+              assigneeAgentId: reviewerAgentId,
+              status: createdReviewIssue.status,
+            });
+          }
+        }
+      }
+
       updatedPairs.push({ rr: refreshed.updatedRow, req });
     }
 
@@ -185,6 +301,24 @@ export async function requestRecordReview(
       liveRefresh: false,
     });
   });
+
+  if (peerReviewIssuesToWake.length > 0) {
+    const heartbeat =
+      deps?.heartbeat ?? (await import("../heartbeat.js")).heartbeatService(db);
+    for (const reviewIssue of peerReviewIssuesToWake) {
+      await queueIssueAssignmentWakeup({
+        heartbeat,
+        issue: reviewIssue,
+        reason: "issue_assigned",
+        mutation: "coordination.review_requested",
+        contextSource: "coordination.peer_review",
+        requestedByActorType: actor?.actorType === "agent" ? "agent" : "user",
+        requestedByActorId: actor?.agentId ?? actor?.userId ?? null,
+      });
+    }
+  }
+
+  return dtos;
 }
 
 export async function decideRecordReview(

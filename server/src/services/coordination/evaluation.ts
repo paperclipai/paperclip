@@ -409,6 +409,7 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   companyId: string;
   recordId: string;
   beforeView: CanonicalRecordView | null;
+  beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterView: CanonicalRecordView;
   activeColumns: Parameters<typeof loadOneHopRelationsInTx>[3];
   now?: Date;
@@ -494,7 +495,7 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
         blocksBefore = evaluateCelBoolean(req.blocksWhenCel, {
           r: beforeView,
           self: beforeView,
-          rel: afterRelations,
+          rel: params.beforeRelations ?? afterRelations,
           now: nowIso,
         });
       } catch {

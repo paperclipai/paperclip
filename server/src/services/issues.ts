@@ -390,12 +390,18 @@ const ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS = [
   "issue.tree_hold_wakeup_deferred",
 ] as const;
 
-export type IssuePostCommitAction = {
-  type: "cancel_native_question_run";
-  runId: string;
-  issueId: string;
-  issueStatus: string;
-};
+export type IssuePostCommitAction =
+  | {
+      type: "cancel_native_question_run";
+      runId: string;
+      issueId: string;
+      issueStatus: string;
+    }
+  | {
+      type: "wake_coordination_dependents";
+      companyId: string;
+      satisfiedRecordRequirementIds: string[];
+    };
 
 /** Execute side effects that must never run before the issue transaction commits. */
 export async function executeIssuePostCommitActions(
@@ -407,6 +413,16 @@ export async function executeIssuePostCommitActions(
   const heartbeat = heartbeatService(db);
   const cancelledRunIds = new Set<string>();
   for (const action of actions) {
+    if (action.type === "wake_coordination_dependents") {
+      const { flushCoordinationUnblocksAfterRecordTx } = await import("./coordination/index.js");
+      await flushCoordinationUnblocksAfterRecordTx({
+        db,
+        companyId: action.companyId,
+        newlySatisfiedRecordRequirementIds: action.satisfiedRecordRequirementIds,
+        heartbeat,
+      });
+      continue;
+    }
     if (cancelledRunIds.has(action.runId)) continue;
     cancelledRunIds.add(action.runId);
     try {
@@ -13525,6 +13541,27 @@ export function issueService(db: Db) {
           }
         }
         const [enriched] = await withIssueLabels(tx, [updated]);
+        if (
+          !updated.conversationAgentId &&
+          (receiptExisting.status !== updated.status ||
+            receiptExisting.priority !== updated.priority ||
+            receiptExisting.assigneeAgentId !== updated.assigneeAgentId ||
+            receiptExisting.assigneeUserId !== updated.assigneeUserId ||
+            receiptExisting.title !== updated.title)
+        ) {
+          const coordIssueRes = await reconcileDependentsForEntityInTx({
+            tx: tx as unknown as Db,
+            companyId: updated.companyId,
+            issueId: updated.id,
+          });
+          if (coordIssueRes.newlySatisfiedRecordRequirementIds.length > 0) {
+            queuedPostCommitActions.push({
+              type: "wake_coordination_dependents",
+              companyId: updated.companyId,
+              satisfiedRecordRequirementIds: coordIssueRes.newlySatisfiedRecordRequirementIds,
+            });
+          }
+        }
         const nextBlockedByIssueIds =
           blockedByIssueIds === undefined
             ? undefined
@@ -14292,6 +14329,13 @@ export function issueService(db: Db) {
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
         const [enriched] = await withIssueLabels(tx, [updated]);
+        if (!updated.conversationAgentId && existing.status !== updated.status) {
+          await reconcileDependentsForEntityInTx({
+            tx: tx as unknown as Db,
+            companyId: updated.companyId,
+            issueId: updated.id,
+          });
+        }
         return enriched;
       }),
 
@@ -14350,6 +14394,13 @@ export function issueService(db: Db) {
         if (!updated) return null;
 
         const [enriched] = await withIssueLabels(tx, [updated]);
+        if (options.clearAssignee) {
+          await reconcileDependentsForEntityInTx({
+            tx: tx as unknown as Db,
+            companyId: updated.companyId,
+            issueId: updated.id,
+          });
+        }
         return {
           issue: enriched,
           previous: {

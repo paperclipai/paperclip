@@ -48,6 +48,7 @@ import {
 import { validateAndSyncRecordFileColumnsInTx } from "./records-attachments.js";
 import {
   flushCoordinationUnblocksAfterRecordTx,
+  loadOneHopRelationsInTx,
   onRecordCreatedInTx,
   onRecordPatchedInTx,
 } from "../coordination/index.js";
@@ -580,7 +581,14 @@ async function applyRecordPatchToExistingInTx(params: {
     });
   }
 
+  let beforeRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
   if (Object.keys(relationOps).length > 0) {
+    beforeRelations = await loadOneHopRelationsInTx(
+      tx,
+      companyId,
+      existingRecord.id,
+      activeColumns,
+    );
     await applyRelationOperationsInTx({
       tx,
       companyId,
@@ -607,6 +615,7 @@ async function applyRecordPatchToExistingInTx(params: {
     database,
     beforeRow: existingRecord,
     beforeDocMeta,
+    beforeRelations,
     afterRow: updatedRow,
     activeColumns,
   });

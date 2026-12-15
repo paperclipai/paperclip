@@ -155,7 +155,14 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     );
     app.use("/api", recordRoutes(db));
     app.use("/api", responsibilityRoutes(db));
-    app.use("/api", coordinationRoutes(db));
+    app.use(
+      "/api",
+      coordinationRoutes(db, {
+        heartbeat: {
+          wakeup: async () => null,
+        },
+      }),
+    );
     app.use("/api", approvalRoutes(db));
     app.use(errorHandler);
     return app;
@@ -1354,5 +1361,157 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .set("x-test-user-id", ownerUserId)
       .expect(200);
     expect(crossAttachReq.body.requirement.id).toBeTruthy();
+
+    // 13. Relation-based gate blocks adding the first relation while unmet, and peer review creates a reviewer task
+    const relTargetDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "ops/rel-children", name: "Rel Children", columns: [] })
+      .expect(201);
+    const relParentDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/rel-parents",
+        name: "Rel Parents",
+        columns: [
+          {
+            key: "children",
+            name: "Children",
+            kind: "relation",
+            relationTargetDatabase: "ops/rel-children",
+            config: { cardinality: "many" },
+          },
+        ],
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "rel_peer_signoff",
+        title: "Peer Signoff Before Linking Children",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: relParentDb.body.id,
+        blocksWhenCel: "rel.children.size() > 0",
+        reviewConfig: {
+          reviewerKind: "agent",
+          reviewerAgentId,
+          disallowSelfReview: true,
+          invalidateOnChange: { body: true },
+        },
+        autoAttach: { databaseId: relParentDb.body.id },
+      })
+      .expect(201);
+    const childRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${relTargetDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "c-1", title: "Child 1" })
+      .expect(201);
+    const parentRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${relParentDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "p-1", title: "Parent 1" })
+      .expect(201);
+    // Adding first child before peer sign-off must be blocked with 409 because beforeRelations was empty!
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${parentRec.body.record.id}/relations`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ column: "children", targetRecords: [childRec.body.record.id] })
+      .expect(409);
+    // Requesting peer review creates a durable coordination_peer_review task assigned to reviewerAgentId
+    const peerReqRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${parentRec.body.record.id}/reviews/request`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ requirementKeys: ["rel_peer_signoff"], note: "Please review parent brief" })
+      .expect(200);
+    const peerRrId = peerReqRes.body.requirements[0].id as string;
+    const peerTasks = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.originId, peerRrId));
+    expect(peerTasks).toHaveLength(1);
+    expect(peerTasks[0]?.assigneeAgentId).toBe(reviewerAgentId);
+    expect(peerTasks[0]?.originKind).toBe("coordination_peer_review");
+
+    // 14. Reopening a done task flips issue-dependent requirements back to unmet, and closed time windows propagate
+    const gateTask = await issueService(db).create(companyId, {
+      title: "Prerequisite Task",
+      status: "done",
+      assigneeAgentId: writerAgentId,
+    });
+    const taskReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: childRec.body.record.id,
+        key: "prereq_task_done",
+        title: "Prerequisite task finished",
+        kind: "state",
+        predicate: { kind: "task", issueId: gateTask.id, cel: "issue.status == 'done'" },
+      })
+      .expect(201);
+    const beforeReopen = await request(app)
+      .get(`/api/companies/${companyId}/records/${childRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(beforeReopen.body.requirements[0].outcome).toBe("met");
+    // Reopen done -> in_progress -> requirement immediately reconciles back to unmet!
+    await issueService(db).update(gateTask.id, { status: "in_progress" });
+    const afterReopen = await request(app)
+      .get(`/api/companies/${companyId}/records/${childRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(afterReopen.body.requirements[0].outcome).toBe("unmet");
+    expect(taskReq.body.requirement.id).toBeTruthy();
+
+    const closeAt = new Date(Date.now() + 60_000);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: parentRec.body.record.id,
+        key: "embargo_open_window",
+        title: "Open before window closes",
+        kind: "temporal",
+        predicate: { kind: "not", predicate: { kind: "time", notBefore: closeAt.toISOString() } },
+      })
+      .expect(201);
+    const parentReqsBeforeWindow = await request(app)
+      .get(`/api/companies/${companyId}/records/${parentRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const windowRr = (parentReqsBeforeWindow.body.requirements as Array<{ id: string; outcome: string; requirement: { key: string } }>).find(
+      (r) => r.requirement.key === "embargo_open_window",
+    )!;
+    expect(windowRr.outcome).toBe("met");
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: childRec.body.record.id,
+        key: "depends_on_window",
+        title: "Depends on open window",
+        kind: "state",
+        predicate: { kind: "requirement", recordRequirementId: windowRr.id },
+      })
+      .expect(201);
+    const deadlinesWorker = coordinationDeadlinesService(db, {
+      checkIssueReady: async () => true,
+      dispatchRoutineBatch: async () => {},
+    });
+    await deadlinesWorker.tickDeadlines(new Date(closeAt.getTime() + 1000));
+    const childReqsAfterClose = await request(app)
+      .get(`/api/companies/${companyId}/records/${childRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const depAfterClose = (childReqsAfterClose.body.requirements as Array<{ outcome: string; requirement: { key: string } }>).find(
+      (r) => r.requirement.key === "depends_on_window",
+    )!;
+    expect(depAfterClose.outcome).toBe("unmet");
   });
 });

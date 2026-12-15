@@ -32,7 +32,7 @@ import {
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
 import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
-import { onRecordPatchedInTx } from "../coordination/index.js";
+import { loadOneHopRelationsInTx, onRecordPatchedInTx } from "../coordination/index.js";
 
 export async function validateCompanyPrincipalsInValues(params: {
   tx: DbOrTx;
@@ -674,6 +674,13 @@ export async function modifyRecordRelationsInTx(params: {
     throw badRequest(`Column "${col.name}" (${col.key}) is not a relation column`);
   }
 
+  const beforeRelations = await loadOneHopRelationsInTx(
+    tx,
+    companyId,
+    recordRow.id,
+    activeColumns,
+  );
+
   await applyRelationOperationsInTx({
     tx,
     companyId,
@@ -728,6 +735,7 @@ export async function modifyRecordRelationsInTx(params: {
     companyId,
     database,
     beforeRow: recordRow,
+    beforeRelations,
     afterRow: updatedRecord,
     activeColumns,
   });

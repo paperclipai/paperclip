@@ -6,12 +6,14 @@ import {
   type RecordColumnRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
+import type { CanonicalRecordView } from "@paperclipai/shared";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
 import type { DbOrTx } from "../records/common.js";
 import {
   buildCanonicalRecordViewFromParts,
   loadCanonicalRecordViewInTx,
+  loadOneHopRelationsInTx,
 } from "./canonical-record.js";
 import {
   assertRecordMutationAllowedByRequirementsInTx,
@@ -102,10 +104,20 @@ export async function onRecordPatchedInTx(params: {
   database: Pick<RecordDatabaseRow, "id" | "path">;
   beforeRow: CompanyRecordRow;
   beforeDocMeta?: { latestBody: string; latestRevisionNumber: number } | null;
+  beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterRow: CompanyRecordRow;
   activeColumns: readonly RecordColumnRow[];
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
-  const { tx, companyId, database, beforeRow, beforeDocMeta, afterRow, activeColumns } = params;
+  const {
+    tx,
+    companyId,
+    database,
+    beforeRow,
+    beforeDocMeta,
+    beforeRelations,
+    afterRow,
+    activeColumns,
+  } = params;
   const resolvedBeforeDocMeta =
     beforeDocMeta !== undefined
       ? beforeDocMeta
@@ -159,6 +171,7 @@ export async function onRecordPatchedInTx(params: {
       companyId,
       recordId: afterRow.id,
       beforeView,
+      beforeRelations,
       afterView,
       activeColumns,
     });
@@ -177,6 +190,7 @@ export async function onRecordPatchedInTx(params: {
   const eventType =
     beforeRow.archivedAt === null && afterRow.archivedAt !== null ? "archived" : "updated";
 
+  const afterRelations = await loadOneHopRelationsInTx(tx, companyId, afterRow.id, activeColumns);
   await bufferMatchingRecordEventTriggersInTx({
     tx,
     companyId,
@@ -184,6 +198,8 @@ export async function onRecordPatchedInTx(params: {
     recordId: afterRow.id,
     eventType,
     beforeView,
+    beforeRelations: beforeRelations ?? afterRelations,
+    afterRelations,
     afterView,
   });
 
