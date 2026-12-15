@@ -156,8 +156,8 @@ export async function assertAssigneeCanAccessTaskProject(
   }]);
   const checks = requirement!.boundProjectIds.map(id => ({ projectId: id, taskContainerOnly: false }));
   if (projectId && !requirement!.boundProjectIds.includes(projectId)) {
-    const checkContainer = requirement!.bound || (task.workspaceSelection?.selection?.kind !== "task_directory"
-      && (await db.select({ id: projects.id }).from(projects).where(and(
+    const checkContainer = requirement!.bound || Boolean(task.workspaceSelection || task.workspacePendingSelection)
+      || ((await db.select({ id: projects.id }).from(projects).where(and(
         eq(projects.id, projectId), eq(projects.companyId, companyId),
         projectSuppliesWorkspaceFiles(db, companyId, projects.id),
       ))).length > 0);
