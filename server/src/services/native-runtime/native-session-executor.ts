@@ -13248,24 +13248,30 @@ async function executePaperclipNativeSessionAttempt(
       : input.execution;
   try {
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
-    const prepareRunnerEnvironment = async () => {
+    let prepareRunnerEnvironmentPromise: Promise<NodeJS.ProcessEnv | undefined> | undefined;
+    const prepareRunnerEnvironment = () => (prepareRunnerEnvironmentPromise ??= (async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
         if (!input.execution.workspace.cwd) throw new Error("native_workspace_required");
-        githubAccess ??= await timeController("github_access", () => createNativeGitHubAccess({
-          scope: input.execution.binding,
-          target: input.runnerExecutionTarget,
-          cwd: input.execution.workspace.cwd!,
-          env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment),
-          resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
-          onLog: input.onLog,
-          launcherKey: nativeGitHubLauncherKey(input.execution),
-        }));
-        executionContext?.assertOpen();
-        releaseGitHubRun = githubAccess.activate(input.execution.binding);
-        input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
+        if (!releaseGitHubRun) {
+          githubAccess ??= await timeController("github_access", () => createNativeGitHubAccess({
+            scope: input.execution.binding,
+            target: input.runnerExecutionTarget,
+            cwd: input.execution.workspace.cwd!,
+            env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment),
+            resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
+            onLog: input.onLog,
+            launcherKey: nativeGitHubLauncherKey(input.execution),
+          }));
+          executionContext?.assertOpen();
+          releaseGitHubRun = githubAccess.activate(input.execution.binding);
+          input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
+        }
       }
       return input.runnerEnvironment;
-    };
+    })().catch((error) => {
+      prepareRunnerEnvironmentPromise = undefined;
+      throw error;
+    }));
     const overlapGitHubPreparation = needsCoreGitHubAccess(input) && input.useRunnerd && input.backend === undefined
       && input.runnerExecutionTarget?.kind === "remote"
       && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "opencode")
@@ -20691,6 +20697,8 @@ async function createRunnerdBackendWithinSessionClaim(
         const { remote: _remote, stagedAttachment: _staged, ...claim } = reattachClaim;
         const fresh = await createRunnerdBackendWithinSessionClaim({
           ...input,
+          runnerEnvironment,
+          prepareRunnerEnvironment: undefined,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
         }, sessionScopeId);
