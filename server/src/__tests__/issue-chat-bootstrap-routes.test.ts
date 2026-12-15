@@ -13,6 +13,21 @@ import { errorHandler } from "../middleware/index.js";
 import { recordAntigravitySwarmRequest } from "../services/antigravity-swarm.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
 
+// Lets one test mark an interaction as a Google Workspace tool review; every
+// other test sees the real lookup.
+const googleReviewIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    interactionsCarryingGoogleWorkspaceAction: async (...args: Parameters<typeof actual.interactionsCarryingGoogleWorkspaceAction>) => {
+      const found = await actual.interactionsCarryingGoogleWorkspaceAction(...args);
+      for (const id of args[2]) if (googleReviewIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
+
 describeEmbeddedPostgres("task chat bootstrap", () => {
   const ctx = useEmbeddedPostgres("paperclip-issue-chat-bootstrap-");
   const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
@@ -108,6 +123,29 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       activeRun: await get(`/api/issues/${ref}/active-run`),
     };
   }
+
+  it("leaves Google Workspace tool reviews out for a Paperclip support session only", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap support");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const [interaction] = await ctx.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.issueId, task.issueId));
+    googleReviewIds.add(interaction!.id);
+    try {
+      const support = app({ ...f.actor, source: "cloud_tenant", supportSession: true } as Express.Request["actor"]);
+      const owner = app({ ...f.actor, source: "cloud_tenant" } as Express.Request["actor"]);
+      for (const [server, expected] of [[support, 0], [owner, 1]] as const) {
+        const batch = await request(server).get(url(f.companyId)).query({ ids: task.issueId });
+        expect(batch.status, JSON.stringify(batch.body)).toBe(200);
+        expect(batch.body.items[0].interactions).toHaveLength(expected);
+        const single = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`);
+        expect(single.body.interactions).toHaveLength(expected);
+        const list = await request(server).get(`/api/issues/${task.issueId}/interactions`);
+        expect(list.body).toHaveLength(expected);
+      }
+    } finally {
+      googleReviewIds.clear();
+    }
+  });
 
   it("serves each field exactly as its single endpoint does, for an ordinary task and a conversation", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap");

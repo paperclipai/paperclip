@@ -30,6 +30,7 @@ import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
+import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -41,6 +42,8 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
+
+export { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 function projectAuthConflict(files: string[]) {
   return unprocessable(
@@ -196,8 +199,8 @@ done`,
     if (result.exitCode === 42) throw projectAuthConflict(files);
     // The check fails closed, but an unfinished check is not a found conflict.
     if (result.exitCode !== 0)
-      throw new Error(
-        `Paperclip could not check the environment's project authentication settings (${result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`}). The run did not start; it can be retried.`,
+      throw new ManagedProjectAuthCheckUnavailableError(
+        result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`,
       );
     return;
   }

@@ -33,6 +33,7 @@ import { parseObject } from "../adapters/utils.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { hasRunningHeartbeatRunForIssue } from "./heartbeat-run-issue-lookup.js";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
 import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
@@ -1271,6 +1272,12 @@ function toRuntimeService(
   };
 }
 
+export function toExecutionWorkspaceRuntimeService(
+  row: WorkspaceRuntimeServiceRow & { configIndex?: number | null },
+): WorkspaceRuntimeService {
+  return toRuntimeService(row);
+}
+
 function toExecutionWorkspace(
   row: ExecutionWorkspaceRow,
   runtimeServices: WorkspaceRuntimeService[] = [],
@@ -1388,6 +1395,41 @@ function noActiveRuntimeServicesForWorkspaceCondition(row: ExecutionWorkspaceRow
   return sql`not exists (select 1 from ${workspaceRuntimeServices} where ${activeServiceConditions})`;
 }
 
+export function selectEffectiveRuntimeServicesForExecutionWorkspace(
+  row: ExecutionWorkspaceRow,
+  executionRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
+  projectRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
+  projectWorkspaceMetadata: Record<string, unknown> | null,
+): Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }> {
+  if (!usesInheritedProjectRuntimeServices(row)) {
+    const workspaceRuntime = readExecutionWorkspaceConfig(
+      (row.metadata as Record<string, unknown> | null) ?? null,
+    )?.workspaceRuntime ?? null;
+    return workspaceRuntime
+      ? selectConfiguredRuntimeServiceRows(executionRuntimeServiceRows, workspaceRuntime, {
+          fallbackScopeTypes: ["execution_workspace"],
+        })
+      : executionRuntimeServiceRows;
+  }
+
+  const workspaceRuntime = readProjectWorkspaceRuntimeConfig(projectWorkspaceMetadata)?.workspaceRuntime ?? null;
+  const effectiveProjectRows = selectConfiguredRuntimeServiceRows(
+    projectRuntimeServiceRows,
+    workspaceRuntime,
+  );
+  const executionScopedRows = selectConfiguredRuntimeServiceRows(
+    executionRuntimeServiceRows.filter(
+      (runtimeService) => runtimeService.scopeType !== "project_workspace",
+    ),
+    workspaceRuntime,
+  );
+  return [...effectiveProjectRows, ...executionScopedRows].sort(
+    (left, right) =>
+      (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
+      (right.configIndex ?? Number.MAX_SAFE_INTEGER),
+  );
+}
+
 async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   db: RuntimeServiceReadDb,
   companyId: string,
@@ -1424,59 +1466,23 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
           )
       : Promise.resolve([]),
   ]);
-  const projectRuntimeConfigByWorkspaceId = new Map(
+  const projectWorkspaceMetadataById = new Map(
     projectWorkspaceRows.map((row) => [
       row.id,
-      readProjectWorkspaceRuntimeConfig((row.metadata as Record<string, unknown> | null) ?? null)?.workspaceRuntime
-        ?? null,
-    ]),
-  );
-  const effectiveProjectRuntimeServices = new Map(
-    uniqueProjectWorkspaceIds.map((projectWorkspaceId) => [
-      projectWorkspaceId,
-      selectConfiguredRuntimeServiceRows(
-        projectRuntimeServices.get(projectWorkspaceId) ?? [],
-        projectRuntimeConfigByWorkspaceId.get(projectWorkspaceId) ?? null,
-      ),
+      (row.metadata as Record<string, unknown> | null) ?? null,
     ]),
   );
 
   return new Map(
-    rows.map((row) => {
-      if (!usesInheritedProjectRuntimeServices(row)) {
-        const runtimeServiceRows = executionRuntimeServices.get(row.id) ?? [];
-        const workspaceRuntime = readExecutionWorkspaceConfig(
-          (row.metadata as Record<string, unknown> | null) ?? null,
-        )?.workspaceRuntime ?? null;
-        return [
-          row.id,
-          workspaceRuntime
-            ? selectConfiguredRuntimeServiceRows(runtimeServiceRows, workspaceRuntime, {
-                // Runtime rows created before shared services defaulted to project-workspace
-                // scope remain valid for configs owned directly by an execution workspace.
-                fallbackScopeTypes: ["execution_workspace"],
-              })
-            : runtimeServiceRows,
-        ] as const;
-      }
-
-      const workspaceRuntime = projectRuntimeConfigByWorkspaceId.get(row.projectWorkspaceId!) ?? null;
-      const executionScopedRows = selectConfiguredRuntimeServiceRows(
-        (executionRuntimeServices.get(row.id) ?? []).filter(
-          (runtimeService) => runtimeService.scopeType !== "project_workspace",
-        ),
-        workspaceRuntime,
-      );
-      const effectiveRows = [
-        ...(effectiveProjectRuntimeServices.get(row.projectWorkspaceId!) ?? []),
-        ...executionScopedRows,
-      ].sort(
-        (left, right) =>
-          (left.configIndex ?? Number.MAX_SAFE_INTEGER) -
-          (right.configIndex ?? Number.MAX_SAFE_INTEGER),
-      );
-      return [row.id, effectiveRows] as const;
-    }),
+    rows.map((row) => [
+      row.id,
+      selectEffectiveRuntimeServicesForExecutionWorkspace(
+        row,
+        executionRuntimeServices.get(row.id) ?? [],
+        row.projectWorkspaceId ? (projectRuntimeServices.get(row.projectWorkspaceId) ?? []) : [],
+        row.projectWorkspaceId ? (projectWorkspaceMetadataById.get(row.projectWorkspaceId) ?? null) : null,
+      ),
+    ] as const),
   );
 }
 
@@ -1768,12 +1774,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (!task?.workspacePendingSelection) return false;
       const pending = task.workspacePendingSelection;
       if (pending.expectedBindingRevision !== task.workspaceBindingRevision) throw conflict("Pending workspace selection is stale");
-      const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, input.companyId), ne(heartbeatRuns.id, input.runId),
-        or(eq(heartbeatRuns.nativeIssueId, input.issueId),
-          sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`),
-        eq(heartbeatRuns.status, "running"),
-      )).limit(1);
+      const holder = await hasRunningHeartbeatRunForIssue(tx, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+        excludeRunId: input.runId,
+      });
       if (holder) throw conflict("Previous task run must finish persistence before changing its workspace");
       const unsettled = await hasPendingTaskWorkspaceRecovery(tx, { ...input, excludeRunId: input.runId });
       if (unsettled) throw conflict("Previous task run still owns workspace recovery; finish recovery before changing its workspace");
@@ -2239,8 +2244,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (!operation || operation.status !== "succeeded" || !operation.finishedAt) return null;
     const inspection = parseObject(parseObject(operation.metadata?.pluginWorkspace).inspection);
     const headSha = readNullableString(inspection.headSha);
-    if (!headSha || !/^[a-f0-9]{40}$/i.test(headSha) || !workspace.branchName || inspection.branchName !== workspace.branchName) return null;
-    return { operationId: operation.id, headSha: headSha.toLowerCase(), destinationRef,
+    const inspectedBranchName = readNullableString(inspection.branchName);
+    const pinnedBranch = workspace.metadata?.workspaceProviderBranchMode === "existing";
+    if (
+      !headSha
+      || !/^[a-f0-9]{40}$/i.test(headSha)
+      || !workspace.branchName
+      || !inspectedBranchName
+      || (pinnedBranch && inspectedBranchName !== workspace.branchName)
+    ) return null;
+    return { operationId: operation.id, headSha: headSha.toLowerCase(), branchName: inspectedBranchName, destinationRef,
       projectSource: { projectId: binding.projectId, workspaceId: binding.projectWorkspaceId } };
   }
 
@@ -2276,11 +2289,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (deliveryProof) {
       mergedPullRequest = deliveryProof.evidence.kind === "merged_pr" && deliveryProof.headSha === workspaceHeadSha;
     } else if (sourceIssueTerminal) {
+      const expectedHeadRef = workspace.providerType === "plugin" && workspace.metadata?.workspaceProviderBranchMode !== "existing"
+        ? (git?.branchName ?? workspace.branchName)
+        : workspace.branchName;
       for (const reference of await listDeliveryPullRequestReferences(workspace)) {
         const details = await cachedDeliveryPullRequestDetails(workspace, reference);
         if (
           details.state === "merged"
-          && details.headRef === workspace.branchName
+          && details.headRef === expectedHeadRef
           && details.headSha === workspaceHeadSha
           && workspaceHeadSha !== null
         ) {
@@ -3015,7 +3031,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assertTaskRepositoryPublicationAllowed: executionWorkspaceRepositoryService(db).assertPublicationAllowed,
     prepareConfiguredRepositoryCopy: executionWorkspaceRepositoryService(db).prepareConfiguredRepositoryCopy,
     assertTaskRepositoryRecoveryBinding: executionWorkspaceRepositoryService(db).assertRecoveryBinding,
-    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
+    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
     listOverview: async (
       companyId: string,
       filters: WorkspaceOverviewQuery,
@@ -4275,7 +4291,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           delete metadata[TERMINAL_WORKSPACE_RETRY_KEY];
           workspace = { ...workspace, metadata };
         }
-        if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== workspace.branchName
+        if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== deliveryCandidate.branchName
           || (await workspaceDeliveryCandidate(workspace))?.operationId !== deliveryCandidate.operationId)) {
           result.skippedUndelivered += 1;
           continue;

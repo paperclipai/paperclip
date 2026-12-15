@@ -92,6 +92,8 @@ export async function preparePluginWorkspace(
     branchMode?: "create" | "existing";
     branchName?: string | null;
     baseRef?: string | null;
+    /** Leave issues.executionWorkspaceId untouched for detached review runs. */
+    bindIssueWorkspace?: boolean;
     fresh?: PluginFreshWorkspace;
     expectedBindingRevision?: number;
     verifyExisting?: true;
@@ -271,6 +273,7 @@ export async function preparePluginWorkspace(
     ? existing.branchName
     : (input.branchName ??
       (strategy === "git_worktree" ? `workspace-${randomUUID()}` : null));
+  const bindIssueWorkspace = input.bindIssueWorkspace !== false;
   // Reserve and bind before calling the provider. A crash must not orphan a created checkout.
   const workspace =
     existing ??
@@ -308,7 +311,9 @@ export async function preparePluginWorkspace(
           ),
         )
         .for("update");
-      if (!task || (input.fresh ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision : Boolean(task.executionWorkspaceId)))
+      if (!task || (input.fresh
+        ? task.executionWorkspaceId !== input.fresh.previousWorkspaceId || task.workspaceBindingRevision !== input.expectedBindingRevision
+        : (bindIssueWorkspace && Boolean(task.executionWorkspaceId))))
         throw conflict("Task workspace binding changed; retry preparation");
       const id = randomUUID();
       const branchMode = input.fresh ? "create" : input.branchMode ?? "create";
@@ -358,23 +363,25 @@ export async function preparePluginWorkspace(
         })
         .returning();
       await notifyStatusCardIssueChange(tx, task.companyId);
-      await tx
-        .update(issues)
-        .set({
-          executionWorkspaceId: id,
-          executionWorkspacePreference: "reuse_existing",
-          workspaceBindingRevision: task.workspaceBindingRevision + 1,
-          workspacePendingSelection:
-            task.workspacePendingSelection?.expectedBindingRevision ===
-            task.workspaceBindingRevision
-              ? {
-                  ...task.workspacePendingSelection,
-                  expectedBindingRevision: task.workspaceBindingRevision + 1,
-                }
-              : task.workspacePendingSelection,
-          updatedAt: new Date(),
-        })
-        .where(eq(issues.id, task.id));
+      if (bindIssueWorkspace) {
+        await tx
+          .update(issues)
+          .set({
+            executionWorkspaceId: id,
+            executionWorkspacePreference: "reuse_existing",
+            workspaceBindingRevision: task.workspaceBindingRevision + 1,
+            workspacePendingSelection:
+              task.workspacePendingSelection?.expectedBindingRevision ===
+              task.workspaceBindingRevision
+                ? {
+                    ...task.workspacePendingSelection,
+                    expectedBindingRevision: task.workspaceBindingRevision + 1,
+                  }
+                : task.workspacePendingSelection,
+            updatedAt: new Date(),
+          })
+          .where(eq(issues.id, task.id));
+      }
       return row!;
     }));
   const driverKey = input.environment?.driver === "plugin" ? input.environment.config?.driverKey : undefined;
@@ -479,7 +486,7 @@ export async function preparePluginWorkspace(
       .select()
       .from(issues)
       .where(eq(issues.id, input.issueId!));
-    if (task?.executionWorkspaceId !== workspace.id)
+    if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
     if (replacementScope) {
       const [currentLease] = await tx.update(environmentLeases).set({

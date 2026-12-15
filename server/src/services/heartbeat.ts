@@ -1500,6 +1500,10 @@ export function heartbeatService(
     return runLifecycle.appendRunEvent(...args);
   }
 
+  function appendRunEventBatch(...args: Parameters<typeof runLifecycle.appendRunEventBatch>) {
+    return runLifecycle.appendRunEventBatch(...args);
+  }
+
   function escalatePlanApprovalResumeFailureNeedsAttention(...args: Parameters<typeof runLifecycle.escalatePlanApprovalResumeFailureNeedsAttention>) {
     return runLifecycle.escalatePlanApprovalResumeFailureNeedsAttention(...args);
   }
@@ -1820,8 +1824,9 @@ export function heartbeatService(
       | "createdAt"
     >>,
     now = new Date(),
+    options?: Parameters<typeof recovery.buildRunOutputSilences>[2],
   ) {
-    return recovery.buildRunOutputSilences(runs, now);
+    return recovery.buildRunOutputSilences(runs, now, options);
   }
 
   async function reconcileResolvedDependencyWakes(opts?: Parameters<typeof recovery.reconcileResolvedDependencyWakeBackstop>[0]) {
@@ -2965,6 +2970,9 @@ export function heartbeatService(
         return { ...selection, sourceWorkspaceConfig };
       };
       let workspaceSelection = await selectWorkspace();
+      if (workspaceSelection.detachedCrossStorageReview) {
+        requestedExecutionWorkspaceMode = "isolated_workspace";
+      }
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
@@ -3067,6 +3075,9 @@ export function heartbeatService(
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
           throw new Error("Retry environment changed during workspace verification");
         workspaceSelection = selected;
+        if (selected.detachedCrossStorageReview) {
+          requestedExecutionWorkspaceMode = "isolated_workspace";
+        }
         ({ mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(
           { ...selected.sourceWorkspaceConfig, homeMode: mergedConfig.homeMode },
           { trustPreset, useIsolatedTaskDirectory: selected.useIsolatedTaskDirectory,
@@ -3481,7 +3492,7 @@ export function heartbeatService(
 
       const runOutput = createHeartbeatRunOutput(db, {
         run, runId, issueId, runLogStore, identityRedactor, secretKeys,
-        appendRunEvent, getCurrentUserRedactionOptions,
+        appendRunEvent, appendRunEventBatch, getCurrentUserRedactionOptions,
         assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
         runtimeLogSecretValues: observabilitySecretValues(observability),
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
@@ -3571,7 +3582,7 @@ export function heartbeatService(
           message: "run started",
         }));
 
-        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent } =
+        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
@@ -3820,6 +3831,7 @@ export function heartbeatService(
             onLog,
             onPersistedNativeLog,
             onAdapterEvent,
+            onAdapterEventBatch,
             onAdapterMeta,
           },
           services: {

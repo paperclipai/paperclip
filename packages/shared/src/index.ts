@@ -105,6 +105,9 @@ export {
   connectionRequestInputSchema,
   completeConnectionIntentSchema,
   declineConnectionIntentSchema,
+  isRetiredSatisfiedConnectionIntent,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
   type ConnectionsSearchInput,
   type ConnectionRequestInput,
   type CompleteConnectionIntent,
@@ -3145,6 +3148,8 @@ export { resolveAgentInstructionCandidateSchema, type ResolveAgentInstructionCan
 
 export { isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "./heartbeat-inbox.js";
 export * from "./browser-use.js";
+export * from "./schema-runtime.js";
+export * from "./sandboxed-frame.js";
 
 export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";

@@ -7,6 +7,8 @@ import {
   agents,
   authUsers,
   companies,
+  companySkills,
+  companySkillSources,
   createDb,
   documentRevisions,
   documents,
@@ -15,6 +17,8 @@ import {
   issueComments,
   issueDocuments,
   issues,
+  projectSkillSources,
+  projects,
 } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import {
@@ -25,6 +29,7 @@ import { activityService } from "../services/activity.ts";
 import { issueReadSqlCondition } from "../services/authorization.ts";
 import { issueService } from "../services/issues.ts";
 import { documentService } from "../services/documents.ts";
+import { withSkillActor } from "../services/skill-access.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -1017,5 +1022,168 @@ describeEmbeddedPostgres("activity service", () => {
       ]);
       expect(inferred.map((row) => row.id)).toEqual(scoped.map((row) => row.id));
     });
+  });
+
+  it("enforces privacy across issues, comments, documents, projects, skills, and non-UUID entityIds without casting errors", async () => {
+    const prevMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    const companyId = randomUUID();
+    const viewerUserId = `viewer-${companyId}`;
+    const otherUserId = `owner-${companyId}`;
+    const openIssueId = randomUUID();
+    const privateIssueId = randomUUID();
+    const otherDashboardIssueId = randomUUID();
+    const ownDashboardIssueId = randomUUID();
+    const otherDashboardCommentId = randomUUID();
+    const ownDashboardCommentId = randomUUID();
+    const otherDashboardDocId = randomUUID();
+    const otherDashboardIssueDocId = randomUUID();
+    const ownDashboardDocId = randomUUID();
+    const ownDashboardIssueDocId = randomUUID();
+    const openProjectId = randomUUID();
+    const privateProjectId = randomUUID();
+    const companySourceId = randomUUID();
+    const privateProjectSourceId = randomUUID();
+    const companySkillId = randomUUID();
+    const privateProjectSkillId = randomUUID();
+
+    try {
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Privacy fast path",
+        issuePrefix: `P${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      });
+      await db.insert(projects).values([
+        { id: openProjectId, companyId, name: "Open project", status: "in_progress", visibility: "open" },
+        { id: privateProjectId, companyId, name: "Private project", status: "in_progress", visibility: "private" },
+      ]);
+      await db.insert(companySkillSources).values([
+        { id: companySourceId, companyId, repositoryUrl: "https://example.test/open", fullName: "example/open", trackingRef: "main", accessScope: "company" },
+        { id: privateProjectSourceId, companyId, repositoryUrl: "https://example.test/priv", fullName: "example/priv", trackingRef: "main", accessScope: "projects" },
+      ]);
+      await db.insert(projectSkillSources).values({
+        companyId,
+        projectId: privateProjectId,
+        sourceId: privateProjectSourceId,
+        repositoryUrl: "https://example.test/priv",
+        trackingRef: "main",
+        active: true,
+        status: "ready",
+      });
+      await db.insert(companySkills).values([
+        { id: companySkillId, companyId, key: "open-skill", slug: "open-skill", name: "Open Skill", markdown: "# Open", sourceType: "github", accessSourceId: companySourceId },
+        { id: privateProjectSkillId, companyId, key: "priv-skill", slug: "priv-skill", name: "Private Skill", markdown: "# Priv", sourceType: "github", accessSourceId: privateProjectSourceId },
+      ]);
+      await db.insert(issues).values([
+        { id: openIssueId, companyId, title: "Open", status: "todo", priority: "medium", visibility: "open" },
+        { id: privateIssueId, companyId, title: "Private", status: "todo", priority: "medium", visibility: "private", privacyRootIssueId: privateIssueId, responsibleUserId: otherUserId },
+        { id: otherDashboardIssueId, companyId, title: "Other dashboard", status: "todo", priority: "medium", originKind: "responsibility_dashboard", originId: otherUserId },
+        { id: ownDashboardIssueId, companyId, title: "Own dashboard", status: "todo", priority: "medium", originKind: "responsibility_dashboard", originId: viewerUserId },
+      ]);
+      await db.insert(issueComments).values([
+        { id: otherDashboardCommentId, companyId, issueId: otherDashboardIssueId, authorUserId: otherUserId, body: "Secret" },
+        { id: ownDashboardCommentId, companyId, issueId: ownDashboardIssueId, authorUserId: viewerUserId, body: "Mine" },
+      ]);
+      await db.insert(documents).values([
+        { id: otherDashboardDocId, companyId, title: "Secret doc", format: "markdown", latestBody: "secret", latestRevisionNumber: 1 },
+        { id: ownDashboardDocId, companyId, title: "Mine doc", format: "markdown", latestBody: "mine", latestRevisionNumber: 1 },
+      ]);
+      await db.insert(issueDocuments).values([
+        { id: otherDashboardIssueDocId, companyId, issueId: otherDashboardIssueId, documentId: otherDashboardDocId, key: "plan" },
+        { id: ownDashboardIssueDocId, companyId, issueId: ownDashboardIssueId, documentId: ownDashboardDocId, key: "plan" },
+      ]);
+
+      await db.insert(activityLog).values([
+        { companyId, actorType: "system", actorId: "system", action: "open.issue", entityType: "issue", entityId: openIssueId },
+        { companyId, actorType: "system", actorId: "system", action: "private.issue", entityType: "issue", entityId: privateIssueId },
+        { companyId, actorType: "system", actorId: "system", action: "other.dashboard.issue", entityType: "issue", entityId: otherDashboardIssueId },
+        { companyId, actorType: "system", actorId: "system", action: "own.dashboard.issue", entityType: "issue", entityId: ownDashboardIssueId },
+        { companyId, actorType: "system", actorId: "system", action: "other.dashboard.comment", entityType: "issue_comment", entityId: otherDashboardCommentId },
+        { companyId, actorType: "system", actorId: "system", action: "own.dashboard.comment", entityType: "issue_comment", entityId: ownDashboardCommentId },
+        { companyId, actorType: "system", actorId: "system", action: "other.dashboard.doc_by_row", entityType: "issue_document", entityId: otherDashboardIssueDocId },
+        { companyId, actorType: "system", actorId: "system", action: "other.dashboard.doc_by_doc", entityType: "issue_document", entityId: otherDashboardDocId },
+        { companyId, actorType: "system", actorId: "system", action: "own.dashboard.doc_by_row", entityType: "issue_document", entityId: ownDashboardIssueDocId },
+        { companyId, actorType: "system", actorId: "system", action: "own.dashboard.doc_by_doc", entityType: "issue_document", entityId: ownDashboardDocId },
+        { companyId, actorType: "system", actorId: "system", action: "open.project", entityType: "project", entityId: openProjectId },
+        { companyId, actorType: "system", actorId: "system", action: "private.project", entityType: "project", entityId: privateProjectId },
+        { companyId, actorType: "system", actorId: "system", action: "open.skill", entityType: "company_skill", entityId: companySkillId },
+        { companyId, actorType: "system", actorId: "system", action: "private.skill", entityType: "company_skill", entityId: privateProjectSkillId },
+        { companyId, actorType: "system", actorId: "system", action: "open.source", entityType: "company_skill_source", entityId: companySourceId },
+        { companyId, actorType: "system", actorId: "system", action: "private.source", entityType: "company_skill_source", entityId: privateProjectSourceId },
+        { companyId, actorType: "system", actorId: "system", action: "case.hidden", entityType: "case", entityId: randomUUID() },
+        { companyId, actorType: "system", actorId: "system", action: "non_uuid.company", entityType: "company", entityId: "local-board" },
+        { companyId, actorType: "system", actorId: "system", action: "non_uuid.comment", entityType: "issue_comment", entityId: "not-a-uuid" },
+        { companyId, actorType: "system", actorId: "system", action: "non_uuid.doc", entityType: "issue_document", entityId: "not-a-uuid" },
+        { companyId, actorType: "system", actorId: "system", action: "uppercase.issue", entityType: "issue", entityId: openIssueId.toUpperCase() },
+      ]);
+
+      const actor = {
+        type: "board" as const,
+        userId: viewerUserId,
+        companyIds: [companyId],
+        source: "session" as const,
+        isInstanceAdmin: false,
+      };
+      const readCondition = await issueReadSqlCondition(db, actor);
+      const rows = await withSkillActor(actor, () =>
+        activityService(db).list({
+          companyId,
+          readCondition,
+          dashboardUserId: viewerUserId,
+        }),
+      );
+      const actions = new Set(rows.map((r) => r.action));
+
+      expect(actions.has("open.issue")).toBe(true);
+      expect(actions.has("own.dashboard.issue")).toBe(true);
+      expect(actions.has("own.dashboard.comment")).toBe(true);
+      expect(actions.has("own.dashboard.doc_by_row")).toBe(true);
+      expect(actions.has("own.dashboard.doc_by_doc")).toBe(true);
+      expect(actions.has("open.project")).toBe(true);
+      expect(actions.has("open.skill")).toBe(true);
+      expect(actions.has("open.source")).toBe(true);
+      expect(actions.has("non_uuid.company")).toBe(true);
+      expect(actions.has("non_uuid.comment")).toBe(true);
+      expect(actions.has("non_uuid.doc")).toBe(true);
+
+      expect(actions.has("private.issue")).toBe(false);
+      expect(actions.has("other.dashboard.issue")).toBe(false);
+      expect(actions.has("other.dashboard.comment")).toBe(false);
+      expect(actions.has("other.dashboard.doc_by_row")).toBe(false);
+      expect(actions.has("other.dashboard.doc_by_doc")).toBe(false);
+      expect(actions.has("private.project")).toBe(false);
+      expect(actions.has("private.skill")).toBe(false);
+      expect(actions.has("private.source")).toBe(false);
+      expect(actions.has("case.hidden")).toBe(false);
+      expect(actions.has("uppercase.issue")).toBe(false);
+
+      const companyOnly = await withSkillActor(actor, () =>
+        activityService(db).list({
+          companyId,
+          entityType: "company",
+          readCondition,
+          dashboardUserId: viewerUserId,
+        }),
+      );
+      expect(companyOnly.map((r) => r.action)).toEqual(["non_uuid.company"]);
+
+      const issueOnly = await withSkillActor(actor, () =>
+        activityService(db).list({
+          companyId,
+          entityType: "issue",
+          readCondition,
+          dashboardUserId: viewerUserId,
+        }),
+      );
+      expect(new Set(issueOnly.map((r) => r.action))).toEqual(new Set(["open.issue", "own.dashboard.issue"]));
+    } finally {
+      if (prevMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = prevMode;
+      await db.delete(activityLog);
+      await db.delete(companySkills);
+      await db.delete(projectSkillSources);
+      await db.delete(companySkillSources);
+      await db.delete(projects);
+    }
   });
 });

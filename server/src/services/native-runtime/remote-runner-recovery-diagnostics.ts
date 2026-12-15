@@ -227,9 +227,77 @@ function awaitExitingProcess() {
     Atomics.wait(pause, 0, 0, 50);
   }
 }
+function readDarwinProcess() {
+  const cp = require("node:child_process");
+  let status;
+  try {
+    status = cp.execFileSync("/bin/ps", ["-o", "state=,lstart=", "-p", pid], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+  } catch {
+    requireLiveProcess();
+    process.exit(46);
+  }
+  if (!status) {
+    requireLiveProcess();
+    process.exit(46);
+  }
+  const match = status.match(/^(\S+)\s+(.+)$/);
+  if (!match) process.exit(46);
+  const started = Date.parse(match[2] + " UTC");
+  if (!Number.isSafeInteger(started) || started <= 0) process.exit(46);
+  return { state: match[1], started };
+}
+function awaitExitingDarwinProcess() {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const until = Date.now() + 1000;
+  while (Date.now() < until) {
+    const info = readDarwinProcess();
+    if (info.state.startsWith("Z")) process.exit(45);
+    requireLiveProcess();
+    Atomics.wait(pause, 0, 0, 50);
+  }
+}
+function verifyDarwinProcess() {
+  const cp = require("node:child_process");
+  const info = readDarwinProcess();
+  if (info.state.startsWith("Z")) process.exit(45);
+  if (expectedGeneration) {
+    let boot;
+    try {
+      boot = cp.execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+        encoding: "utf8",
+      }).trim().toLowerCase();
+    } catch {
+      process.exit(46);
+    }
+    if (!/^[-a-f0-9]+$/.test(boot)) process.exit(46);
+    if ("darwin:" + boot + ":" + info.started !== expectedGeneration) process.exit(47);
+  }
+  let commandLine;
+  try {
+    commandLine = cp.execFileSync("/bin/ps", ["-ww", "-o", "args=", "-p", pid], {
+      encoding: "utf8",
+    }).trim();
+  } catch {
+    requireLiveProcess();
+    process.exit(46);
+  }
+  const darwinArgs = commandLine ? commandLine.split(/\s+/) : [];
+  if (!darwinArgs.includes("--runner-id") || !darwinArgs.includes(runnerId)) {
+    requireLiveProcess();
+    if (expectedGeneration && (commandLine === "" || /^\([^)]+\)$/.test(commandLine))) {
+      awaitExitingDarwinProcess();
+    }
+    process.exit(48);
+  }
+  process.exit(0);
+}
 requireLiveProcess();
 const commandPath = "/proc/" + pid + "/cmdline";
 if (process.platform !== "linux" && !expectedGeneration && !fs.existsSync(commandPath)) process.exit(0);
+if (process.platform === "darwin" && !fs.existsSync(commandPath)) verifyDarwinProcess();
 let args;
 try { args = fs.readFileSync(commandPath, "utf8").split("\0"); }
 catch (error) {
@@ -269,6 +337,7 @@ export type SettledRemoteRunnerExitPolicy =
   | "suspended"
   | "fresh_start"
   | "fresh_bootstrap"
+  | "settled_pre_turn"
   | "warm_settled";
 
 export function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
@@ -290,6 +359,13 @@ export function diagnosticMatchesSettledRunnerExit(
       return true;
     case "suspended":
       return diagnostic.runnerLifecycle === "suspended" && diagnostic.runnerSettled === true;
+    case "settled_pre_turn":
+      return diagnostic.runnerSettled === true && (
+        diagnostic.runnerLifecycle === "suspended"
+        || diagnostic.runnerLifecycle === "ready"
+        || diagnostic.runnerLifecycle === "connecting"
+        || exitedRunnerRequestedFreshBootstrap(diagnostic)
+      );
     case "warm_settled":
       return diagnostic.runnerSettled === true && (
         diagnostic.runnerLifecycle === "ready"
@@ -310,6 +386,11 @@ export function runnerStateMatchesSettledExitPolicy(
       return runnerStateAllowsFreshStart(state);
     case "suspended":
       return state.lifecycle === "suspended" && describeExitedRemoteRunner(state).runnerSettled === true;
+    case "settled_pre_turn":
+      return (
+        describeExitedRemoteRunner(state).runnerSettled === true
+        && runnerStateAllowsFreshStart(state)
+      ) || runnerStateRequestsFreshBootstrap(state);
     case "warm_settled":
       return describeExitedRemoteRunner(state).runnerSettled === true && (
         state.lifecycle === "ready"

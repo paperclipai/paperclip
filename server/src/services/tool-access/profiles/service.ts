@@ -927,9 +927,11 @@ export function createToolProfileService(db: Db, now: () => Date) {
         input.targetId,
         tx,
       );
-      if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db,
-        actor?.managementContext?.actor.type === "agent" ? actor.managementContext.actor.agentId : actor?.actorType === "agent" ? actor.actorId : null,
-        profile.companyId, [input.targetId]);
+      const sourceAgentId = actor?.managementContext?.actor.type === "agent"
+        ? actor.managementContext.actor.agentId
+        : actor?.actorType === "agent" ? actor.actorId : null;
+      await lockToolAssignmentAgents(tx, profile.companyId, [{ targetType: input.targetType, targetId: input.targetId }], sourceAgentId);
+      if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db, sourceAgentId, profile.companyId, [input.targetId]);
 
       const [row] = await db
         .insert(toolProfileBindings)
@@ -967,8 +969,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
         input.targetId,
         tx,
       );
-      if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db,
-        managementContext?.actor.type === "agent" ? managementContext.actor.agentId : null, profile.companyId, [input.targetId]);
+      const sourceAgentId = managementContext?.actor.type === "agent" ? managementContext.actor.agentId : null;
+      await lockToolAssignmentAgents(tx, profile.companyId, [{ targetType: input.targetType, targetId: input.targetId }], sourceAgentId);
+      if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db, sourceAgentId, profile.companyId, [input.targetId]);
 
       const rows = await db
         .delete(toolProfileBindings)

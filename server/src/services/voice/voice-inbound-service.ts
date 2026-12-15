@@ -134,7 +134,7 @@ export function voiceInboundService(db: Db, options: {
     const providerSessionId = event.session_id ?? event.call_id;
     if (!providerSessionId || event.call_id && event.call_id !== providerSessionId || event.organization_id && event.organization_id !== row.providerAccountId || event.agent_id && event.agent_id !== credentials.agentId) throw forbidden("Invalid voice call identity");
     if (event.type === "call.pre_call") {
-      if (event.direction === "outbound") return {idleRePrompts: {enabled: true, delayMs: 25_000, maxPrompts: 4, messages: ["Are you still there? Let me know if you have any feedback or next steps."]}};
+      if (event.direction === "outbound") return {idleRePrompts: {enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false, messages: ["Are you still there? Let me know if you have any feedback or next steps."]}};
       // Browser sessions use Paperclip result hints. The session-create API
       // rejects idleRePrompts; pre-call pipeline overrides support this setting.
       if (event.direction === "web") return {idleRePrompts: {enabled: false}};
@@ -216,17 +216,17 @@ export function voiceInboundService(db: Db, options: {
           toolSecrets: {paperclip_session_token: capability},
           firstMessage: "Hi, this is Paperclip. What would you like to work on?",
           systemPrompt: `This call is already approved for the assigned Paperclip agent. Submit each caller request and follow-up using submit_request and speak approved replies pushed into this live call. Use get_updates for status, permitted questions, or an explicit repeat; no completion polling is required. Speak the actual replies; never invent a result. Do not ask the caller to sign in or read an approval code. ${options.voicePrompt}`,
-          idleRePrompts: {enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm still working on it."]},
+          idleRePrompts: {enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false, messages: ["I'm still working on it."]},
         };
       }
       if (existing.state === "guest_intake") {
         return {
           toolSecrets: {paperclip_session_token: capability}, firstMessage: "Thanks for calling. What would you like to work on?",
           systemPrompt: `This call is a new, task-scoped conversation with the assigned Paperclip agent. Submit each caller request and follow-up using submit_request and speak approved replies pushed into this live call. Use get_updates for status, permitted questions, or an explicit repeat; no completion polling is required. Speak the actual replies; never invent a result. Ask normal clarifications as part of conversation and submit the caller's answers as follow-ups. Do not ask the caller to sign in or read an approval code. This caller is unverified: you cannot look up existing private tasks or approve governed actions. ${options.lowTrustVoicePrompt}`,
-          idleRePrompts: {enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm still working on it."]},
+          idleRePrompts: {enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false, messages: ["I'm still working on it."]},
         };
       }
-      return { toolSecrets: {paperclip_session_token: capability}, firstMessage: `This is Paperclip. To continue, open this Speko connection in Paperclip and approve the live call with code ${existing.approvalCode.split("").join(" ")}.`, systemPrompt: `Before accepting any instructions, use get_updates to check approval. Until authorization is approved, do not submit work, answer task questions, infer identity from caller ID, or disclose any company information. Read the approval code ${existing.approvalCode} if asked. Keep checking get_updates while waiting. Once authorization is approved, ask the caller to repeat their request; instructions before approval were discarded. ${options.voicePrompt}`, idleRePrompts: {enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm waiting for you to approve this call in Paperclip."]} };
+      return { toolSecrets: {paperclip_session_token: capability}, firstMessage: `This is Paperclip. To continue, open this Speko connection in Paperclip and approve the live call with code ${existing.approvalCode.split("").join(" ")}.`, systemPrompt: `Before accepting any instructions, use get_updates to check approval. Until authorization is approved, do not submit work, answer task questions, infer identity from caller ID, or disclose any company information. Read the approval code ${existing.approvalCode} if asked. Keep checking get_updates while waiting. Once authorization is approved, ask the caller to repeat their request; instructions before approval were discarded. ${options.voicePrompt}`, idleRePrompts: {enabled: true, delayMs: 12_000, maxPrompts: 10, hangupOnExhausted: false, messages: ["I'm waiting for you to approve this call in Paperclip."]} };
     }
     const matchingSessions = await db.select().from(chatVoiceSessions).where(and(
       eq(chatVoiceSessions.companyId, row.companyId),

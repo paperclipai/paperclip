@@ -28,7 +28,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -113,7 +113,7 @@ export function activityService(db: Db) {
       livenessCleanUntil.delete(oldest);
     }
   }
-  const issueIdAsText = sql<string>`${issues.id}::text`;
+  const issueEntityUuid = sql<string | null>`case when ${activityLog.entityType} = 'issue' then ${textAsUuid(activityLog.entityId)} else null end`;
   const summarizedUsageJson = sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.usageJson} is null then null
@@ -428,9 +428,13 @@ export function activityService(db: Db) {
 
   return {
     list: async (filters: ActivityFilters) => {
-      const conditions = [eq(activityLog.companyId, filters.companyId), await skillAccessService(db).activityCondition(filters.companyId),
-        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`];
+      const conditions = [
+        eq(activityLog.companyId, filters.companyId),
+        await skillAccessService(db).activityCondition(filters.companyId, filters.entityType),
+        dashboardActivityCondition(filters.dashboardUserId),
+        dashboardAuditConversationCondition(filters.dashboardUserId),
+        sql<boolean>`${activityLog.entityType} <> 'case'`,
+      ];
       const limit = normalizeActivityLimit(filters.limit);
 
       if (filters.agentId) {
@@ -443,6 +447,15 @@ export function activityService(db: Db) {
         conditions.push(eq(activityLog.entityId, filters.entityId));
       }
 
+      if (filters.entityType && filters.entityType !== "issue") {
+        return db
+          .select()
+          .from(activityLog)
+          .where(and(...conditions))
+          .orderBy(desc(activityLog.createdAt))
+          .limit(limit);
+      }
+
       return db
         .select({ activityLog })
         .from(activityLog)
@@ -450,7 +463,7 @@ export function activityService(db: Db) {
           issues,
           and(
             eq(activityLog.entityType, sql`'issue'`),
-            eq(activityLog.entityId, issueIdAsText),
+            sql`${issues.id} = ${issueEntityUuid}`,
           ),
         )
         .where(
@@ -813,7 +826,7 @@ export function activityService(db: Db) {
       if (!run) return [];
 
       const fromActivity = await db
-        .selectDistinctOn([issueIdAsText], {
+        .selectDistinctOn([issues.id], {
           issueId: issues.id,
           identifier: issues.identifier,
           title: issues.title,
@@ -821,7 +834,7 @@ export function activityService(db: Db) {
           priority: issues.priority,
         })
         .from(activityLog)
-        .innerJoin(issues, eq(activityLog.entityId, issueIdAsText))
+        .innerJoin(issues, sql`${issues.id} = ${issueEntityUuid}`)
         .where(
           and(
             eq(activityLog.companyId, run.companyId),
@@ -832,7 +845,7 @@ export function activityService(db: Db) {
             readCondition,
           ),
         )
-        .orderBy(issueIdAsText);
+        .orderBy(issues.id);
 
       const contextIssueId = run.issueId;
       if (!contextIssueId) return fromActivity;
