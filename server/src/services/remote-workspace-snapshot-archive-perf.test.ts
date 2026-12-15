@@ -1,13 +1,19 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open, readFile, realpath, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   captureRemoteWorkspaceDirectory,
   restoreRemoteWorkspaceArchive,
+  workspaceArchive,
 } from "./remote-workspace-snapshot-archive.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...original, open: vi.fn(original.open) };
+});
 
 const tempDirs: string[] = [];
 
@@ -80,18 +86,82 @@ describe("remote workspace snapshot archive capture optimization", () => {
     expect(execFileSync("git", ["status", "--porcelain"], { cwd: restored, encoding: "utf8" })).toBe("");
   }, 30_000);
 
-  it("handles pre-aborted signals cleanly without leaving a partial archive", async () => {
+  it("waits for active prefetched reads to close before rejecting on abort and removes partial archive", async () => {
     const root = await makeTempDir("pc-archive-abort-");
     const src = path.join(root, "src");
     await mkdir(src, { recursive: true });
-    await writeFile(path.join(src, "a.txt"), "hello");
+    const realSrc = await realpath(src);
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        writeFile(path.join(src, `file-${String(i).padStart(2, "0")}.txt`), `payload-${i}-${"a".repeat(256)}`),
+      ),
+    );
     const archivePath = path.join(root, "aborted.pcws");
     const controller = new AbortController();
-    controller.abort(new Error("cancelled_by_test"));
 
-    await expect(
-      captureRemoteWorkspaceDirectory({ cwd: src, archivePath, signal: controller.signal }),
-    ).rejects.toThrow("cancelled_by_test");
-    await expect(stat(archivePath)).rejects.toMatchObject({ code: "ENOENT" });
+    const originalOpen = vi.mocked(open).getMockImplementation()!;
+    let activeHandles = 0;
+    let totalStarted = 0;
+    let pausedCount = 0;
+    let releaseReads!: () => void;
+    const readsGate = new Promise<void>(resolve => { releaseReads = resolve; });
+    let markPaused!: () => void;
+    const fourPaused = new Promise<void>(resolve => { markPaused = resolve; });
+
+    vi.mocked(open).mockImplementation(async (targetPath, flags, mode) => {
+      const handle = await originalOpen(targetPath, flags, mode);
+      if (String(targetPath).startsWith(`${realSrc}${path.sep}`)) {
+        activeHandles++;
+        totalStarted++;
+        const origRead = handle.read.bind(handle);
+        const origClose = handle.close.bind(handle);
+        let closed = false;
+        handle.read = (async (...args: Parameters<FileHandle["read"]>) => {
+          pausedCount++;
+          if (pausedCount === 4) markPaused();
+          await readsGate;
+          return origRead(...args);
+        }) as FileHandle["read"];
+        handle.close = async () => {
+          if (!closed) {
+            closed = true;
+            activeHandles--;
+          }
+          return origClose();
+        };
+      }
+      return handle;
+    });
+
+    try {
+      let settled = false;
+      const capturePromise = workspaceArchive({
+        kind: "capture",
+        cwd: src,
+        archivePath,
+        signal: controller.signal,
+      }).finally(() => {
+        settled = true;
+      });
+      // Suppress intermediate unhandled-rejection warning until awaited below.
+      capturePromise.catch(() => undefined);
+
+      await fourPaused;
+      expect(totalStarted).toBeGreaterThanOrEqual(4);
+      expect(activeHandles).toBeGreaterThanOrEqual(4);
+
+      controller.abort(new Error("cancelled_mid_prefetch"));
+      // Capture must NOT reject while active prefetched reads still hold open handles.
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(settled).toBe(false);
+      expect(activeHandles).toBeGreaterThan(0);
+
+      releaseReads();
+      await expect(capturePromise).rejects.toThrow("cancelled_mid_prefetch");
+      expect(activeHandles).toBe(0);
+      await expect(stat(archivePath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      vi.mocked(open).mockImplementation(originalOpen);
+    }
   });
 });
