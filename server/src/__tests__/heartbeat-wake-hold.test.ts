@@ -140,6 +140,22 @@ const MINUTE = 60_000;
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 
+  it("an approval that joins a held comment run ends the hold and starts the run", async () => {
+    const f = await seed();
+    const first = await comment(f);
+    const [before] = await runsOf(f.agentId);
+    expect(before.contextSnapshot).toMatchObject({ wakeHoldUntil: expect.any(String) });
+    await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "approval_approved",
+      payload: { issueId: f.issueId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "approval_approved" } });
+    await dispatch(f);
+
+    const runs = await startedRunsOf(f.agentId);
+    expect(runs).toEqual([expect.objectContaining({ id: before.id, status: "succeeded" })]);
+    expect(runs[0].contextSnapshot).toMatchObject({ wakeCommentIds: expect.arrayContaining([first]) });
+    expect(mockAdapterExecute).toHaveBeenCalledOnce();
+  });
+
   it("a comment 6 minutes after a run ends causes a second run", async () => {
     const f = await seed();
     await comment(f);

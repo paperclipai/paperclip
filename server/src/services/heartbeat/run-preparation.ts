@@ -129,6 +129,7 @@ import {
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import { mergeExecutionEnv, readRoutineExecutionEnvironment } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
+import { WAKE_HOLD_CONTEXT_KEY } from "./wake-hold.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
 
@@ -2053,6 +2054,7 @@ export function mergeCoalescedContextSnapshot(
     merged.taskTimer = mergedTimers[mergedTimers.length - 1];
     delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
   }
+  if (merged[WAKE_HOLD_CONTEXT_KEY] === null) delete merged[WAKE_HOLD_CONTEXT_KEY];
   const mergedCommentIds = mergeWakeCommentIds(existing, incoming);
   if (mergedCommentIds.length > 0) {
     const latestCommentId = mergedCommentIds[mergedCommentIds.length - 1];
