@@ -1288,21 +1288,50 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // late spool replay must still be able to complete an unfinished receipt.
     if (patch?.usageJson && previousStatus?.usageJson) patch = { ...patch, usageJson: { ...previousStatus.usageJson, ...patch.usageJson } };
 
-    // Cancelling a queued run that never acquired provider execution is
-    // positive bootstrap evidence. It must not hold unrelated queued messages.
-    if (
+    // Cancelling a queued or scheduled-retry run that never acquired provider
+    // execution is positive bootstrap evidence. It must not hold unrelated
+    // queued messages or leave an operator Stop stuck in "requested".
+    const unstartedWaitingCancel =
       status === "cancelled" &&
-      previousStatus?.status === "queued" &&
+      (previousStatus?.status === "queued" || previousStatus?.status === "scheduled_retry") &&
       previousStatus.runtimeMode !== "native" &&
       !previousStatus.startedAt &&
-      !previousStatus.processPid
-    ) {
+      !previousStatus.processPid &&
+      !previousStatus.processGroupId;
+    let unstartedCancelCondition: ReturnType<typeof and> | undefined;
+    if (unstartedWaitingCancel) {
+      const mergedResult = {
+        ...previousStatus.resultJson,
+        ...patch?.resultJson,
+      };
+      const executionCancellation = parseObject(mergedResult.executionCancellation);
+      const acknowledgeBeforeStart = executionCancellation.state === "requested";
+      if (acknowledgeBeforeStart) {
+        // Fence the acknowledgement in SQL so a concurrent claim that started
+        // the run after previousStatus was read cannot be falsely acknowledged.
+        unstartedCancelCondition = and(
+          inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+          isNull(heartbeatRuns.startedAt),
+          isNull(heartbeatRuns.processPid),
+          isNull(heartbeatRuns.processGroupId),
+          eq(heartbeatRuns.runtimeMode, "legacy"),
+        );
+      }
       patch = {
         ...patch,
         resultJson: {
-          ...previousStatus.resultJson,
-          ...patch?.resultJson,
+          ...mergedResult,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          ...(acknowledgeBeforeStart
+            ? {
+                executionCancellation: {
+                  ...executionCancellation,
+                  state: "acknowledged",
+                  acknowledgedAt: (patch?.finishedAt instanceof Date ? patch.finishedAt : new Date()).toISOString(),
+                  proof: "cancelled_before_start",
+                },
+              }
+            : {}),
         },
       };
     }
@@ -1328,7 +1357,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             patch,
             fromStatuses,
             reconcileIfNeeded: true,
-            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
+            writeConditions: [
+              nativeRunnerOwnershipNotHeldCondition(),
+              ...(cancellationCondition ? [cancellationCondition] : []),
+              ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
+            ],
           })
         : writer
             .update(heartbeatRuns)
@@ -1358,6 +1391,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                   ]
                   : []),
                 ...(cancellationCondition ? [cancellationCondition] : []),
+                ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
