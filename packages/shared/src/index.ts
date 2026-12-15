@@ -2167,6 +2167,7 @@ export {
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
+  isProjectWorkspaceSourceConfigured,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,

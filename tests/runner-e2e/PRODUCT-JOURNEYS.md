@@ -417,8 +417,10 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
-After the product region appears, element capture has up to five seconds within
-the campaign deadline. A capture timeout is reported as `product_screenshot_timeout`.
+After the product region appears, element capture has up to five seconds per
+attempt within the campaign deadline. On a capture timeout, the browser checks
+the product region again and retries once if time remains. If capture still
+times out, the journey reports `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
 
@@ -598,11 +600,16 @@ The first turn saves the fresh-chat and hire intents after the editor contains
 the request and Send is ready. Both writes must finish before the click. Chat
 navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
 if the browser cannot open the chat.
+After navigation, each handoff allows up to 30 seconds for the rich editor to
+become visible while chat history loads, bounded by the campaign deadline.
 For each delegated task, the journey saves its creation intent after the exact
 mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
 intent save stops the send. Once submission can occur, the intent remains subject
 to the existing creation-receipt and uncertain-outcome cleanup checks.
+An unexpected browser failure during delegation writes
+`private-stories/hire-delegate-reuse/hire-handoff-failure.json` with the operation
+and a fixed failure category. The receipt excludes browser errors, selectors, and draft text.
 A journey failure from a hosted API call keeps its fixed code, such as
 `api_status_500` or `api_request_failed`; other errors stay
 `journey_operation_failed`.

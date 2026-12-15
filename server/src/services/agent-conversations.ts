@@ -658,7 +658,7 @@ export async function heldConversationComments(
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
-  issue: { id: string; companyId: string; conversationAgentId: string | null },
+  issue: { id: string; companyId: string; conversationAgentId: string | null; projectId?: string | null },
   enqueue: (
     agentId: string,
     options: {
@@ -717,6 +717,7 @@ export async function deliverConversationComments(
             payload: { issueId: issue.id, commentId: comment.id },
             contextSnapshot: {
               issueId: issue.id,
+              ...(issue.projectId ? { projectId: issue.projectId } : {}),
               taskKey: issue.id,
               commentId: comment.id,
               wakeCommentId: comment.id,

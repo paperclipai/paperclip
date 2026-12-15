@@ -1,6 +1,7 @@
 import { markCloudBootstrapReady, measureCloudBootstrapPhase, observeCloudBootstrapHealth } from "../services/cloud-bootstrap-diagnostics.js";
 import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { localOperatorCredential } from "../middleware/local-operator-credential.js";
 import { Router } from "express";
 import { onboardingModels } from "../services/onboarding-models.js";
 import type { Db } from "@paperclipai/db";
@@ -255,6 +256,10 @@ export function healthRoutes(
     // fuller-detail fetch. Omitted entirely when nothing is hidden, so
     // deployments without the env var keep today's byte-identical responses.
     const hiddenSettings = [...getHiddenSettings(runtimeEnv)];
+    // A local board that requires the operator credential tells a browser
+    // without it how to sign in, instead of failing every request.
+    const operatorSignIn = opts.deploymentMode === "local_trusted" && actorType !== "board"
+      && localOperatorCredential().required ? { localOperatorSignInRequired: true } : {};
     // serverInfo (git SHA + process start) rides on the full-details responses
     // only, so it reaches board/agent actors in authenticated mode or any caller
     // in local_trusted dev — never anonymous authenticated callers. The
@@ -292,6 +297,7 @@ export function healthRoutes(
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
+              ...operatorSignIn,
             }
           : {
               status: healthStatus,
@@ -299,6 +305,7 @@ export function healthRoutes(
               commit,
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
+              ...operatorSignIn,
             },
       );
       return;
@@ -317,6 +324,7 @@ export function healthRoutes(
         warmStandby: true,
         ...(cloud ? { cloud } : {}),
         ...(hiddenSettings.length ? { hiddenSettings } : {}),
+        ...operatorSignIn,
       });
       return;
     }
@@ -344,74 +352,82 @@ export function healthRoutes(
       return;
     }
 
-    let bootstrapStatus: "ready" | "bootstrap_pending" = "ready";
-    let bootstrapInviteActive = false;
-    // Cloud-managed instances have no first-admin concept: the control
-    // plane owns identity and its trusted-header users are deliberately
-    // never instance_admin, so the role-count gate below would report
-    // bootstrap_pending forever and lock every managed tenant out at the
-    // claim screen. Self-hosted deployments (neither canonical managed signal)
-    // are unaffected.
-    if (opts.deploymentMode === "authenticated" && !isCloudManagedInstance(runtimeEnv)) {
-      const roleCount = await db
-        .select({ count: count() })
-        .from(instanceUserRoles)
-        .where(sql`${instanceUserRoles.role} = 'instance_admin'`)
-        .then((rows) => Number(rows[0]?.count ?? 0));
-      bootstrapStatus = roleCount > 0 ? "ready" : "bootstrap_pending";
-
-      if (bootstrapStatus === "bootstrap_pending") {
-        const now = new Date();
-        const inviteCount = await db
-          .select({ count: count() })
-          .from(invites)
-          .where(
-            and(
-              eq(invites.inviteType, "bootstrap_ceo"),
-              isNull(invites.revokedAt),
-              isNull(invites.acceptedAt),
-              gt(invites.expiresAt, now),
-            ),
-          )
-          .then((rows) => Number(rows[0]?.count ?? 0));
-        bootstrapInviteActive = inviteCount > 0;
-      }
-    }
-
     const persistedDevServerStatus = readPersistedDevServerStatus();
-    let devServer: ReturnType<typeof toDevServerHealthStatus> | undefined;
-    if (exposeDevServerDetails && persistedDevServerStatus && typeof (db as { select?: unknown }).select === "function") {
-      const instanceSettings = instanceSettingsService(db);
-      const experimentalSettings = await measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental());
-      const activeRunCount = await db
-        .select({ count: count() })
-        .from(heartbeatRuns)
-        .where(inArray(heartbeatRuns.status, ["queued", "running"]))
-        .then((rows) => Number(rows[0]?.count ?? 0));
 
-      devServer = toDevServerHealthStatus(persistedDevServerStatus, {
-        autoRestartEnabled: experimentalSettings.autoRestartDevServerWhenIdle ?? false,
-        activeRunCount,
-      });
-    }
-
-    const workspaceReadiness = exposeWorkspaceReadiness
-      ? await measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
-          logger.warn({ err: error }, "workspace readiness probe failed");
-          return null;
-        })
-      : null;
-
-    const databaseBackup = opts.databaseBackupHealth
-      ? await measureCloudBootstrapPhase("health.details", () => inspectDatabaseBackupHealth(opts.databaseBackupHealth!))
-      : undefined;
+    const [{ bootstrapStatus, bootstrapInviteActive }, devServer, workspaceReadiness, databaseBackup, nativeRecovery] =
+      await Promise.all([
+        // Cloud-managed instances have no first-admin concept: the control
+        // plane owns identity and its trusted-header users are deliberately
+        // never instance_admin, so the role-count gate below would report
+        // bootstrap_pending forever and lock every managed tenant out at the
+        // claim screen. Self-hosted deployments (neither canonical managed signal)
+        // are unaffected.
+        (async (): Promise<{
+          bootstrapStatus: "ready" | "bootstrap_pending";
+          bootstrapInviteActive: boolean;
+        }> => {
+          if (opts.deploymentMode !== "authenticated" || isCloudManagedInstance(runtimeEnv)) {
+            return { bootstrapStatus: "ready", bootstrapInviteActive: false };
+          }
+          const roleCount = await db
+            .select({ count: count() })
+            .from(instanceUserRoles)
+            .where(sql`${instanceUserRoles.role} = 'instance_admin'`)
+            .then((rows) => Number(rows[0]?.count ?? 0));
+          const status = roleCount > 0 ? "ready" : "bootstrap_pending";
+          if (status !== "bootstrap_pending") {
+            return { bootstrapStatus: status, bootstrapInviteActive: false };
+          }
+          const now = new Date();
+          const inviteCount = await db
+            .select({ count: count() })
+            .from(invites)
+            .where(
+              and(
+                eq(invites.inviteType, "bootstrap_ceo"),
+                isNull(invites.revokedAt),
+                isNull(invites.acceptedAt),
+                gt(invites.expiresAt, now),
+              ),
+            )
+            .then((rows) => Number(rows[0]?.count ?? 0));
+          return { bootstrapStatus: status, bootstrapInviteActive: inviteCount > 0 };
+        })(),
+        (async (): Promise<ReturnType<typeof toDevServerHealthStatus> | undefined> => {
+          if (!exposeDevServerDetails || !persistedDevServerStatus || typeof (db as { select?: unknown }).select !== "function") {
+            return undefined;
+          }
+          const instanceSettings = instanceSettingsService(db);
+          const [experimentalSettings, activeRunCount] = await Promise.all([
+            measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental()),
+            db
+              .select({ count: count() })
+              .from(heartbeatRuns)
+              .where(inArray(heartbeatRuns.status, ["queued", "running"]))
+              .then((rows) => Number(rows[0]?.count ?? 0)),
+          ]);
+          return toDevServerHealthStatus(persistedDevServerStatus, {
+            autoRestartEnabled: experimentalSettings.autoRestartDevServerWhenIdle ?? false,
+            activeRunCount,
+          });
+        })(),
+        exposeWorkspaceReadiness
+          ? measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
+              logger.warn({ err: error }, "workspace readiness probe failed");
+              return null;
+            })
+          : Promise.resolve(null),
+        opts.databaseBackupHealth
+          ? measureCloudBootstrapPhase("health.details", () => inspectDatabaseBackupHealth(opts.databaseBackupHealth!))
+          : Promise.resolve(undefined),
+        exposeFullDetails
+          ? measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
+              logger.warn({ err: error }, "native recovery health summary failed");
+              return {};
+            })
+          : Promise.resolve(undefined),
+      ]);
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
-    const nativeRecovery = exposeFullDetails
-      ? await measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
-          logger.warn({ err: error }, "native recovery health summary failed");
-          return {};
-        })
-      : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
     if (!exposeFullDetails) {
@@ -435,6 +451,7 @@ export function healthRoutes(
         ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
         ...(cloud ? { cloud } : {}),
         ...(hiddenSettings.length ? { hiddenSettings } : {}),
+        ...operatorSignIn,
       });
       return;
     }
@@ -464,6 +481,7 @@ export function healthRoutes(
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
       ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
+      ...operatorSignIn,
     });
   }));
 

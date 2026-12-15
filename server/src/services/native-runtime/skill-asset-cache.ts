@@ -18,17 +18,21 @@ const cacheKey = (source: string) => `${resolvePaperclipInstanceRoot()}:${source
  * identities before reusing the content-addressed native asset reference. */
 export async function cachedSkillAsset(source: string): Promise<NativeRuntimeAssetReference | null> {
   const cached = entries.get(cacheKey(source));
-  if (!cached || !await verifyFileManifest(source, cached.manifest)) return null;
-  return withRuntimeAssetUse(cached.bundle.digest, async () => {
-    const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${cached.bundle.digest}.json`);
-    const manifest = await fs.readFile(manifestPath).catch(() => null);
-    if (!manifest || !(await fs.lstat(cached.bundle.rootPath).catch(() => null))?.isDirectory()) return null;
-    if (createHash("sha256").update(manifest).digest("hex") !== cached.bundle.manifestDigest
-      || !await verifyFileManifest(cached.bundle.rootPath, cached.manifest)) {
-      return null;
-    }
-    return cached.bundle;
-  });
+  if (!cached) return null;
+  const [sourceValid, bundleValid] = await Promise.all([
+    verifyFileManifest(source, cached.manifest),
+    withRuntimeAssetUse(cached.bundle.digest, async () => {
+      const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${cached.bundle.digest}.json`);
+      const [manifest, rootStat] = await Promise.all([
+        fs.readFile(manifestPath).catch(() => null),
+        fs.lstat(cached.bundle.rootPath).catch(() => null),
+      ]);
+      if (!manifest || !rootStat?.isDirectory()) return false;
+      if (createHash("sha256").update(manifest).digest("hex") !== cached.bundle.manifestDigest) return false;
+      return verifyFileManifest(cached.bundle.rootPath, cached.manifest);
+    }),
+  ]);
+  return sourceValid && bundleValid ? cached.bundle : null;
 }
 
 export function rememberSkillAsset(source: string, manifest: FileManifestEntry[], bundle: NativeRuntimeAssetReference) {

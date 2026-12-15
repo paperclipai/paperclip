@@ -21,6 +21,7 @@ export function buildParticipationCutoffCtes(params: {
       seed_top AS MATERIALIZED (
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
@@ -34,7 +35,7 @@ export function buildParticipationCutoffCtes(params: {
             COALESCE(ll.latest_log_at, to_timestamp(0))
           ) AS canonical_at
         FROM (
-          SELECT id, updated_at, completed_at, status, priority_rank, archived_at
+          SELECT id, parent_id, updated_at, completed_at, status, priority_rank, archived_at
           FROM eligible
           WHERE archived_at IS NULL
           ORDER BY updated_at DESC, id DESC
@@ -97,6 +98,7 @@ export function buildParticipationCutoffCtes(params: {
       seed_top AS MATERIALIZED (
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
@@ -110,15 +112,15 @@ export function buildParticipationCutoffCtes(params: {
             COALESCE(ll.latest_log_at, to_timestamp(0))
           ) AS canonical_at
         FROM (
-          SELECT id, updated_at, completed_at, status, priority_rank, archived_at
+          SELECT id, parent_id, updated_at, completed_at, status, priority_rank, archived_at
           FROM eligible
           WHERE archived_at IS NULL
             AND (SELECT boundary_rank FROM priority_bounds) IS NOT NULL
             AND priority_rank < (SELECT boundary_rank FROM priority_bounds)
           UNION ALL
-          SELECT id, updated_at, completed_at, status, priority_rank, archived_at
+          SELECT id, parent_id, updated_at, completed_at, status, priority_rank, archived_at
           FROM (
-            SELECT id, updated_at, completed_at, status, priority_rank, archived_at
+            SELECT id, parent_id, updated_at, completed_at, status, priority_rank, archived_at
             FROM eligible
             WHERE archived_at IS NULL
               AND priority_rank = (SELECT boundary_rank FROM priority_bounds)
@@ -164,6 +166,7 @@ export function buildParticipationCutoffCtes(params: {
     seed_top AS MATERIALIZED (
       SELECT
         e.id,
+        e.parent_id,
         e.updated_at,
         e.completed_at,
         e.status,

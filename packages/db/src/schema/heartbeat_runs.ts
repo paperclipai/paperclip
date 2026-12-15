@@ -367,5 +367,15 @@ export const heartbeatRuns = pgTable(
       .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
       .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
+    companyBoundIssueUpdatedIdx: index("heartbeat_runs_company_bound_issue_updated_idx")
+      .on(
+        table.companyId,
+        sql`(coalesce(${table.nativeIssueId}::text, ${table.issueId}::text, case when jsonb_typeof(${table.contextSnapshot}->'issueId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'issueId'), '') end, case when jsonb_typeof(${table.contextSnapshot}->'taskId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'taskId'), '') end))`,
+        table.updatedAt.desc(),
+      )
+      .where(
+        sql`coalesce(${table.nativeIssueId}::text, ${table.issueId}::text, case when jsonb_typeof(${table.contextSnapshot}->'issueId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'issueId'), '') end, case when jsonb_typeof(${table.contextSnapshot}->'taskId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'taskId'), '') end) is not null`,
+      )
+      .concurrently(),
   }),
 );

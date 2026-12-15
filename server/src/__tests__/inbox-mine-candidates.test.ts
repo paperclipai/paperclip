@@ -799,9 +799,10 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
       );
       expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
-      expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      const phase1Query = captured.queries.find((q) => q.query.includes("remaining_probe AS MATERIALIZED"));
+      expect(phase1Query).toBeDefined();
       expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
-      expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
+      expect(phase1Query!.query.includes("LEFT JOIN LATERAL")).toBe(false);
 
       // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
       const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];

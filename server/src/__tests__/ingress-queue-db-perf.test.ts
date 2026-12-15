@@ -1,0 +1,453 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agentWakeupRequests,
+  agents,
+  applyPendingMigrations,
+  companies,
+  createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns,
+  issues,
+  nativeRunFinalizations,
+  projects,
+} from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { healthRoutes } from "../routes/health.js";
+import { deliverConversationComments } from "../services/agent-conversations.js";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { nativeRestartRecoverySummary } from "../services/native-runtime/native-restart-recovery.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INGRESS_QUEUE_DB_TEST_DATABASE_URL");
+const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+
+describe("GET /health parallel query execution and auth redaction", () => {
+  it("runs bootstrap admin check and native recovery summary concurrently", async () => {
+    const events: string[] = [];
+    let releaseRoleQuery!: () => void;
+    let releaseRecoveryQuery!: () => void;
+    const roleGate = new Promise<void>((resolve) => {
+      releaseRoleQuery = resolve;
+    });
+    const recoveryGate = new Promise<void>((resolve) => {
+      releaseRecoveryQuery = resolve;
+    });
+
+    let selectCalls = 0;
+    const fakeDb = {
+      execute: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+      select: vi.fn(() => {
+        selectCalls += 1;
+        const callIndex = selectCalls;
+        return {
+          from: () => ({
+            where: () => {
+              if (callIndex === 1) {
+                events.push("role:start");
+                const p = roleGate.then(() => {
+                  events.push("role:end");
+                  return [{ count: 1 }];
+                });
+                return p;
+              }
+              return {
+                groupBy: () => {
+                  events.push("recovery:start");
+                  return recoveryGate.then(() => {
+                    events.push("recovery:end");
+                    return [{ state: "blocked", count: 7 }];
+                  });
+                },
+              };
+            },
+          }),
+        };
+      }),
+    };
+
+    const app = express();
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: { type: string } }).actor = { type: "board" };
+      next();
+    });
+    app.use(
+      "/health",
+      healthRoutes(fakeDb as never, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "private",
+        authReady: true,
+        companyDeletionEnabled: true,
+        runtimeEnv: {},
+      }),
+    );
+
+    const pending = request(app).get("/health").then((res) => res);
+    await vi.waitFor(() => {
+      expect(events).toContain("role:start");
+      expect(events).toContain("recovery:start");
+    });
+    // Both queries started before either resolved — proving parallel execution.
+    expect(events).toEqual(["role:start", "recovery:start"]);
+
+    releaseRoleQuery();
+    releaseRecoveryQuery();
+
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(res.body.bootstrapStatus).toBe("ready");
+    expect(res.body.nativeRecovery).toEqual({ blocked: 7 });
+  });
+
+  it("keeps nativeRecovery redacted for unauthenticated callers in authenticated mode", async () => {
+    const select = vi.fn(() => ({
+      from: () => ({
+        where: () => Promise.resolve([{ count: 1 }]),
+      }),
+    }));
+    const fakeDb = {
+      execute: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+      select,
+    };
+
+    const app = express();
+    app.use(
+      "/health",
+      healthRoutes(fakeDb as never, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "private",
+        authReady: true,
+        companyDeletionEnabled: true,
+        runtimeEnv: {},
+      }),
+    );
+
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body.nativeRecovery).toBeUndefined();
+    expect(res.body.bootstrapStatus).toBe("ready");
+    expect(select).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe.skipIf(!support.supported)("native_run_finalizations partial indexes and conversation projectId propagation", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const createdCompanyIds: string[] = [];
+
+  async function cleanupCompanyData(companyId: string) {
+    await db.execute(sql`DELETE FROM native_run_finalizations WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM issue_comments WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM heartbeat_runs WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM agent_wakeup_requests WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM issues WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM projects WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM agents WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM companies WHERE id = ${companyId}::uuid`);
+  }
+
+  beforeAll(async () => {
+    if (externalDatabaseUrl) await applyPendingMigrations(externalDatabaseUrl);
+    database = externalDatabaseUrl
+      ? { connectionString: externalDatabaseUrl, cleanup: async () => {} }
+      : await startEmbeddedPostgresTestDatabase("ingress-queue-db-perf-");
+    db = createDb(database.connectionString, { maxConnections: 4 });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    try {
+      for (const companyId of createdCompanyIds) {
+        await cleanupCompanyData(companyId).catch(() => {});
+      }
+    } finally {
+      await db?.$client.end();
+      await database?.cleanup();
+    }
+  });
+
+  it("uses partial indexes for nativeRestartRecoverySummary and controller-instance-lease probes", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const activeBootId = randomUUID();
+    const activeLeaseOwner = `native-executor:${randomUUID()}`;
+    const baselineSummary = await nativeRestartRecoverySummary(db);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Index Proof Co",
+      issuePrefix: `IP${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Index Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Index proof issue",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+
+    // Seed 2,000 settled committed rows (recovery_state NULL, lease_owner NULL)
+    // plus a small set of recovery/active rows so Postgres planner evaluates realistic selectivity.
+    const totalRows = 2_000;
+    const runValues = Array.from({ length: totalRows }, () => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      scopeKind: "issue" as const,
+      issueId,
+      nativeIssueId: issueId,
+      status: "succeeded",
+      runtimeMode: "native",
+    }));
+
+    const chunkSize = 500;
+    for (let i = 0; i < runValues.length; i += chunkSize) {
+      await db.insert(heartbeatRuns).values(runValues.slice(i, i + chunkSize));
+    }
+
+    const finalizationValues = runValues.map((run, idx) => ({
+      runId: run.id,
+      companyId,
+      issueId,
+      phase: idx < 5 ? "observed" : "committed",
+      recoveryState: idx < 3 ? "blocked" : idx === 3 ? "awaiting_evidence" : null,
+      controllerBootId: idx < 2 ? activeBootId : randomUUID(),
+      leaseOwner: idx === 0 ? activeLeaseOwner : null,
+      leaseHolder: idx === 0 ? { token: activeLeaseOwner, bootId: activeBootId } : null,
+    }));
+
+    for (let i = 0; i < finalizationValues.length; i += chunkSize) {
+      await db.insert(nativeRunFinalizations).values(finalizationValues.slice(i, i + chunkSize));
+    }
+
+    await db.execute(sql`ANALYZE native_run_finalizations`);
+
+    // 1. nativeRestartRecoverySummary uses native_run_finalizations_recovery_state_idx
+    const { result: summary, queries: summaryQueries } = await captureClientQueries(db, () =>
+      nativeRestartRecoverySummary(db),
+    );
+    expect(summary.blocked).toBe((baselineSummary.blocked ?? 0) + 3);
+    expect(summary.awaiting_evidence).toBe((baselineSummary.awaiting_evidence ?? 0) + 1);
+    const summaryQuery = summaryQueries.find((q) => q.query.includes("native_run_finalizations"));
+    expect(summaryQuery).toBeDefined();
+    const summaryPlan = await explainGenericPlan(db, summaryQuery!);
+    expect(summaryPlan.some((node) => node.index === "native_run_finalizations_recovery_state_idx")).toBe(true);
+    expect(summaryPlan.some((node) => node.type === "Seq Scan" && node.relation === "native_run_finalizations")).toBe(false);
+
+    // 2. controller-instance-lease active controller_boot_id probe uses partial index
+    const bootPlan = await explainGenericPlan(db, {
+      query: `select 1 from native_run_finalizations where controller_boot_id = $1 and phase not in ('committed', 'terminal_failure', 'applied') limit 1`,
+      params: [activeBootId],
+    });
+    expect(bootPlan.some((node) => node.index === "native_run_finalizations_active_controller_boot_idx")).toBe(true);
+    expect(bootPlan.some((node) => node.type === "Seq Scan" && node.relation === "native_run_finalizations")).toBe(false);
+
+    // 3. controller-instance-lease active lease_owner probe uses partial index
+    const leasePlan = await explainGenericPlan(db, {
+      query: `select 1 from native_run_finalizations where lease_owner is not null and lease_holder->>'token' = lease_owner and lease_holder->>'bootId' = $1 limit 1`,
+      params: [activeBootId],
+    });
+    expect(leasePlan.some((node) => node.index === "native_run_finalizations_active_lease_owner_idx")).toBe(true);
+    expect(leasePlan.some((node) => node.type === "Seq Scan" && node.relation === "native_run_finalizations")).toBe(false);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("propagates projectId in deliverConversationComments contextSnapshot", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const projectId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Conv Project Co",
+      issuePrefix: `CP${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Chat Project",
+      status: "in_progress",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Chat Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      title: "Agent Chat",
+      status: "todo",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: userId,
+      conversationState: "active",
+    });
+    await db.execute(sql`
+      INSERT INTO issue_comments (id, company_id, issue_id, author_user_id, author_type, client_request_id, body)
+      VALUES (${randomUUID()}::uuid, ${companyId}::uuid, ${issueId}::uuid, ${userId}, 'user', ${`req-${randomUUID()}`}, 'hello fast path')
+    `);
+
+    const enqueued: Array<{ agentId: string; contextSnapshot: Record<string, unknown> }> = [];
+    const outcome = await deliverConversationComments(
+      db,
+      { id: issueId, companyId, conversationAgentId: agentId, projectId },
+      async (targetAgentId, options) => {
+        enqueued.push({ agentId: targetAgentId, contextSnapshot: options.contextSnapshot });
+        await db.insert(agentWakeupRequests).values({
+          companyId,
+          agentId: targetAgentId,
+          source: options.source,
+          triggerDetail: options.triggerDetail,
+          reason: options.reason,
+          payload: options.payload,
+          status: "queued",
+          requestedByActorType: options.requestedByActorType,
+          requestedByActorId: options.requestedByActorId,
+          idempotencyKey: options.idempotencyKey,
+        });
+      },
+    );
+
+    expect(outcome).toBe("delivered");
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.contextSnapshot.projectId).toBe(projectId);
+    expect(enqueued[0]?.contextSnapshot.issueId).toBe(issueId);
+
+    const [wake] = await db
+      .select({ idempotencyKey: agentWakeupRequests.idempotencyKey })
+      .from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
+    expect(wake?.idempotencyKey).toMatch(/^conversation-comment:/);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("deduplicates agent, invokability, and issue lock updates while keeping dependency checks fresh at claim time", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const wakeId = randomUUID();
+    const runId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Claim Dedup Co",
+      issuePrefix: `CD${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Claim Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Claim dedup issue",
+      status: "todo",
+      assigneeAgentId: agentId,
+      createdByUserId: userId,
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId,
+      agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      status: "queued",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      runId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      invocationSource: "on_demand",
+      triggerDetail: "manual",
+      status: "queued",
+      responsibleUserId: userId,
+      wakeupRequestId: wakeId,
+      contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_commented" },
+    });
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent!);
+    deps.issuesSvc.listDependencyReadiness.mockResolvedValue(
+      new Map([[issueId, {
+        issueId,
+        isDependencyReady: true,
+        blockerIssueIds: [],
+        unresolvedBlockerCount: 0,
+        unresolvedBlockerIssueIds: [],
+        pendingFinalizeBlockerIssueIds: [],
+        allBlockersDone: true,
+      }]]),
+    );
+    const queue = createHeartbeatQueue(db, deps);
+
+    const { result: claimed, queries } = await captureClientQueries(db, () =>
+      queue.startNextQueuedRunForAgent(agentId),
+    );
+
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.id).toBe(runId);
+    expect(claimed[0]?.status).toBe("running");
+    expect(claimed[0]?.startedAt).toBeInstanceOf(Date);
+    expect(deps.executeRun).toHaveBeenCalledWith(runId);
+
+    // Deduplication assertions:
+    // 1. Agent fetched once in claimQueuedRunsForAgent and reused in claimQueuedRun + post-claim.
+    expect(deps.getAgent).toHaveBeenCalledTimes(1);
+    // 2. Invokability evaluated from the single listCompanyAgentOrgRows call, not a redundant getAgentInvokability call.
+    expect(deps.getAgentInvokability).toHaveBeenCalledTimes(0);
+    // 3. Dependency readiness is checked fresh at claim time (once for batch ordering, once in claimQueuedRun).
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
+    // 4. Issue execution lock stamped once inside the claim transaction (no redundant post-claim UPDATE issues).
+    const issueUpdates = queries.filter((q) => /^\s*update\s+"issues"\s+set/i.test(q.query));
+    expect(issueUpdates.length).toBeLessThanOrEqual(1);
+
+    // Verify durable DB state preserves atomic issue execution lock.
+    const [updatedIssue] = await db
+      .select({ executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+    expect(updatedIssue?.executionRunId).toBe(runId);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+});
