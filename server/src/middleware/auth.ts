@@ -109,6 +109,29 @@ function loadAgentAuthentication(db: Db, agentId: string) {
   return agentAuthenticationStatement(db).execute({ agentId }).then((rows) => rows[0] ?? null);
 }
 
+export function agentApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
+  return db
+    .select({
+      id: agentApiKeys.id,
+      agentId: agentApiKeys.agentId,
+      companyId: agentApiKeys.companyId,
+      responsibleUserId: agentApiKeys.responsibleUserId,
+      scopeConfig: agentApiKeys.scopeConfig,
+      expiresAt: agentApiKeys.expiresAt,
+      revokedAt: agentApiKeys.revokedAt,
+      agentRecord: sql<{ companyId: string; status: string; lifecycleHolds: string[] | null } | null>`(select jsonb_build_object('companyId', ${agents.companyId}, 'status', ${agents.status}, 'lifecycleHolds', ${agents.lifecycleHolds}) from ${agents} where ${agents.id} = ${agentApiKeys.agentId})`,
+    })
+    .from(agentApiKeys)
+    .where(and(eq(agentApiKeys.keyHash, keyHash), isNull(agentApiKeys.revokedAt)));
+}
+
+const agentApiKeyAuthenticationStatement = preparedStatement((db) =>
+  agentApiKeyAuthenticationQuery(db, sql.placeholder("keyHash")).prepare("agent_api_key_authentication"),
+);
+
+const AGENT_API_KEY_TOUCH_DEBOUNCE_MS = 60_000;
+const AGENT_API_KEY_TOUCH_CACHE_MAX = 1_000;
+
 export function responsibleUserMembershipsQuery(db: Db, input: { companyId: Bound<string>; userId: Bound<string> }) {
   return db
     .select({
@@ -293,6 +316,57 @@ const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
+  const touchedAgentApiKeys = new Map<string, { completedAt: number | null; inFlight: Promise<void> | null }>();
+  const pruneTouchedAgentApiKeys = (nowMs: number) => {
+    for (const [id, entry] of touchedAgentApiKeys) {
+      if (!entry.inFlight && entry.completedAt !== null && entry.completedAt <= nowMs - AGENT_API_KEY_TOUCH_DEBOUNCE_MS) {
+        touchedAgentApiKeys.delete(id);
+      }
+    }
+    while (touchedAgentApiKeys.size > AGENT_API_KEY_TOUCH_CACHE_MAX) {
+      const oldestId = touchedAgentApiKeys.keys().next().value;
+      if (!oldestId) break;
+      touchedAgentApiKeys.delete(oldestId);
+    }
+  };
+  const touchAgentApiKeyInBackground = (keyId: string) => {
+    const nowMs = Date.now();
+    pruneTouchedAgentApiKeys(nowMs);
+    const cached = touchedAgentApiKeys.get(keyId);
+    if (cached?.inFlight) return;
+    if (
+      cached?.completedAt !== null &&
+      cached?.completedAt !== undefined &&
+      cached.completedAt > nowMs - AGENT_API_KEY_TOUCH_DEBOUNCE_MS
+    ) {
+      return;
+    }
+    const finish = beginIdleTrackedWork();
+    const inFlight = db
+      .update(agentApiKeys)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(agentApiKeys.id, keyId))
+      .then(() => {
+        touchedAgentApiKeys.delete(keyId);
+        touchedAgentApiKeys.set(keyId, { completedAt: Date.now(), inFlight: null });
+        pruneTouchedAgentApiKeys(Date.now());
+      })
+      .catch((err) => {
+        if (touchedAgentApiKeys.get(keyId)?.inFlight === inFlight) touchedAgentApiKeys.delete(keyId);
+        logger.warn({ err, keyId }, "Failed to update agent API key lastUsedAt");
+      })
+      .finally(finish);
+    touchedAgentApiKeys.set(keyId, { completedAt: null, inFlight });
+  };
+  const touchBoardApiKeyInBackground = (keyId: string) => {
+    const finish = beginIdleTrackedWork();
+    void boardAuth
+      .touchBoardApiKey(keyId)
+      .catch((err) => {
+        logger.warn({ err, keyId }, "Failed to update board API key lastUsedAt");
+      })
+      .finally(finish);
+  };
   const localBoundary = opts.deploymentMode === "local_trusted"
     ? opts.localAgentProcessBoundary === undefined ? localAgentProcessBoundary() : opts.localAgentProcessBoundary
     : null;
@@ -404,49 +478,48 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     }
 
     const verifiedClaims = verifyLocalAgentJwt(token);
-    const boardKey = verifiedClaims ? null : await boardAuth.findBoardApiKeyByToken(token);
-    if (boardKey) {
-      const access = await boardAuth.resolveBoardAccess(boardKey.userId);
-      if (access.user) {
-        await boardAuth.touchBoardApiKey(boardKey.id);
-        const scopedCompanyIds = boardKey.companyId
-          ? access.companyIds.filter((id) => id === boardKey.companyId)
-          : access.companyIds;
-        const scopedMemberships = boardKey.companyId
-          ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
-          : access.memberships;
-        const hasKeyRestriction = Boolean(
-          boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
-        );
-        req.actor = {
-          type: "board",
-          userId: boardKey.userId,
-          userName: access.user?.name ?? null,
-          userEmail: access.user?.email ?? null,
-          companyIds: scopedCompanyIds,
-          memberships: scopedMemberships,
-          isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
-          ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
-          keyId: boardKey.id,
-          keyCompanyId: boardKey.companyId ?? null,
-          keyLockedProfile: boardKey.lockedProfile ?? null,
-          keyScopes: boardKey.scopes ?? null,
-          runId: runIdHeader || undefined,
-          source: "board_key",
-        };
-        if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
-          _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
-        }
-        next();
-        return;
+    const skipBoardKeyLookup = Boolean(verifiedClaims) || (token.startsWith("pcp_") && !token.startsWith("pcp_board_"));
+    const authenticatedBoardKey = skipBoardKeyLookup ? null : await boardAuth.authenticateBoardApiKey(token);
+    if (authenticatedBoardKey) {
+      const { key: boardKey, access } = authenticatedBoardKey;
+      touchBoardApiKeyInBackground(boardKey.id);
+      const scopedCompanyIds = boardKey.companyId
+        ? access.companyIds.filter((id) => id === boardKey.companyId)
+        : access.companyIds;
+      const scopedMemberships = boardKey.companyId
+        ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
+        : access.memberships;
+      const hasKeyRestriction = Boolean(
+        boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
+      );
+      req.actor = {
+        type: "board",
+        userId: boardKey.userId,
+        userName: access.user.name ?? null,
+        userEmail: access.user.email ?? null,
+        companyIds: scopedCompanyIds,
+        memberships: scopedMemberships,
+        isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
+        ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
+        keyId: boardKey.id,
+        keyCompanyId: boardKey.companyId ?? null,
+        keyLockedProfile: boardKey.lockedProfile ?? null,
+        keyScopes: boardKey.scopes ?? null,
+        runId: runIdHeader || undefined,
+        source: "board_key",
+      };
+      if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
+        _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
       }
+      next();
+      return;
     }
 
-    const key = verifiedClaims ? null : await db
-      .select()
-      .from(agentApiKeys)
-      .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
-      .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
+    const key = verifiedClaims
+      ? null
+      : await agentApiKeyAuthenticationStatement(db)
+          .execute({ keyHash: hashToken(token) })
+          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
 
     if (!key) {
       const claims = verifiedClaims;
@@ -455,7 +528,18 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const hasRunIdMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const [agentRecord, identityRuns] = hasRunIdMismatch
+        ? [await loadAgentAuthentication(db, claims.sub), [] as Awaited<ReturnType<typeof loadAgentRunAuthentication>>]
+        : await Promise.all([
+            loadAgentAuthentication(db, claims.sub),
+            loadAgentRunAuthentication(db, {
+              runId: claims.run_id,
+              companyId: claims.company_id,
+              agentId: claims.sub,
+            }),
+          ]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -475,8 +559,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (hasRunIdMismatch && normalizedRunIdHeader) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -495,11 +578,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
+      const [identityRun] = identityRuns;
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
@@ -567,12 +646,10 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    await db
-      .update(agentApiKeys)
-      .set({ lastUsedAt: new Date() })
-      .where(eq(agentApiKeys.id, key.id));
-
-    const agentRecord = await loadAgentAuthentication(db, key.agentId);
+    const agentRecord = key.agentRecord === undefined
+      ? await loadAgentAuthentication(db, key.agentId)
+      : key.agentRecord;
+    touchAgentApiKeyInBackground(key.id);
 
     if (!agentRecord || agentRecord.companyId !== key.companyId) {
       next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
