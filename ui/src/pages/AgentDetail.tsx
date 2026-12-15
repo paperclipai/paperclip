@@ -46,7 +46,12 @@ import { agentDisplayAdapterType, getAdapterDisplay } from "../adapters/adapter-
 import { adapterLabels, roleLabels, help } from "../components/agent-config-primitives";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useAdapterCapabilities } from "@/adapters/use-adapter-capabilities";
-import { MarkdownEditor } from "../components/MarkdownEditor";
+import {
+  AgentInstructionFileView,
+  classifyInstructionFile,
+  isSvgInstructionFile,
+  preloadMarkdownEditor,
+} from "./agent-detail/AgentInstructionFileView";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
 import { AgentPausePill, AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
@@ -207,21 +212,6 @@ function formatOrgChainHealthPath(agent: AgentDetailRecord) {
   return agent.orgChainHealth?.fullChain
     .map((entry) => `${entry.name}${entry.status !== "active" && entry.status !== "idle" ? ` (${entry.status})` : ""}`)
     .join(" -> ") ?? agent.name;
-}
-
-function isMarkdown(pathValue: string) {
-  return pathValue.toLowerCase().endsWith(".md");
-}
-
-function shouldUseMarkdownInstructionsEditor(input: {
-  selectedFileExists: boolean;
-  selectedPath: string;
-  detail?: { markdown?: boolean } | null;
-  summary?: { markdown?: boolean } | null;
-}) {
-  const metadataMarkdown = input.detail?.markdown ?? input.summary?.markdown;
-  if (typeof metadataMarkdown === "boolean") return metadataMarkdown;
-  return isMarkdown(input.selectedPath);
 }
 
 export const DISCARD_AGENT_CONFIG_CHANGES_MESSAGE = "Discard unsaved agent configuration changes?";
@@ -523,7 +513,7 @@ export function AgentDetail() {
   const { data: allAgents } = useQuery({
     queryKey: queryKeys.agents.list(resolvedCompanyId!),
     queryFn: () => agentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId,
+    enabled: !!resolvedCompanyId && needsOverviewData,
   });
 
   const { data: skillSnapshot } = useQuery({
@@ -1947,7 +1937,11 @@ export function PromptsTab({
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { isMobile } = useSidebar();
-  const [selectedFile, setSelectedFileState] = useState<string>("AGENTS.md");
+  const initialEntryFile = useMemo(() => {
+    const configured = (agent.adapterConfig as Record<string, unknown> | undefined)?.instructionsEntryFile;
+    return typeof configured === "string" && configured.trim().length > 0 ? configured.trim() : "AGENTS.md";
+  }, [agent.adapterConfig]);
+  const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
   const [instructionMode, setInstructionMode] = useState<"edit" | "raw">("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
@@ -2002,7 +1996,7 @@ export function PromptsTab({
 
   useEffect(() => {
     editorInteractedRef.current = false;
-    setSelectedFile("AGENTS.md");
+    setSelectedFile(initialEntryFile);
     setInstructionMode("raw");
     setShowFilePanel(false);
     setDraft(null);
@@ -2016,7 +2010,7 @@ export function PromptsTab({
     setAwaitingRefresh(false);
     lastFileVersionRef.current = null;
     externalBundleRef.current = null;
-  }, [agent.id]);
+  }, [agent.id, initialEntryFile, setSelectedFile]);
 
   const getCapabilities = useAdapterCapabilities();
   const isLocal = getCapabilities(agent.adapterType).supportsInstructionsBundle;
@@ -2025,7 +2019,7 @@ export function PromptsTab({
     queryKey: queryKeys.agents.instructionsBundle(agent.id),
     queryFn: () => agentsApi.instructionsBundle(agent.id, companyId),
     enabled: Boolean(companyId && isLocal),
-    refetchInterval: draft === null ? 5000 : false,
+    refetchInterval: draft === null ? 30_000 : false,
   });
 
   const persistedMode = bundle?.mode ?? "managed";
@@ -2066,12 +2060,35 @@ export function PromptsTab({
   }, [editingFileName]);
   const selectedFileExists = bundleMatchesDraft && fileOptions.includes(selectedOrEntryFile);
   const selectedFileSummary = bundle?.files.find((file) => file.path === selectedOrEntryFile) ?? null;
+  const preliminaryFileKind = classifyInstructionFile({
+    path: selectedOrEntryFile,
+    binary: selectedFileSummary?.binary,
+    markdown: selectedFileSummary?.markdown,
+  });
+  const isDirectMediaFile =
+    (preliminaryFileKind === "image" && !isSvgInstructionFile(selectedOrEntryFile)) ||
+    preliminaryFileKind === "video" ||
+    preliminaryFileKind === "audio" ||
+    preliminaryFileKind === "pdf";
+  const optimisticInitialEntryFetch =
+    !bundle &&
+    selectedOrEntryFile === initialEntryFile &&
+    !pendingFiles.includes(selectedOrEntryFile);
 
   const { data: selectedFileDetail, isLoading: fileLoading, error: fileError } = useQuery({
     queryKey: queryKeys.agents.instructionsFile(agent.id, selectedOrEntryFile),
     queryFn: () => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId),
-    enabled: Boolean(companyId && isLocal && selectedFileExists),
-    refetchInterval: draft === null ? 5000 : false,
+    enabled: Boolean(
+      companyId &&
+      isLocal &&
+      !isDirectMediaFile &&
+      (selectedFileExists || optimisticInitialEntryFetch),
+    ),
+    refetchInterval: draft === null ? 30_000 : false,
+    retry: (failureCount, err) => {
+      if (err instanceof ApiError && err.status === 404) return false;
+      return failureCount < 2;
+    },
   });
 
   const candidates = useQuery({
@@ -2292,12 +2309,15 @@ export function PromptsTab({
 
   const currentContent = selectedFileExists ? (selectedFileDetail?.content ?? "") : "";
   const displayValue = draft ?? currentContent;
-  const useMarkdownEditor = shouldUseMarkdownInstructionsEditor({
-    selectedFileExists,
-    selectedPath: selectedOrEntryFile,
-    detail: selectedFileDetail,
-    summary: selectedFileSummary,
+  const selectedFileKind = classifyInstructionFile({
+    path: selectedOrEntryFile,
+    binary: selectedFileDetail?.binary ?? selectedFileSummary?.binary,
+    markdown: selectedFileDetail?.markdown ?? selectedFileSummary?.markdown,
   });
+  const canEditSelectedFile =
+    selectedFileKind === "markdown" ||
+    selectedFileKind === "text" ||
+    (selectedFileKind === "image" && isSvgInstructionFile(selectedOrEntryFile));
   const bundleDirty = Boolean(
     bundleDraft &&
       (
@@ -2678,12 +2698,17 @@ export function PromptsTab({
                 aria-pressed={instructionMode === "edit"}
                 aria-label={instructionMode === "edit" ? `Stop editing ${selectedOrEntryFile}` : `Edit ${selectedOrEntryFile}`}
                 title={instructionMode === "edit" ? "Stop editing" : "Edit"}
-                disabled={Boolean(selectedFileDetail?.binary)}
-                onClick={() => setInstructionMode(instructionMode === "edit" ? "raw" : "edit")}
+                disabled={!canEditSelectedFile}
+                onMouseEnter={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
+                onFocus={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
+                onClick={() => {
+                  editorInteractedRef.current = false;
+                  setInstructionMode(instructionMode === "edit" ? "raw" : "edit");
+                }}
               >
                 <Pencil className="size-4" />
               </Button>
-              {!fileLoading && (
+              {!fileLoading && canEditSelectedFile && (
                 <Button type="button" variant="ghost" size="icon-xs" className="size-8"
                   aria-label="Copy instructions file as markdown" title="Copy as markdown"
                   onClick={async () => {
@@ -2778,7 +2803,7 @@ export function PromptsTab({
           </div>}
           {(candidates.error || loadCandidate.error || resolveCandidate.error || refreshCandidateBase.error) && <p role="alert" className="text-sm text-destructive">{(candidates.error ?? loadCandidate.error ?? resolveCandidate.error ?? refreshCandidateBase.error)?.message} Your preserved edits remain available.</p>}
           {(fileNameError || (editingFileName && fileNameInvalid)) && <p role="alert" className="text-sm text-destructive">{fileNameError ?? (nameConflict ? "A file with this name already exists." : "Use letters, numbers, hyphens or underscores.")}</p>}
-          {(saveFile.error || fileError || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? fileError ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
+          {(saveFile.error || (selectedFileExists ? fileError : null) || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? (selectedFileExists ? fileError : null) ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
           {selectedFileDetail?.receipt?.materialization === "pending" && <p role="status" className="text-sm text-muted-foreground">Revision saved. The instruction file still needs to be rebuilt from the saved revision.</p>}
           {selectedFileDetail?.revision && currentMode === "managed" && bundle?.persistence !== "agent_files" && <InstructionHistory
             key={selectedOrEntryFile} agentId={agent.id} companyId={companyId} path={selectedOrEntryFile}
@@ -2792,41 +2817,48 @@ export function PromptsTab({
             }}
           />}
           </div>
-          {selectedFileDetail?.binary ? (
-            <div className="space-y-3 px-(--agent-identity-panel-gap) py-5">
-              <p className="text-sm text-muted-foreground">This file is preserved with the agent directory. Download it to view its contents.</p>
-              <a className="text-sm text-primary underline" href={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)} download>Download {selectedOrEntryFile}</a>
-            </div>
-          ) : selectedFileExists && fileLoading && !selectedFileDetail ? (
+          {!isDirectMediaFile && selectedFileExists && fileLoading && !selectedFileDetail ? (
             <div className="px-(--agent-identity-panel-gap) py-5">
               <PromptEditorSkeleton />
             </div>
-          ) : instructionMode === "edit" ? (
-            <textarea
-              aria-label="Instruction file editor"
-              autoFocus={!editingFileName}
+          ) : (
+            <AgentInstructionFileView
+              filePath={selectedOrEntryFile}
+              kind={selectedFileKind}
+              mode={instructionMode}
               value={displayValue}
-              spellCheck={false}
-              onChange={(event) => {
+              size={selectedFileDetail?.size ?? selectedFileSummary?.size}
+              rawUrl={agentsApi.rawInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
+              downloadUrl={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
+              autoFocus={!editingFileName}
+              editorSkeleton={<PromptEditorSkeleton />}
+              onEnterEdit={() => {
+                editorInteractedRef.current = false;
+                setInstructionMode("edit");
+              }}
+              onEditorInteract={() => {
+                editorInteractedRef.current = true;
+              }}
+              onMarkdownChange={(next) => {
+                if (!editorInteractedRef.current) return;
                 if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
                 if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                setDraft(event.target.value);
+                setDraft(next);
               }}
-              className="block min-h-(--sz-420px) w-full field-sizing-content resize-none bg-transparent p-(--agent-identity-panel-gap) font-mono text-xs leading-5 whitespace-pre-wrap text-foreground outline-none"
-              placeholder="File contents"
+              onTextChange={(next) => {
+                if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
+                if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
+                setDraft(next);
+              }}
+              onUploadImage={async (file) => {
+                const namespace = `agents/${agent.id}/instructions/${selectedOrEntryFile.replaceAll("/", "-")}`;
+                const asset = await uploadMarkdownImage.mutateAsync({ file, namespace });
+                return asset.contentPath;
+              }}
+              resolveRelativeAssetUrl={(relativePath) =>
+                agentsApi.rawInstructionsFile(agent.id, relativePath, companyId)
+              }
             />
-          ) : (
-            <div role="button" tabIndex={0} aria-label={`Edit ${selectedOrEntryFile} contents`}
-              className="cursor-text outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={() => setInstructionMode("edit")}
-              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setInstructionMode("edit"); } }}>
-            {displayValue.trim() ? <pre
-              data-testid="instructions-raw-source"
-              className={cn("block min-h-(--sz-420px) w-full overflow-x-auto p-(--agent-identity-panel-gap) font-mono text-xs leading-5 whitespace-pre-wrap break-words text-muted-foreground", ANALYTICS_MASK_CLASS)}
-            >
-              {displayValue}
-            </pre> : <p className="min-h-(--sz-420px) p-(--agent-identity-panel-gap) text-sm text-muted-foreground">This instruction file is empty.</p>}
-            </div>
           )}
         </div>
       </div>

@@ -280,6 +280,8 @@ describe("agent instructions bundle routes", () => {
       entryFile: "AGENTS.md",
     });
     expect(mockAgentInstructionsService.getBundle).toHaveBeenCalled();
+    expect(mockInstructionRevisions.readCurrent).not.toHaveBeenCalled();
+    expect(mockInstructionRevisions.materializeCurrent).not.toHaveBeenCalled();
     expect(mockAuthorizeInstructionRead).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "board" }),
       expect.objectContaining({ companyId: "company-1", id: "11111111-1111-4111-8111-111111111111" }));
   });
@@ -638,6 +640,38 @@ describe("agent instructions bundle routes", () => {
     expect(res.headers["content-disposition"]).toContain('filename="data.bin"');
     expect(mockDownloadAgentFile).toHaveBeenCalledWith("company-1", "11111111-1111-4111-8111-111111111111", "notes/data.bin", expect.objectContaining({ type: "board" }));
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
+  });
+
+  it("streams inline image and sandboxed SVG assets when raw=true is requested", async () => {
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterConfig: { instructionsBundleMode: "managed" } });
+    const pngBytes = Buffer.from([137, 80, 78, 71]);
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const pngRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/diagram.png", raw: "true" }));
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers["content-type"]).toContain("image/png");
+    expect(pngRes.headers["content-disposition"]).toContain('inline; filename="diagram.png"');
+    expect(pngRes.headers["x-content-type-options"]).toBe("nosniff");
+
+    const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>", "utf8");
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: svgBytes.length, stream: Readable.from([svgBytes]) });
+    const svgRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/logo.svg", raw: "true" }));
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers["content-type"]).toContain("image/svg+xml");
+    expect(svgRes.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
+    expect(svgRes.headers["content-disposition"]).toContain('inline; filename="logo.svg"');
+
+    const binBytes = Buffer.from([0, 1, 2]);
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: binBytes.length, stream: Readable.from([binBytes]) });
+    const binRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "notes/data.bin", raw: "true" }));
+    expect(binRes.status).toBe(200);
+    expect(binRes.headers["content-type"]).toContain("application/octet-stream");
+    expect(binRes.headers["content-disposition"]).toContain("attachment");
   });
 
   it("lists and resolves preserved edits with server scope, actor, and explicit revision", async () => {

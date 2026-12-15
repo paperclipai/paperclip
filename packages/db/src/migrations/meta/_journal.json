@@ -3788,6 +3788,13 @@
       "when": 1797290794913,
       "tag": "0542_lovely_omega_flight",
       "breakpoints": true
+    },
+    {
+      "idx": 543,
+      "version": "7",
+      "when": 1797346970409,
+      "tag": "0543_black_echo",
+      "breakpoints": true
     }
   ]
 }
