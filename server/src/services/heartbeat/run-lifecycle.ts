@@ -1337,8 +1337,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       patch = {
         ...patch,
         resultJson: {
-          ...previousStatus?.resultJson,
-          ...patch?.resultJson,
+          ...(patch?.resultJson !== undefined
+            ? patch.resultJson
+            : previousStatus?.resultJson),
           autoRetryDecisionPending: true,
         },
       };
