@@ -9,13 +9,16 @@ import type {
   PluginEnvironmentDestroyLeaseParams,
   PluginEnvironmentExecuteParams,
   PluginEnvironmentExecuteResult,
+  PluginEnvironmentInspectLeaseParams,
   PluginEnvironmentLease,
+  PluginEnvironmentLeaseObservation,
   PluginEnvironmentProbeParams,
   PluginEnvironmentProbeResult,
   PluginEnvironmentRealizeWorkspaceParams,
   PluginEnvironmentRealizeWorkspaceResult,
   PluginEnvironmentReleaseLeaseParams,
   PluginEnvironmentResumeLeaseParams,
+  PluginEnvironmentTerminationReceipt,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
 } from "@paperclipai/plugin-sdk";
@@ -562,6 +565,43 @@ export async function deletePcWithRetry(
   return last;
 }
 
+// Pauses the PC and confirms with PC Place that it is paused. A paused PC runs no processes and keeps its disk.
+export async function stopPcConfirmed(
+  config: PcPlaceDriverConfig,
+  name: string,
+): Promise<PluginEnvironmentTerminationReceipt> {
+  await pausePc(config, name);
+  const pc = await lookupPc(config, name);
+  if (!pc) return { providerLeaseId: name, state: "destroyed" };
+  if (pc.state !== "paused") throw new Error(`PC Place PC ${name} did not pause (state: ${pc.state}).`);
+  return { providerLeaseId: name, state: "stopped" };
+}
+
+// Deletes the PC and confirms with PC Place that it is gone. A PC that is already gone is a receipt too.
+export async function destroyPcConfirmed(
+  config: PcPlaceDriverConfig,
+  name: string,
+): Promise<PluginEnvironmentTerminationReceipt> {
+  await deletePc(config, name);
+  const pc = await lookupPc(config, name);
+  if (pc) throw new Error(`PC Place PC ${name} still exists after delete (state: ${pc.state}).`);
+  return { providerLeaseId: name, state: "destroyed" };
+}
+
+// Before a cancelled run pauses a reused PC, stop the commands this plugin started. Each runs under
+// "timeout -k 5 <seconds>" (remoteTimeoutCommand), and GNU timeout passes SIGTERM to its process group.
+async function stopActiveCommands(config: PcPlaceDriverConfig, name: string): Promise<void> {
+  const pc = await lookupPc(config, name);
+  if (!pc || pc.state !== "running" || !pc.sshHost || !pc.sshPort) return;
+  const pattern = `^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `;
+  const result = await runSshCommand(config, pc, `pkill -TERM -u ${SSH_USER} -f ${shellQuote(pattern)}; true`, {
+    timeoutMs: 30_000,
+  });
+  if (result.exitCode !== 0 && !result.timedOut) {
+    throw new Error(formatSshFailure("stop active commands on", name, result));
+  }
+}
+
 function leasePc(params: {
   providerLeaseId: string | null;
   leaseMetadata?: Record<string, unknown> | null;
@@ -684,20 +724,46 @@ const plugin = definePlugin({
     return await buildLease(config, pc, requestedCwd ?? undefined, true);
   },
 
-  async onEnvironmentReleaseLease(params: PluginEnvironmentReleaseLeaseParams): Promise<void> {
+  async onEnvironmentReleaseLease(
+    params: PluginEnvironmentReleaseLeaseParams,
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = parseDriverConfig(params.config);
-    if (config.reuseLease) {
-      await pausePc(config, params.providerLeaseId);
-      return;
+    if (params.resourceDisposition === "stop_and_retain") {
+      return await stopPcConfirmed(config, params.providerLeaseId);
     }
-    await deletePc(config, params.providerLeaseId);
+    if (config.reuseLease) {
+      if (params.cancelActiveWork) await stopActiveCommands(config, params.providerLeaseId);
+      return await stopPcConfirmed(config, params.providerLeaseId);
+    }
+    return await destroyPcConfirmed(config, params.providerLeaseId);
   },
 
-  async onEnvironmentDestroyLease(params: PluginEnvironmentDestroyLeaseParams): Promise<void> {
+  async onEnvironmentStopLease(
+    params: PluginEnvironmentReleaseLeaseParams,
+  ): Promise<PluginEnvironmentTerminationReceipt> {
+    if (!params.providerLeaseId) throw new Error("No provider lease ID available to stop.");
+    const config = parseDriverConfig(params.config);
+    return await stopPcConfirmed(config, params.providerLeaseId);
+  },
+
+  async onEnvironmentDestroyLease(
+    params: PluginEnvironmentDestroyLeaseParams,
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = parseDriverConfig(params.config);
-    await deletePc(config, params.providerLeaseId);
+    return await destroyPcConfirmed(config, params.providerLeaseId);
+  },
+
+  async onEnvironmentInspectLease(
+    params: PluginEnvironmentInspectLeaseParams,
+  ): Promise<PluginEnvironmentLeaseObservation> {
+    const config = parseDriverConfig(params.config);
+    const pc = await lookupPc(config, params.providerLeaseId);
+    if (!pc) return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
+    if (pc.state === "running" || pc.state === "creating") return { providerLeaseId: params.providerLeaseId, state: "active" };
+    if (pc.state === "paused") return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+    return { providerLeaseId: params.providerLeaseId, state: "unknown" };
   },
 
   async onEnvironmentRealizeWorkspace(

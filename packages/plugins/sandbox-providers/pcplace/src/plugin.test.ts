@@ -109,6 +109,8 @@ describe("PC Place sandbox provider plugin", () => {
     });
     expect(plugin.definition.onEnvironmentAcquireLease).toBeTypeOf("function");
     expect(plugin.definition.onEnvironmentResumeLease).toBeTypeOf("function");
+    expect(plugin.definition.onEnvironmentStopLease).toBeTypeOf("function");
+    expect(plugin.definition.onEnvironmentInspectLease).toBeTypeOf("function");
     expect(plugin.definition.onEnvironmentExecute).toBeTypeOf("function");
   });
 
@@ -227,21 +229,72 @@ describe("PC Place sandbox provider plugin", () => {
     ).rejects.toThrow("no card on this account yet");
   });
 
-  it("pauses on release when leases are reused, deletes otherwise", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(200, runningPc("paperclip-abc123")));
-    await plugin.definition.onEnvironmentReleaseLease?.({
+  it("pauses on release when leases are reused, deletes otherwise, and returns confirmed receipts", async () => {
+    const paused = { ...runningPc("paperclip-abc123"), state: "paused" };
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" })) // POST pause
+      .mockResolvedValueOnce(jsonResponse(200, paused)) // GET: confirmed paused
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", deleted: true })) // DELETE
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" })); // GET: confirmed gone
+    const stopped = await plugin.definition.onEnvironmentReleaseLease?.({
       driverKey: "pcplace",
       providerLeaseId: "paperclip-abc123",
       config: { ...baseConfig, reuseLease: true },
     } as never);
-    await plugin.definition.onEnvironmentReleaseLease?.({
+    const destroyed = await plugin.definition.onEnvironmentReleaseLease?.({
       driverKey: "pcplace",
       providerLeaseId: "paperclip-abc123",
       config: baseConfig,
     } as never);
+    expect(stopped).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+    expect(destroyed).toEqual({ providerLeaseId: "paperclip-abc123", state: "destroyed" });
     const calls = fetchCalls();
     expect(calls[0]).toMatchObject({ url: "https://api.pc.place/v1/pcs/paperclip-abc123/pause", method: "POST" });
-    expect(calls[1]).toMatchObject({ url: "https://api.pc.place/v1/pcs/paperclip-abc123", method: "DELETE" });
+    expect(calls[1]).toMatchObject({ url: "https://api.pc.place/v1/pcs/paperclip-abc123", method: "GET" });
+    expect(calls[2]).toMatchObject({ url: "https://api.pc.place/v1/pcs/paperclip-abc123", method: "DELETE" });
+    expect(calls[3]).toMatchObject({ url: "https://api.pc.place/v1/pcs/paperclip-abc123", method: "GET" });
+  });
+
+  it("stops the plugin's commands before a cancelled run pauses the PC", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123"))) // GET before pkill
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" }))
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" }));
+    queueSpawn();
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.({
+      driverKey: "pcplace",
+      providerLeaseId: "paperclip-abc123",
+      cancelActiveWork: true,
+      config: { ...baseConfig, reuseLease: true },
+    } as never);
+    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toContain("pkill -TERM -u pc -f '^timeout -k 5 [0-9]+ '");
+    expect(receipt).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+  });
+
+  it("stops, destroys and inspects with receipts, including a PC that is already gone", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" })) // DELETE: already gone
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" })); // GET: confirmed gone
+    expect(
+      await plugin.definition.onEnvironmentDestroyLease?.({ driverKey: "pcplace", providerLeaseId: "paperclip-gone", config: baseConfig } as never),
+    ).toEqual({ providerLeaseId: "paperclip-gone", state: "destroyed" });
+
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "running" })) // POST pause
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123"))); // GET: still running
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({ driverKey: "pcplace", providerLeaseId: "paperclip-abc123", config: baseConfig } as never),
+    ).rejects.toThrow("did not pause");
+
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")))
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" }))
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" }));
+    const inspect = (providerLeaseId: string) =>
+      plugin.definition.onEnvironmentInspectLease?.({ driverKey: "pcplace", providerLeaseId, config: baseConfig } as never);
+    expect(await inspect("paperclip-abc123")).toEqual({ providerLeaseId: "paperclip-abc123", state: "active" });
+    expect(await inspect("paperclip-abc123")).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+    expect(await inspect("paperclip-gone")).toEqual({ providerLeaseId: "paperclip-gone", state: "destroyed" });
   });
 
   it("resumes a paused PC, and reports a deleted one as expired", async () => {

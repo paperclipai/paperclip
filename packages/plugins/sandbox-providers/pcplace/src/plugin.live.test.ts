@@ -28,7 +28,12 @@ describe.skipIf(!pcName)("PC Place live", () => {
     expect(run.stdout).toContain("FOO=it's a b");
     expect(run.stdout).toContain("from stdin");
     const t1 = Date.now();
-    await d.onEnvironmentReleaseLease!({ driverKey: "pcplace", providerLeaseId: pcName, config } as never);
+    const receipt = await d.onEnvironmentReleaseLease!({ driverKey: "pcplace", providerLeaseId: pcName, config } as never);
+    expect(receipt).toEqual({ providerLeaseId: pcName, state: "stopped" });
+    expect(await d.onEnvironmentInspectLease!({ driverKey: "pcplace", providerLeaseId: pcName, config } as never)).toEqual({
+      providerLeaseId: pcName,
+      state: "stopped",
+    });
     console.log("paused in", Date.now() - t1, "ms");
     const t2 = Date.now();
     const again = await d.onEnvironmentResumeLease!({ driverKey: "pcplace", providerLeaseId: pcName,

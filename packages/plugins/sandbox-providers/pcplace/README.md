@@ -38,10 +38,14 @@ What the plugin does:
 - Setup: PC Place PCs have git, tar and Claude Code but not Node, so by default the plugin installs Node 24 from
   nodesource when it is missing. User `pc` has passwordless `sudo`. Set `setupScript` to replace it.
 - Execute: `ssh -p <ssh_port> pc@<name>.on.pc.place`, with `/etc/profile` and `~/.profile` sourced, so
-  `~/.local/bin` (Claude Code) is on `PATH`.
-- Release: pause (`reuseLease: true`) or delete. Resume: `POST /v1/pcs/{name}/start`; a PC that no longer exists
-  is reported as an expired lease.
-- Probe: makes a real PC and deletes it, which is billed for the minutes it runs.
+  `~/.local/bin` (Claude Code) is on `PATH`. Each remote command runs under GNU `timeout`, so it stops on the PC at
+  the deadline.
+- Release: pause (`reuseLease: true`) or delete. A cancelled run first stops the commands this plugin started. Stop
+  pauses. Release, stop and destroy return a receipt only after PC Place confirms the PC is paused or gone.
+  Resume: `POST /v1/pcs/{name}/start`; a PC that no longer exists is reported as an expired lease.
+- Inspect: `GET /v1/pcs/{name}`: running is `active`, paused is `stopped`, and a missing PC is `destroyed`.
+- Probe: makes a real PC and deletes it, which is billed for the minutes it runs. If the delete fails after 3
+  tries, the probe fails and names the PC.
 
 Each PC runs on your PC Place account and is billed by the minute while it runs; pausing stops the compute charge.
 
