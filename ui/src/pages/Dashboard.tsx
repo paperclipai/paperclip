@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dashboardApi } from "../api/dashboard";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
+import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
@@ -28,7 +29,7 @@ import { timeAgo } from "../lib/timeAgo";
 import { cn, formatCents } from "../lib/utils";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
-import { ActiveAgentsPanel, useWarmDashboardActiveAgents } from "../components/ActiveAgentsPanel";
+import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -168,7 +169,31 @@ export function Dashboard() {
   const { data, isLoading, dataUpdatedAt: dashboardUpdatedAt } = dashboardQuery;
   const dashboardView = useQueryView(dashboardQuery);
   usePublishSharedQueryData(sharedDashboard, data, dashboardUpdatedAt);
-  useWarmDashboardActiveAgents(selectedCompanyId);
+
+  const dashboardLiveRunsKey = [
+    ...queryKeys.liveRuns(selectedCompanyId!),
+    "dashboard",
+    { minRunCount: 4, fetchLimit: undefined, dedupeLinkedTasks: true },
+  ] as const;
+  const sharedDashboardLiveRuns = useSharedPollingQuery({
+    companyId: selectedCompanyId,
+    resourceKey: "live-runs:dashboard:4:default:true",
+    queryKey: dashboardLiveRunsKey,
+    enabled: !!selectedCompanyId,
+    leaderOnly: true,
+  });
+  const { data: dashboardLiveRuns, dataUpdatedAt: dashboardLiveRunsUpdatedAt } = useQuery({
+    queryKey: dashboardLiveRunsKey,
+    queryFn: () =>
+      heartbeatsApi.liveRunsForCompany(selectedCompanyId!, {
+        minCount: 4,
+        limit: undefined,
+        distinctTasks: true,
+      }),
+    enabled: Boolean(selectedCompanyId) && sharedDashboardLiveRuns.enabled,
+    staleTime: 5_000,
+  });
+  usePublishSharedQueryData(sharedDashboardLiveRuns, dashboardLiveRuns, dashboardLiveRunsUpdatedAt);
   usePageContentReady(!selectedCompanyId || (!isLoading && dashboardView.kind !== "reconnecting"));
 
   const activityQueryKey = [...queryKeys.activity(selectedCompanyId!), { limit: DASHBOARD_ACTIVITY_LIMIT }] as const;

@@ -300,18 +300,22 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.budgetsOverview).not.toHaveBeenCalled();
   });
 
-  it("still detects Workspaces tab visibility for a workspace-less project when a loaded task references an executionWorkspaceId", async () => {
+  it("discovers Workspaces tab for a workspace-less project independently of showAgentCreatedTasks=false", async () => {
     const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(bareProject);
-    api.listAllIssues.mockResolvedValue([
+    // Filtered Tasks query (showAgentCreatedTasks=false) omits the agent-created task:
+    api.listAllIssues.mockResolvedValue([]);
+    // Unfiltered workspace probe includes the agent-created task linked to exec-ws-1:
+    api.listIssues.mockResolvedValue([
       createIssue({
-        id: "issue-isolated",
+        id: "issue-agent-isolated",
         companyId: COMPANY_ID,
         projectId: PROJECT_ID,
+        createdByAgentId: "agent-1",
         executionWorkspaceId: "exec-ws-1",
-        title: "Isolated sandbox task",
+        title: "Agent isolated sandbox task",
       }),
     ]);
     api.listExecutionWorkspaces.mockResolvedValue([
@@ -331,7 +335,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
         branchName: "feat/sandbox",
         providerType: "cloud_sandbox",
         providerRef: null,
-        sourceIssueId: "issue-isolated",
+        sourceIssueId: "issue-agent-isolated",
         derivedFromExecutionWorkspaceId: null,
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
         openedAt: new Date("2026-04-02T00:00:00.000Z"),
@@ -358,7 +362,33 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Workspaces");
     });
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the duplicate unfiltered issues probe on a workspace-less project when it has zero execution workspaces", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listAllIssues.mockResolvedValue([
+      createIssue({ id: "issue-plain", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Plain project task" }),
+    ]);
+    api.listExecutionWorkspaces.mockResolvedValue([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Plain project task");
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain("Workspaces");
   });
 
   it("finishes page.load with readySignal=content once the active tab content loads while background queries remain pending", async () => {

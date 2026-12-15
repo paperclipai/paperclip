@@ -318,4 +318,178 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       routeTemplate: "/:companyPrefix/dashboard",
     });
   });
+
+  it("renders 'Task unavailable' instead of 'Loading task…' when a completed summaries response omits a hidden task", async () => {
+    api.liveRuns.mockResolvedValue([
+      makeRun("run-visible", ISSUE_1, 0),
+      makeRun("run-hidden", ISSUE_2, 1),
+    ]);
+    // Server omits ISSUE_2 because the task is hidden/unreadable while its run is readable.
+    api.issueSummaries.mockResolvedValue([
+      {
+        id: ISSUE_1,
+        companyId: COMPANY_ID,
+        identifier: "ACME-101",
+        title: "Visible task",
+        status: "in_progress",
+        updatedAt: new Date(),
+        externalConversationState: null,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ActiveAgentsPanel companyId={COMPANY_ID} dedupeLinkedTasks />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Visible task");
+      expect(container.textContent).toContain("Task unavailable");
+    });
+    expect(container.textContent).not.toContain("Loading task…");
+  });
+
+  it("bounds cache scans across hundreds of tasks in multiple cached lists and summary batches and performs zero extra scans on unchanged rerenders", async () => {
+    const { createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
+      "../../storybook/fixtures/paperclipData",
+    );
+
+    const TOTAL_CACHED_ROWS = 600;
+    const MAX_ID_READ_BUDGET = TOTAL_CACHED_ROWS + 20;
+    let idReads = 0;
+
+    function countedRow<T extends { id: string }>(entry: T): T {
+      return new Proxy(entry, {
+        get(target, prop, receiver) {
+          if (prop === "id") {
+            idReads += 1;
+            if (idReads > MAX_ID_READ_BUDGET) {
+              throw new Error(`ActiveAgentsPanel cache scan exceeded id read budget (${idReads} > ${MAX_ID_READ_BUDGET})`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+
+    // Seed two summary batches (60 rows total) covering ISSUE_1 and ISSUE_2.
+    const summaryBatchA: IssueSummary[] = Array.from({ length: 30 }, (_, i) =>
+      countedRow({
+        id: i === 29 ? ISSUE_1 : `00000000-0000-4000-8000-0000000000${String(i).padStart(2, "0")}`,
+        companyId: COMPANY_ID,
+        identifier: `ACME-S${i}`,
+        title: i === 29 ? "Batch A target task" : `Summary A ${i}`,
+        status: "in_progress",
+        updatedAt: new Date("2026-04-02T10:00:00.000Z"),
+        externalConversationState: null,
+      }),
+    );
+    const summaryBatchB: IssueSummary[] = Array.from({ length: 30 }, (_, i) =>
+      countedRow({
+        id: i === 29 ? ISSUE_2 : `00000000-0000-4000-8001-0000000000${String(i).padStart(2, "0")}`,
+        companyId: COMPANY_ID,
+        identifier: `ACME-SB${i}`,
+        title: i === 29 ? "Batch B target task" : `Summary B ${i}`,
+        status: "in_review",
+        updatedAt: new Date("2026-04-02T10:00:00.000Z"),
+        externalConversationState: "waiting",
+      }),
+    );
+    client.setQueryData(
+      queryKeys.issues.summaryBatch(COMPANY_ID, "user-1", ["batch-a"]),
+      summaryBatchA,
+    );
+    client.setQueryData(
+      queryKeys.issues.summaryBatch(COMPANY_ID, "user-1", ["batch-b"]),
+      summaryBatchB,
+    );
+
+    // Seed three task collection caches (540 rows total) covering ISSUE_3 and ISSUE_4 across list shapes.
+    const indexList = Array.from({ length: 220 }, (_, i) =>
+      countedRow(
+        createIssue({
+          id: i === 219 ? ISSUE_3 : `55555555-5555-4555-8555-${String(i).padStart(12, "0")}`,
+          companyId: COMPANY_ID,
+          identifier: `ACME-I${i}`,
+          title: i === 219 ? "Index list target task" : `Index task ${i}`,
+        }),
+      ),
+    );
+    const projectList = Array.from({ length: 180 }, (_, i) =>
+      countedRow(
+        createIssue({
+          id: `66666666-6666-4666-8666-${String(i).padStart(12, "0")}`,
+          companyId: COMPANY_ID,
+          identifier: `ACME-P${i}`,
+          title: `Project task ${i}`,
+        }),
+      ),
+    );
+    const inboxMineSnapshot = {
+      issues: Array.from({ length: 140 }, (_, i) =>
+        countedRow(
+          createIssue({
+            id: i === 10 ? ISSUE_4 : `77777777-7777-4777-8777-${String(i).padStart(12, "0")}`,
+            companyId: COMPANY_ID,
+            identifier: `ACME-M${i}`,
+            title: i === 10 ? "Mine snapshot target task" : `Mine task ${i}`,
+          }),
+        ),
+      ),
+    };
+    client.setQueryData(queryKeys.issues.listIndex(COMPANY_ID), indexList);
+    client.setQueryData(queryKeys.issues.listByProject(COMPANY_ID, "project-1"), projectList);
+    client.setQueryData([...queryKeys.issues.list(COMPANY_ID), "inbox-mine"], inboxMineSnapshot);
+
+    const initialRuns = [
+      makeRun("run-1", ISSUE_1, 0),
+      makeRun("run-2", ISSUE_2, 1),
+      makeRun("run-3", ISSUE_3, 2),
+      makeRun("run-4", ISSUE_4, 3),
+    ];
+    api.liveRuns.mockResolvedValue(initialRuns);
+    // Keep batched summaries in flight so cards render from the multi-cache fallback scan.
+    api.issueSummaries.mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ActiveAgentsPanel companyId={COMPANY_ID} dedupeLinkedTasks title="Agents" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Batch A target task");
+      expect(container.textContent).toContain("Batch B target task");
+      expect(container.textContent).toContain("Index list target task");
+      expect(container.textContent).toContain("Mine snapshot target task");
+    });
+
+    expect(idReads).toBeGreaterThan(0);
+    expect(idReads).toBeLessThanOrEqual(MAX_ID_READ_BUDGET);
+    // Early exit stopped once ISSUE_4 was found inside inboxMineSnapshot (saving the remaining ~129 rows).
+    expect(idReads).toBeLessThan(TOTAL_CACHED_ROWS);
+
+    const readsAfterInitialRender = idReads;
+
+    // Rerender with unchanged task IDs (including new parent props and refreshed run timestamps on the same tasks).
+    client.setQueryData(
+      [...queryKeys.liveRuns(COMPANY_ID), "dashboard", { minRunCount: 4, fetchLimit: undefined, dedupeLinkedTasks: true }],
+      initialRuns.map((run) => ({ ...run, startedAt: "2026-04-02T10:02:00.000Z" })),
+    );
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ActiveAgentsPanel companyId={COMPANY_ID} dedupeLinkedTasks title="Agents (rerendered)" />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.textContent).toContain("Agents (rerendered)");
+    expect(idReads).toBe(readsAfterInitialRender);
+  });
 });
