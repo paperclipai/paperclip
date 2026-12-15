@@ -3,29 +3,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-/**
- * Files that can start a process on the server host.
- *
- * An instance that requires the managed sandbox must not start a configured
- * command here. Before adding a file, check which values reach the command, its
- * arguments, folder and environment:
- *
- * - `guarded`: some come from saved configuration, so the file asks
- *   `managed-sandbox-host-floor` (server) or `host-process-policy` (adapters)
- *   before starting one.
- * - `fixed`: Paperclip chooses the program; saved values are only data for it.
- * - `elsewhere`: another rule already keeps it off these instances.
- */
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-const GUARDED = [
-  "packages/adapter-utils/src/acpx-engine/execute.ts",
-  "packages/adapter-utils/src/server-utils.ts",
-  "packages/adapters/hermes/src/server/test.ts",
-  "server/src/services/managed-repository-checkout.ts",
-  "server/src/services/native-runtime/native-session-executor.ts",
-  "server/src/services/native-runtime/runner-bridge-tools.ts",
-  "server/src/services/workspace-runtime.ts",
-];
+
+const GUARDED: Record<string, number> = {
+  "packages/adapter-utils/src/acpx-engine/execute.ts": 3,
+  "packages/adapter-utils/src/server-utils.ts": 2,
+  "packages/adapters/hermes/src/server/test.ts": 4,
+  "server/src/services/managed-repository-checkout.ts": 7,
+  "server/src/services/native-runtime/native-session-executor.ts": 4,
+  "server/src/services/native-runtime/runner-bridge-tools.ts": 1,
+  "server/src/services/workspace-runtime.ts": 3,
+};
 const FIXED = [
   "packages/adapter-utils/src/acpx-engine/local-process-control.ts",
   "packages/adapter-utils/src/acpx-engine/stock-runtime-options.ts",
@@ -71,6 +59,7 @@ const FIXED = [
   "server/src/services/native-runtime/native-runner-file-handoff.ts",
   "server/src/services/native-runtime/native-workspace-owner-stop-proof.ts",
   "server/src/services/native-runtime/off-loop-file-work.ts",
+  "server/src/services/native-runtime/remote-runner-recovery-diagnostics.ts",
   "server/src/services/nested-clone-migration.ts",
   "server/src/services/nested-repository-worktrees.ts",
   "server/src/services/persisted-workspace-source.ts",
@@ -78,8 +67,12 @@ const FIXED = [
   "server/src/services/railway-ssh.ts",
   "server/src/services/remote-workspace-files.ts",
   "server/src/services/remote-workspace-migration-git.ts",
+  "server/src/services/remote-workspace-readonly-inventory.ts",
+  "server/src/services/remote-workspace-snapshot-archive.ts",
+  "server/src/services/remote-workspace-transport.ts",
   "server/src/services/repository-object-cache.ts",
   "server/src/services/runtime-exposure/tailscale-hostname.ts",
+  "server/src/services/sandbox-cache-reclaim.ts",
   "server/src/services/skill-source-git-snapshot.ts",
   "server/src/services/smoke-lab.ts",
   "server/src/services/systemd-notify.ts",
@@ -87,8 +80,9 @@ const FIXED = [
   "server/src/services/workspace-instance-cleanup.ts",
   "server/src/version.ts",
 ];
-/** Local board chat needs a local trusted deployment; adapter and plugin installs and local tool servers have their own hosted checks. */
 const ELSEWHERE = [
+  "packages/adapter-utils/src/github-launcher.ts",
+  "packages/adapter-utils/src/local-process-sandbox.ts",
   "server/src/routes/adapters.ts",
   "server/src/routes/board-chat.ts",
   "server/src/services/plugin-loader.ts",
@@ -104,15 +98,20 @@ const sources = roots.flatMap((root) => {
 }).filter((file) => /\.(ts|tsx|mts)$/.test(file) && !/(\.test\.|\.d\.ts$|\/__tests__\/|\/vendor\/|\/test-support\/)/.test(file));
 const read = (file: string) => readFileSync(path.join(repository, file), "utf8");
 
+const IMPORTS_CHILD_PROCESS = /(?:^|\n)\s*import\s+(?!type\s)[^;\n]*["'](?:node:)?child_process["']|require\(\s*["'](?:node:)?child_process["']\s*\)|import\(\s*["'](?:node:)?child_process["']\s*\)/;
+const PROCESS_STARTS = /\b(?:runChildProcess|spawnSync|spawn|execFileSync|execFileAsync|execFile|execSync|fork)\s*\(/g;
+const countProcessStarts = (file: string) => (read(file).match(PROCESS_STARTS) ?? []).length;
+
 describe("host process inventory", () => {
-  it("lists every file that can start a process on the server host", () => {
-    const starters = sources.filter((file) => /^import (?!type\b)[^;]*["'](node:)?child_process["']/m.test(read(file)));
-    expect(starters.sort()).toEqual([...GUARDED, ...FIXED, ...ELSEWHERE].sort());
+  it("lists every file that imports, requires, or dynamically imports child_process (bare child_process.exec is not counted as a start; remote-script template strings are classified not guarded)", () => {
+    const starters = sources.filter((file) => IMPORTS_CHILD_PROCESS.test(read(file)));
+    expect(starters.sort()).toEqual([...Object.keys(GUARDED), ...FIXED, ...ELSEWHERE].sort());
   });
 
-  it("keeps the check in every guarded file", () => {
-    for (const file of GUARDED) {
+  it("keeps the floor check in every guarded file and fails if a guarded file gains or loses a process start", () => {
+    for (const [file, expectedStarts] of Object.entries(GUARDED)) {
       expect(read(file), file).toMatch(/await (assertHostProcessAllowed|hostProcessesRestricted|hostCommandsRestricted|assertRepositorySourceAllowed)\(/);
+      expect(countProcessStarts(file), `${file} process-start count changed; re-check the floor and update the expected count`).toBe(expectedStarts);
     }
   });
 

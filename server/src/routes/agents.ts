@@ -1,5 +1,4 @@
 import { hostWorkspaceCommandUnavailable, managedSandboxFloorActive } from "../services/managed-sandbox-host-floor.js";
-import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
@@ -2767,13 +2766,17 @@ export function agentRoutes(
   }
 
   /** Cloud managed instances keep agent instructions in managed storage; a saved external bundle stays editable. */
-  function assertProposedInstructionsAllowed(
+  async function assertProposedInstructionsAllowed(
     req: Request,
     proposed: Parameters<typeof agentInstructionsBundleMode>[0],
     existing?: Parameters<typeof agentInstructionsBundleMode>[0],
   ) {
     assertExternalInstructionsAdmin(req, proposed);
-    if (agentInstructionsBundleMode(proposed) !== "external" || !isCloudManagedInstance()) return;
+    // Gate the write on the same floor the run path enforces
+    // (`permittedInstructionsConfig` -> `hostCommandsRestricted`): Cloud OR
+    // `enableManagedSandboxOnly`. Otherwise an operator could save an external
+    // bundle on a self-hosted managed-sandbox instance that then blocks every run.
+    if (agentInstructionsBundleMode(proposed) !== "external" || !(await managedSandboxFloorActive(instanceSettings))) return;
     const before = asRecord(existing?.adapterConfig) ?? {}, after = asRecord(proposed.adapterConfig) ?? {};
     if (existing && KNOWN_INSTRUCTIONS_BUNDLE_KEYS.every((key) => before[key] === after[key]) && before.cwd === after.cwd) return;
     throw unprocessable("This instance keeps agent instructions in managed storage.");
@@ -4584,7 +4587,7 @@ export function agentRoutes(
       true,
     );
     assertExternalInstructionsAdmin(req, existing);
-    assertProposedInstructionsAllowed(req, {
+    await assertProposedInstructionsAllowed(req, {
       ...existing,
       adapterConfig: rollbackAdapterConfig,
     }, existing);
@@ -4772,7 +4775,7 @@ export function agentRoutes(
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
-    assertProposedInstructionsAllowed(req, { id: hiredAgentId, companyId, name: hireInput.name, adapterConfig: requestedHireConfig });
+    await assertProposedInstructionsAllowed(req, { id: hiredAgentId, companyId, name: hireInput.name, adapterConfig: requestedHireConfig });
 
     if (inheritRuntimeFrom === "caller") {
       if (req.actor.type !== "agent" || !req.actor.agentId) {
@@ -4831,7 +4834,7 @@ export function agentRoutes(
       hireInput.adapterType,
       authInheritance.adapterConfig,
     );
-    assertProposedInstructionsAllowed(req, {
+    await assertProposedInstructionsAllowed(req, {
       id: hiredAgentId,
       companyId,
       name: hireInput.name,
@@ -5146,7 +5149,7 @@ export function agentRoutes(
     assertNoAgentAdapterConfigMutation(req, requestedCreateConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
-    assertProposedInstructionsAllowed(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
+    await assertProposedInstructionsAllowed(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
@@ -5174,7 +5177,7 @@ export function agentRoutes(
         rawCreateAdapterConfig,
       ),
     );
-    assertProposedInstructionsAllowed(req, {
+    await assertProposedInstructionsAllowed(req, {
       id: agentId,
       companyId,
       name: createInput.name,
@@ -5409,7 +5412,7 @@ export function agentRoutes(
     }
 
     const syncedAdapterConfig = syncInstructionsBundleConfigFromFilePath(existing, nextAdapterConfig);
-    assertProposedInstructionsAllowed(req, { ...existing, adapterConfig: syncedAdapterConfig }, existing);
+    await assertProposedInstructionsAllowed(req, { ...existing, adapterConfig: syncedAdapterConfig }, existing);
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       existing.companyId,
       syncedAdapterConfig,
@@ -5493,7 +5496,7 @@ export function agentRoutes(
     assertExternalInstructionsAdmin(req, existing);
     if (req.body.mode === "external") {
       assertInstanceAdmin(req);
-      if (isCloudManagedInstance()) throw unprocessable("This instance keeps agent instructions in managed storage.");
+      if (await managedSandboxFloorActive(instanceSettings)) throw unprocessable("This instance keeps agent instructions in managed storage.");
     }
 
     const actor = getActorInfo(req);
@@ -6075,7 +6078,7 @@ export function agentRoutes(
         setupOnly: existing.lifecycleHolds?.includes("setup"),
       });
       patchData.adapterConfig = syncInstructionsBundleConfigFromFilePath(existing, normalizedEffectiveAdapterConfig);
-      assertProposedInstructionsAllowed(req, {
+      await assertProposedInstructionsAllowed(req, {
         ...existing,
         adapterConfig: patchData.adapterConfig,
       }, existing);

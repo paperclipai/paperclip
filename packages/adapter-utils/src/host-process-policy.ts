@@ -25,6 +25,13 @@ export class HostProcessRestrictedError extends Error {
 
 let restriction: HostProcessRestriction | null = null;
 
+function cloudManagedFromEnv(env: Record<string, string | undefined> = process.env): boolean {
+  const present = (value: string | undefined) => typeof value === "string" && value.trim().length > 0;
+  return present(env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN)
+    || present(env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN)
+    || env.PAPERCLIP_MANAGED_CONFIG !== undefined;
+}
+
 /** Register the instance's restriction. Returns a function that restores the previous one. */
 export function setHostProcessRestriction(next: HostProcessRestriction | null): () => void {
   const previous = restriction;
@@ -33,7 +40,7 @@ export function setHostProcessRestriction(next: HostProcessRestriction | null): 
 }
 
 export async function hostProcessesRestricted(): Promise<boolean> {
-  return restriction ? await restriction() : false;
+  return restriction ? await restriction() : cloudManagedFromEnv();
 }
 
 export async function assertHostProcessAllowed(): Promise<void> {

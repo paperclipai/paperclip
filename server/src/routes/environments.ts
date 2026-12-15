@@ -1,4 +1,3 @@
-import { managedSandboxFloorActive } from "../services/managed-sandbox-host-floor.js";
 import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
@@ -750,7 +749,11 @@ export function environmentRoutes(
    * not the enforcement boundary.
    */
   async function isManagedSandboxOnlyInstance(): Promise<boolean> {
-    return managedSandboxFloorActive(instanceSettings);
+    // List/read visibility is presentation tied to the operator setting, not
+    // the enforcement boundary: the run path, the command and folder floors,
+    // and the environment test refuse host execution on a Cloud instance even
+    // when this flag is off, so the local row stays visible there.
+    return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
   }
 
   router.get("/companies/:companyId/environments", async (req, res) => {

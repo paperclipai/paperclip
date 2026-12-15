@@ -48,7 +48,7 @@ async function copyManagedGitObjects(cwd: string, repoUrl: string, source: { cwd
   const present = (directory: string, commit: string) => git(directory, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
   if (source.commits.some(commit => !/^[a-f0-9]{40}$/.test(commit))) throw new Error("Invalid managed Git object source");
   await git(cwd, ["init", "--quiet"]);
-  await git(cwd, ["remote", "add", "origin", repoUrl]);
+  await git(cwd, ["remote", "add", "--", "origin", repoUrl]);
   for (const commit of new Set(source.commits)) {
     if (await present(cwd, commit) || !await present(source.cwd, commit)) continue;
     await git(cwd, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", source.cwd, commit]);
@@ -194,7 +194,7 @@ export async function materializeManagedProjectWorkspace(
         if (baseline) await disposeDirectorySnapshot(baseline);
         await disposeGitWorkspaceSnapshot(snapshot);
       }
-      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000 });
+      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "--", "origin", input.repoUrl], { timeout: 10_000 });
     } else if (input.repoRef) {
       const repoRef = input.repoRef;
       try {

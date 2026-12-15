@@ -153,8 +153,13 @@ export async function permittedHostFolder(
   return null;
 }
 
-/** HTTP(S), SSH, or the `user@host:path` form; not a local path or `file:` URL. */
-const NETWORK_REPOSITORY_URL = /^(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
+/**
+ * HTTP(S), SSH, or the `user@host:path` form; not a local path or `file:` URL.
+ * A leading `-` is rejected (the `(?!-)`): a value like `-x@host:path` otherwise
+ * matches the scp-like form and could be read as a Git option by a caller that
+ * passes it without an option terminator.
+ */
+const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
 
 /** A repository on this host's disk is a host folder too, so it follows the same rule. */
 export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {

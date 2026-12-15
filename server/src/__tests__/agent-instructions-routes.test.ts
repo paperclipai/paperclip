@@ -414,7 +414,7 @@ describe("agent instructions bundle routes", () => {
 
   it("keeps instructions in managed storage on a Cloud managed instance, also for an instance admin", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
-    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
     try {
       const app = await createApp();
       const agent = "/api/agents/11111111-1111-4111-8111-111111111111";

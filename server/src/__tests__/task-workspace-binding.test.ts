@@ -756,7 +756,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await fixture();
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-folder-selection-"));
     vi.stubEnv("PAPERCLIP_HOME", root);
-    if (required) vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    if (required) vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
     try {
       const other = path.join(root, "other-folder");
       await fs.mkdir(other);

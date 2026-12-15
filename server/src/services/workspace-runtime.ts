@@ -4547,7 +4547,19 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
     }
   }
 
-  if (input.workspace.providerType === "git_worktree" && workspacePath) {
+  if (input.workspace.providerType === "git_worktree"
+    && workspacePath
+    && await permittedHostFolder(workspacePath, { companyId: input.workspace.companyId }) === null) {
+    warnings.push(`Skipped git worktree cleanup for "${workspacePath}" because Paperclip does not manage it.`);
+    if (input.recorder) {
+      await input.recorder.recordOperation({
+        phase: "workspace_teardown",
+        cwd: repoRoot ?? process.cwd(),
+        metadata: { workspaceId: input.workspace.id, workspacePath, cleanupAction: "worktree_remove", hostWorkspaceCommandSkipped: true },
+        run: async () => ({ status: "skipped", system: "Skipped on this instance: workspace commands run inside the managed sandbox, not on the server host." }),
+      });
+    }
+  } else if (input.workspace.providerType === "git_worktree" && workspacePath) {
     const worktreeExists = await directoryExists(workspacePath);
     if (worktreeExists) {
       if (!repoRoot) {
