@@ -12436,10 +12436,13 @@ export function createToolGatewayService(
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
       ));
       if (!candidates.length) return null;
-      const [runContext] = await Promise.all([
+      const [runContextResult, agentCheckResult] = await Promise.allSettled([
         resolveRunContext(binding),
         assertAgentInCompany(binding.companyId, binding.agentId),
       ]);
+      if (runContextResult.status === "rejected") throw runContextResult.reason;
+      if (agentCheckResult.status === "rejected") throw agentCheckResult.reason;
+      const runContext = runContextResult.value;
       const session = await captureSessionIdentity({
         ...binding, ...runContext, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
       });

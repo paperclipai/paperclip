@@ -140,6 +140,16 @@ function isForbiddenError(error: unknown): boolean {
   return Boolean(error && typeof error === "object" && "status" in error && error.status === 403);
 }
 
+export function invalidateSlackPreparationAuthority(
+  db: Db,
+  binding: Pick<SlackTaskBinding, "companyId" | "agentId" | "runId">,
+): void {
+  const scope = matchingPreparationScope(db, binding);
+  if (!scope) return;
+  scope.authorities.clear();
+  scope.authorizations.clear();
+}
+
 export async function resolveSlackTaskAuthority(
   db: Db,
   binding: SlackTaskBinding,

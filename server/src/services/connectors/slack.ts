@@ -22,6 +22,7 @@ import {
 import { and, eq } from "drizzle-orm";
 import { badRequest, forbidden } from "../../errors.js";
 import {
+  invalidateSlackPreparationAuthority,
   resolveSlackTaskAuthority,
   slackEndpointCandidates,
   type SlackTaskBinding,
@@ -99,6 +100,14 @@ async function slackAssignedEndpoint(
     await measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
       syncSlackBotTools(tx, authority.endpoint, authority.userId, true),
     );
+    // Syncing the Slack bot catalog can update the authorization revision and
+    // create the default profile; re-resolve fresh authority afterwards.
+    cachedAuthority = undefined;
+    invalidateSlackPreparationAuthority(db, {
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      runId: binding.runId,
+    });
     if (!enabledProfile) enabledProfile = await readEnabledProfile();
   }
   if (!enabledProfile) return [];

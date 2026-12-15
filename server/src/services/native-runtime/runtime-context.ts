@@ -173,19 +173,16 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     return { entryPath, bundle: await materializeAsset([{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }]) };
   }
-  const isManaged = agentInstructionsBundleMode(agent) === "managed";
-  const [exported, current] = await Promise.all([
-    agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true }),
-    isManaged
-      ? agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id })
-      : Promise.resolve(null),
-  ]);
-  if (isManaged && current) {
+  const exported = await agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true });
+  if (agentInstructionsBundleMode(agent) === "managed") {
     // The database head remains authoritative when a saved revision could not
     // update its disk projection. Overlay the exact committed snapshot directly;
     // a repair followed by a separate export can race another pending commit.
-    exported.entryFile = current.revision.entryFile;
-    exported.files[current.revision.entryFile] = current.content;
+    const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
+    if (current) {
+      exported.entryFile = current.revision.entryFile;
+      exported.files[current.revision.entryFile] = current.content;
+    }
   }
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
