@@ -331,10 +331,20 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     }
   });
 
-  it("retries a self-owned issue activity write that loses a deadlock instead of failing it", async () => {
+  // PAPERCLIP-BACKEND-AT lost the deadlock in the issue activity transaction
+  // that this module opens. PAPERCLIP-BACKEND-B7 lost it in the single
+  // autocommit insert used for other activity (agent.updated on another agent).
+  it.each([
+    { label: "issue activity in its own transaction", entity: "issue" as const },
+    { label: "agent activity as one autocommit insert", entity: "agent" as const },
+  ])("retries self-owned $label that loses a deadlock instead of failing it", async ({ entity }) => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const targetAgentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Deadlock", issuePrefix: `D${companyId.slice(0, 6)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Writer", adapterType: "process", status: "running", permissions: {} });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Writer", adapterType: "process", status: "running", permissions: {} },
+      { id: targetAgentId, companyId, name: "Target", adapterType: "process", status: "idle", permissions: {} },
+    ]);
     await db.insert(issues).values({ id: issueId, companyId, title: "Target", status: "in_progress" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running",
       invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} });
@@ -343,7 +353,7 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     // and run rows in turn. The competitor holds the run row and then asks for
     // the agent row, which the insert already share-locked, so Postgres aborts
     // one side with 40P01. The competitor's longer deadlock_timeout makes the
-    // activity write the deterministic loser, as in PAPERCLIP-BACKEND-AT.
+    // activity write the deterministic loser, as in the production events.
     let runLocked!: () => void, activityBlocked!: () => void;
     const runLock = new Promise<void>(resolve => { runLocked = resolve; });
     const blocked = new Promise<void>(resolve => { activityBlocked = resolve; });
@@ -356,11 +366,13 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     });
     await runLock;
 
+    const entityId = entity === "issue" ? issueId : targetAgentId;
     const publications: ActivityPublication[] = [];
-    const write = logActivity(db, activityInput({
-      companyId, actorId: agentId, agentId, runId, action: "issue.comment_added", entityId: issueId,
-      details: { commentId: "comment-1" },
-    }), publications);
+    const write = logActivity(db, activityInput(entity === "issue"
+      ? { companyId, actorId: agentId, agentId, runId, action: "issue.comment_added", entityId,
+        details: { commentId: "comment-1" } }
+      : { companyId, actorId: agentId, agentId, runId, action: "agent.updated", entityType: "agent", entityId,
+        details: { changedTopLevelKeys: ["adapterConfig"] } }), publications);
     const settled = write.then(() => null, (error: unknown) => error);
     await vi.waitFor(async () => {
       const [waiting] = await db.execute<{ count: number }>(sql`
@@ -375,7 +387,7 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     expect(await settled).toBeNull();
     const saved = await write;
     const rows = await db.select({ id: activityLog.id, runId: activityLog.runId })
-      .from(activityLog).where(eq(activityLog.entityId, issueId));
+      .from(activityLog).where(eq(activityLog.entityId, entityId));
     expect(rows).toEqual([{ id: saved!.id, runId }]);
     expect(publications).toHaveLength(1);
   }, 30_000);
