@@ -145,6 +145,7 @@ export function seedIssueDetailProjections(
   const canSeedProjection = (key: readonly unknown[]) => {
     const state = queryClient.getQueryState(key);
     if (!state || state.data === undefined) return true;
+    if (state.isInvalidated) return false;
     if (requestedAt !== undefined && state.dataUpdatedAt >= requestedAt) return false;
     return now - state.dataUpdatedAt >= ISSUE_DETAIL_STALE_TIME_MS;
   };
@@ -167,6 +168,7 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
   return {
     queryKey: [...queryKeys.issues.detail(issueRef), "core"] as const,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const requestedAt = Date.now();
       const key = [...queryKeys.issues.detail(issueRef), "core"];
       const read = () => issuesApi.getCore(issueRef, { signal });
       // The header shows a restored task at once, so its revalidation can
@@ -175,7 +177,7 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
       const issue = isRestoredSavedRead(queryClient, key)
         ? await readFromIssueChatBootstrap(queryClient, key, issueRef, (item) => item.issue, read)
         : await read();
-      seedIssueDetailProjections(queryClient, issue, issueRef);
+      seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
       return issue;
     },
   };
@@ -186,8 +188,9 @@ export async function fetchIssueDetail(
   issueRef: string,
   options?: { signal?: AbortSignal },
 ): Promise<Issue> {
+  const requestedAt = Date.now();
   const issue = options ? await issuesApi.get(issueRef, options) : await issuesApi.get(issueRef);
-  seedIssueDetailProjections(queryClient, issue, issueRef);
+  seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
   return seedIssueDetailCache(queryClient, issue, { issueRef });
 }
 
