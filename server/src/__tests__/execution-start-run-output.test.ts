@@ -151,6 +151,38 @@ describe("createHeartbeatRunOutput.begin concurrency and settlement", () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toBe("redaction_boom");
   });
+
+  it("retains runOutput.handle when heartbeat_runs update fails after runLogStore.begin succeeds", async () => {
+    const runId = randomUUID();
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const db = {
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn().mockRejectedValue(new Error("db_update_failed")),
+        })),
+      })),
+    } as unknown as Db;
+
+    const runOutput = createHeartbeatRunOutput(db, {
+      run: makeMockRun(runId, companyId, agentId),
+      runId,
+      issueId: null,
+      runLogStore: {
+        begin: vi.fn(async () => ({ store: "s3_segments" as const, logRef: `runs/${runId}` })),
+        append: vi.fn(async () => 0),
+        enqueue: vi.fn(async () => ({ committed: Promise.resolve(0) })),
+        flush: vi.fn(async () => {}),
+      },
+      identityRedactor: { chunk: (_stream: string, s: string) => s, redact: <T,>(value: T) => value },
+      secretKeys: new Set<string>(),
+      appendRunEvent: vi.fn(async () => {}),
+      getCurrentUserRedactionOptions: vi.fn(async () => ({ enabled: false, replacements: [] })),
+    });
+
+    await expect(runOutput.begin(makeMockRun(runId, companyId, agentId))).rejects.toThrow("db_update_failed");
+    expect(runOutput.handle).toEqual({ store: "s3_segments", logRef: `runs/${runId}` });
+  });
 });
 
 const support = await getEmbeddedPostgresTestSupport();

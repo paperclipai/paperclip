@@ -144,6 +144,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           previousStore,
           signal: input.signal,
         }), input.signal));
+        // Record handle immediately so failRun() can finalize/close the writer even if
+        // the subsequent heartbeat_runs update fails.
+        handle = startedHandle;
         outputSeq = startedHandle.initialSequence ?? outputSeq;
         persistedLogBytes = startedHandle.initialBytes ?? persistedLogBytes;
         await db
