@@ -436,14 +436,18 @@ suite("remote workspace realization performance and safety", () => {
 
     let active = 0;
     let maxConcurrent = 0;
+    let releaseRetiredCheck!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => {
+      releaseRetiredCheck = resolve;
+    });
     const origGetObject = storage.getObject.bind(storage);
     const wrappedStorage: StorageService = {
       ...storage,
       getObject: async (companyId, objectKey) => {
         active += 1;
         maxConcurrent = Math.max(maxConcurrent, active);
+        releaseRetiredCheck();
         try {
-          await new Promise((resolve) => setTimeout(resolve, 40));
           return await origGetObject(companyId, objectKey);
         } finally {
           active -= 1;
@@ -468,10 +472,17 @@ suite("remote workspace realization performance and safety", () => {
                 (async () => {
                   active += 1;
                   maxConcurrent = Math.max(maxConcurrent, active);
+                  let timer: ReturnType<typeof setTimeout> | undefined;
                   try {
-                    await new Promise((resolve) => setTimeout(resolve, 40));
+                    await Promise.race([
+                      downloadStarted,
+                      new Promise<void>((resolve) => {
+                        timer = setTimeout(resolve, 1_000);
+                      }),
+                    ]);
                     return await new Promise((res, rej) => thenFn(res, rej));
                   } finally {
+                    if (timer) clearTimeout(timer);
                     active -= 1;
                   }
                 })().then(onFulfilled as never, onRejected as never)) as never;

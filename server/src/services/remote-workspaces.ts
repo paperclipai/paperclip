@@ -595,11 +595,13 @@ export async function prepareRemoteWorkspace(input: {
         try {
           const scope = { db: input.db, companyId: input.workspace.companyId, issueId, sourceRunIds: recoverySourceRunIds,
             cwd: scratch, storage: input.storage, retiredOperationIds };
-          const [preservedHost, preservedRemote] = await Promise.all([
+          const [preservedHostResult, preservedRemoteResult] = await Promise.allSettled([
             attachPreservedWorkspaceSnapshots(scope),
             attachPreservedRemoteWorkspaceSnapshots({ ...scope, runId: input.runId, workspaceId: input.workspace.id }),
           ]);
-          const recovered = [...preservedHost, ...preservedRemote];
+          if (preservedHostResult.status === "rejected") throw preservedHostResult.reason;
+          if (preservedRemoteResult.status === "rejected") throw preservedRemoteResult.reason;
+          const recovered = [...preservedHostResult.value, ...preservedRemoteResult.value];
           for (const item of recovered) {
             const relative = `.paperclip-recovered/${item.operationId}`;
             await input.assertOwned?.();
