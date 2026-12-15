@@ -3993,7 +3993,8 @@ export function toolAccessService(
     actor?: ActorInfo,
   ): Promise<ToolConnectionHealthCheckResult> {
     await actor?.managementContext?.reauthorize();
-    const connection = await restoreCatalogAddress(db, await getConnectionRow(connectionId, companyId));
+    const saved = await getConnectionRow(connectionId, companyId);
+    const connection = await restoreCatalogAddress(db, saved);
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
@@ -4015,7 +4016,7 @@ export function toolAccessService(
     const galleryEntry = sourceTemplateKey
       ? getConnectableAppDefinition(sourceTemplateKey)
       : null;
-    const storedCredentialFields = connection.credentialRefs
+    const storedCredentialFields = saved.credentialRefs
       .filter((ref) => ref.placement === "header" || ref.placement === "url")
       .map((ref) => ({
         label: ref.placement === "url" ? "MCP server URL" : ref.prefix === "Bearer " ? "App key" : ref.key ?? ref.name,

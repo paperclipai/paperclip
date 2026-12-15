@@ -1,5 +1,5 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { connectionGrants, toolApplications, toolConnections, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { companySecrets, connectionGrants, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import {
   getConnectableAppDefinition,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
@@ -11,6 +11,7 @@ import {
   type ConnectionMethodDef,
 } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../errors.js";
+import { restConnectorFor } from "./connectors/rest-registry.js";
 import { connectionMethodForConnection } from "./tool-access/connection-methods.js";
 import { configuredTokenBrokerExchangeUrls } from "./tool-access/token-broker/configuration.js";
 
@@ -44,15 +45,31 @@ function originOf(value: unknown): string | undefined {
   }
 }
 
+/** Method settings that a connector or URL template turns into a host. */
+const HOST_SETTINGS = [
+  "clusterHost", "contentEndpoint", "deployment", "endpointRegion", "metro", "projectHost", "region", "site", "stack",
+  "storeDomain", "subdomain", "workspace", "zone",
+];
+
+function hostSettings(config: Record<string, unknown>): Record<string, string> {
+  const values = asRecord(config.methodConfig);
+  return Object.fromEntries(HOST_SETTINGS.flatMap((key) => {
+    const value = values[key];
+    return typeof value === "string" && value.trim() ? [[key, value.trim()]] : [];
+  }));
+}
+
 /** The origins that receive a credential under these settings. */
 export function credentialDestinations(config: Record<string, unknown>): ConnectionCredentialDestinations {
   const endpoint = originOf(config.url ?? config.endpoint ?? config.remoteUrl);
   const tokenEndpoint = originOf(asRecord(config.oauth).tokenUrl);
   const broker = [...new Set(configuredTokenBrokerExchangeUrls(config).map((url) => originOf(url)!))].sort();
+  const settings = hostSettings(config);
   return {
     ...(endpoint ? { endpoint } : {}),
     ...(tokenEndpoint ? { tokenEndpoint } : {}),
     ...(broker.length ? { broker } : {}),
+    ...(Object.keys(settings).length ? { settings } : {}),
   };
 }
 
@@ -69,12 +86,17 @@ export function destinationsAfterDiscovery(
 
 /** The catalog methods that may have issued this connection's credential. */
 function catalogMethods(app: AppDefinition, connection: Pick<Connection, "transport"> & Settings): ConnectionMethodDef[] {
+  // Without a saved method any of the app's own addresses may be the right one.
+  if (typeof connection.config.connectionMethodKey !== "string") return app.methods;
   try {
     return [connectionMethodForConnection(app, connection)];
   } catch {
     return app.methods;
   }
 }
+
+/** Addresses an earlier release set up and the catalog no longer lists. Their connections keep working. */
+const RETIRED_ORIGINS: Record<string, string[]> = { vercel: ["https://mcp.vercel.com"] };
 
 /** Catalog origins for an app, or null when the catalog leaves the address to the customer. */
 function catalogOrigins(app: AppDefinition, connection: Pick<Connection, "transport"> & Settings): string[] | null {
@@ -85,6 +107,7 @@ function catalogOrigins(app: AppDefinition, connection: Pick<Connection, "transp
     const origin = originOf(resolveConnectionMethodServerUrl(method, values));
     if (origin) origins.push(origin);
   }
+  if (connection.transport === "mcp_remote") origins.push(...RETIRED_ORIGINS[app.slug] ?? []);
   return origins.length ? origins : null;
 }
 
@@ -95,22 +118,27 @@ function managedProfileApp(config: Record<string, unknown>): string | null {
     : null;
 }
 
+const GOOGLE_APP = /^(gmail|google-)/;
+
 /**
- * The catalog app a connection was set up from. Setup writes `app-gallery:<app>:<id>`
- * on the application once, so it outlives a later settings change and comes first.
+ * The gallery app a connection was set up from, or null for any other connection.
+ * Setup writes the app on the application once, so it outlives a later settings
+ * change. A connection made through the API can name a gallery app and use its own
+ * server, so its own label counts only for Google, whose address never varies.
  */
 async function catalogApp(
   db: DestinationDb,
   connection: Pick<Connection, "companyId" | "applicationId"> & Settings,
 ): Promise<AppDefinition | null> {
-  const [application] = await db.select({ key: toolApplications.applicationKey }).from(toolApplications)
+  const [application] = await db.select({ key: toolApplications.applicationKey, metadata: toolApplications.metadata }).from(toolApplications)
     .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
     .limit(1);
+  const labels = [connection.config.sourceTemplateKey, connection.transportConfig?.sourceTemplateKey];
   for (const slug of [
     /^app-gallery:([^:]+)/.exec(application?.key ?? "")?.[1],
+    asRecord(application?.metadata).galleryKey,
     managedProfileApp(connection.config),
-    connection.config.sourceTemplateKey,
-    connection.transportConfig?.sourceTemplateKey,
+    ...labels.filter((label) => typeof label === "string" && GOOGLE_APP.test(label)),
   ]) {
     const app = typeof slug === "string" ? getConnectableAppDefinition(slug) : null;
     if (app) return app;
@@ -135,15 +163,39 @@ async function matchesCatalog(
   const app = await catalogApp(db, connection);
   const origins = app && catalogOrigins(app, connection);
   if (!app || !origins) return true;
-  if (!origins.includes(endpoint)) return false;
-  // Discovery may pick another host of the provider, so compare the site here.
-  const declared = catalogMethods(app, connection).flatMap((method) => method.defaults?.tokenEndpoint ?? []);
-  return !tokenEndpoint || declared.length === 0
-    || [...declared, ...origins].some((allowed) => siteOf(allowed) === siteOf(tokenEndpoint));
+  if (!origins.includes(endpoint) && !providerHost(app, connection)) return false;
+  return !tokenEndpoint || declaredTokenEndpoints(app, connection).length === 0
+    || providerTokenEndpoint(app, connection, tokenEndpoint);
 }
 
+const declaredTokenEndpoints = (app: AppDefinition, connection: Pick<Connection, "transport"> & Settings) =>
+  catalogMethods(app, connection).flatMap((method) => method.defaults?.tokenEndpoint ?? []);
+
+/** Discovery may pick another host of the provider, so compare the site here. */
+const providerTokenEndpoint = (app: AppDefinition, connection: Pick<Connection, "transport"> & Settings, tokenEndpoint: string) =>
+  [...declaredTokenEndpoints(app, connection), ...catalogOrigins(app, connection) ?? []]
+    .some((allowed) => siteOf(allowed) === siteOf(tokenEndpoint));
+
+/**
+ * A reviewed REST connector knows its provider's other hosts, such as regional
+ * sites. Some recognise a connection by its app alone, which says nothing about
+ * the address, so the connector must also turn down an address it does not know.
+ */
+function providerHost(app: AppDefinition, connection: Pick<Connection, "transport"> & Settings): boolean {
+  if (connection.transport !== "rest_api") return false;
+  const { url } = connection.config;
+  const connectorFor = (config: Record<string, unknown>) => restConnectorFor({ transport: "rest_api", config });
+  const own = { ...connection.config, sourceTemplateKey: app.slug };
+  const expected = connectorFor({ ...own, url: catalogMethods(app, connection)[0]?.defaults?.serverUrl });
+  return Boolean(expected) && (connectorFor({ url }) === expected
+    || (connectorFor(own) === expected && connectorFor({ ...own, url: "https://unknown.invalid/" }) !== expected));
+}
+
+const sameSettings = (left: Record<string, string> = {}, right: Record<string, string> = {}) =>
+  HOST_SETTINGS.every((key) => left[key] === right[key]);
+
 function sameDestinations(recorded: ConnectionCredentialDestinations, current: ConnectionCredentialDestinations) {
-  return recorded.endpoint === current.endpoint
+  return recorded.endpoint === current.endpoint && sameSettings(recorded.settings, current.settings)
     // An endpoint first discovered after the record was written has no earlier value to compare.
     && (!recorded.tokenEndpoint || !current.tokenEndpoint || recorded.tokenEndpoint === current.tokenEndpoint)
     && (!recorded.broker || (current.broker ?? []).every((origin) => recorded.broker!.includes(origin)));
@@ -157,13 +209,43 @@ function destinationChanged(connection: Pick<Connection, "id">) {
   });
 }
 
+/** False when another writer recorded the destinations or changed the settings first. */
+async function recordDestinations(
+  db: DestinationDb, connection: Pick<Connection, "id" | "companyId" | "config">, destinations: ConnectionCredentialDestinations,
+): Promise<boolean> {
+  const rows = await db.update(toolConnections).set({ credentialDestinations: destinations }).where(and(
+    eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId),
+    isNull(toolConnections.credentialDestinations), eq(toolConnections.config, connection.config),
+  )).returning({ id: toolConnections.id });
+  return rows.length > 0;
+}
+
+/**
+ * Record the destinations of connections saved before the column existed. It runs
+ * at startup, before the server takes requests, so an older server that still runs
+ * during a rollout cannot move a connection unnoticed. A gallery connection that
+ * does not match the gallery stays unrecorded, and its credential stays unused.
+ */
+export async function recordExistingCredentialDestinations(db: Db): Promise<number> {
+  const rows = await db.select().from(toolConnections).where(and(
+    isNull(toolConnections.credentialDestinations), ne(toolConnections.status, "archived"),
+    inArray(toolConnections.transport, ["mcp_remote", "rest_api"]),
+  ));
+  let recorded = 0;
+  for (const connection of rows) {
+    const destinations = credentialDestinations(connection.config);
+    if (Object.keys(destinations).length === 0 || !(await matchesCatalog(db, connection))) continue;
+    if (await recordDestinations(db, connection, destinations)) recorded += 1;
+  }
+  return recorded;
+}
+
 /**
  * Call before a saved credential is read for, or attached to, a request.
  *
- * A connection saved before origins were recorded has none. A catalog
- * connection must then match the catalog. A custom connection keeps the address
- * it has, because nothing else says what it was. Either way the origins are
- * recorded on this first use.
+ * With a record this only compares two values already in memory. Startup records
+ * older connections. One that still has no record must match the gallery if it
+ * came from there, and is recorded on this first use.
  */
 export async function assertCredentialDestination(db: DestinationDb, connection: Connection): Promise<void> {
   const current = credentialDestinations(connection.config);
@@ -171,11 +253,8 @@ export async function assertCredentialDestination(db: DestinationDb, connection:
   if (!recorded) {
     if (Object.keys(current).length === 0) return;
     if (!(await matchesCatalog(db, connection))) throw destinationChanged(connection);
+    if (await recordDestinations(db, connection, current)) return;
     const scope = and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId));
-    const [saved] = await db.update(toolConnections).set({ credentialDestinations: current })
-      .where(and(scope, isNull(toolConnections.credentialDestinations)))
-      .returning({ destinations: toolConnections.credentialDestinations });
-    if (saved) return;
     const [latest] = await db.select({ destinations: toolConnections.credentialDestinations })
       .from(toolConnections).where(scope).limit(1);
     recorded = latest?.destinations ?? null;
@@ -191,6 +270,18 @@ export async function assertCredentialDestination(db: DestinationDb, connection:
   }
 }
 
+async function forgetCredentials(db: DestinationDb, connection: Connection): Promise<Connection> {
+  await db.update(connectionGrants).set({
+    credentialSecretRefs: [], externalCredential: null, status: "needs_reauthorization", updatedAt: new Date(),
+  }).where(and(
+    eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id), eq(connectionGrants.status, "active"),
+  ));
+  const [cleared] = await db.update(toolConnections).set({
+    credentialRefs: [], credentialSecretRefs: [], credentialDestinations: credentialDestinations(connection.config), updatedAt: new Date(),
+  }).where(eq(toolConnections.id, connection.id)).returning();
+  return cleared!;
+}
+
 async function addressChanged(db: DestinationDb, connection: Connection): Promise<boolean> {
   return connection.credentialDestinations
     ? !sameDestinations(connection.credentialDestinations, credentialDestinations(connection.config))
@@ -199,8 +290,9 @@ async function addressChanged(db: DestinationDb, connection: Connection): Promis
 
 /**
  * Reconnecting a catalog connection whose address was changed puts it back on
- * the catalog address, so the new sign-in works. Other connections are returned
- * as they are.
+ * the catalog address, so the new sign-in works. A custom connection keeps its
+ * address and starts over without the credentials saved for the old one, which
+ * were already refused. An unchanged connection is returned as it is.
  */
 export async function restoreCatalogAddress(db: Db, connection: Connection): Promise<Connection> {
   if (!(await addressChanged(db, connection))) return connection;
@@ -213,7 +305,8 @@ export async function restoreCatalogAddress(db: Db, connection: Connection): Pro
     const urls = app && catalogOrigins(app, saved)
       ? new Set(catalogMethods(app, saved).flatMap((method) => resolveConnectionMethodServerUrl(method, values) ?? []))
       : new Set<string>();
-    if (!app || urls.size !== 1) return saved;
+    if (!app || !catalogOrigins(app, saved)) return forgetCredentials(tx, saved);
+    if (urls.size !== 1) return saved;
     const restore = (settings: Record<string, unknown>) => {
       const { endpoint: _endpoint, remoteUrl: _remoteUrl, ...rest } = settings;
       const oauth = Object.fromEntries(Object.entries(asRecord(rest.oauth)).filter(([key]) => !OAUTH_ADDRESS_KEYS.includes(key)));
@@ -240,30 +333,21 @@ function addressSettings(config: Record<string, unknown>): Map<string, string> {
   const oauth = asRecord(config.oauth);
   for (const key of OAUTH_ADDRESS_KEYS) add(`oauth.${key}`, originOf(oauth[key]));
   for (const key of CONNECTOR_KEYS) add(`oauth.${key}`, oauth[key]);
+  if (oauth.signInServer) settings.set("oauth.signInServer", JSON.stringify(oauth.signInServer));
+  for (const [key, value] of Object.entries(hostSettings(config))) settings.set(`setting.${key}`, value);
   for (const origin of credentialDestinations(config).broker ?? []) settings.set(`broker.${origin}`, origin);
   return settings;
 }
-
-/** Removing one of these would detach the connection from its catalog entry or its address. */
-const REQUIRED_SETTINGS = ["endpoint", "sourceTemplateKey", "connectionMethodKey"];
 
 function keepsAddress(existing: Settings, next: Settings): boolean {
   const saved = addressSettings(existing.config);
   const savedTransport = addressSettings(existing.transportConfig ?? {});
   const config = addressSettings(next.config);
-  if (REQUIRED_SETTINGS.some((key) => saved.has(key) && !config.has(key))) return false;
+  // Removing a setting moves the connection too: sign-in would look the address up again.
+  if ([...saved.keys()].some((key) => !config.has(key) && !key.startsWith("broker."))) return false;
   if ([...config].some(([key, value]) => saved.get(key) !== value)) return false;
   return [...addressSettings(next.transportConfig ?? {})]
     .every(([key, value]) => saved.get(key) === value || savedTransport.get(key) === value);
-}
-
-/** A URL template turns a method setting, such as a region, into the address. */
-function templateKeepsAddress(connection: Pick<Connection, "transport">, next: Settings): boolean {
-  const slug = next.config.sourceTemplateKey;
-  const { endpoint } = credentialDestinations(next.config);
-  const app = typeof slug === "string" ? getConnectableAppDefinition(slug) : null;
-  const origins = app && catalogOrigins(app, { transport: connection.transport, ...next });
-  return !origins || !endpoint || origins.includes(endpoint);
 }
 
 async function holdsCredential(db: DestinationDb, connection: Connection): Promise<boolean> {
@@ -288,9 +372,7 @@ export async function destinationsAfterSettingsChange(
 ): Promise<ConnectionCredentialDestinations | null> {
   const [existing] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId)).for("update");
   if (!existing) return null;
-  const unchanged = keepsAddress(existing, next);
-  const methodChanged = JSON.stringify(asRecord(existing.config.methodConfig)) !== JSON.stringify(asRecord(next.config.methodConfig));
-  if (unchanged && (!methodChanged || templateKeepsAddress(existing, next))) return existing.credentialDestinations;
+  if (keepsAddress(existing, next)) return existing.credentialDestinations;
   if (!(await holdsCredential(db, existing))) return null;
   // Putting a catalog connection back on its catalog address repairs it.
   const recorded = existing.credentialDestinations;
@@ -332,4 +414,108 @@ export async function destinationsAfterReconnect(
     });
   }
   return { destinations, replacedGrants: grants };
+}
+
+/** Settings that name the sign-in server a token came from and the client it was issued to. */
+const SIGN_IN_SERVER_KEYS = [
+  "provider", "tokenUrl", "issuer", "resource", "clientId", "clientRegistrationSource", "clientTokenEndpointAuthMethod", "clientIssuer",
+];
+const CLIENT_SECRET_PATH = "oauth.client_secret";
+const REFRESH_TOKEN_PATH = "oauth.refresh_token";
+
+/**
+ * The connection as a saved token must see it. A token issued before the
+ * connection moved to another sign-in server keeps refreshing at its own.
+ * `tokenOauth` is the token owner's OAuth record: a grant's, or the connection's.
+ */
+export function connectionForToken(connection: Connection, tokenOauth: Record<string, unknown>): Connection {
+  const { settings, clientSecretRef } = asRecord(tokenOauth.signInServer);
+  if (!settings) return connection;
+  const oauth = Object.fromEntries(Object.entries(asRecord(connection.config.oauth)).filter(([key]) => !SIGN_IN_SERVER_KEYS.includes(key)));
+  const config = { ...connection.config, oauth: { ...oauth, ...asRecord(settings) } };
+  return {
+    ...connection,
+    config,
+    credentialSecretRefs: [
+      ...connection.credentialSecretRefs.filter((ref) => ref.configPath !== CLIENT_SECRET_PATH),
+      ...(clientSecretRef ? [clientSecretRef as Connection["credentialSecretRefs"][number]] : []),
+    ],
+    credentialDestinations: destinationsAfterDiscovery(connection, config),
+  };
+}
+
+type SignInServer = { tokenUrl: string; authorizationUrl: string; registrationUrl?: string | null; metadataUrl?: string | null; issuer?: string | null };
+
+/**
+ * Call when sign-in discovery returns, before anything else is saved. If the
+ * token endpoint has another origin than the saved one, each saved token keeps
+ * the server and client it was issued by, in the same transaction that moves
+ * the connection. An abandoned sign-in then leaves those tokens working, and no
+ * saved token reaches the new server. A completed sign-in replaces its own token.
+ */
+export async function moveSignInServer(db: Db, connection: Connection, server: SignInServer): Promise<Connection> {
+  const next = originOf(server.tokenUrl);
+  const previous = (row: Connection) => row.credentialDestinations?.tokenEndpoint ?? credentialDestinations(row.config).tokenEndpoint;
+  const moves = (row: Connection) => Boolean(previous(row)) && previous(row) !== next;
+  if (!moves(connection)) return connection;
+  return db.transaction(async (tx) => {
+    const grants = await tx.select().from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
+    )).orderBy(connectionGrants.id).for("update");
+    const [saved] = await tx.select().from(toolConnections)
+      .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId))).for("update");
+    if (!saved || !moves(saved)) return saved ?? connection;
+    const oauth = asRecord(saved.config.oauth);
+    const secretRef = saved.credentialSecretRefs.find((ref) => ref.configPath === CLIENT_SECRET_PATH);
+    const app = await catalogApp(tx, saved);
+    const sameIssuer = originOf(oauth.clientIssuer ?? oauth.issuer) !== undefined
+      && originOf(oauth.clientIssuer ?? oauth.issuer) === originOf(server.issuer);
+    // A client the customer registered, once used, belongs to the server it was used with.
+    if (oauth.clientRegistrationSource === "manual" && saved.ownership !== "dcr" && oauth.clientCompanyId
+      && !sameIssuer && !(app && providerTokenEndpoint(app, saved, next!))) {
+      throw unprocessable(
+        "This connection's sign-in details no longer match the server it points at. Re-enter the client ID and secret to continue.",
+        { code: "oauth_manual_client_rebinding_required" },
+      );
+    }
+    const settings = Object.fromEntries(SIGN_IN_SERVER_KEYS.filter((key) => oauth[key] != null).map((key) => [key, oauth[key]]));
+    // A token endpoint that was changed without a sign-in issued none of these tokens.
+    if (credentialDestinations(saved.config).tokenEndpoint !== previous(saved)) delete settings.tokenUrl;
+    const [secret] = secretRef ? await tx.select({ version: companySecrets.latestVersion }).from(companySecrets)
+      .where(and(eq(companySecrets.id, secretRef.secretId), eq(companySecrets.companyId, saved.companyId))) : [];
+    const signInServer = {
+      settings, ...(secretRef && secret ? { clientSecretRef: { ...secretRef, versionSelector: secret.version } } : {}),
+    };
+    for (const grant of grants) {
+      const grantOauth = asRecord(asRecord(grant.providerTenant).oauth);
+      if (grantOauth.signInServer || !grant.credentialSecretRefs.some((ref) => ref.configPath === REFRESH_TOKEN_PATH)) continue;
+      await tx.update(connectionGrants).set({
+        providerTenant: { ...grant.providerTenant, oauth: { ...grantOauth, signInServer } } as typeof grant.providerTenant,
+      }).where(eq(connectionGrants.id, grant.id));
+    }
+    const keepsToken = !oauth.signInServer && saved.credentialSecretRefs.some((ref) => ref.configPath === REFRESH_TOKEN_PATH);
+    const moved = (value: Record<string, unknown>) => ({
+      ...value,
+      oauth: {
+        ...asRecord(value.oauth),
+        ...(keepsToken ? { signInServer } : {}),
+        tokenUrl: server.tokenUrl, authorizationUrl: server.authorizationUrl,
+        registrationUrl: server.registrationUrl ?? null, metadataUrl: server.metadataUrl ?? null, issuer: server.issuer ?? null,
+      },
+    });
+    const config = moved(saved.config);
+    const [updated] = await tx.update(toolConnections).set({
+      config, transportConfig: moved(saved.transportConfig ?? {}), credentialDestinations: destinationsAfterDiscovery(saved, config), updatedAt: new Date(),
+    }).where(eq(toolConnections.id, saved.id)).returning();
+    return updated!;
+  });
+}
+
+/** A sign-in that started before the connection moved to another server must not store its token. */
+export async function assertSignInServerUnchanged(db: DestinationDb, connection: Pick<Connection, "id">, tokenUrl: string): Promise<void> {
+  const [saved] = await db.select({ config: toolConnections.config }).from(toolConnections).where(eq(toolConnections.id, connection.id));
+  const { tokenEndpoint } = credentialDestinations(saved?.config ?? {});
+  if (tokenEndpoint && tokenEndpoint !== originOf(tokenUrl)) {
+    throw conflict("This connection's sign-in server changed. Start the sign-in again.", { code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id });
+  }
 }

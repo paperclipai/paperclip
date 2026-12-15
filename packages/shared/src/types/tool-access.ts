@@ -100,6 +100,8 @@ export interface ConnectionCredentialDestinations {
   endpoint?: string;
   tokenEndpoint?: string;
   broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
 }
 
 export interface ToolCredentialSecretRef {
@@ -237,6 +239,8 @@ export interface ConnectionGrant {
       scopeSource?: "provider" | "requested_fallback";
       /** Scopes the provider asserted that we never asked for. Empty unless it over-granted. */
       unrequestedScopes?: string[];
+      /** The sign-in server and client this token came from, when the connection has since moved to another. */
+      signInServer?: Record<string, unknown>;
       /**
        * The scopes the authorization URL sent for *this* grant, kept per-grant because two
        * users can authorize the same connection with different scopes. A refresh has no fresh

@@ -43,11 +43,13 @@ can temporarily make them differ.
 PATCH /api/tool-connections/{connectionId}
 ```
 
-A saved credential is only sent to the origin (scheme, host and port) it was saved for. While a connection holds a credential, a change to `config` or `transportConfig` that moves its server, sign-in or token address, its app, or its connection method returns `409` with `details.code` `credential_destination_changed`. Other settings, and another path on the same origin, can still change. To use another address, add a new connection.
+A saved credential is only sent to the origin (scheme, host and port) it was saved for. While a connection holds a credential, a change to `config` or `transportConfig` that moves or removes its server, sign-in or token address, its region or tenant host, its app, or its connection method returns `409` with `details.code` `credential_destination_changed`. Other settings, and another path on the same origin, can still change. To use another address, add a new connection, or reconnect this one with new credentials for the new address.
 
-Health checks, action refreshes and tool calls compare the address again before they use the credential. If it does not match, they send nothing and report `credential_destination_changed`. Reconnect the connection to continue; for an app from the gallery, reconnecting also restores the app's own address.
+Health checks, action refreshes and tool calls compare the address again before they use the credential. If it does not match, they send nothing and report `credential_destination_changed`. Reconnect the connection to continue; for an app from the gallery, reconnecting also restores the app's own address. A custom server starts over with the new credentials only.
 
-A connection saved before origins were recorded keeps working. A gallery app must match the gallery's address. A custom server keeps the address it has, which is recorded on its next use.
+Each saved sign-in refreshes at the sign-in server that issued it. If a new sign-in finds another server, earlier sign-ins keep their own until each person signs in again.
+
+A connection saved before origins were recorded keeps working. Its address is recorded when the server starts. A gallery app must be at an address its provider uses, including regional and tenant hosts. A custom server keeps the address it has.
 
 ## Remove a Connection
 

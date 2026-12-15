@@ -1,4 +1,4 @@
-import { destinationsAfterDiscovery } from "../../connection-credential-destination.js";
+import { assertSignInServerUnchanged, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
 import { retryTransientLockContention } from "../../transient-lock-contention.js";
@@ -264,6 +264,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
           .for("update");
         await lockConnectionForSignIn(tx, connection);
+        await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
         const subjectCredentialSecretRefs =
           existingUserGrant?.credentialSecretRefs ?? [];
         const accessRef = await createOrRotateOAuthSecret(
@@ -307,7 +308,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           const existingRefreshRef = subjectCredentialSecretRefs.find(
             (ref) => ref.configPath === "oauth.refresh_token",
           );
-          if (existingRefreshRef)
+          // A refresh token from another sign-in server does not belong to the new sign-in.
+          if (existingRefreshRef && !asRecord(asRecord(existingUserGrant?.providerTenant).oauth).signInServer)
             nextCredentialSecretRefs.push(existingRefreshRef);
         }
 
@@ -320,6 +322,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             ...(existingUserGrant?.providerTenant ?? {}),
             oauth: {
               ...asRecord(asRecord(existingUserGrant?.providerTenant).oauth),
+              signInServer: undefined,
               strategy: "direct_oauth",
               accessTokenExpiresAt: expiresAt ?? undefined,
               scopes: grantedScopes.scopes,
@@ -589,6 +592,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
       await lockConnectionForSignIn(tx, connection);
+      await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
       const txSecrets = secretService(tx);
       const txSecretContext = { dbClient: tx, secretClient: txSecrets };
 
@@ -630,7 +634,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         const existingRefreshRef = subjectCredentialSecretRefs.find(
           (ref) => ref.configPath === "oauth.refresh_token",
         );
-        if (existingRefreshRef)
+        if (existingRefreshRef && !oauthConfig(connection).signInServer)
           nextCredentialSecretRefs.push(existingRefreshRef);
       }
       const organizationGrantedScopes = resolveGrantedOauthScopes({
@@ -641,6 +645,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         ...connection.config,
         oauth: {
           ...withoutOAuthRefreshLease(oauthConfig(connection)),
+          signInServer: undefined,
           provider: endpoints.provider,
           authorizationUrl: endpoints.authorizationUrl,
           tokenUrl: endpoints.tokenUrl,

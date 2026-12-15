@@ -1,3 +1,4 @@
+import { connectionForToken } from "../../connection-credential-destination.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo, DbTransaction } from "../types.js";
@@ -81,7 +82,9 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
       input.companyId,
     );
     const initialGrant = await getOAuthGrantRow(input);
-    const oauth = oauthConfig(connection);
+    // The grant's token refreshes at the sign-in server that issued it.
+    const issued = connectionForToken(connection, oauthGrantConfig(initialGrant));
+    const oauth = oauthConfig(issued);
     const oauthProvider =
       typeof oauth.provider === "string" ? oauth.provider : null;
     const oauthTokenUrl =
@@ -343,7 +346,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           );
         }
         const refreshSecret = refreshRef ? await resolveOAuthGrantSecret(
-          connection,
+          issued,
           grant,
           refreshRef,
           input.actor,
@@ -360,7 +363,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             token = await requireClientCredentials(requestClientCredentialsToken)(connection, input.actor);
           } else {
           const client = await oauthClientForConnection(
-            connection,
+            issued,
             oauthProvider,
             oauthTokenUrl,
             credentialActor,

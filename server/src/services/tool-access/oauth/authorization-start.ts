@@ -1,4 +1,4 @@
-import { destinationsAfterDiscovery, restoreCatalogAddress } from "../../connection-credential-destination.js";
+import { destinationsAfterDiscovery, moveSignInServer, restoreCatalogAddress } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { credentialScope, managedConnectorIssuer, managedConnectorProfile } from "./client-settings.js";
@@ -553,6 +553,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         "This app uses shared machine credentials and does not need browser sign in",
       );
     }
+    connection = await moveSignInServer(db, connection, endpoints);
     const resolvedClient = await ensureOAuthClient({
       connection,
       endpoints,

@@ -5,15 +5,19 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   authUsers, companies, connectionGrants, createDb, toolApplications, toolConnections, toolPolicies, type Db,
 } from "@paperclipai/db";
+import { CONNECTABLE_APP_DEFINITIONS, resolveConnectionMethodServerUrl } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { accessService } from "../services/access.js";
 import { secretService } from "../services/secrets.js";
+import {
+  assertCredentialDestination, recordExistingCredentialDestinations,
+} from "../services/connection-credential-destination.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import { createToolRemoteHttp } from "../services/tool-access/remote-http.js";
@@ -29,12 +33,16 @@ const TOKEN = "fixture-saved-credential";
 const FUTURE = () => new Date(Date.now() + 3_600_000).toISOString();
 
 type Kind = "organization" | "user";
-interface Case { name: string; slug: string | null; url: string; kind: Kind; auth: "oauth" | "api_key"; config?: Record<string, unknown> }
+interface Case { name: string; slug: string | null; url: string; kind: Kind; auth: "oauth" | "api_key"; transport?: "rest_api"; config?: Record<string, unknown> }
 const DRIVE = "https://drivemcp.googleapis.com/mcp/v1";
 const CASES: Case[] = [
   { name: "shared Google", slug: "google-drive", url: DRIVE, kind: "organization", auth: "oauth" },
   { name: "personal Google", slug: "google-drive", url: DRIVE, kind: "user", auth: "oauth" },
   { name: "unified Google", slug: "google-workspace", url: "https://workspacemcp.googleapis.com/mcp/v1", kind: "organization", auth: "oauth" },
+  { name: "Google through the Cloud connector", slug: "google-drive", url: DRIVE, kind: "user", auth: "oauth", config: {
+    connectionMethodKey: "paperclip-read",
+    oauth: { strategy: "paperclip_cloud_connector", provider: "google-drive", connectorProfile: "drive.read" },
+  } },
   { name: "Linear OAuth", slug: "linear", url: "https://mcp.linear.app/mcp", kind: "organization", auth: "oauth", config: { connectionMethodKey: "mcp-oauth" } },
   { name: "Sentry API key", slug: "sentry", url: "https://mcp.sentry.dev/mcp", kind: "organization", auth: "api_key", config: { connectionMethodKey: "mcp-user-token" } },
   { name: "custom API key", slug: null, url: "https://tools.example.test/mcp", kind: "organization", auth: "api_key" },
@@ -99,7 +107,7 @@ const CASES: Case[] = [
     }).returning();
     const config = { url: input.url, ...(input.slug ? { sourceTemplateKey: input.slug } : {}), ...input.config };
     const [created] = await db.insert(toolConnections).values({
-      companyId, applicationId: application!.id, name: input.name, uid: randomUUID(), transport: "mcp_remote",
+      companyId, applicationId: application!.id, name: input.name, uid: randomUUID(), transport: input.transport ?? "mcp_remote",
       authKind: input.auth, credentialPolicy: input.kind === "user" ? "per_user" : "shared", status: "active", enabled: true,
       createdByUserId: owner, config, transportConfig: config,
     }).returning();
@@ -184,7 +192,7 @@ const CASES: Case[] = [
   });
 
   it("puts a catalog connection back on its address when its key is replaced", async () => {
-    const { connection, owner } = await seed(CASES[4]!);
+    const { connection, owner } = await seed(CASES[5]!);
     await db.update(toolConnections).set({ config: { url: OTHER }, transportConfig: { url: OTHER } }).where(eq(toolConnections.id, connection.id));
     await request(app()).post(`/api/tool-connections/${connection.id}/reconnect`).set({ "x-test-session": owner })
       .send({ credentialValues: { "credentials.authorization": "fixture-replacement" } });
@@ -197,7 +205,7 @@ const CASES: Case[] = [
   });
 
   it("keeps a custom connection working after upgrade, records its address and then holds it", async () => {
-    const { connection, other } = await seed(CASES[5]!);
+    const { connection, other } = await seed(CASES[6]!);
     expect(connection.credentialDestinations).toBeNull();
     await exercise(connection.id, other);
     expect(sent.some((item) => item.origin === "https://tools.example.test" && item.credential === `Bearer ${TOKEN}`)).toBe(true);
@@ -210,7 +218,7 @@ const CASES: Case[] = [
   });
 
   it("still allows other settings, another path and a connection without a credential to change", async () => {
-    const { connection, config, other, companyId } = await seed(CASES[5]!);
+    const { connection, config, other, companyId } = await seed(CASES[6]!);
     await patch(connection.id, other, { name: "Renamed" }).expect(200);
     await patch(connection.id, other, { config: { ...config, managementUrl: "https://admin.example.test/", url: "https://tools.example.test/v2/mcp" } }).expect(200);
     const [empty] = await db.insert(toolConnections).values({
@@ -228,7 +236,7 @@ const CASES: Case[] = [
     ["catalog app", { sourceTemplateKey: "sentry" }],
     ["connection method", { connectionMethodKey: "mcp-api-key" }],
   ])("refuses to change the %s", async (_name, change) => {
-    const { connection, config, other } = await seed(CASES[3]!);
+    const { connection, config, other } = await seed(CASES[4]!);
     const response = await patch(connection.id, other, { config: { ...config, ...change } });
     expect(response.status, JSON.stringify(response.body)).toBe(409);
   });
@@ -244,7 +252,7 @@ const CASES: Case[] = [
   });
 
   it("does not send a refresh token to a changed token endpoint", async () => {
-    const { connection, companyId, config } = await seed(CASES[3]!);
+    const { connection, companyId, config } = await seed(CASES[4]!);
     const store = createOAuthCredentialStore(db, secretService(db));
     const refresh = await store.createOrRotateOAuthSecret({
       companyId, connection, configPath: "oauth.refresh_token", label: "Refresh token", value: "fixture-refresh-token",
@@ -302,5 +310,201 @@ const CASES: Case[] = [
     await fetchRemoteHttpUrl("https://one.example.test/a", { headers: { Authorization: `Bearer ${TOKEN}`, Accept: "application/json" } });
     expect(seen.map((item) => item.credential)).toEqual([`Bearer ${TOKEN}`, `Bearer ${TOKEN}`, null]);
     expect(seen[2]!.accept).toBe("application/json");
+  });
+
+  it.each([
+    ["cluster", "weaviate", "https://api.weaviate.cloud/v1", { clusterHost: "one.c0.us-east-1.aws.weaviate.cloud" }, { clusterHost: "two.c0.us-east-1.aws.weaviate.cloud" }],
+    ["content endpoint", "hygraph", "https://api-us-east-1.hygraph.com", { contentEndpoint: "https://eu-west-2.cdn.hygraph.com/content/project1/master" }, { contentEndpoint: "https://us-west-2.cdn.hygraph.com/content/project2/master" }],
+    ["site", "datadog", "https://api.datadoghq.com", { site: "datadoghq.com" }, { site: "datadoghq.eu" }],
+  ])("refuses to change the %s a provider client sends to", async (_name, slug, url, methodConfig, next) => {
+    const { connection, config, other } = await seed({ name: slug, slug, url, kind: "organization", auth: "api_key", transport: "rest_api", config: { connectionMethodKey: "rest-api-key", methodConfig } });
+    expect((await patch(connection.id, other, { config: { ...config, methodConfig: { ...methodConfig, ...next } } })).status).toBe(409);
+    await patch(connection.id, other, { config: { ...config, managementUrl: "https://admin.example.test/" } }).expect(200);
+  });
+
+  it("treats a removed sign-in address as a move", async () => {
+    const { connection, config, other } = await seed(CASES[4]!);
+    const oauth = { tokenUrl: "https://mcp.linear.app/token", metadataUrl: "https://mcp.linear.app/.well-known/oauth-authorization-server" };
+    const full = { ...config, oauth };
+    await db.update(toolConnections).set({ config: full, transportConfig: full }).where(eq(toolConnections.id, connection.id));
+    for (const next of [{ tokenUrl: oauth.tokenUrl }, { metadataUrl: oauth.metadataUrl }, undefined]) {
+      expect((await patch(connection.id, other, { config: { ...config, ...(next ? { oauth: next } : {}) } })).status).toBe(409);
+    }
+  });
+
+  it("records existing connections at startup, so a later write by an older server is caught", async () => {
+    const custom = await seed(CASES[6]!);
+    const google = await seed(CASES[0]!);
+    const moved = await seed(CASES[1]!);
+    await db.update(toolConnections).set({ config: { ...moved.config, url: OTHER } }).where(eq(toolConnections.id, moved.connection.id));
+    expect(await recordExistingCredentialDestinations(db)).toBeGreaterThanOrEqual(2);
+    expect((await row(custom.connection.id)).credentialDestinations).toEqual({ endpoint: "https://tools.example.test" });
+    expect((await row(google.connection.id)).credentialDestinations).toEqual({ endpoint: "https://drivemcp.googleapis.com" });
+    expect((await row(moved.connection.id)).credentialDestinations).toBeNull();
+    for (const { connection, other, config } of [custom, google, moved]) {
+      // An older server writes the settings and leaves the record alone.
+      await db.update(toolConnections).set({ config: { ...config, url: OTHER } }).where(eq(toolConnections.id, connection.id));
+      await exercise(connection.id, other);
+    }
+    expect(misdirected()).toEqual([]);
+  });
+
+  it("starts a moved custom connection over when it is reconnected", async () => {
+    const { connection, owner } = await seed(CASES[6]!);
+    await db.update(toolConnections).set({ config: { url: OTHER }, credentialDestinations: { endpoint: "https://tools.example.test" } })
+      .where(eq(toolConnections.id, connection.id));
+    await request(app()).post(`/api/tool-connections/${connection.id}/reconnect`).set({ "x-test-session": owner })
+      .send({ credentialValues: { "credentials.authorization": "fixture-replacement" } }).expect(200);
+    expect(misdirected().length).toBeGreaterThan(0);
+    expect(misdirected().every((item) => item.credential === "Bearer fixture-replacement")).toBe(true);
+  });
+
+  it("adds no query to a tool call once the address is recorded", async () => {
+    const { connection } = await seed(CASES[0]!);
+    const untouched = new Proxy({}, { get: () => { throw new Error("The address check queried the database"); } }) as never;
+    await assertCredentialDestination(untouched, { ...connection, credentialDestinations: { endpoint: "https://drivemcp.googleapis.com" } });
+  });
+
+  it.each([false, true])("refreshes through Cloud and calls the tool only at the original address (moved: %s)", async (moved) => {
+    const { company, agent, run } = await createRunFixture(db);
+    const { connection, application } = await createRemoteMcpToolFixture(db, company.id);
+    await db.update(toolApplications).set({ applicationKey: `app-gallery:google-drive:${randomUUID()}` }).where(eq(toolApplications.id, application.id));
+    const store = createOAuthCredentialStore(db, secretService(db));
+    const refs = [];
+    for (const [name, value] of [["access_token", TOKEN], ["refresh_token", "fixture-cloud-refresh"]] as const) {
+      refs.push(await store.createOrRotateOAuthSecret({ companyId: company.id, connection, configPath: `oauth.${name}`, label: name, value }));
+    }
+    const config = { ...CASES[3]!.config, url: DRIVE, sourceTemplateKey: "google-drive", oauth: {
+      ...CASES[3]!.config!.oauth as object, connectorSubjectUserId: "cloud-user",
+    } };
+    await db.update(toolConnections).set({ authKind: "oauth", config, transportConfig: config, credentialSecretRefs: refs })
+      .where(eq(toolConnections.id, connection.id));
+    await db.update(connectionGrants).set({ credentialSecretRefs: refs, providerTenant: { oauth: {
+      strategy: "paperclip_cloud_connector", accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString(),
+      scopes: ["https://www.googleapis.com/auth/drive.readonly"],
+    } } }).where(eq(connectionGrants.connectionId, connection.id));
+    await store.syncCredentialBindings(await row(connection.id), refs);
+    await recordExistingCredentialDestinations(db);
+    await db.insert(toolPolicies).values(readPolicyRow(company, "Allow reads"));
+    const refresh = vi.fn(async (_values: { refreshToken: string }) => ({
+      accessToken: "fixture-cloud-access", refreshToken: "fixture-cloud-refresh-2", tokenType: "Bearer", expiresIn: 3600,
+      expiresAt: FUTURE(), scopes: ["https://www.googleapis.com/auth/drive.readonly"],
+    }));
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest, paperclipCloudConnector: { refresh } as never });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const tool = (await gateway.listToolsForSession(session.token)).find((item) => item.providerType === "mcp_remote_http")!;
+    if (moved) await db.update(toolConnections).set({ config: { ...config, url: OTHER } }).where(eq(toolConnections.id, connection.id));
+    const call = gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} });
+    if (moved) {
+      await expect(call).rejects.toMatchObject({ reasonCode: "credential_destination_changed" });
+      expect(refresh).not.toHaveBeenCalled();
+      expect(misdirected()).toEqual([]);
+    } else {
+      await call;
+      expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ refreshToken: "fixture-cloud-refresh" }));
+      expect(sent.filter((item) => item.credential)).toEqual([{ origin: new URL(DRIVE).origin, credential: "Bearer fixture-cloud-access" }]);
+    }
+  });
+
+  it.each([false, true])("keeps a saved sign-in at its own server when discovery finds another (completed: %s)", async (completed) => {
+    const OLD = "https://old-login.example.test";
+    const NEW = "https://new-login.example.test";
+    const { connection, companyId, owner, config, ref } = await seed({ ...CASES[6]!, kind: "user", auth: "oauth" });
+    const store = createOAuthCredentialStore(db, secretService(db));
+    const refresh = await store.createOrRotateOAuthSecret({
+      companyId, connection, configPath: "oauth.refresh_token", label: "Refresh token", value: "fixture-old-refresh", ownerUserId: owner,
+    });
+    const oauth = { provider: "custom", tokenUrl: `${OLD}/token`, clientId: "old-client", clientRegistrationSource: "dcr", clientTokenEndpointAuthMethod: "none", clientIssuer: OLD, issuer: OLD };
+    await db.update(toolConnections).set({
+      ownership: "dcr", config: { ...config, oauth }, transportConfig: { ...config, oauth },
+      credentialDestinations: { endpoint: "https://tools.example.test", tokenEndpoint: OLD },
+    }).where(eq(toolConnections.id, connection.id));
+    const expired = { accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString(), scopes: [] };
+    await db.update(connectionGrants).set({ credentialSecretRefs: [ref, refresh], providerTenant: { oauth: expired } })
+      .where(eq(connectionGrants.connectionId, connection.id));
+    await store.syncCredentialBindings(await row(connection.id), [ref, refresh]);
+    const tokens: Array<{ origin: string; client: string | null; refresh: string | null }> = [];
+    const service = toolAccessService(db, { ...options, paperclipCloudConnector: null, remoteHttpRequest: async (url, init) => {
+      const { origin, pathname } = new URL(url);
+      if (pathname === "/token") {
+        const body = new URLSearchParams(String(init.body));
+        tokens.push({ origin, client: body.get("client_id"), refresh: body.get("refresh_token") });
+        return Response.json({ access_token: "fixture-new-access", refresh_token: "fixture-new-refresh", token_type: "Bearer", expires_in: 3600 });
+      }
+      if (pathname === "/register") return Response.json({ ...JSON.parse(String(init.body)), client_id: "new-client" });
+      if (pathname.startsWith("/.well-known/oauth-protected-resource")) return Response.json({ resource: config.url, authorization_servers: [NEW] });
+      if (pathname.startsWith("/.well-known/")) return Response.json({
+        issuer: NEW, authorization_endpoint: `${NEW}/authorize`, token_endpoint: `${NEW}/token`, registration_endpoint: `${NEW}/register`,
+        code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
+      });
+      return remoteHttpRequest(url, init);
+    } });
+    const actor = { actorType: "user" as const, actorId: owner };
+    const redirectUri = "https://paperclip.example.test/api/tools/oauth/callback";
+    const start = await service.startOAuth(companyId, connection.id, { redirectUri, actor, subjectUserId: owner });
+    expect(start.authorizationUrl).toContain(`${NEW}/authorize`);
+    if (completed) {
+      await service.completeOAuthCallback({ state: new URL(start.authorizationUrl).searchParams.get("state")!, code: "fixture-code", redirectUri, actor });
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connection.id));
+      await db.update(connectionGrants).set({ providerTenant: { oauth: { ...grant!.providerTenant?.oauth, ...expired } } }).where(eq(connectionGrants.id, grant!.id));
+      tokens.length = 0;
+    }
+    await service.refreshCatalog(connection.id, actor);
+    expect(tokens).toEqual([completed
+      ? { origin: NEW, client: "new-client", refresh: "fixture-new-refresh" }
+      : { origin: OLD, client: "old-client", refresh: "fixture-old-refresh" }]);
+  });
+});
+
+describe("addresses that a gallery connection may have by design", () => {
+  const recorded: unknown[] = [];
+  const fakeDb = (applicationKey: string) => ({
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ key: applicationKey, metadata: null }] }) }) }),
+    update: () => ({ set: (values: unknown) => ({ where: () => ({ returning: async () => { recorded.push(values); return [{ id: "saved" }]; } }) }) }),
+  }) as never;
+  const check = (slug: string, transport: string, config: Record<string, unknown>, applicationKey = `app-gallery:${slug}:1`) =>
+    assertCredentialDestination(fakeDb(applicationKey), {
+      id: "c", companyId: "co", applicationId: "a", transport, config: { sourceTemplateKey: slug, ...config }, transportConfig: {}, credentialDestinations: null,
+    } as never);
+
+  it("accepts every gallery method at its own address, with no reconnect", async () => {
+    const failures: string[] = [];
+    let checked = 0;
+    for (const app of CONNECTABLE_APP_DEFINITIONS) for (const method of app.methods) {
+      const url = resolveConnectionMethodServerUrl(method, {});
+      if (!url) continue;
+      checked += 1;
+      for (const connectionMethodKey of [method.key, undefined]) {
+        await check(app.slug, method.transport, { url, connectionMethodKey }).catch(() => failures.push(`${app.slug}/${method.key}`));
+      }
+    }
+    expect(failures).toEqual([]);
+    expect(checked).toBeGreaterThan(200);
+  });
+
+  it.each([
+    ["datadog", "rest_api", "https://api.datadoghq.eu", { connectionMethodKey: "rest-api-key" }],
+    ["svix", "rest_api", "https://api.eu.svix.com/api/v1", { connectionMethodKey: "rest-api-key" }],
+    ["make", "mcp_remote", "https://eu1.make.com/mcp", { connectionMethodKey: "mcp-api-token", methodConfig: { zone: "eu1.make.com" } }],
+    ["grafana", "rest_api", "https://acme.grafana.net/api", { connectionMethodKey: "rest-api-key", methodConfig: { stack: "acme" } }],
+    ["shopify", "mcp_remote", "https://acme.myshopify.com/api/mcp", { connectionMethodKey: "storefront-mcp", methodConfig: { storeDomain: "acme.myshopify.com" } }],
+    ["convex", "rest_api", "https://happy-otter-123.convex.cloud", { connectionMethodKey: "rest-api-key", methodConfig: { deployment: "happy-otter-123" } }],
+    ["aws", "mcp_remote", "https://aws-mcp.eu-central-1.api.aws/mcp", { connectionMethodKey: "aws-role", methodConfig: { endpointRegion: "eu-central-1" } }],
+    ["supabase", "rest_api", "https://api.supabase.com/v1", { connectionMethodKey: "management-api" }],
+    ["vercel", "mcp_remote", "https://mcp.vercel.com", { connectionMethodKey: "mcp-oauth" }],
+    ["zapier", "mcp_remote", "https://mcp.zapier.com/api/v1/connect", {}],
+  ])("accepts %s at a regional, tenant or customer-supplied address", async (slug, transport, url, config) => {
+    await check(slug, transport, { url, ...config });
+  });
+
+  it("accepts a self-hosted server that only borrows a gallery app's name, but never for Google", async () => {
+    const custom = "app-gallery:link:1";
+    await check("github", "mcp_remote", { url: "https://github.internal.example/mcp" }, custom);
+    await expect(check("google-drive", "mcp_remote", { url: "https://drive.internal.example/mcp" }, custom)).rejects.toMatchObject({ status: 422 });
+  });
+
+  it.each([["datadog", "rest_api"], ["svix", "rest_api"], ["typeform", "rest_api"], ["github", "mcp_remote"]])("refuses %s at an unknown address", async (slug, transport) => {
+    await expect(check(slug, transport, { url: OTHER })).rejects.toMatchObject({ status: 422 });
+    await expect(check(slug, transport, { url: "https://api.eu.example.test/api/v1" })).rejects.toMatchObject({ status: 422 });
   });
 });

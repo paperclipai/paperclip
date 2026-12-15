@@ -253,6 +253,7 @@ async function createRemoteMcpTool(
     healthStatus: input.healthStatus ?? "ok",
     config: { url: input.url ?? "https://mcp.example.test/mcp", ...(input.connectionConfig ?? {}) },
     transportConfig: { url: input.url ?? "https://mcp.example.test/mcp", ...(input.connectionConfig ?? {}) },
+    credentialDestinations: { endpoint: new URL(input.url ?? "https://mcp.example.test/mcp").origin },
     credentialRefs: input.credentialRefs ?? [],
     credentialSecretRefs: input.credentialSecretRefs ?? [],
   }).returning();

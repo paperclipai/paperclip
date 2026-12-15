@@ -205,6 +205,8 @@ export const connectionGrants = pgTable(
         scopeSource?: "provider" | "requested_fallback";
         /** Scopes the provider asserted that we never asked for. Empty unless it over-granted. */
         unrequestedScopes?: string[];
+        /** The sign-in server and client this token came from, when the connection has since moved to another. */
+        signInServer?: Record<string, unknown>;
         /**
          * The scopes the authorization URL sent for *this* grant. A refresh carries no fresh
          * request, so this is the baseline it judges the provider's response against. It is
