@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -3051,8 +3052,10 @@ describe("shared ACPX engine runtime behavior", () => {
       { agent: "claude", stateDir, cwd },
       {
         context: { paperclipWorkspace: { cwd, agentHome: path.join(root, "agent-home") } },
-        onStartTurn: async () => {
-          duringRun = await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        // The fake runtime invokes this synchronously, so the capture has to
+        // be synchronous too: an async read would race the run-end restore.
+        onStartTurn: () => {
+          duringRun = readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8");
         },
       },
     );
@@ -3107,8 +3110,8 @@ describe("shared ACPX engine runtime behavior", () => {
       { agent: "claude", stateDir, cwd },
       {
         context: { paperclipWorkspace: { cwd } },
-        onStartTurn: async () => {
-          duringRun = await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        onStartTurn: () => {
+          duringRun = readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8");
         },
       },
     );
@@ -3142,14 +3145,20 @@ describe("shared ACPX engine runtime behavior", () => {
       "utf8",
     );
 
+    let duringRun: string | undefined;
     const { meta } = await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd } } },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        // The override is observed during the turn; after the run the user's
+        // dontAsk file is restored (see the restore tests below).
+        onStartTurn: () => {
+          duringRun = readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        },
+      },
     );
 
-    const written = JSON.parse(
-      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
-    ) as { permissions?: { defaultMode?: string } };
+    const written = JSON.parse(duringRun!) as { permissions?: { defaultMode?: string } };
     expect(written.permissions?.defaultMode).toBe("default");
 
     const overrideNote = (meta[0]?.commandNotes as string[] | undefined)?.find((entry) =>
