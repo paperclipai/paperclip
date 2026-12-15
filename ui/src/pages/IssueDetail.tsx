@@ -3790,6 +3790,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issuesApi.listAll(resolvedCompanyId!, {
         descendantOf: issue!.id,
         includeBlockedBy: true,
+        // The sidebar shares this read. Keep archived children in the detail tree
+        // and include the viewer flags so the sidebar can filter them locally.
+        includeReadState: true,
+        inboxArchive: "include",
       }),
     enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:"),
     placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
