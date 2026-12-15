@@ -202,7 +202,7 @@ describe("remote workspace restore transport performance and safety", () => {
     );
   });
 
-  it("preserves archive_helper disk-full error precedence while settling concurrent upload", async () => {
+  it("preserves archive_helper disk-full error precedence while settling concurrent upload failure", async () => {
     const { archivePath, manifestDigest } = await buildFixtureArchive();
     const restoreRoot = path.join(scratch, "sandbox-disk-full", "workspace");
     let uploadSettled = false;
@@ -218,6 +218,7 @@ describe("remote workspace restore transport performance and safety", () => {
       onSyncIn: async () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
         uploadSettled = true;
+        throw new Error("synthetic_concurrent_upload_failure");
       },
     });
 
