@@ -379,6 +379,56 @@ describe("admitMasterDockerBuild", () => {
     assert.deepEqual(sleeps, [15_000]);
   });
 
+  test("counts an older active rerun beyond the first 100 runs via status queries", async () => {
+    const oldRerun = makeRun(5, { status: "in_progress", run_attempt: 2 });
+    const recentRun = makeRun(201, { status: "in_progress" });
+    const fillerCompleted = Array.from({ length: 99 }, (_, index) => makeRun(100 + index, { status: "completed" }));
+    const allRuns = [recentRun, ...fillerCompleted, oldRerun];
+    const jobsByRunId = {
+      5: [makeJob(oldRerun, admitJobName, { completed_at: iso(0) })],
+      201: [makeJob(recentRun, admitJobName, { completed_at: iso(270_000) })],
+    };
+    let released = false;
+    const api = async (path) => {
+      if (path.endsWith("/workflows/docker.yml")) return workflow;
+      if (path.includes(`/workflows/${workflow.id}/runs?`)) {
+        const status = new URL(path, "https://api.github.com").searchParams.get("status");
+        const activeList = released ? allRuns.filter(run => run.id !== 5) : allRuns;
+        if (!status) {
+          return { total_count: activeList.length, workflow_runs: activeList.slice(0, 100) };
+        }
+        const matching = activeList.filter(run => run.status === status);
+        return { total_count: matching.length, workflow_runs: matching };
+      }
+      const jobMatch = path.match(/\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/);
+      if (jobMatch) {
+        const jobs = jobsByRunId[Number(jobMatch[1])] ?? [];
+        return { total_count: jobs.length, jobs };
+      }
+      throw new Error(`Unexpected API path: ${path}`);
+    };
+    let clock = baseTime + 600_000;
+    const sleeps = [];
+    const result = await admitMasterDockerBuild({
+      runId: 202,
+      api,
+      maxInFlight: 2,
+      staggerMs: 270_000,
+      pollMs: 15_000,
+      waitMs: 120_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        released = true;
+      },
+      log: () => {},
+    });
+    assert.equal(result.admitted, true);
+    assert.equal(result.activeCount, 1);
+    assert.deepEqual(sleeps, [15_000]);
+  });
+
   test("docker.yml wires workflow concurrency and admit job before master build jobs", () => {
     const workflowYaml = YAML.parse(readFileSync(new URL("../.github/workflows/docker.yml", import.meta.url), "utf8"));
     assert.equal(
