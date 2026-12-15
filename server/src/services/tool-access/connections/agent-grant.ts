@@ -1,4 +1,4 @@
-import { lockConnectionAddress } from "../../connection-credential-destination.js";
+import { lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
@@ -95,18 +95,9 @@ export function createAgentGrantStore(db: Db) {
   }): Promise<{ previous: ConnectionGrant | null; current: ConnectionGrant }> {
     const connectionId = input.connection.id;
     return db.transaction(async (tx) => {
-      // Lock the connection first: with no grant rows yet, locking grants
-      // alone would let two concurrent connects each add a different agent.
-      await lockConnectionAddress(tx, input.connection);
-      const grants = await tx
-        .select()
-        .from(connectionGrants)
-        .where(and(
-          eq(connectionGrants.companyId, input.companyId),
-          eq(connectionGrants.connectionId, connectionId),
-          eq(connectionGrants.kind, "agent"),
-        ))
-        .for("update");
+      // With no grant rows yet, locking grants alone would let two concurrent
+      // connects each add a different agent. This locks the connection too.
+      const { grants } = await lockGrantsThenConnection(tx, input.connection, "agent");
       if (grants.some((grant) => grant.status === "active" && grant.subjectAgentId !== input.subjectAgentId)) {
         throw conflict(
           "This connection already belongs to another agent. Add a separate connection for this agent.",

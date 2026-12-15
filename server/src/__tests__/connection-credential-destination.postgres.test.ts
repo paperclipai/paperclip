@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
@@ -19,9 +19,11 @@ import {
   assertCredentialDestination, recordExistingCredentialDestinations,
 } from "../services/connection-credential-destination.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import { createToolRemoteHttp } from "../services/tool-access/remote-http.js";
 import { writeConnectionCredential } from "../services/connection-credentials.js";
+import { scanCredentialWrites } from "./helpers/credential-writes.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, readPolicyRow, runSessionInput,
@@ -464,6 +466,135 @@ const CASES: Case[] = [
     expect(misdirected()).toEqual([]);
   });
 
+  const lockWaits = async () =>
+    (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`))[0]!.n;
+  async function newAgent(companyId: string) {
+    const [agent] = await db.insert(agents).values({ companyId, name: `Agent ${randomUUID()}`, role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+    return agent!.id;
+  }
+
+  it("adds an installation while an agent's sign-in is saved, without a deadlock", async () => {
+    const { connection, companyId, other } = await seed(CASES[6]!);
+    const empty = await emptyConnection(companyId, connection.applicationId, CASES[6]!.url);
+    const agentId = await newAgent(companyId);
+    const agentGrants = createAgentGrantStore(db);
+    const save = () => agentGrants.upsertConnectAgentGrant({ companyId, connection: empty, subjectAgentId: agentId, credentialSecretRefs: [] });
+    const { current } = await save();
+    let installing!: Promise<request.Response>;
+    let saving!: ReturnType<typeof save>;
+    await db.transaction(async (tx) => {
+      await tx.select().from(connectionGrants).where(eq(connectionGrants.id, current.id)).for("update");
+      let installed = false;
+      installing = Promise.resolve(request(app()).post(`/api/tool-connections/${empty.id}/grants/installations`).set({ "x-test-session": other }).send({}));
+      void installing.finally(() => { installed = true; });
+      await vi.waitFor(async () => expect(installed || await lockWaits() > 0).toBe(true), { timeout: 10_000, interval: 20 });
+      const waiting = await lockWaits();
+      saving = save();
+      saving.catch(() => undefined);
+      await vi.waitFor(async () => expect(await lockWaits()).toBeGreaterThan(waiting), { timeout: 10_000, interval: 20 });
+    });
+    expect((await installing).status).toBe(201);
+    await expect(saving).resolves.toMatchObject({ current: { subjectAgentId: agentId } });
+  });
+
+  it("gives a connection with no grants yet to one agent when two connect at once", async () => {
+    const { connection, companyId } = await seed(CASES[6]!);
+    const empty = await emptyConnection(companyId, connection.applicationId, CASES[6]!.url);
+    const agentIds = [await newAgent(companyId), await newAgent(companyId)];
+    let results!: Promise<Array<PromiseSettledResult<unknown>>>;
+    await db.transaction(async (tx) => {
+      await tx.select().from(toolConnections).where(eq(toolConnections.id, empty.id)).for("update");
+      results = Promise.allSettled(agentIds.map((subjectAgentId) =>
+        createAgentGrantStore(db).upsertConnectAgentGrant({ companyId, connection: empty, subjectAgentId, credentialSecretRefs: [] })));
+      await vi.waitFor(async () => expect(await lockWaits()).toBe(2), { timeout: 10_000, interval: 20 });
+    });
+    const settled = await results;
+    expect(settled.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+    expect(settled.find((item) => item.status === "rejected")).toMatchObject({ reason: { status: 409, details: { code: "connection_agent_identity_in_use" } } });
+    expect(await grantsOf(empty.id)).toHaveLength(1);
+  });
+
+  it("saves nothing new to a connection that was moved before its address was protected, and lets the person start again", async () => {
+    const { connection, companyId, owner, config } = await seed(CASES[5]!);
+    await recordExistingCredentialDestinations(db);
+    await db.update(toolConnections).set({ config: { ...config, url: OTHER }, transportConfig: { ...config, url: OTHER } }).where(eq(toolConnections.id, connection.id));
+    const moved = await row(connection.id);
+    const before = await grantsOf(connection.id);
+    const add = await request(app()).post(`/api/tool-connections/${connection.id}/grants/installations`).set({ "x-test-session": owner }).send({});
+    expect(add.status).toBe(409);
+    expect(add.body.error).toContain("Remove it and add the app again");
+    expect(add.body.details.setupUrl).toBe("/apps/connect");
+    await expect(createAgentGrantStore(db).upsertConnectAgentGrant({ companyId, connection: moved, subjectAgentId: await newAgent(companyId), credentialSecretRefs: [] }))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await grantsOf(connection.id)).toEqual(before);
+
+    const service = toolAccessService(db, options);
+    const actor = { actorType: "user" as const, actorId: owner };
+    await service.archiveConnection(connection.id, companyId, actor);
+    expect((await row(connection.id)).status).toBe("archived");
+    const added = await request(app()).post(`/api/companies/${companyId}/tools/apps/connect`).set({ "x-test-session": owner })
+      .send({ galleryKey: "sentry", connectionMethodKey: "mcp-user-token", credentialValues: { "credentials.authorization": "fixture-second-key" } });
+    expect(added.status, JSON.stringify(added.body)).toBeLessThan(300);
+    expect(misdirected()).toEqual([]);
+    expect(sent.some((item) => item.origin === "https://mcp.sentry.dev" && item.credential?.includes("fixture-second-key"))).toBe(true);
+  });
+
+  it("keeps a connection working after a check finds the app's new sign-in server", async () => {
+    const OLD = "https://mcp.asana.com";
+    const NEW = "https://app.asana.com";
+    const { connection, companyId, owner, config, ref } = await seed({
+      name: "Asana", slug: "asana", url: `${OLD}/v2/mcp`, kind: "organization", auth: "oauth", config: { connectionMethodKey: "mcp-own-oauth" },
+    });
+    const withSignIn = { ...config, oauth: { provider: "asana", tokenUrl: `${OLD}/token`, clientId: "own-client" } };
+    await db.update(toolConnections).set({
+      config: withSignIn, transportConfig: withSignIn, credentialDestinations: { endpoint: OLD, tokenEndpoint: OLD },
+    }).where(eq(toolConnections.id, connection.id));
+    const store = createOAuthCredentialStore(db, secretService(db));
+    const refresh = await store.createOrRotateOAuthSecret({ companyId, connection, configPath: "oauth.refresh_token", label: "Refresh token", value: "fixture-old-refresh" });
+    await db.update(connectionGrants).set({ credentialSecretRefs: [ref, refresh] }).where(eq(connectionGrants.connectionId, connection.id));
+    await store.syncCredentialBindings(await row(connection.id), [ref, refresh]);
+    let signedOut = true;
+    const service = toolAccessService(db, { ...options, remoteHttpRequest: async (url, init) => {
+      const { pathname } = new URL(url);
+      if (pathname.startsWith("/.well-known/oauth-protected-resource")) return Response.json({ resource: `${OLD}/v2`, authorization_servers: [NEW] });
+      if (pathname.startsWith("/.well-known/")) return Response.json({
+        issuer: NEW, authorization_endpoint: `${NEW}/-/oauth_authorize`, token_endpoint: `${NEW}/-/oauth_token`, code_challenge_methods_supported: ["S256"],
+      });
+      if (pathname === "/token") return Response.json({ access_token: TOKEN, token_type: "Bearer", expires_in: 3600 });
+      if (signedOut) return new Response(null, { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${OLD}/.well-known/oauth-protected-resource/v2"` } });
+      return remoteHttpRequest(url, init);
+    } });
+    const actor = { actorType: "user" as const, actorId: owner };
+    await expect(service.refreshCatalog(connection.id, actor)).rejects.toMatchObject({ details: { code: "oauth_challenge" } });
+    const saved = await row(connection.id);
+    expect(saved.config).toMatchObject({ oauth: { tokenUrl: `${NEW}/-/oauth_token` } });
+    expect(saved.credentialDestinations).toEqual({ endpoint: OLD, tokenEndpoint: NEW });
+    signedOut = false;
+    await service.refreshCatalog(connection.id, actor);
+    expect(sent.some((item) => item.origin === OLD && item.credential === `Bearer ${TOKEN}`)).toBe(true);
+  });
+
+  it.each([
+    ["local_stdio", "tool"], ["plugin", "tool"], ["chat_sdk", "channel"], ["voice", "channel"], ["runtime_auth", "ai"],
+  ] as const)("keeps a %s connection working when startup does not record it", async (transport, connectionPurpose) => {
+    const { connection, other, config } = await seed(CASES[6]!);
+    const setUp = (next: Record<string, unknown>) => db.update(toolConnections).set({ transport, connectionPurpose, config: next, transportConfig: next, credentialDestinations: null }).where(eq(toolConnections.id, connection.id));
+    // Most of these have no address at all, so there is nothing to compare.
+    await setUp({ provider: "fixture" });
+    await recordExistingCredentialDestinations(db);
+    await assertCredentialDestination(db, await row(connection.id));
+    expect((await row(connection.id)).credentialDestinations).toBeNull();
+    // One that does have an address is protected from its first use, and from an edit before that.
+    await setUp(config);
+    await recordExistingCredentialDestinations(db);
+    expect((await row(connection.id)).credentialDestinations).toBeNull();
+    expect((await patch(connection.id, other, { config: { ...config, url: OTHER } })).status).toBeGreaterThanOrEqual(400);
+    expect((await row(connection.id)).config).toEqual(config);
+    await assertCredentialDestination(db, await row(connection.id));
+    expect((await row(connection.id)).credentialDestinations).toEqual({ endpoint: "https://tools.example.test" });
+    await expect(assertCredentialDestination(db, { ...await row(connection.id), config: { ...config, url: OTHER } })).rejects.toMatchObject({ status: 422 });
+  });
+
   it("checks a key's address even when the connection already has the key on a grant", async () => {
     const { connection, companyId, other, ref } = await seed(CASES[6]!);
     const moved = await emptyConnection(companyId, connection.applicationId, OTHER);
@@ -621,23 +752,28 @@ describe("addresses that a gallery connection may have by design", () => {
 });
 
 describe("code that attaches a credential to a connection", () => {
-  // These store only a credential for a fixed provider, renew one the connection already holds, remove one, or only read the references.
+  const { writes, transactions } = scanCredentialWrites(path.resolve(import.meta.dirname, "../services"));
+  // Each of these was read by hand. They create a connection, renew or restore a credential that the
+  // connection already holds, save one for a fixed provider, or remove one.
   const REVIEWED = new Set([
-    "access.ts", "chat-channels.ts", "chat-channels/endpoints.ts", "chat-channels/github/installation-lifecycle.ts", "tool-access/token-broker/service.ts",
-    "ai-connections.ts", "antigravity-access-removal.ts", "email-channels.ts", "email-connections.ts", "smoke-lab.ts", "tool-oauth-legacy-backfill.ts",
-    "chat-channels/credentials.ts", "connectors/slack-search-oauth.ts", "tool-access/connections/removal.ts",
-    "tool-access/oauth/connection-refresh.ts", "tool-access/oauth/grant-refresh.ts",
+    "access.ts:sweepMemberConnectionAccess", "ai-connections.ts:persist", "antigravity-access-removal.ts:clearRevokedRef", "email-channels.ts:bindSecret",
+    "tool-access.ts:connectGalleryApp", "tool-access.ts:createConnection", "tool-access.ts:write", "tool-access.ts:configureRailwaySsh",
+    "tool-oauth-legacy-backfill.ts:backfillLegacyToolOAuthTokens", "chat-channels/credentials.ts:persistCredentials",
+    "connectors/slack-search-oauth.ts:accessToken", "connectors/slack-search-oauth.ts:configure",
+    "tool-access/oauth/client-credentials-service.ts:createMachineSignIn", "tool-access/oauth/connection-refresh.ts:markOAuthReauthorizationRequired",
+    "tool-access/oauth/connection-refresh.ts:refreshOAuthCredentials", "tool-access/oauth/grant-refresh.ts:refreshOAuthGrantCredentials",
+    "tool-access/oauth/grant-refresh.ts:commitGrant",
   ]);
 
-  it("locks the connection and checks its address", () => {
-    const root = path.resolve(import.meta.dirname, "../services");
-    const unchecked = readdirSync(root, { recursive: true, encoding: "utf8" })
-      .filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"))
-      .filter((file) => {
-        const source = readFileSync(path.join(root, file), "utf8");
-        return /\.(insert|update)\((connectionGrants|toolConnections)\)/.test(source) && /credentialSecretRefs(:|,\n)/.test(source)
-          && !/lockConnectionAddress\(|lockConnectionForSignIn\(/.test(source);
-      });
-    expect(unchecked.filter((file) => !REVIEWED.has(file))).toEqual([]);
+  it("checks the address in the transaction that writes", () => {
+    expect(writes.length).toBeGreaterThan(30);
+    expect(writes.filter((write) => !write.checked && !REVIEWED.has(write.at))).toEqual([]);
+  });
+
+  it("locks grants before the connection", () => {
+    const both = transactions.filter(({ order }) => order.length === 2);
+    expect(both.length).toBeGreaterThan(10);
+    // The AgentMail setup creates its connection in the same transaction, so no one else can hold it.
+    expect(both.filter(({ at, order }) => order[0] === "connection" && at !== "email-connections.ts:connect")).toEqual([]);
   });
 });

@@ -1,4 +1,4 @@
-import { assertSecretsIssuedForAddress, lockConnectionAddress } from "../../connection-credential-destination.js";
+import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
@@ -456,9 +456,7 @@ replaceConnectionGrantMembers: async (
       );
       const binding = actorBinding(actor);
       const grant = await db.transaction(async (tx) => {
-        await tx.select({ id: connectionGrants.id }).from(connectionGrants)
-          .where(eq(connectionGrants.connectionId, connection.id)).orderBy(connectionGrants.id).for("update");
-        const locked = await lockConnectionAddress(tx, connection);
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
         if (!locked) throw notFound("Tool connection not found");
         await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
         if (input.isDefault) {

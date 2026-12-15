@@ -417,8 +417,12 @@ export async function assertSignInServerUnchanged(db: DestinationDb, connection:
 /**
  * Every write that attaches a credential to an existing connection calls this
  * first, in its own transaction. It locks the connection, so the address cannot
- * change before the credential is saved, and refuses when the address is no
- * longer the one the credential was entered or issued for.
+ * change before the credential is saved. It refuses when the address is no
+ * longer the one the credential was entered or issued for, and when the
+ * connection was moved away from its recorded address before this check existed.
+ *
+ * Lock order, for every transaction that locks more than one of these:
+ * grants (by id), then the application, then the connection, then secrets.
  */
 export async function lockConnectionAddress(
   tx: DestinationDb, expected: Pick<Connection, "id" | "companyId" | "config">,
@@ -431,7 +435,42 @@ export async function lockConnectionAddress(
       code: CREDENTIAL_DESTINATION_CHANGED, connectionId: expected.id,
     });
   }
+  if (await addressChanged(tx, locked)) {
+    throw conflict("This app's address has changed since it was set up, so nothing was saved. Remove it and add the app again.", {
+      code: CREDENTIAL_DESTINATION_CHANGED, connectionId: expected.id, setupUrl: ADD_APP_URL,
+    });
+  }
   return locked;
+}
+
+const lockUnavailable = (error: unknown) => {
+  const failure = error as { code?: string; cause?: { code?: string } };
+  return (failure?.cause?.code ?? failure?.code) === "55P03";
+};
+
+/**
+ * Lock a connection's grants of one kind and then the connection, and check its
+ * address. Locking grants does nothing while there are none, and one may be added
+ * before the connection lock is held, so read them again under it. No grant can
+ * be added after that: the insert needs the connection row. The second read does
+ * not wait, because waiting for a grant while holding the connection can deadlock.
+ */
+export async function lockGrantsThenConnection(
+  tx: DestinationDb,
+  expected: Pick<Connection, "id" | "companyId" | "config">,
+  kind: typeof connectionGrants.$inferSelect["kind"],
+): Promise<{ connection: Connection | null; grants: Array<typeof connectionGrants.$inferSelect> }> {
+  const grants = () => tx.select().from(connectionGrants).where(and(
+    eq(connectionGrants.companyId, expected.companyId), eq(connectionGrants.connectionId, expected.id), eq(connectionGrants.kind, kind),
+  )).orderBy(connectionGrants.id);
+  await grants().for("update");
+  const connection = await lockConnectionAddress(tx, expected);
+  try {
+    return { connection, grants: await grants().for("update", { noWait: true }) };
+  } catch (error) {
+    if (!lockUnavailable(error)) throw error;
+    throw conflict("Someone else is changing this app's sign-in right now. Try again in a moment.", { connectionId: expected.id, retryable: true });
+  }
 }
 
 type SecretRef = { secretId: string };
