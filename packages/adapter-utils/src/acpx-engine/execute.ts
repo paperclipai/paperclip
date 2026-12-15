@@ -1661,6 +1661,10 @@ interface PaperclipClaudeSettingsResult {
   additionalDirectories: string[];
   defaultMode: string;
   overrodeDontAsk: boolean;
+  /** The file's raw contents before the run merged its rules in, or null when Paperclip created the file. */
+  previousContents: string | null;
+  /** Whether this run wrote the file at all (false for in-place SSH workspaces). */
+  wrote: boolean;
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1746,7 +1750,36 @@ async function preparePaperclipClaudeSettings(input: {
     additionalDirectories: mergedAdditionalDirectories,
     defaultMode,
     overrodeDontAsk,
+    previousContents: existingRaw,
+    wrote: input.persist,
   };
+}
+
+// #25093: the merged settings are the run's, not the user's. Once the run is
+// done, put the user's own bytes back — or remove the file Paperclip created —
+// so the curl/env allow rules and the `dontAsk` override do not outlive the
+// agent that needed them. Fail-soft: a restore miss must not fail the run.
+async function restorePaperclipClaudeSettings(
+  result: PaperclipClaudeSettingsResult | null,
+  onLog?: AdapterExecutionContext["onLog"],
+): Promise<void> {
+  if (!result?.wrote) return;
+  try {
+    if (result.previousContents === null) {
+      await fs.rm(result.filePath, { force: true });
+    } else {
+      await writeFileAtomically({
+        target: result.filePath,
+        contents: result.previousContents,
+        mode: 0o600,
+      });
+    }
+  } catch (err) {
+    await onLog?.(
+      "stderr",
+      `[paperclip] Failed to restore the pre-run .claude/settings.local.json; the Paperclip-merged rules are still in place.\n`,
+    ).catch(() => {});
+  }
 }
 
 // Cross the CLI's staging seam for a runner-backed remote sandbox: ship the
@@ -4236,6 +4269,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
 
   return async function executeAcpxEngine(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
     let billingIdentity: AcpxEngineBillingIdentity | null = null;
+    // The Claude settings the run merged into the workspace, captured by the
+    // bring-up and restored by the run-root finally (#25093). Null for every
+    // non-Claude agent and for a build that failed before bring-up returned.
+    let claudeSettingsToRestore: PaperclipClaudeSettingsResult | null = null;
     try {
       billingIdentity = (await deps.resolveBillingIdentity?.(ctx)) ?? null;
     } catch {
@@ -4597,6 +4634,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           // Capture acquired resources before the cancellation boundary so the
           // normal settlement path also releases a just-completed build.
           releaseStagingLease = prepared.sessionStagingLeaseRelease;
+          claudeSettingsToRestore = prepared.paperclipClaudeSettings ?? null;
         } finally {
           await startupCancellation.finish();
         }
@@ -6121,6 +6159,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       removeLossListener?.();
       clearTimeout(lossDeadlineTimer);
       clearInterval(stalledToolTimer);
+      // Restore the workspace's Claude settings once the run is done (#25093):
+      // the run merged Paperclip's rules into the user's own
+      // .claude/settings.local.json, so put the user's bytes back — or remove
+      // the file Paperclip created — before the run returns. Fail-soft: a
+      // restore miss must not fail a finished run.
+      await restorePaperclipClaudeSettings(claudeSettingsToRestore, ctx.onLog).catch(() => {});
       // End the run root span exactly once, on every return and on a throw.
       runRootSpan.end(runFailed);
       // Release the per-session staging lease as the run's final act, AFTER the

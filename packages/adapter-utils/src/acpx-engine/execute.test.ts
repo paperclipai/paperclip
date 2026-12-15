@@ -3043,13 +3043,21 @@ describe("shared ACPX engine runtime behavior", () => {
     const cwd = path.join(root, "worktree");
     await fs.mkdir(cwd, { recursive: true });
 
+    // The settings are the run's: they are in place while the agent works and
+    // restored afterwards (see the restore tests below), so the merge is read
+    // during the turn.
+    let duringRun: string | undefined;
     const { meta } = await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd, agentHome: path.join(root, "agent-home") } } },
+      {
+        context: { paperclipWorkspace: { cwd, agentHome: path.join(root, "agent-home") } },
+        onStartTurn: async () => {
+          duringRun = await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        },
+      },
     );
 
-    const settingsPath = path.join(cwd, ".claude", "settings.local.json");
-    const written = JSON.parse(await fs.readFile(settingsPath, "utf8")) as {
+    const written = JSON.parse(duringRun!) as {
       permissions?: {
         allow?: unknown;
         additionalDirectories?: unknown;
@@ -3094,14 +3102,20 @@ describe("shared ACPX engine runtime behavior", () => {
       "utf8",
     );
 
+    let duringRun: string | undefined;
     await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd } } },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        onStartTurn: async () => {
+          duringRun = await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        },
+      },
     );
 
-    const written = JSON.parse(
-      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
-    ) as {
+    // The merge is read during the turn; after the run the user's file is
+    // restored (see the restore tests below).
+    const written = JSON.parse(duringRun!) as {
       statusLine?: unknown;
       permissions?: {
         allow?: string[];
@@ -3142,6 +3156,56 @@ describe("shared ACPX engine runtime behavior", () => {
       entry.includes("overrode user dontAsk"),
     );
     expect(overrideNote).toBeTruthy();
+  });
+
+  it("restores the user's .claude/settings.local.json after the run", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    const userSettings = `${JSON.stringify(
+      {
+        statusLine: { type: "command", command: "preserve-me" },
+        permissions: {
+          allow: ["Bash(npm test:*)"],
+          defaultMode: "acceptEdits",
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      userSettings,
+      "utf8",
+    );
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    // The run's rules are for the run only: once it is done, the user's own
+    // file comes back byte for byte.
+    expect(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ).toBe(userSettings);
+  });
+
+  it("removes the .claude/settings.local.json that Paperclip created once the run is done", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    await expect(
+      fs.access(path.join(cwd, ".claude", "settings.local.json")),
+    ).rejects.toThrow();
   });
 
   it("opts the claude agent into ACPX runtime verbose logs but leaves codex/custom agents quiet", async () => {
