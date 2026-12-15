@@ -15,8 +15,8 @@
     "logoUrl": "/brands/apps/convex.png"
   },
   "urlPatterns": [
-    "https://*.convex.cloud",
-    "https://dashboard.convex.dev/*"
+    "https://dashboard.convex.dev/*",
+    "https://*.convex.cloud"
   ],
   "docsUrl": "https://docs.convex.dev/http-api/",
   "agentInstructions": {
