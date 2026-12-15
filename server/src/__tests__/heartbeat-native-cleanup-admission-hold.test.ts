@@ -15,6 +15,7 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
+import { executionProjectionForRun } from "../services/execution-projection.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { registerNativeCleanupReleaseWake } from "../services/native-runtime/native-cleanup-release-wake.js";
@@ -130,6 +131,10 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
       const run = await queueNextAssigneeRun(f);
       await heartbeatService(db).resumeQueuedRuns();
       expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null });
+      expect(await executionProjectionForRun(db, f.companyId, run.id)).toMatchObject({
+        phase: "queued",
+        cause: "previous_run_settling",
+      });
 
       settle();
       await expect.poll(async () => (await readRun(run.id)).status, { timeout: 15_000 }).not.toBe("queued");
@@ -168,6 +173,11 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
     const run = await queueNextAssigneeRun(f);
     await heartbeatService(db).resumeQueuedRuns();
     expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null, errorCode: null });
+    expect(await executionProjectionForRun(db, f.companyId, run.id)).toMatchObject({
+      phase: "recovery_needed",
+      cause: "previous_run_cleanup_required",
+      recoveryOwner: "board",
+    });
   });
 
   async function recordSandboxLease(f: Awaited<ReturnType<typeof seed>>, providerLeaseId: string, terminated: boolean) {
@@ -255,8 +265,6 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
       expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null });
       expect(await hasPendingRunCleanup(db, f.companyId, succeeded!.id)).toBe(true);
 
-      // Provider confirms executionStopped: true with a bound stop receipt even
-      // while resource teardown / credential writeback keeps status pending_cleanup.
       await db.update(environmentLeases).set({
         metadata: {
           runnerTaskLease: true,

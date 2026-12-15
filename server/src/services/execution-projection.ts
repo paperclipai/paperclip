@@ -363,13 +363,17 @@ export async function executionProjectionsForRuns(
   ]);
 
   const settlingPredecessorKeys = new Set<string>();
+  const cleanupRequiredKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
     if (candidates.some((id) => pendingPredecessorIds.has(id))) settlingPredecessorKeys.add(runId);
   }
   for (const run of queuedRuns) {
-    if (settlingPredecessorKeys.has(run.id)) continue;
     const issueId = issueIdOf(run);
-    if (issueId && nativeSessionCleanupBlock({ companyId, issueId }) !== null) {
+    if (!issueId) continue;
+    const cleanupBlock = nativeSessionCleanupBlock({ companyId, issueId });
+    if (cleanupBlock === "operator_required") {
+      cleanupRequiredKeys.add(run.id);
+    } else if (cleanupBlock === "pending") {
       settlingPredecessorKeys.add(run.id);
     }
   }
@@ -405,6 +409,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        cleanupRequiredKeys.has(run.id),
       ),
     );
   }
@@ -435,6 +440,7 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  predecessorCleanupRequired = false,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -684,6 +690,12 @@ export function projectExecution(
       ? "The server is restarting for an update. This turn starts automatically on the replacement server."
       : "The server restarted and is finishing recovery. This turn starts automatically when recovery completes.";
     return set("queued", "Waiting for server restart");
+  }
+  if (run.status === "queued" && predecessorCleanupRequired) {
+    projection.cause = "previous_run_cleanup_required";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.";
+    return set("recovery_needed", "Previous run cleanup needs attention");
   }
   if (run.status === "queued" && waitingForPredecessor) {
     projection.cause = "previous_run_settling";
