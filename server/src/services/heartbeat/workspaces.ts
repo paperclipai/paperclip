@@ -364,6 +364,40 @@ export function stripHostWorkspaceProvision(input: {
   return nextConfig;
 }
 
+export function resolveHostExecutionWorkspaceConfig(input: {
+  controllerOnly: boolean;
+  fresh: boolean;
+  useIsolatedTaskDirectory: boolean;
+  remoteAuthority: boolean;
+  skipHostProvision: boolean;
+  mergedConfig: Record<string, unknown>;
+  reusableExistingExecutionWorkspace?: {
+    strategyType?: string | null;
+    metadata?: unknown;
+  } | null;
+}): Record<string, unknown> {
+  if (input.controllerOnly) return {};
+  const explicitStrategyType = readNonEmptyString(
+    parseObject(input.mergedConfig.workspaceStrategy).type,
+  );
+  const reusableMetadata = parseObject(input.reusableExistingExecutionWorkspace?.metadata);
+  const realizationMode = readNonEmptyString(
+    parseObject(reusableMetadata.workspaceRealization).mode,
+  );
+  const reusingCopyOrPrimaryWorkspace =
+    !explicitStrategyType &&
+    (input.reusableExistingExecutionWorkspace?.strategyType === "project_primary" ||
+      realizationMode === "copy");
+  return stripHostWorkspaceProvision({
+    config:
+      (input.fresh || input.useIsolatedTaskDirectory || reusingCopyOrPrimaryWorkspace) &&
+      !input.remoteAuthority
+        ? { ...input.mergedConfig, workspaceStrategy: { type: "project_primary" } }
+        : input.mergedConfig,
+    skipHostProvision: input.skipHostProvision,
+  });
+}
+
 export async function preflightLowTrustWorkspaceIsolation(input: {
   db?: Db;
   trustPreset: TrustPresetResolution;
