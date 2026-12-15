@@ -503,22 +503,38 @@ async function createMcpConnectionWithTools(
       invalidateToolDiscoveryScope(db, { companyId: a.company.id });
       expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).toBeNull();
 
-      // Re-activate grant + block via policy, invalidate, and verify policy cache also clears.
+      // Re-activate grant: automatic live freshness check detects the change without manual invalidation.
       await db
         .update(connectionGrants)
         .set({ status: "active" })
         .where(eq(connectionGrants.connectionId, aConn.connection.id));
-      invalidateToolDiscoveryScope(db, bindingA);
       expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).not.toBeNull();
 
-      await db.insert(toolPolicies).values({
-        companyId: a.company.id,
-        name: "Block after invalidation",
-        policyType: "block",
-        priority: 1000,
-        selectors: { connectionId: aConn.connection.id },
-      });
-      invalidateToolDiscoveryScope(db, bindingA);
+      // Simulate another HTTP request blocking the connection between startup phases
+      // (without calling invalidateToolDiscoveryScope): blocked instructions must never reach the agent.
+      const [policy] = await db
+        .insert(toolPolicies)
+        .values({
+          companyId: a.company.id,
+          name: "Block from concurrent request",
+          policyType: "block",
+          priority: 1000,
+          selectors: { connectionId: aConn.connection.id },
+        })
+        .returning();
+      expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).toBeNull();
+
+      // In-place policyType update (even without bumping updatedAt) is detected immediately.
+      await db
+        .update(toolPolicies)
+        .set({ policyType: "require_approval" })
+        .where(eq(toolPolicies.id, policy!.id));
+      expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).not.toBeNull();
+
+      await db
+        .update(toolPolicies)
+        .set({ policyType: "block" })
+        .where(eq(toolPolicies.id, policy!.id));
       expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).toBeNull();
     });
   });
