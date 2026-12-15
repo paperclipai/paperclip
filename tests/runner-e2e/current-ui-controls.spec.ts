@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { taskCreate } from "./product-journeys/basic-flows.js";
 import { inboxTriage, openPersonalInbox } from "./product-journeys/inbox-triage-flow.js";
 import { newProjectButton } from "./product-journeys/project-context-flow.js";
 import { storyArtifactDownloadLink } from "./story-artifact.js";
@@ -7,6 +8,55 @@ import { showPropertyRow } from "./product-journeys/task-panel.js";
 import type { JourneyContext, JourneyEvidence, TargetSession } from "./product-journeys/types.js";
 
 const id = "11111111-2222-4333-8444-555555555555";
+
+test("task creation reopens the saved task while an unrelated resource is still loading", async ({ page }) => {
+  const origin = "https://task-create.test";
+  const campaign = "browser-reload";
+  const title = `Journey QA create ${campaign}`;
+  const prompt = "Keep this task for me to review. No agent work is required.";
+  const issue = { id, companyId: "company", identifier: "QA-1", title, description: prompt,
+    assigneeUserId: "owner", assigneeAgentId: null, titleNeedsGeneration: false };
+  let finishImage!: () => void;
+  const image = new Promise<void>(resolve => { finishImage = resolve; });
+  let detailLoads = 0;
+  page.setDefaultNavigationTimeout(2000);
+  await page.route(`${origin}/**`, async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/companies/company/issues") return route.fulfill({ status: 201, json: issue });
+    if (path === "/background.png") {
+      await image;
+      return route.fulfill({ status: 204 });
+    }
+    const body = path === "/QA/search"
+      ? `<button onclick="document.querySelector('dialog').showModal()">Create task from this query</button>
+        <dialog aria-label="New task"><input aria-label="Task title"><textarea aria-label="editable markdown"></textarea>
+        <button onclick="document.querySelector('#assignees').hidden=false">Select assignee</button>
+        <div id="assignees" hidden><input type="search" aria-label="Search assignees">
+        <button role="option" onclick="this.parentElement.hidden=true">Me</button></div>
+        <button onclick="fetch('/api/companies/company/issues',{method:'POST'}).then(() => this.closest('dialog').close())">Create task</button>
+        </dialog>`
+      : path === "/QA/issues"
+        ? `<main id="main-content"><a href="/QA/issues/QA-1" onclick="event.preventDefault(); history.pushState({}, '', this.href);"> ${title}</a></main>`
+        : `<main id="main-content"><header data-testid="issue-detail-header"><h2>${title}</h2></header>
+          <p>${prompt}</p><img src="/background.png" alt=""></main>`;
+    if (path === "/QA/issues/QA-1") detailLoads++;
+    return route.fulfill({ contentType: "text/html", body });
+  });
+  const context = { page, company: { id: issue.companyId, issuePrefix: "QA" }, user: { id: "owner" },
+    api: { origin, get: async (path: string) => path.endsWith("/runs") ? [] : issue },
+  } as unknown as JourneyContext;
+  const evidence: JourneyEvidence = { checks: [], outcome: "passed", startingState: "recipe", phases: [], resourceDisposition: "released", privacy: "private" };
+  try {
+    await taskCreate(context, { own: async () => {} }, campaign, evidence);
+    expect(detailLoads).toBe(1);
+    expect(evidence.checks).toEqual([
+      { id: "browser-created-task-persisted", passed: true },
+      { id: "no-agent-work", passed: true },
+    ]);
+  } finally {
+    finishImage();
+  }
+});
 
 test("Inbox triage verifies the owned task without reading the full Mine collection", async ({ page }) => {
   const origin = "https://inbox-controls.test";

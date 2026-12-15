@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import {
+  connectionGrantDelegations, connectionGrantMembers, connectionGrants, toolApplications, toolCatalogEntries,
+  toolConnectionInstalls, toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
+  toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
+} from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { admitToolInputSchema, canonicalToolInputSchema, TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
+import { cacheInvalidationBus, installDrizzleTableSettlementHooks, publishCacheInvalidation } from "../cache-invalidation-bus.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
@@ -52,9 +57,29 @@ function object(value: unknown): Record<string, unknown> {
 // restrictions, OAuth refresh, and approval delivery. Never fall back to an
 // isolated gateway whose defaults differ from the running instance.
 const assignedMcpGateways = new WeakMap<Db, ToolGatewayService>();
+const hookedAssignedMcpDbs = new WeakSet<object>();
+const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
+  toolApplications, toolConnections, connectionGrants, connectionGrantMembers, connectionGrantDelegations,
+  toolConnectionInstalls, toolCatalogEntries, toolProfiles, toolProfileEntries, toolProfileBindings,
+  toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
+]);
+const TIMESTAMP_ONLY_UPDATE_COLUMNS = new Set(["lastUsedAt", "updatedAt"]);
+
+function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
+  if (input.method === "insert" && input.table === toolMcpGatewayTokens) return true;
+  if (input.method !== "update" || !input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
+  const keys = Object.keys(input.payload as Record<string, unknown>);
+  return keys.length > 0 && keys.every((key) => TIMESTAMP_ONLY_UPDATE_COLUMNS.has(key));
+}
 
 export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService): void {
   assignedMcpGateways.set(db, gateway);
+  installDrizzleTableSettlementHooks(db, {
+    watchedTables: ASSIGNED_MCP_TOOL_MUTATION_TABLES,
+    hookedDbs: hookedAssignedMcpDbs,
+    shouldIgnoreMutation: shouldIgnoreAssignedMcpMutation,
+    onSettled: (hint) => invalidateAssignedMcpToolsCache(hint.companyId ? { companyId: hint.companyId } : undefined),
+  });
 }
 
 export function getAssignedMcpGateway(db: Db): ToolGatewayService {
@@ -266,8 +291,12 @@ type AssignedCatalog = Readonly<{
   overlongRead: readonly string[];
 }>;
 type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
-type SharedCatalogEntry = { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
-type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
+type CatalogScopeMetadata = { companyId: string; agentIds: Set<string>; hasUntaggedAgent: boolean; gatewayPublicIds: Set<string>; hasUntaggedGateway: boolean; generation: number };
+type SharedCatalogEntry = CatalogScopeMetadata & { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
+type RetainedCatalogEntry = CatalogScopeMetadata & { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
+type PendingCatalogEntry = { meta: CatalogScopeMetadata; promise: Promise<AssignedCatalog> };
+type LoggedCatalogWarningEntry = { loggedAt: number; companyId?: string; gatewayPublicId: string; agentIds: Set<string>; hasUntaggedAgent: boolean };
+export type AssignedMcpToolsCacheInvalidationScope = { companyId?: string; agentId?: string; gatewayPublicId?: string };
 
 export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
@@ -276,17 +305,113 @@ export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
 export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 60_000;
 export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
+export const ASSIGNED_CATALOG_MAX_SCOPE_IDS = 64;
+const MAX_COMPANY_GENERATION_ENTRIES = 2_048;
 
 const sharedCatalogs = new Map<string, SharedCatalogEntry>();
 const retainedCatalogs = new Map<string, RetainedCatalogEntry>();
-const pendingCatalogs = new Map<string, Promise<AssignedCatalog>>();
-const loggedCatalogWarnings = new Map<string, number>();
+const pendingCatalogs = new Map<string, PendingCatalogEntry>();
+const loggedCatalogWarnings = new Map<string, LoggedCatalogWarningEntry>();
+let nextCatalogGeneration = 0;
+let globalCatalogGeneration = 0;
+const companyCatalogGenerations = new Map<string, number>();
 let sharedCatalogBytes = 0;
 let retainedCatalogBytes = 0;
 const collectedSessions = new FinalizationRegistry<() => void>(release => release());
 const collectedCatalogs = new FinalizationRegistry<{ key: string; catalog: WeakRef<AssignedCatalog> }>(({ key, catalog }) => {
   if (sharedCatalogs.get(key)?.catalog === catalog) forgetSharedCatalog(key);
 });
+
+function currentAssignedCatalogGeneration(companyId: string): number {
+  return Math.max(globalCatalogGeneration, companyCatalogGenerations.get(companyId) ?? 0);
+}
+
+function bumpAssignedCatalogGeneration(companyId?: string): number {
+  nextCatalogGeneration += 1;
+  if (!companyId || (!companyCatalogGenerations.has(companyId) && companyCatalogGenerations.size >= MAX_COMPANY_GENERATION_ENTRIES)) {
+    globalCatalogGeneration = nextCatalogGeneration;
+    companyCatalogGenerations.clear();
+    return nextCatalogGeneration;
+  }
+  companyCatalogGenerations.set(companyId, nextCatalogGeneration);
+  return nextCatalogGeneration;
+}
+
+function addBoundedScopeId(set: Set<string>, id: string): boolean {
+  if (set.has(id)) return false;
+  if (set.size >= ASSIGNED_CATALOG_MAX_SCOPE_IDS) {
+    set.clear();
+    return true;
+  }
+  set.add(id);
+  return false;
+}
+
+function mergeScopeIds(target: Set<string>, source: Set<string>, alreadyUntagged: boolean, sourceUntagged: boolean): boolean {
+  if (alreadyUntagged || sourceUntagged) {
+    target.clear();
+    return true;
+  }
+  for (const id of source) {
+    if (addBoundedScopeId(target, id)) return true;
+  }
+  return false;
+}
+
+function recordCatalogScopeTarget(
+  target: Pick<CatalogScopeMetadata, "agentIds" | "hasUntaggedAgent" | "gatewayPublicIds" | "hasUntaggedGateway">,
+  agentId: string | undefined,
+  gatewayPublicId: string,
+): void {
+  if (!agentId) {
+    target.agentIds.clear();
+    target.hasUntaggedAgent = true;
+  } else if (!target.hasUntaggedAgent && addBoundedScopeId(target.agentIds, agentId)) {
+    target.hasUntaggedAgent = true;
+  }
+  if (!target.hasUntaggedGateway && addBoundedScopeId(target.gatewayPublicIds, gatewayPublicId)) {
+    target.hasUntaggedGateway = true;
+  }
+}
+
+function matchesCatalogInvalidationScope(
+  entry: { companyId?: string; agentIds: Set<string>; hasUntaggedAgent: boolean; gatewayPublicIds?: Set<string>; hasUntaggedGateway?: boolean; gatewayPublicId?: string },
+  scope?: AssignedMcpToolsCacheInvalidationScope,
+): boolean {
+  if (!scope || (!scope.companyId && !scope.agentId && !scope.gatewayPublicId)) return true;
+  if (scope.companyId && entry.companyId !== scope.companyId) return false;
+  if (scope.agentId && !entry.hasUntaggedAgent && !entry.agentIds.has(scope.agentId)) return false;
+  if (scope.gatewayPublicId && !entry.hasUntaggedGateway) {
+    if (entry.gatewayPublicIds) {
+      if (entry.gatewayPublicIds.size > 0 && !entry.gatewayPublicIds.has(scope.gatewayPublicId)) return false;
+    } else if (entry.gatewayPublicId && entry.gatewayPublicId !== scope.gatewayPublicId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyLocalAssignedMcpToolsInvalidation(scope?: AssignedMcpToolsCacheInvalidationScope): void {
+  bumpAssignedCatalogGeneration(scope?.companyId);
+  for (const [key, entry] of retainedCatalogs) if (matchesCatalogInvalidationScope(entry, scope)) forgetRetainedCatalog(key);
+  for (const [key, entry] of sharedCatalogs) if (matchesCatalogInvalidationScope(entry, scope)) forgetSharedCatalog(key);
+  for (const [key, entry] of pendingCatalogs) if (matchesCatalogInvalidationScope(entry.meta, scope)) pendingCatalogs.delete(key);
+  for (const [key, entry] of loggedCatalogWarnings) if (matchesCatalogInvalidationScope(entry, scope)) loggedCatalogWarnings.delete(key);
+}
+
+export function invalidateAssignedMcpToolsCache(scope?: AssignedMcpToolsCacheInvalidationScope): void {
+  applyLocalAssignedMcpToolsInvalidation(scope);
+  publishCacheInvalidation(
+    { scope: "assigned_mcp_tools", ...scope },
+    { skipLocalSubscribers: true },
+  );
+}
+
+cacheInvalidationBus.subscribe(
+  "assigned_mcp_tools",
+  (event) => applyLocalAssignedMcpToolsInvalidation({ companyId: event.companyId, agentId: event.agentId, gatewayPublicId: event.gatewayPublicId }),
+  { includeLocal: true },
+);
 
 function forgetSharedCatalog(key: string): void {
   const entry = sharedCatalogs.get(key);
@@ -311,15 +436,26 @@ function pruneRetainedCatalogs(now = Date.now()): void {
   }
 }
 
-function takeRetainedCatalog(key: string, identity: string): AssignedCatalog | undefined {
+function takeRetainedCatalog(key: string, identity: string): RetainedCatalogEntry | undefined {
   pruneRetainedCatalogs(Date.now());
   const entry = retainedCatalogs.get(key);
   if (!entry || entry.catalog.identity !== identity) return undefined;
   forgetRetainedCatalog(key);
-  return entry.catalog;
+  return entry;
 }
 
-function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+function cloneScopeMetadata(meta: CatalogScopeMetadata): CatalogScopeMetadata {
+  return {
+    companyId: meta.companyId,
+    agentIds: meta.hasUntaggedAgent ? new Set() : new Set(meta.agentIds),
+    hasUntaggedAgent: meta.hasUntaggedAgent,
+    gatewayPublicIds: meta.hasUntaggedGateway ? new Set() : new Set(meta.gatewayPublicIds),
+    hasUntaggedGateway: meta.hasUntaggedGateway,
+    generation: meta.generation,
+  };
+}
+
+function retainAssignedCatalog(key: string, catalog: AssignedCatalog, meta: CatalogScopeMetadata): void {
   if (catalog.bytes > ASSIGNED_CATALOG_RETAIN_BYTES) return;
   const now = Date.now();
   pruneRetainedCatalogs(now);
@@ -328,7 +464,7 @@ function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
     if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
   }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
   timer.unref?.();
-  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer });
+  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer, ...cloneScopeMetadata(meta) });
   retainedCatalogBytes += catalog.bytes;
   for (const oldest of retainedCatalogs.keys()) {
     if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
@@ -336,17 +472,19 @@ function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
   }
 }
 
-function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string): boolean {
+function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string, companyId?: string, agentId?: string): boolean {
   const now = Date.now();
   const warningKey = JSON.stringify([gatewayPublicId, catalogKey]);
   const previous = loggedCatalogWarnings.get(warningKey);
-  if (previous !== undefined && now >= previous && now - previous < ASSIGNED_CATALOG_WARNING_DEDUP_MS) {
+  if (previous !== undefined && now >= previous.loggedAt && now - previous.loggedAt < ASSIGNED_CATALOG_WARNING_DEDUP_MS) {
+    if (!agentId) { previous.agentIds.clear(); previous.hasUntaggedAgent = true; }
+    else if (!previous.hasUntaggedAgent && addBoundedScopeId(previous.agentIds, agentId)) previous.hasUntaggedAgent = true;
     loggedCatalogWarnings.delete(warningKey);
     loggedCatalogWarnings.set(warningKey, previous);
     return false;
   }
   loggedCatalogWarnings.delete(warningKey);
-  loggedCatalogWarnings.set(warningKey, now);
+  loggedCatalogWarnings.set(warningKey, { loggedAt: now, ...(companyId ? { companyId } : {}), gatewayPublicId, agentIds: agentId ? new Set([agentId]) : new Set(), hasUntaggedAgent: !agentId });
   while (loggedCatalogWarnings.size > ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES) {
     loggedCatalogWarnings.delete(loggedCatalogWarnings.keys().next().value!);
   }
@@ -499,12 +637,12 @@ function sharedAssignedCatalog(key: string, identity: string): AssignedCatalog |
   return catalog;
 }
 
-function shareAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+function shareAssignedCatalog(key: string, catalog: AssignedCatalog, meta: CatalogScopeMetadata): void {
   if (retainedCatalogs.has(key)) forgetRetainedCatalog(key);
   if (catalog.bytes > ASSIGNED_CATALOG_CACHE_BYTES) return;
   forgetSharedCatalog(key);
   const reference = new WeakRef(catalog);
-  sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0 });
+  sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0, ...cloneScopeMetadata(meta) });
   sharedCatalogBytes += catalog.bytes;
   collectedCatalogs.unregister(catalog);
   collectedCatalogs.register(catalog, { key, catalog: reference }, catalog);
@@ -523,7 +661,9 @@ function createSessionRelease(key: string, holder: SharedCatalogEntry) {
       holder.holders -= 1;
       if (holder.holders === 0 && sharedCatalogs.get(key) === holder) {
         forgetSharedCatalog(key);
-        retainAssignedCatalog(key, retain);
+        if (currentAssignedCatalogGeneration(holder.companyId) === holder.generation) {
+          retainAssignedCatalog(key, retain, holder);
+        }
       }
     },
     drop: () => {
@@ -535,45 +675,75 @@ function createSessionRelease(key: string, holder: SharedCatalogEntry) {
   };
 }
 
-async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
+async function resolveAssignedCatalog(
+  scope: { companyId?: string; agentId?: string; gatewayPublicId: string; startGeneration: number },
+  listing: readonly AssignedListingEntry[],
+) {
+  const { companyId, agentId, gatewayPublicId, startGeneration } = scope;
   const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
     [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
+  const uncached = (catalog: AssignedCatalog, key?: string) => ({
+    catalog,
+    key,
+    release: (_retain: AssignedCatalog) => {},
+    drop: () => {},
+  });
   if (!companyId) {
-    return {
-      catalog: await buildAssignedCatalog(identity, listing),
-      key: undefined as string | undefined,
-      release: (_retain: AssignedCatalog) => {},
-      drop: () => {},
-    };
+    return uncached(await buildAssignedCatalog(identity, listing));
   }
   const key = sha256(identity);
+  const isFenced = () => currentAssignedCatalogGeneration(companyId) !== startGeneration;
+  if (isFenced()) {
+    return uncached(await buildAssignedCatalog(identity, listing), key);
+  }
+
+  const meta: CatalogScopeMetadata = {
+    companyId,
+    agentIds: agentId ? new Set([agentId]) : new Set(),
+    hasUntaggedAgent: !agentId,
+    gatewayPublicIds: new Set([gatewayPublicId]),
+    hasUntaggedGateway: false,
+    generation: startGeneration,
+  };
+
   let catalog = sharedAssignedCatalog(key, identity);
   if (!catalog) {
     const retained = takeRetainedCatalog(key, identity);
     if (retained) {
-      catalog = retained;
-      shareAssignedCatalog(key, catalog);
+      catalog = retained.catalog;
+      meta.hasUntaggedAgent = mergeScopeIds(meta.agentIds, retained.agentIds, meta.hasUntaggedAgent, retained.hasUntaggedAgent);
+      meta.hasUntaggedGateway = mergeScopeIds(meta.gatewayPublicIds, retained.gatewayPublicIds, meta.hasUntaggedGateway, retained.hasUntaggedGateway);
+      shareAssignedCatalog(key, catalog, meta);
     }
   }
   const pending = catalog ? undefined : pendingCatalogs.get(key);
-  if (pending) {
-    const joined = await pending;
+  if (pending && pending.meta.generation === startGeneration) {
+    recordCatalogScopeTarget(pending.meta, agentId, gatewayPublicId);
+    const joined = await pending.promise;
     catalog = joined.identity === identity ? joined : undefined;
+    if (catalog && isFenced()) {
+      return uncached(catalog, key);
+    }
   }
   if (!catalog) {
     const building = buildAssignedCatalog(identity, listing);
-    pendingCatalogs.set(key, building);
+    const pendingEntry: PendingCatalogEntry = { meta, promise: building };
+    pendingCatalogs.set(key, pendingEntry);
     try {
       catalog = await building;
     } finally {
-      if (pendingCatalogs.get(key) === building) pendingCatalogs.delete(key);
+      if (pendingCatalogs.get(key) === pendingEntry) pendingCatalogs.delete(key);
     }
   }
-  if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
+  if (isFenced()) {
+    return uncached(catalog, key);
+  }
+  if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog, meta);
   const holder = sharedCatalogs.get(key);
   if (!holder || holder.catalog.deref() !== catalog) {
-    return { catalog, key, release: (_retain: AssignedCatalog) => {}, drop: () => {} };
+    return uncached(catalog, key);
   }
+  recordCatalogScopeTarget(holder, agentId, gatewayPublicId);
   holder.holders += 1;
   return { catalog, key, ...createSessionRelease(key, holder) };
 }
@@ -584,10 +754,12 @@ export async function createAssignedMcpTools(input: {
   gatewayPublicId: string;
   bearerToken: string;
   companyId?: string;
+  agentId?: string;
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
+  const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
   const listed = await input.gateway.listToolsForNamedGateway({
     gatewayPublicId: input.gatewayPublicId,
     bearerToken: input.bearerToken,
@@ -624,9 +796,20 @@ export async function createAssignedMcpTools(input: {
       tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
     });
   }
-  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
+  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(
+    {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      gatewayPublicId: input.gatewayPublicId,
+      startGeneration,
+    },
+    listing,
+  );
   const { tools, unavailable, unchecked } = catalog;
-  if ((unavailable.length > 0 || unchecked.length > 0) && shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity))) {
+  if (
+    (unavailable.length > 0 || unchecked.length > 0) &&
+    shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity), input.companyId, input.agentId)
+  ) {
     if (unavailable.length > 0) {
       logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
         "assigned MCP tools whose input schema the Runner cannot validate are not offered");
