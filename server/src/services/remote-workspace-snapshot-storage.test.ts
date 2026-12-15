@@ -224,12 +224,19 @@ describe("remote workspace snapshot storage streaming digest and local archive c
     };
 
     try {
+      const caller1TempParent = await fs.mkdtemp(path.join(root, "caller1-scratch-"));
       const target1 = path.join(root, "concurrent-1.pcws");
       const target2 = path.join(root, "concurrent-2.pcws");
       const target3 = path.join(root, "concurrent-3.pcws");
       const abort1 = new AbortController();
 
-      const p1 = loadWorkspaceSnapshotArchive({ storage, reference: ref, targetPath: target1, signal: abort1.signal });
+      const p1 = loadWorkspaceSnapshotArchive({
+        storage,
+        reference: ref,
+        targetPath: target1,
+        signal: abort1.signal,
+        temporaryParent: caller1TempParent,
+      });
       await downloadEnteredPromise;
       const p2 = loadWorkspaceSnapshotArchive({ storage, reference: ref, targetPath: target2 });
       const p3 = loadWorkspaceSnapshotArchive({ storage, reference: ref, targetPath: target3 });
@@ -239,6 +246,7 @@ describe("remote workspace snapshot storage streaming digest and local archive c
 
       abort1.abort(new Error("caller_1_cancelled"));
       await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+      await fs.rm(caller1TempParent, { recursive: true, force: true });
 
       releaseDownload();
       await Promise.all([p2, p3]);

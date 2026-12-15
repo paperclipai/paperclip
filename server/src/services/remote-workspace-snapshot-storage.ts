@@ -4,7 +4,7 @@ import { isStorageUnavailableError, sendThroughStorageOutage, storageOutageWaitF
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 import { collectStorageRequestStats, newStorageRequestStats, type StorageRequestStats } from "../storage/request-stats.js";
 import { constants, createReadStream, createWriteStream, rmSync } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -539,17 +539,6 @@ async function awaitInFlightSnapshotDownload(
   });
 }
 
-async function copyFileCloneOrFallback(sourcePath: string, targetPath: string): Promise<void> {
-  try {
-    await copyFile(sourcePath, targetPath, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "EEXIST") throw error;
-    await copyFile(sourcePath, targetPath, constants.COPYFILE_EXCL);
-  }
-  await chmod(targetPath, 0o600);
-}
-
 async function tryMaterializeFromSnapshotCache(input: {
   cache: SnapshotArchiveCache;
   cacheKey: string;
@@ -558,7 +547,6 @@ async function tryMaterializeFromSnapshotCache(input: {
   targetPath: string;
   signal?: AbortSignal;
   timing?: WorkspaceSnapshotStorageTiming;
-  verifyDigest: boolean;
 }): Promise<boolean> {
   const entry = input.cache.entries.get(input.cacheKey);
   if (!entry) return false;
@@ -586,23 +574,11 @@ async function tryMaterializeFromSnapshotCache(input: {
       await evictSnapshotCacheEntry(input.cache, input.cacheKey);
       return false;
     }
-    if (input.verifyDigest) {
-      const actual = await timedStep(input.timing, "plaintextVerifyMs", "storage.snapshot.verify_plaintext", () =>
-        digestFileOffThread({ fd: handle.fd, algorithm: "sha256", copyTo: staged }, input.signal));
-      if (actual.hex !== input.wrapped.plaintextSha256 || actual.bytes !== input.wrapped.plaintextBytes) {
-        await evictSnapshotCacheEntry(input.cache, input.cacheKey);
-        return false;
-      }
-    } else {
-      try {
-        await copyFileCloneOrFallback(entry.filePath, staged);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-          await evictSnapshotCacheEntry(input.cache, input.cacheKey);
-          return false;
-        }
-        throw error;
-      }
+    const actual = await timedStep(input.timing, "plaintextVerifyMs", "storage.snapshot.verify_plaintext", () =>
+      digestFileOffThread({ fd: handle.fd, algorithm: "sha256", copyTo: staged }, input.signal));
+    if (actual.hex !== input.wrapped.plaintextSha256 || actual.bytes !== input.wrapped.plaintextBytes) {
+      await evictSnapshotCacheEntry(input.cache, input.cacheKey);
+      return false;
     }
     if (input.timing) {
       input.timing.downloadMs ??= 0;
@@ -765,10 +741,10 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
       targetPath: input.targetPath,
       signal: input.signal,
       timing: input.timing,
-      verifyDigest: true,
     })) {
       return;
     }
+    input.signal?.throwIfAborted();
     const existingFlight = cache.inFlight.get(cacheKey);
     if (existingFlight && !existingFlight.controller.signal.aborted) {
       await awaitInFlightSnapshotDownload(cache, cacheKey, existingFlight, input.signal);
@@ -780,7 +756,6 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
         targetPath: input.targetPath,
         signal: input.signal,
         timing: input.timing,
-        verifyDigest: true,
       })) {
         return;
       }
@@ -804,7 +779,7 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
             wrapped,
             outputPath: cacheTemp,
             signal: controller.signal,
-            temporaryParent: input.temporaryParent,
+            temporaryParent: cacheDir,
             timing: input.timing,
           });
           await rename(cacheTemp, cacheFinal);
@@ -836,7 +811,6 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
         targetPath: input.targetPath,
         signal: input.signal,
         timing: input.timing,
-        verifyDigest: false,
       })) {
         return;
       }
