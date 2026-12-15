@@ -7,6 +7,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { issueService } from "../services/issues.ts";
+import type { ActivityPublication } from "../services/activity-log.js";
 import { postgresErrorCode } from "../services/transient-lock-contention.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -118,5 +119,87 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
     expect(outcome.value).toMatchObject({ id: issueId, title: "After" });
     const [stored] = await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId));
     expect(stored?.title).toBe("After");
+  }, 30_000);
+
+  // Raised by the server, so the error has the same shape as a real deadlock.
+  const raiseDeadlock = sql`do $$ begin raise exception 'deadlock detected' using errcode = '40P01'; end $$`;
+
+  it("starts a retried attempt from the request's own patch and queues", async () => {
+    const { agentId, runId, issueId } = await seed();
+    const svc = issueService(db);
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: unknown[] = [];
+    const failedSentinel = { failedAttempt: true };
+    let attempts = 0;
+
+    const updated = await svc.update(issueId, {
+      title: "After",
+      actorAgentId: agentId,
+      actorRunId: runId,
+      beforeLockedUpdate: async (tx, _lockedIssue, lockedPatch) => {
+        attempts += 1;
+        if (attempts > 1) return;
+        // Work done by the attempt that PostgreSQL then aborts.
+        lockedPatch.priority = "critical";
+        publications.push(failedSentinel as unknown as ActivityPublication);
+        postCommitActions.push(failedSentinel);
+        await tx.execute(raiseDeadlock);
+      },
+    }, db, publications, postCommitActions as never);
+
+    expect(attempts).toBe(2);
+    expect(updated).toMatchObject({ id: issueId, title: "After", priority: "medium" });
+    expect(publications).not.toContain(failedSentinel);
+    expect(postCommitActions).not.toContain(failedSentinel);
+    const [stored] = await db.select({ title: issues.title, priority: issues.priority })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(stored).toEqual({ title: "After", priority: "medium" });
+  }, 30_000);
+
+  it("queues only the committed attempt's work when the deadlock aborts the commit", async () => {
+    const baseline = await seed();
+    const faulted = await seed();
+    const svc = issueService(db);
+    // A person completing the task queues an inbox-archive publication.
+    const change = { title: "After", status: "done" as const, actorUserId: "completing-user" };
+
+    const baselinePublications: ActivityPublication[] = [];
+    const baselineActions: unknown[] = [];
+    await svc.update(baseline.issueId, change,
+      db, baselinePublications, baselineActions as never);
+    expect(baselinePublications.length).toBeGreaterThan(0);
+
+    // A deferred trigger aborts the first COMMIT, after the whole update body
+    // has run and queued its publications and post-commit actions.
+    const suffix = faulted.issueId.replace(/-/g, "");
+    await db.execute(sql.raw(`
+      create sequence deadlock_once_${suffix};
+      create function deadlock_once_${suffix}() returns trigger language plpgsql as $f$
+      begin
+        if new.id = '${faulted.issueId}' and nextval('deadlock_once_${suffix}') = 1 then
+          raise exception 'deadlock detected' using errcode = '40P01';
+        end if;
+        return null;
+      end $f$;
+      create constraint trigger deadlock_once_${suffix} after update on issues
+        deferrable initially deferred for each row execute function deadlock_once_${suffix}();`));
+    try {
+      const publications: ActivityPublication[] = [];
+      const postCommitActions: unknown[] = [];
+      const updated = await svc.update(faulted.issueId, change,
+        db, publications, postCommitActions as never);
+
+      const [attempts] = await db.execute<{ value: string }>(sql.raw(`select last_value::text as value from deadlock_once_${suffix}`));
+      expect(Number(attempts?.value)).toBe(2);
+      expect(updated).toMatchObject({ id: faulted.issueId, title: "After", status: "done" });
+      expect(publications.map((publication) => publication.payload.action))
+        .toEqual(baselinePublications.map((publication) => publication.payload.action));
+      expect(postCommitActions).toHaveLength(baselineActions.length);
+    } finally {
+      await db.execute(sql.raw(`
+        drop trigger deadlock_once_${suffix} on issues;
+        drop function deadlock_once_${suffix}();
+        drop sequence deadlock_once_${suffix};`));
+    }
   }, 30_000);
 });
