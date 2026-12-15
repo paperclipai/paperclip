@@ -109,6 +109,14 @@ export interface TaskSidePanelProps {
   pluginPanelsLoading?: boolean;
   openedPluginPanelKeys?: Set<string>;
   dismissedPluginPanelKeys?: Set<string>;
+  /** Explicit user request to dock a plugin view into the side panel. */
+  openPluginPanelRequest?: { panelId: string; requestId: number } | null;
+  onPluginPanelRequestHandled?: (requestId: number) => void;
+  /** Explicit user request to return a docked plugin tab to inline chat without closing the remote resource. */
+  closePluginPanelRequest?: { panelId: string; requestId: number } | null;
+  onClosePluginPanelRequestHandled?: (requestId: number) => void;
+  /** Reports which plugin panel tab is currently active inside this mounted side panel. */
+  onActivePluginPanelChange?: (panelId: string | null) => void;
   openBrowserId?: string | null;
   onBrowserOpened?: () => void;
   accountScope: string;
@@ -269,6 +277,11 @@ function TaskSidePanelForScope({
   pluginPanelsLoading = false,
   openedPluginPanelKeys,
   dismissedPluginPanelKeys,
+  openPluginPanelRequest,
+  onPluginPanelRequestHandled,
+  closePluginPanelRequest,
+  onClosePluginPanelRequestHandled,
+  onActivePluginPanelChange,
   openBrowserId,
   onBrowserOpened,
   issue,
@@ -421,6 +434,32 @@ function TaskSidePanelForScope({
   }, [openBrowserId, controller.activeTabId, onBrowserOpened, accountScope, issue.companyId, issue.id, fileTabsEnabled]);
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
+  const activePluginPanelId = activeKind === "plugin-panel" ? activeTab?.id ?? null : null;
+  useLayoutEffect(() => {
+    if (!onActivePluginPanelChange || !activePluginPanelId) return;
+    onActivePluginPanelChange(activePluginPanelId);
+    return () => onActivePluginPanelChange(null);
+  }, [onActivePluginPanelChange, activePluginPanelId]);
+  const handledOpenPluginPanelRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!openPluginPanelRequest || handledOpenPluginPanelRequestRef.current === openPluginPanelRequest.requestId) return;
+    const panel = pluginPanels.find((candidate) => taskPluginPanelId(candidate) === openPluginPanelRequest.panelId);
+    if (!panel) return;
+    handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
+    if (coordinatorWorkspaceEnabled) userInteractedRef.current = true;
+    setLauncherOpen(false);
+    controller.openTab(taskPanelPluginTab(panel));
+    onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
+  }, [openPluginPanelRequest, pluginPanels, coordinatorWorkspaceEnabled, controller.openTab, onPluginPanelRequestHandled]);
+  const handledClosePluginPanelRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!closePluginPanelRequest || handledClosePluginPanelRequestRef.current === closePluginPanelRequest.requestId) return;
+    handledClosePluginPanelRequestRef.current = closePluginPanelRequest.requestId;
+    if (controller.tabs.some((tab) => tab.id === closePluginPanelRequest.panelId)) {
+      controller.closeTab(closePluginPanelRequest.panelId);
+    }
+    onClosePluginPanelRequestHandled?.(closePluginPanelRequest.requestId);
+  }, [closePluginPanelRequest, controller.tabs, controller.closeTab, onClosePluginPanelRequestHandled]);
   const showsArtifact = activeKind === "artifacts" || activeKind === "issue-document"
     || activeKind === "attachment" || activeKind === "workspace-file" || activeKind === "skill";
   useLayoutEffect(() => {

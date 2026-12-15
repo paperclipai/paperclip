@@ -415,6 +415,12 @@ export const pluginUiSlotDeclarationSchema = z.object({
     closePath: taskSidePanelPathSchema.optional(),
     activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict().optional(),
   }).strict().optional(),
+  chatEmbed: z.object({
+    availabilityPath: taskSidePanelPathSchema,
+    closePath: taskSidePanelPathSchema.optional(),
+    activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict(),
+    preferInline: z.boolean().optional(),
+  }).strict().optional(),
   routePath: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, {
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
   }).optional(),
@@ -425,6 +431,9 @@ export const pluginUiSlotDeclarationSchema = z.object({
   }
   if (value.taskSidePanel && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel requires an agent detailTab", path: ["taskSidePanel"] });
+  }
+  if (value.chatEmbed && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "chatEmbed requires an agent detailTab", path: ["chatEmbed"] });
   }
   // context-sensitive slots require explicit entity targeting.
   const entityScopedTypes = ["detailTab", "taskDetailView", "contextMenuItem", "commentAnnotation", "commentContextMenuItem", "projectSidebarItem"];
@@ -1071,14 +1080,16 @@ export const pluginManifestV1Schema = z.object({
   }
 
   for (const [index, slot] of (manifest.ui?.slots ?? []).entries()) {
-    if (!slot.taskSidePanel) continue;
-    const required = [{ name: "availability", path: slot.taskSidePanel.availabilityPath, method: "GET" }];
-    if (slot.taskSidePanel.closePath) required.push({ name: "close", path: slot.taskSidePanel.closePath, method: "POST" });
-    for (const { name, path, method } of required) {
-      const route = manifest.apiRoutes?.find(route => route.path === path && route.method === method);
-      if (!route || route.auth !== "board" || route.transport
-        || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `taskSidePanel ${name} requires a declared board ${method} route scoped to agent :entityId`, path: ["ui", "slots", index, "taskSidePanel"] });
+    for (const [field, surface] of [["taskSidePanel", slot.taskSidePanel], ["chatEmbed", slot.chatEmbed]] as const) {
+      if (!surface) continue;
+      const required = [{ name: "availability", path: surface.availabilityPath, method: "GET" }];
+      if (surface.closePath) required.push({ name: "close", path: surface.closePath, method: "POST" });
+      for (const { name, path, method } of required) {
+        const route = manifest.apiRoutes?.find(route => route.path === path && route.method === method);
+        if (!route || route.auth !== "board" || route.transport
+          || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${field} ${name} requires a declared board ${method} route scoped to agent :entityId`, path: ["ui", "slots", index, field] });
+        }
       }
     }
   }

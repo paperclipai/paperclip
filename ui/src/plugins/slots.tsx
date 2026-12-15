@@ -48,6 +48,7 @@ import { cn } from "@/lib/utils";
 import {
   PluginBridgeContext,
   type PluginHostContext,
+  type PluginRenderEnvironmentContext,
 } from "./bridge";
 
 export type PluginSlotContext = {
@@ -59,6 +60,8 @@ export type PluginSlotContext = {
   /** Parent entity ID for nested slots (e.g. comment annotations within an issue). */
   parentEntityId?: string | null;
   projectRef?: string | null;
+  /** Optional host container metadata (e.g. `environment: "hostInline"` for chat embeds). */
+  renderEnvironment?: PluginRenderEnvironmentContext | null;
 };
 
 export type ResolvedPluginSlot = PluginUiSlotDeclaration & {
@@ -113,6 +116,7 @@ export type RegisteredPluginComponent =
 type SlotFilters = {
   slotTypes: PluginUiSlotType[];
   taskSidePanel?: boolean;
+  chatEmbed?: boolean;
   entityType?: PluginUiSlotEntityType | null;
   companyId?: string | null;
   enabled?: boolean;
@@ -683,6 +687,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       for (const slot of contribution.slots) {
         if (!allowedTypes.has(slot.type)) continue;
         if (filters.taskSidePanel && !slot.taskSidePanel) continue;
+        if (filters.chatEmbed && !slot.chatEmbed) continue;
         if (requiresEntityType(slot.type)) {
           if (!filters.entityType) continue;
           if (!slot.entityTypes?.includes(filters.entityType)) continue;
@@ -705,7 +710,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.entityType, filters.taskSidePanel, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.taskSidePanel, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
@@ -827,7 +832,7 @@ function slotContextToHostContext(
     entityType: pluginSlotContext.entityType ?? null,
     parentEntityId: pluginSlotContext.parentEntityId ?? null,
     userId,
-    renderEnvironment: null,
+    renderEnvironment: pluginSlotContext.renderEnvironment ?? null,
   };
 }
 
