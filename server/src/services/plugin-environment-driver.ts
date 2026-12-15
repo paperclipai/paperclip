@@ -309,10 +309,20 @@ const MAX_CACHED_PROVIDER_SCHEMA_BYTES = 64 * 1024;
 export const PROVIDER_SCHEMA_REUSE_MS = 5_000;
 let providerSchemaLookups = 0;
 
+function deepFreezeJson<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    deepFreezeJson(child);
+  }
+  return value;
+}
+
 export async function resolvePluginSandboxProviderConfigSchema(input: {
-  db: Db; driverKey: string;
+  db: Db; driverKey: string; clone?: boolean;
 }): Promise<Record<string, unknown> | null> {
   const { db, driverKey } = input;
+  const shouldClone = input.clone !== false;
   let cache = providerSchemas.get(db);
   const cached = cache?.get(driverKey);
   const manifestRevision = pluginManifestRevision();
@@ -320,7 +330,7 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
   const lookup = ++providerSchemaLookups;
   if (cached && cached.manifestRevision === manifestRevision
     && startedAt >= cached.checkedAt && startedAt - cached.checkedAt < PROVIDER_SCHEMA_REUSE_MS) {
-    return structuredClone(cached.schema);
+    return shouldClone ? structuredClone(cached.schema) : cached.schema;
   }
   const unchanged = sql`coalesce(plugin_id = ${cached?.pluginId ?? null}::uuid
     and revision = ${cached?.revision ?? null}, false)`;
@@ -355,7 +365,7 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
       throw new Error("Sandbox provider schema revision did not match the retained definition");
     }
     if (cache!.get(driverKey) === cached) cache!.set(driverKey, { ...cached, checkedAt: startedAt, manifestRevision, lookup });
-    return structuredClone(cached.schema);
+    return shouldClone ? structuredClone(cached.schema) : cached.schema;
   }
   const schema = row.configSchema && typeof row.configSchema === "object" && !Array.isArray(row.configSchema)
     ? row.configSchema as Record<string, unknown> : null;
@@ -366,7 +376,12 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
     if (!cache) { cache = new Map(); providerSchemas.set(db, cache); }
     if (cache.size >= MAX_CACHED_PROVIDER_SCHEMAS) cache.delete(cache.keys().next().value!);
     cache.set(driverKey, {
-      pluginId: row.pluginId, revision: row.revision, schema: structuredClone(schema), checkedAt: startedAt, manifestRevision, lookup,
+      pluginId: row.pluginId,
+      revision: row.revision,
+      schema: deepFreezeJson(structuredClone(schema)),
+      checkedAt: startedAt,
+      manifestRevision,
+      lookup,
     });
   }
   return schema;

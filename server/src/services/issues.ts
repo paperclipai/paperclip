@@ -8899,7 +8899,7 @@ export function issueService(db: Db) {
         })
         .from(issues)
         .where(eq(issues.id, input.issueId))
-        .for("update")
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (!lockedIssue) {
         return { adopted: null, latest: null };
@@ -8915,10 +8915,10 @@ export function issueService(db: Db) {
 
       await Promise.all([
         tx.execute(
-          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.expectedCheckoutRunId} for update`,
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.expectedCheckoutRunId} for no key update`,
         ),
         tx.execute(
-          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for update`,
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
         ),
       ]);
       const [existingRun, actorRun] = await Promise.all([
@@ -8941,7 +8941,7 @@ export function issueService(db: Db) {
       }
       if (lockedIssue.executionRunId && lockedIssue.executionRunId !== input.expectedCheckoutRunId) {
         const executionRun = await tx.select().from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("update")
+          .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
           .then(rows => rows[0] ?? null);
         if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
           { companyId: lockedIssue.companyId, runId: lockedIssue.executionRunId, issueId: input.issueId })) {
@@ -9008,11 +9008,15 @@ export function issueService(db: Db) {
       // Lock the issue before the run, like the terminal-lock clears and stale
       // adoption. Locking the run first deadlocks with a concurrent ownership
       // check that holds this issue and waits for this run.
+      // The checkout paths here lock with FOR NO KEY UPDATE, which still
+      // serializes them with each other and with row updates. FOR UPDATE also
+      // blocks foreign-key checks, so a write that references the run and then
+      // the issue (activity, comments) would deadlock with these locks.
       await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${input.issueId} for update`,
+        sql`select ${issues.id} from ${issues} where ${issues.id} = ${input.issueId} for no key update`,
       );
       await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for update`,
+        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
       );
       const actorRun = await tx
         .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
@@ -9062,7 +9066,7 @@ export function issueService(db: Db) {
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for update`,
+        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
       );
       const issue = await tx
         .select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId })
@@ -9072,7 +9076,7 @@ export function issueService(db: Db) {
       if (!issue?.executionRunId) return false;
 
       await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for update`,
+        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
       );
       const run = await tx
         .select()
@@ -9113,7 +9117,7 @@ export function issueService(db: Db) {
   async function clearCheckoutRunIfTerminal(issueId: string): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for update`,
+        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
       );
       const issue = await tx
         .select({
@@ -9128,7 +9132,7 @@ export function issueService(db: Db) {
       if (!issue?.checkoutRunId) return false;
 
       await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for update`,
+        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
       );
       const run = await tx
         .select()
@@ -9144,7 +9148,7 @@ export function issueService(db: Db) {
         issue.executionRunId !== issue.checkoutRunId
       ) {
         await tx.execute(
-          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for update`,
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
         );
         const executionRun = await tx
           .select()
