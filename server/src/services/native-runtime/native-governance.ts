@@ -4,6 +4,9 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import type { NativeGovernanceGate } from "./status-arbiter.js";
 
+/** Cards that hold a task for access but leave the turn's written reply as its answer. */
+const CONNECTION_CARD_KINDS = ["connection_intent"] as const;
+
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
 }
@@ -31,7 +34,10 @@ async function pendingNativeInteraction(input: {
   issueId: string;
   runId: string;
   ignoredInteractionIds?: string[];
-  /** Only a card this run created; any other card can hold the task but not present the turn. */
+  /**
+   * Only a question or confirmation card this run created; any other card,
+   * including this run's own connection card, can hold the task but not present the turn.
+   */
   createdByRun?: boolean;
 }): Promise<{ id: string } | null> {
   const [issue] = await input.db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
@@ -45,7 +51,11 @@ async function pendingNativeInteraction(input: {
         eq(issueThreadInteractions.issueId, input.issueId),
         eq(issueThreadInteractions.status, "pending"),
         ...(input.ignoredInteractionIds?.length ? [notInArray(issueThreadInteractions.id, input.ignoredInteractionIds)] : []),
-        ...(input.createdByRun ? [eq(issueThreadInteractions.sourceRunId, input.runId)] : []),
+        ...(input.createdByRun ? [
+          eq(issueThreadInteractions.sourceRunId, input.runId),
+          // A connection card asks for access alongside the reply; it never replaces it.
+          notInArray(issueThreadInteractions.kind, [...CONNECTION_CARD_KINDS]),
+        ] : []),
         activeIssueInteractionCondition({ runId: input.runId, conversationMode: isConversation(issue) }),
       ),
     )

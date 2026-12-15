@@ -1,5 +1,6 @@
 import { connectionAgentInstructionsSchema } from "../connection-instructions.js";
 import { isRemoteMcpConnectorMethod } from "../remote-mcp-connectors.js";
+import { isGoogleWorkspaceUnifiedSlug } from "../google-workspace-connectors.js";
 import { APP_DEFINITIONS } from "../app-definitions.generated.js";
 import { z } from "zod";
 import {
@@ -75,6 +76,11 @@ export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
 });
 export type CreateConnectionGrantDelegation = z.infer<typeof createConnectionGrantDelegationSchema>;
+export const DEDICATED_ACCOUNT_SHARE_LIMIT = 1000;
+export const replaceDedicatedAccountAgentsSchema = z.object({
+  agentIds: z.array(z.string().guid()).max(DEDICATED_ACCOUNT_SHARE_LIMIT),
+}).strict();
+export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);
 export const toolConnectionStatusSchema = z.enum(["draft", "active", "disabled", "archived"]);
 export const toolConnectionInstallTargetTypeSchema = z.enum(["company", "agent"]);
@@ -501,7 +507,7 @@ export const connectToolAppSchema = z.object({
   /** Same-company agent that owns a dedicated provider identity. */
   subjectAgentId: z.string().guid().optional(),
 }).superRefine((value, ctx) => {
-  if (value.workspaceServices && value.galleryKey !== "google-workspace") {
+  if (value.workspaceServices && !isGoogleWorkspaceUnifiedSlug(value.galleryKey)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workspaceServices"], message: "Service selection requires Google Workspace" });
   }
   if (value.configValues) rejectSensitiveConfigKeys(value.configValues, ctx, ["configValues"]);
@@ -543,6 +549,11 @@ export const connectToolAppSchema = z.object({
 );
 
 export type ConnectToolApp = z.infer<typeof connectToolAppSchema>;
+
+export const probeGenericMcpSchema = z.object({
+  link: z.string().trim().url().max(2000),
+});
+export type ProbeGenericMcp = z.infer<typeof probeGenericMcpSchema>;
 
 export const reconnectToolAppSchema = z.object({
   credentialValues: z.record(z.string().trim().min(1).max(200), z.string().min(1)),
@@ -589,6 +600,13 @@ export const startToolOAuthSchema = z.object({
 }).default({});
 
 export type StartToolOAuth = z.infer<typeof startToolOAuthSchema>;
+
+export const completeToolOAuthCodeSchema = z.object({
+  input: z.string().trim().min(1, "Paste an authorization code or callback URL").max(8192),
+  state: z.string().trim().min(1).max(512).optional(),
+}).strict();
+
+export type CompleteToolOAuthCode = z.infer<typeof completeToolOAuthCodeSchema>;
 
 export const upsertToolCatalogEntrySchema = z.object({
   applicationId: z.string().guid(),

@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Check, Copy, Monitor } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { captureOnboardingMobileHandoffAction } from "@/lib/analytics/onboarding-analytics";
 import { copyTextToClipboard } from "@/lib/clipboard";
 
 const DESKTOP_WIDTH = "(min-width: 40rem)";
@@ -20,7 +21,15 @@ export function useMobileOnboardingViewport() {
   );
 }
 
-export function MobileDesktopNudge({ destination, onDismiss }: { destination: string; onDismiss: () => void }) {
+export function MobileDesktopNudge({
+  destination,
+  companyId,
+  onDismiss,
+}: {
+  destination: string;
+  companyId?: string | null;
+  onDismiss: () => void;
+}) {
   const headingId = useId();
   const handoffId = useId();
   const linkId = useId();
@@ -30,6 +39,10 @@ export function MobileDesktopNudge({ destination, onDismiss }: { destination: st
   const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
 
   useEffect(() => {
+    captureOnboardingMobileHandoffAction({ action: "shown", companyId });
+  }, [companyId]);
+
+  useEffect(() => {
     if (expanded) handoffRef.current?.scrollIntoView({ block: "nearest" });
   }, [expanded]);
 
@@ -37,8 +50,10 @@ export function MobileDesktopNudge({ destination, onDismiss }: { destination: st
     try {
       await copyTextToClipboard(destination);
       setCopyState("copied");
+      captureOnboardingMobileHandoffAction({ action: "copy_link", companyId });
     } catch {
       setCopyState("manual");
+      captureOnboardingMobileHandoffAction({ action: "copy_link_manual", companyId });
       linkRef.current?.focus();
       linkRef.current?.select();
     }
@@ -54,10 +69,31 @@ export function MobileDesktopNudge({ destination, onDismiss }: { destination: st
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-1">
-        <Button type="button" variant="outline" className="h-(--sz-44px) px-2" aria-controls={handoffId} aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
+        <Button
+          type="button"
+          variant="outline"
+          className="h-(--sz-44px) px-2"
+          aria-controls={handoffId}
+          aria-expanded={expanded}
+          onClick={() => {
+            const next = !expanded;
+            setExpanded(next);
+            if (next) captureOnboardingMobileHandoffAction({ action: "expanded", companyId });
+          }}
+        >
           Continue on desktop
         </Button>
-        <Button type="button" variant="ghost" className="h-(--sz-44px) px-2" onClick={onDismiss}>Keep going here</Button>
+        <Button
+          type="button"
+          variant="ghost"
+          className="h-(--sz-44px) px-2"
+          onClick={() => {
+            captureOnboardingMobileHandoffAction({ action: "dismissed", companyId });
+            onDismiss();
+          }}
+        >
+          Keep going here
+        </Button>
       </div>
       <div id={handoffId} ref={handoffRef} hidden={!expanded}>
         {expanded && (

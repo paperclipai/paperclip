@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, plugins, sandboxCreationOperations } from "@paperclipai/db";
+import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, plugins, sandboxCreationOperations } from "@paperclipai/db";
 import { isConfirmedStoppedUnavailablePluginCheckpoint, resolvePluginTaskResume } from "../services/environment-task-runtime.js";
 import type { PluginTaskResumeRefusal } from "../services/plugin-task-resume.js";
 import { hasBoundRemoteStopReceipt, hasRemoteTerminationReceipt, remoteExecutionHasReleased, remoteExecutionHasStopped,
   remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentService } from "../services/environments.js";
+import { assertAttachedPortableTask, reconcilePluginTaskAdmission } from "../services/plugin-task-ownership.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createPluginRunnerTaskOwner } from "../services/native-runtime/plugin-runner-task.js";
 import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
@@ -170,8 +172,7 @@ databaseSuite("environment task lease authority", () => {
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId,
       provider: "plugin:fixture:tasks", providerLeaseId: "tombstoned-task", status: "active", leasePolicy: "reuse_by_environment",
       metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", runnerTaskLease: true, runnerTaskReused: false,
-        runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: retained,
-        runnerTaskSourceRecovery: { schema: "fixture" } } });
+        runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: retained } });
     const calls: string[] = [];
     const workers = { getWorker: () => ({ supportedMethods: ["environmentTask", "environmentAcquireLease"] }),
       call: async (_plugin: string, method: string, params: any, _timeout?: number, _sink?: unknown, settled?: () => void) => {
@@ -196,7 +197,7 @@ databaseSuite("environment task lease authority", () => {
         expect(calls).toEqual(["status:tombstoned-task", "complete:tombstoned-task", "environmentAcquireLease", "describe:replacement-task"]);
         expect(lease.providerLeaseId).toBe("replacement-task");
         expect(lease.metadata).toMatchObject({ runnerTaskExecutionStopped: false, runnerTaskDispatched: false,
-          runnerTaskSessionRetained: false, runnerTaskSourceRecovery: { schema: "fixture" } });
+          runnerTaskSessionRetained: false });
       } else {
         expect(calls).toEqual(["describe:tombstoned-task"]);
         expect(lease.providerLeaseId).toBe("tombstoned-task");
@@ -589,6 +590,338 @@ databaseSuite("environment task lease authority", () => {
     expect(await remoteExecutionHasStopped(db, companyId, priorRunId)).toBe(true);
     expect(await remoteExecutionHasStopped(db, companyId, currentRunId)).toBe(true);
     expect(await remoteExecutionHasReleased(db, companyId, currentRunId)).toBe(false);
+  });
+
+  it("clears runnerTaskResumeFrom on admission_rejected so a later retry still resolves the original predecessor lease", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("admission-rejected-resume-from");
+    const runId = randomUUID(), lease1Id = randomUUID(), lease2Id = randomUUID(), lease3Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    const priorIdentity = { runnerInstanceId: "runner", normalizedSessionId: "session", environmentLeaseId: lease1Id, runId };
+    const runner = { runnerId: "runner", leaseId: lease1Id, runId, sessionId: "session", turnId: "turn-1", itemId: "item-1", harness: "codex" as const, protocolMin: 1, protocolMax: 1 };
+    const lease1 = { id: lease1Id, companyId, environmentId, heartbeatRunId: runId, provider: "plugin:fixture:tasks", providerLeaseId: "task-1" };
+    await db.insert(environmentLeases).values([
+      {
+        ...lease1,
+        status: "released",
+        cleanupStatus: "success",
+        releasedAt: new Date(),
+        metadata: {
+          ...pin,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: true,
+          runnerTaskSessionRetained: true,
+          runnerTaskIdentity: runner,
+          remoteExecutionTermination: remoteTerminationReceipt(lease1, { providerLeaseId: "task-1", state: "stopped" }),
+        },
+      },
+      {
+        id: lease2Id, companyId, environmentId, heartbeatRunId: runId, provider: lease1.provider, providerLeaseId: "task-2",
+        status: "active", metadata: pin,
+      },
+    ]);
+
+    const call = vi.fn(async (_id: string, _method: string, params: any) => params.operation.kind === "submit"
+      ? { kind: "admission_rejected", taskId: params.taskId, reason: "session_state_unavailable" }
+      : { kind: "accepted", taskId: params.taskId });
+    const runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as unknown as PluginWorkerManager,
+    });
+
+    await expect(runtime.task({
+      companyId,
+      leaseId: lease2Id,
+      operation: {
+        kind: "submit",
+        preparedLaunchId: "fixture",
+        projectIds: [],
+        bootstrapTicket: "fixture",
+        runner,
+        resumeFrom: "task-1",
+      },
+    })).resolves.toMatchObject({ kind: "admission_rejected", reason: "session_state_unavailable" });
+
+    const [rejectedLease2] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease2Id));
+    expect(rejectedLease2?.metadata?.runnerTaskIdentity).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskResumeFrom).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskAdmissionRejection).toEqual({
+      taskId: "task-2",
+      reason: "session_state_unavailable",
+      resumeFrom: "task-1",
+    });
+
+    // Mark lease2 released with a stop receipt so lease3 can retry resuming from lease1.
+    await db.update(environmentLeases).set({
+      status: "released",
+      cleanupStatus: "success",
+      releasedAt: new Date(),
+      metadata: {
+        ...rejectedLease2!.metadata,
+        remoteExecutionTermination: remoteTerminationReceipt(rejectedLease2!, { providerLeaseId: "task-2", state: "stopped" }),
+      },
+    }).where(eq(environmentLeases.id, lease2Id));
+
+    await db.insert(environmentLeases).values({
+      id: lease3Id, companyId, environmentId, heartbeatRunId: runId, provider: lease1.provider, providerLeaseId: "task-3",
+      status: "active", metadata: pin,
+    });
+
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: lease3Id, priorIdentity })).resolves.toBe("task-1");
+  });
+
+  it("verifies reattached warm plugin task ownership across reusable lease replacements and rejects broken chains", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("reattach-reusable-chain");
+    const issueId = randomUUID();
+    const run1Id = randomUUID(), run2Id = randomUUID(), run3Id = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Warm reusable reattach", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values([
+      { id: run1Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "succeeded" },
+      { id: run2Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "succeeded" },
+      { id: run3Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "running" },
+    ]);
+    const envSvc = environmentService(db);
+    const provider = "plugin:fixture:tasks";
+    const taskId = "warm-task-1";
+    const lease1 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run1Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: taskId,
+      metadata: {
+        ...pin, agentId, runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: "pending", runId: run1Id, sessionId, turnId: "turn-1", itemId: "item-1" },
+      },
+    });
+    const originIdentity = { runnerId: "runner-1", leaseId: lease1.id, runId: run1Id, sessionId, turnId: "turn-1", itemId: "item-1" };
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: { ...lease1.metadata, runnerTaskIdentity: originIdentity, runnerTaskAccountIdentity: "acct-1" },
+    }).where(eq(environmentLeases.id, lease1.id));
+
+    const lease2 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run2Id, leasePolicy: "reuse_by_environment",
+      replacesReusableLeaseId: lease1.id, provider, providerLeaseId: taskId,
+      metadata: {
+        ...pin, agentId, runnerTaskReused: true, runnerTaskPreviousLeaseId: lease1.id,
+        runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease1.id, runId: run2Id, sessionId, turnId: "turn-2", itemId: "item-2" },
+      },
+    });
+    const run2Identity = {
+      runnerInstanceId: "runner-1", environmentLeaseId: lease1.id, runId: run2Id,
+      normalizedSessionId: sessionId, turnId: "turn-2", itemId: "item-2",
+    };
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: run2Identity,
+    })).resolves.toBeUndefined();
+
+    // Negative cases on lease2: foreign origin, missing/mismatched runnerTaskIdentity, retiring/stopped/broken chain.
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: { ...run2Identity, environmentLeaseId: randomUUID() },
+    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: { ...run2Identity, turnId: "wrong-turn" },
+    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    await db.update(environmentLeases).set({
+      metadata: { ...lease2.metadata, runnerTaskRetiring: true },
+    }).where(eq(environmentLeases.id, lease2.id));
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: run2Identity,
+    })).rejects.toThrow("native_portable_task_ownership_unverified");
+
+    // Multi-hop reusable replacement: lease1 -> lease2 -> lease3 still verifies origin lease1.
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: lease2.metadata,
+    }).where(eq(environmentLeases.id, lease2.id));
+    const lease3 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run3Id, leasePolicy: "reuse_by_environment",
+      replacesReusableLeaseId: lease2.id, provider, providerLeaseId: taskId,
+      metadata: {
+        ...pin, agentId, runnerTaskReused: true, runnerTaskPreviousLeaseId: lease2.id,
+        runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease1.id, runId: run3Id, sessionId, turnId: "turn-3", itemId: "item-3" },
+      },
+    });
+    const run3Identity = {
+      runnerInstanceId: "runner-1", environmentLeaseId: lease1.id, runId: run3Id,
+      normalizedSessionId: sessionId, turnId: "turn-3", itemId: "item-3",
+    };
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease3.id, taskId, runId: run3Id, identity: run3Identity,
+    })).resolves.toBeUndefined();
+
+    // Tampering with the predecessor handoff receipt must reject reattachment.
+    const [lease1Row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease1.id));
+    const originalSuccessor = lease1Row!.metadata!.reusableLeaseSuccessor;
+    await db.update(environmentLeases).set({
+      metadata: { ...lease1Row!.metadata, reusableLeaseSuccessor: { ...(originalSuccessor as Record<string, unknown>), successorRunId: randomUUID() } },
+    }).where(eq(environmentLeases.id, lease1.id));
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease3.id, taskId, runId: run3Id, identity: run3Identity,
+    })).rejects.toThrow("native_portable_task_ownership_unverified");
+  });
+
+  it("verifies reattached plugin task ownership across a portable handoff followed by reusable lease replacement", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("reattach-portable-then-reusable");
+    const issueId = randomUUID();
+    const run0Id = randomUUID(), run1Id = randomUUID(), run2Id = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Portable then reusable", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values([
+      { id: run0Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "succeeded" },
+      { id: run1Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "running" },
+      { id: run2Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "running" },
+    ]);
+    const [contract] = await db.insert(completionContracts).values({
+      companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract/v1", policyVersion: "v1",
+      risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {},
+      canonicalSha256: "a".repeat(64), createdByActorType: "system", createdByActorId: "test",
+    }).returning();
+    await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, run0Id));
+    const [run0Result] = await db.insert(nativeRunResults).values({
+      companyId, issueId, runId: run0Id, completionContractId: contract!.id, serverFingerprint: `fp-${run0Id}`,
+      schemaStatus: "accepted", resultJson: { terminalState: "succeeded" }, canonicalSha256: "b".repeat(64),
+    }).returning();
+    await db.insert(nativeRunFinalizations).values([
+      { runId: run0Id, companyId, issueId, phase: "committed", resultId: run0Result!.id },
+      { runId: run1Id, companyId, issueId, phase: "observed" },
+      { runId: run2Id, companyId, issueId, phase: "observed" },
+    ]);
+    const envSvc = environmentService(db);
+    const provider = "plugin:fixture:tasks";
+    const lease0 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run0Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: "task-0",
+      metadata: { ...pin, agentId, providerMetadata: { ownershipGeneration: "gen-0" }, runnerTaskAccountIdentity: "acct-1" },
+    });
+    const lease0Identity = { runnerId: "runner-1", leaseId: lease0.id, runId: run0Id, sessionId, turnId: "turn-0", itemId: "item-0" };
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: { ...lease0.metadata, runnerTaskIdentity: lease0Identity },
+    }).where(eq(environmentLeases.id, lease0.id));
+
+    await db.update(issues).set({ executionRunId: run1Id }).where(eq(issues.id, issueId));
+    const lease1Raw = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run1Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: "task-1",
+      metadata: { ...pin, agentId, providerMetadata: { ownershipGeneration: "gen-1" }, portableTaskPreviousLeaseId: lease0.id },
+    });
+    await reconcilePluginTaskAdmission(db, lease1Raw as never, async operation => ({
+      kind: "ownership", operationId: operation.operationId, taskId: "task-1",
+      targetGeneration: operation.targetGeneration, status: "ready",
+    }));
+    const [lease1Updated] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease1Raw.id));
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: {
+        ...lease1Updated!.metadata, runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease0.id, runId: run1Id, sessionId, turnId: "turn-1", itemId: "item-1" },
+      },
+    }).where(eq(environmentLeases.id, lease1Raw.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run1Id));
+
+    await db.update(issues).set({ executionRunId: run2Id }).where(eq(issues.id, issueId));
+    const lease2 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run2Id, leasePolicy: "reuse_by_environment",
+      replacesReusableLeaseId: lease1Raw.id, provider, providerLeaseId: "task-1",
+      metadata: {
+        ...pin, agentId, runnerTaskReused: true, runnerTaskPreviousLeaseId: lease1Raw.id,
+        runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease0.id, runId: run2Id, sessionId, turnId: "turn-2", itemId: "item-2" },
+      },
+    });
+    const run2Identity = {
+      runnerInstanceId: "runner-1", environmentLeaseId: lease0.id, runId: run2Id,
+      normalizedSessionId: sessionId, turnId: "turn-2", itemId: "item-2",
+    };
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId: "task-1", runId: run2Id, identity: run2Identity,
+    })).resolves.toBeUndefined();
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease2.id, taskId: "task-1", runId: run2Id, identity: { ...run2Identity, runnerInstanceId: "foreign-runner" },
+    })).rejects.toThrow("native_portable_task_ownership_unverified");
+  });
+
+  it("resets reusable lease lineage on in-place task replacement so later reuses verify on restart", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("reattach-after-inplace-replacement");
+    const issueId = randomUUID();
+    const run1Id = randomUUID(), run2Id = randomUUID(), run3Id = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Replaced then reused", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values([
+      { id: run1Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "succeeded" },
+      { id: run2Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "running" },
+      { id: run3Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "running" },
+    ]);
+    const envSvc = environmentService(db);
+    const provider = "plugin:fixture:tasks";
+    const lease1 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run1Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: "task-a",
+      metadata: {
+        ...pin, agentId,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: "pending", runId: run1Id, sessionId, turnId: "turn-1", itemId: "item-1" },
+      },
+    });
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: {
+        ...lease1.metadata,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease1.id, runId: run1Id, sessionId, turnId: "turn-1", itemId: "item-1" },
+      },
+    }).where(eq(environmentLeases.id, lease1.id));
+
+    const lease2 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run2Id, leasePolicy: "reuse_by_environment",
+      replacesReusableLeaseId: lease1.id, provider, providerLeaseId: "task-a",
+      metadata: { ...pin, agentId, runnerTaskReused: true, runnerTaskPreviousLeaseId: lease1.id },
+    });
+    const workers = {
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentAcquireLease"] }),
+      call: async (_plugin: string, method: string, params: any) => {
+        if (method === "environmentAcquireLease") {
+          return { providerLeaseId: "task-b", metadata: { creationOperationId: params.creationOperationId } };
+        }
+        if (params.operation.kind === "status") return { kind: "status", taskId: params.taskId, phase: "completed", executionStopped: true };
+        if (params.operation.kind === "describe") return {
+          kind: "description", taskId: params.taskId,
+          runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` }, executionContextVersion: 1,
+        };
+        return { kind: "accepted", taskId: params.taskId };
+      },
+    } as unknown as PluginWorkerManager;
+    await expect(environmentRuntimeService(db, { pluginWorkerManager: workers }).task({
+      companyId, leaseId: lease2.id, operation: { kind: "describe" },
+    })).resolves.toMatchObject({ kind: "description", taskId: "task-b" });
+
+    const [lease2AfterReplace] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease2.id));
+    expect(lease2AfterReplace?.providerLeaseId).toBe("task-b");
+    expect(lease2AfterReplace?.metadata?.reusableLeasePredecessor).toBeUndefined();
+    await db.update(environmentLeases).set({
+      status: "retained",
+      metadata: {
+        ...lease2AfterReplace!.metadata,
+        runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease2.id, runId: run2Id, sessionId, turnId: "turn-2", itemId: "item-2" },
+      },
+    }).where(eq(environmentLeases.id, lease2.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run2Id));
+
+    const lease3 = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run3Id, leasePolicy: "reuse_by_environment",
+      replacesReusableLeaseId: lease2.id, provider, providerLeaseId: "task-b",
+      metadata: {
+        ...pin, agentId, runnerTaskReused: true, runnerTaskPreviousLeaseId: lease2.id,
+        runnerTaskDispatched: true, runnerTaskExecutionStopped: false,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: lease2.id, runId: run3Id, sessionId, turnId: "turn-3", itemId: "item-3" },
+      },
+    });
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease3.id, taskId: "task-b", runId: run3Id,
+      identity: {
+        runnerInstanceId: "runner-1", environmentLeaseId: lease2.id, runId: run3Id,
+        normalizedSessionId: sessionId, turnId: "turn-3", itemId: "item-3",
+      },
+    })).resolves.toBeUndefined();
   });
 
 });

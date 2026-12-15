@@ -123,6 +123,7 @@ export interface TaskChatTokenUsage {
 
 /** A human/agent/system message bubble. */
 export interface TaskChatMessageItem {
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -134,6 +135,9 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
+  actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
+  kvLabels?: Record<string, string> | null;
+  schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";
@@ -650,6 +654,10 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  /** The posted reply owns this segment’s final text. */
+  hasSavedReply?: boolean;
+  /** Inspect the full activity of a compact, saved reply on demand. */
+  workHistory?: { label?: string; inspect: () => void; message?: string };
   /** Durable response shown after the ordered Paperclip Runner timeline. */
   finalResponse?: TaskChatMessageItem;
   /** MCP servers the harness could not start for this run (run-health banner). */

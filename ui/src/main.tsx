@@ -1,3 +1,4 @@
+import "./csp-bootstrap";
 import { VoiceCallProvider } from "./components/voice/VoiceCallProvider";
 import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
@@ -9,6 +10,7 @@ import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { SentryGate } from "./components/SentryGate";
 import { ProductAnalyticsGate } from "./components/ProductAnalyticsGate";
+import { ReplayWorkContentVisibility } from "./lib/analytics/replay-work-content";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
 import { LiveUpdatesProvider } from "./context/LiveUpdatesProvider";
@@ -35,11 +37,22 @@ import { connectivity } from "./lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
 import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
+import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
+import {
+  captureLocalOperatorToken,
+  installLocalOperatorFetch,
+  installLocalOperatorWebSocket,
+  startLocalOperatorReadCookieRefresh,
+} from "./lib/local-operator";
 import "@mdxeditor/editor/style.css";
 import "./index.css";
 
+captureLocalOperatorToken();
+installLocalOperatorFetch();
+installLocalOperatorWebSocket();
+startLocalOperatorReadCookieRefresh();
 initPluginBridge(React, ReactDOM);
 
 // React 19.2 emits an unbounded stream of performance.measure() entries for its
@@ -95,6 +108,9 @@ bindConnectivity(queryClient, connectivity);
 startPersistedQueryCache(queryClient, {
   buildId: typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null,
 });
+// Drafts, staged files and saved pages are cleared when the server reports
+// another account, or none, than the one that saved them.
+startBrowserDataOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
 window.addEventListener("load", () => {
@@ -137,6 +153,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
         <ThemeProvider>
           <BrowserRouter>
             <CompanyProvider>
+              <ReplayWorkContentVisibility />
               <EditorAutocompleteProvider>
                 <ToastProvider>
                   <MutationErrorToastBridge />

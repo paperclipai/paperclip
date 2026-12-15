@@ -10,7 +10,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 /** Skills Paperclip applies on its own while an agent is assigned the connector (server/src/services/connector-runtime.ts). */
 const BUILT_IN_SKILLS: Record<string, { name: string; description: string }> = {
-  slack: { name: "slack", description: "How to read and post in Slack through the governed Slack tools." },
+  slackbot: { name: "slack", description: "How to read and post in Slack through the governed Slack tools." },
   agentmail: { name: "agentmail", description: "How to send, read and reply to email from an assigned inbox." },
   "browser-use-cloud": { name: "browser-use-cloud", description: "How to drive a cloud browser session for web tasks." },
   speko: { name: "speko", description: "How to place and handle phone calls with Speko." },

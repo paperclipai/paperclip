@@ -459,7 +459,7 @@ export function boardAuthService(db: Db) {
       }
 
       const access = await resolveBoardAccess(userId, tx);
-      if (!access.user) throw forbidden("Board user required");
+      if (!access.user) throw forbidden("User required");
       if (challenge.requestedCompanyId && !access.isInstanceAdmin
         && !access.companyIds.includes(challenge.requestedCompanyId)) {
         throw forbidden("Access to the requested organization is required");
@@ -575,7 +575,7 @@ export function boardAuthService(db: Db) {
         } else {
           if (targetCompany.requireBoardApprovalForNewAgents) {
             throw conflict(
-              "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+              "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
               { code: "board_approval_required" },
             );
           }
@@ -700,13 +700,13 @@ export function boardAuthService(db: Db) {
   }
 
   async function assertCurrentBoardKey(keyId: string | undefined, userId: string | undefined) {
-    if (!keyId || !userId) throw conflict("Board API key context is required");
+    if (!keyId || !userId) throw conflict("User API key context is required");
     const key = await db
       .select()
       .from(boardApiKeys)
       .where(and(eq(boardApiKeys.id, keyId), eq(boardApiKeys.userId, userId)))
       .then((rows) => rows[0] ?? null);
-    if (!key || key.revokedAt) throw notFound("Board API key not found");
+    if (!key || key.revokedAt) throw notFound("User API key not found");
     return key;
   }
 

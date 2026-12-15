@@ -1,4 +1,5 @@
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
 import { plugins, heartbeatRunEvents } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -26,6 +27,21 @@ import { publishLiveEvent } from "../services/live-events.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+// Lets one test mark a run as having used Google Workspace; every other
+// lookup is the real one.
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 
 describe("live-event run read boundaries", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -237,6 +253,47 @@ describe("live-event run read boundaries", () => {
     }
   });
 
+  it.each([false, true])("withholds Google-using run output from a Paperclip support session (support=%s)", async supportSession => {
+    const companyId = randomUUID(), owner = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Support reads", issuePrefix: `SR${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Mail agent", adapterType: "process" }).returning();
+    const [googleRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    const [plainRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    googleRunIds.add(googleRun.id);
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: owner, companyIds: [companyId], ...(supportSession ? { supportSession: true } : {}) }) });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const barrier = randomUUID();
+      for (const runId of [googleRun.id, plainRun.id]) {
+        publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId, chunk: `log-${runId}` } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId, seq: 1,
+          payload: { prpEvent: { eventType: "item.delta", payload: { text: `text-${runId}` } } } } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.status", payload: { runId, status: "running" } });
+      }
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrier, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload?.agentId === barrier), { timeout: 20_000 }).toBe(true);
+      const output = (runId: string) => messages.filter(message =>
+        ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type) && message.payload?.runId === runId);
+      expect(output(googleRun.id)).toHaveLength(supportSession ? 0 : 2);
+      expect(output(plainRun.id)).toHaveLength(2);
+      expect(messages.filter(message => message.type === "heartbeat.run.status")).toHaveLength(2);
+    } finally {
+      googleRunIds.clear();
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
   it.each([false, true])("keeps transcript permissions current for agent sockets (negotiated=%s)", async negotiated => {
     const companyId = randomUUID(), viewer = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Restricted live reads", issuePrefix: `RL${companyId.slice(0, 6)}` });
@@ -340,7 +397,8 @@ describe("live-event run read boundaries", () => {
         expect(JSON.stringify(payload)).not.toContain(registered.slice(0, 9));
       }
       const titleWithPath = `${homedir()}/notify-task ${registered}`;
-      await db.update(issues).set({ title: titleWithPath }).where(eq(issues.id, issueId));
+      // Titles reach storage only through the secret check on write.
+      await db.update(issues).set({ title: await secretSafeTaskTitle(db, { companyId, issueId, title: titleWithPath }) }).where(eq(issues.id, issueId));
       const deliverTitle = async (action: string) => {
         const message = once(socket, "message");
         publishLiveEvent({ companyId, type: "activity.logged", payload: { action, entityType: "issue", entityId: issueId,
@@ -367,7 +425,8 @@ describe("live-event run read boundaries", () => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: registered }).returning();
       failRedaction = true;
       const refused = await deliver(comment.id, registered);
-      expect(refused.issueTitle).toBeNull();
+      // A failed comment check drops only the preview; the stored title is already secret-free.
+      expect(refused.issueTitle).toBe(maskedTitle?.issueTitle);
       expect(refused.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(JSON.stringify(refused)).not.toContain(registered);
     } finally {
@@ -413,14 +472,16 @@ describe("live-event run read boundaries", () => {
       for (let event = 0; event < 3; event += 1) {
         for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
       }
-      expect(registryQueries).toHaveLength(6);
-      expect(resolve).toHaveBeenCalledTimes(3);
+      // Titles are secret-free at rest, so alerts read no run history for them.
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
+      // A secret registered after the title was saved is removed from the stored title.
       const nextSecret = "newly-registered-fanout-value";
-      await registry.register(companyId, run.id, nextSecret);
       await db.update(issues).set({ title: `Review ${nextSecret}` }).where(eq(issues.id, issueId));
+      await registry.register(companyId, run.id, nextSecret);
       for (const message of await deliver()) expect(message.payload.issueTitle).toBe("Review ***REDACTED***");
-      expect(registryQueries).toHaveLength(8);
-      expect(resolve).toHaveBeenCalledTimes(5);
+      expect(registryQueries).toHaveLength(0);
+      expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();
       sockets.forEach(socket => socket.terminate());
@@ -454,13 +515,15 @@ describe("live-event run read boundaries", () => {
     const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
     try {
       await once(socket, "open");
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: "Bounded comment body" }).returning();
       const received = once(socket, "message");
-      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: issueId,
-        actorType: "system", details: { status: "blocked" } } });
+      publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.comment_added", entityType: "issue", entityId: issueId,
+        actorType: "system", details: { commentId: comment.id, status: "blocked" } } });
       const [bytes] = await received;
       const event = JSON.parse(bytes.toString());
-      expect(event.payload.issueTitle).toBeNull();
-      expect(event.payload.notificationDetails).toEqual({ status: "blocked" });
+      // Over budget, the comment preview is hidden but the task keeps its name.
+      expect(event.payload.issueTitle).toBe("Bounded title");
+      expect(event.payload.notificationDetails).not.toHaveProperty("bodySnippet");
       expect(registryQueries).toHaveLength(2);
       expect(resolve).not.toHaveBeenCalled();
       await db.$client.unsafe('ANALYZE heartbeat_runs');
@@ -486,7 +549,8 @@ describe("live-event run read boundaries", () => {
       publishLiveEvent({ companyId, type: "activity.logged", payload: { action: "issue.updated", entityType: "issue", entityId: oversizedIssue,
         actorType: "system", details: { status: "blocked" } } });
       const [oversizedBytes] = await oversizedMessage;
-      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBeNull();
+      // Registration removed the secret from the stored title.
+      expect(JSON.parse(oversizedBytes.toString()).payload.issueTitle).toBe("***REDACTED***");
       expect(resolve).not.toHaveBeenCalled();
     } finally {
       resolve.mockRestore();

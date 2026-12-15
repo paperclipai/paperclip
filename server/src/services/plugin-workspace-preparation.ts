@@ -20,6 +20,7 @@ type ProviderRequest = Omit<PluginWorkspaceParams, "deadline">;
 type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 const legacyWorkspaceOperationMs = 300_000;
 const legacyRpcGraceMs = 10_000;
+const prepareSubmitAttempts = 3;
 
 /**
  * The run's environment as the provider's own driver sees it, or undefined when
@@ -162,10 +163,20 @@ export async function invokeWorkspaceProvider(workers: WorkspaceWorkers, params:
   ));
 }
 
+async function submitWorkspacePrepare(workers: Pick<WorkspaceWorkers, "call">, params: ProviderRequest, rpcTimeout: number) {
+  for (let attempt = 1; ; attempt++) {
+    const submit = { ...params, phase: "submit" as const, deadline: new Date(Date.now() + rpcTimeout).toISOString() };
+    try {
+      return parseWorkspacePrepareResult(submit, await workers.call(params.pluginId, "workspacePrepare", submit, rpcTimeout));
+    } catch (error) {
+      if (attempt >= prepareSubmitAttempts || workspaceProviderCallFailure(error).kind !== "timeout") throw error;
+    }
+  }
+}
+
 async function prepareWorkspaceWithPolling(workers: Pick<WorkspaceWorkers, "call">, params: ProviderRequest) {
   const rpcTimeout = 15_000;
-  const submit = { ...params, phase: "submit" as const, deadline: new Date(Date.now() + rpcTimeout).toISOString() };
-  const receipt = parseWorkspacePrepareResult(submit, await workers.call(params.pluginId, "workspacePrepare", submit, rpcTimeout));
+  const receipt = await submitWorkspacePrepare(workers, params, rpcTimeout);
   if (receipt.kind === "unsupported") return null;
   if (receipt.kind === "prepared") return receipt;
   const offeredMs = Date.parse(receipt.deadline) - Date.now();

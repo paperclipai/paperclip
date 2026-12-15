@@ -1,5 +1,7 @@
+import { sql } from "drizzle-orm";
 import {
   foreignKey,
+  index,
   pgTable,
   uuid,
   text,
@@ -79,5 +81,9 @@ export const nativeRunResults = pgTable(
       table.runId,
       table.callerDedupeKey,
     ),
+    responseWakeYieldedIdx: index("native_run_results_response_wake_yielded_idx")
+      .on(table.companyId, table.issueId, table.runId)
+      .where(sql`${table.schemaStatus} = 'accepted' AND ${table.resultJson} #>> '{result,reportedWorkDisposition}' = 'yielded' AND ${table.resultJson} #>> '{result,continuation,kind}' = 'response_wake'`)
+      .concurrently(),
   }),
 );

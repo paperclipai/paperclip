@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { hasRetiredCaseHandoffContinuation } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
@@ -67,6 +68,18 @@ export type NativeTaskSessionPublicationRun = Pick<typeof heartbeatRuns.$inferSe
 export type NativeTaskSessionPublicationIssue = Pick<typeof issues.$inferSelect,
   "id" | "companyId" | "executionRunId" | "conversationAgentId" | "conversationSessionGeneration">;
 
+export async function taskSessionLinkReplaceable(tx: Transaction, lastRunId: string | null, owner: {
+  companyId: string; agentId: string; issueId: string; runId: string; startedAt: Date | null;
+}): Promise<boolean> {
+  if (!lastRunId || lastRunId === owner.runId) return true;
+  const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, lastRunId)).limit(1);
+  return Boolean(prior && prior.companyId === owner.companyId && prior.agentId === owner.agentId
+    && (prior.nativeIssueId ?? prior.issueId) === owner.issueId && prior.finishedAt && owner.startedAt
+    && prior.finishedAt <= owner.startedAt);
+}
+
 /** Caller holds coordinator → issue NO KEY UPDATE → run. This helper owns only
  * the task-row lock and UPDATE; never starts a transaction or creates a stub. */
 export async function publishNativeTaskSessionInTransaction(tx: Transaction, input: {
@@ -99,14 +112,16 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
     eq(nativeRunResults.companyId, binding.companyId), eq(nativeRunResults.issueId, binding.issueId),
     eq(nativeRunResults.completionContractId, binding.completionContractId), eq(nativeRunResults.schemaStatus, "accepted"),
   )).limit(1);
-  const validated = validatePrpStructuredRunResult(snapshot.semanticResult);
-  if (!accepted || !validated.ok || accepted.canonicalSha256 !== nativeSha256({
-    binding, result: validated.result, terminal: snapshot.terminal, turnId: accepted.turnId ?? null,
-  })) throw new Error("native_task_session_publication_result_mismatch");
+  if (!accepted) throw new Error("native_task_session_publication_result_mismatch");
   const receipt = (outcome: Outcome): Receipt => ({ schema: "paperclip.native-task-session-publication.v1",
     companyId: binding.companyId, issueId: binding.issueId, agentId: binding.agentId, runId: binding.runId,
     taskKey: context.taskKey, adapterType: context.adapterType, sessionId: snapshot.identity.sessionId,
     resultId: accepted.id, outcome });
+  if (hasRetiredCaseHandoffContinuation(snapshot.semanticResult)) return receipt("unsupported");
+  const validated = validatePrpStructuredRunResult(snapshot.semanticResult);
+  if (!validated.ok || accepted.canonicalSha256 !== nativeSha256({
+    binding, result: validated.result, terminal: snapshot.terminal, turnId: accepted.turnId ?? null,
+  })) throw new Error("native_task_session_publication_result_mismatch");
   if (context.taskKey !== binding.issueId || input.recoveryReady === false) return receipt("unsupported");
   const cancellation = record(run.resultJson?.nativeCancellation), stop = readRunCancellation(run.resultJson);
   if (!issue || ["cancelled", "interrupted", "failed", "timed_out"].includes(run.status) || issue.companyId !== binding.companyId
@@ -128,14 +143,8 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
     .filter((value): value is string => typeof value === "string" && value.length > 0)
     .map(source => `${source}:${binding.runId}`);
   if (!session.goalSourceId || !boundSources.includes(session.goalSourceId)) return receipt("suppressed_newer");
-  if (session.lastRunId && session.lastRunId !== binding.runId) {
-    const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
-    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, session.lastRunId)).limit(1);
-    if (!prior || prior.companyId !== binding.companyId || prior.agentId !== binding.agentId
-        || (prior.nativeIssueId ?? prior.issueId) !== binding.issueId || !prior.finishedAt || !run.startedAt
-        || prior.finishedAt > run.startedAt) return receipt("suppressed_newer");
-  }
+  if (!await taskSessionLinkReplaceable(tx, session.lastRunId, { companyId: binding.companyId, agentId: binding.agentId,
+    issueId: binding.issueId, runId: binding.runId, startedAt: run.startedAt })) return receipt("suppressed_newer");
   await tx.update(agentTaskSessions).set({
     sessionParamsJson: { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,

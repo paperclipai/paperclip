@@ -50,7 +50,6 @@ export function antigravitySwarmRefusal(input: {
   if (input.workMode !== undefined && !antigravitySwarmWorkModeAllows(input.workMode)) {
     return "Swarm works only in a standard task: helpers change files, and this task's mode does not allow changes. Switch the task to Standard, then send /swarm.";
   }
-  if (input.remote) return "Swarm is not available for this agent: it runs only on this computer, not in a cloud or remote environment.";
   return null;
 }
 
@@ -131,19 +130,58 @@ async function pendingSwarmCommentId(db: Db, companyId: string, issueId: string)
   return latest && !latest.deletedAt ? latest.id : null;
 }
 
-/**
- * Read-only `nativeCommand: "swarm"` on the comments that are recorded /swarm
- * requests: the server's own activity record for that user and comment, never
- * the comment's client-writable metadata or its text.
- */
+export async function loadAntigravitySwarmCommentMarkers(
+  db: Db,
+  companyId: string,
+  issueId: string,
+): Promise<ReadonlySet<string>> {
+  const rows = await db
+    .select({
+      actorId: activityLog.actorId,
+      commentId: sql<string | null>`${activityLog.details} ->> 'commentId'`,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
+        eq(activityLog.actorType, "user"),
+      ),
+    );
+  const markers = new Set<string>();
+  for (const row of rows) {
+    if (row.commentId) {
+      markers.add(`${row.actorId}\0${row.commentId}`);
+    }
+  }
+  return markers;
+}
+
+export function applyAntigravitySwarmMarkers<
+  T extends { id: string; authorUserId: string | null; authorAgentId: string | null },
+>(
+  comments: readonly T[],
+  markers: ReadonlySet<string>,
+): Array<T & { nativeCommand?: typeof ANTIGRAVITY_SWARM_COMMAND }> {
+  if (markers.size === 0) return [...comments];
+  return comments.map((comment) =>
+    comment.authorUserId
+    && !comment.authorAgentId
+    && markers.has(`${comment.authorUserId}\0${comment.id}`)
+      ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND }
+      : comment,
+  );
+}
+
 export async function withAntigravitySwarmMarkers<T extends { id: string; authorUserId: string | null; authorAgentId: string | null }>(
   db: Db, companyId: string, issueId: string, comments: readonly T[],
 ): Promise<Array<T & { nativeCommand?: typeof ANTIGRAVITY_SWARM_COMMAND }>> {
-  const candidates = comments.filter(comment => comment.authorUserId && !comment.authorAgentId).map(comment => comment.id);
-  if (candidates.length === 0) return [...comments];
-  // The one definition of a recorded request (recordedSwarmRequestSql), read from the stored rows.
-  const requests = new Set(await recordedSwarmRequestIds(db, companyId, issueId, candidates));
-  return comments.map(comment => requests.has(comment.id) ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND } : comment);
+  const hasCandidate = comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
+  if (!hasCandidate) return [...comments];
+  const markers = await loadAntigravitySwarmCommentMarkers(db, companyId, issueId);
+  return applyAntigravitySwarmMarkers(comments, markers);
 }
 
 export async function recordAntigravitySwarmRequest(db: Db, input: { companyId: string; issueId: string; commentId: string; userId: string }): Promise<void> {

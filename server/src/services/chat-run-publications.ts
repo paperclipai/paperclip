@@ -432,7 +432,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         conversationId: chatConversations.id,
         agentName: agents.name,
       })
-      .from(chatRunMilestoneSource(since))
+      .from(chatRunMilestoneSource(since, scope))
       .innerJoin(
         chatConversations,
         and(

@@ -182,10 +182,11 @@ async function assertOnlyChatExists(page: Page, companyName: string) {
   expect(await agentsRes.json()).toEqual([
     expect.objectContaining({ id: chats[0].conversationAgentId, name: fixtureAgentName }),
   ]);
-  const contacts = page.getByRole("navigation", { name: "Agent conversations" }).getByRole("link");
-  await expect(contacts).toHaveCount(1);
+  const contacts = page.getByRole("navigation", { name: "Agent conversations" });
+  const chatLinks = contacts.getByRole("link", { name: /^Open chat with / });
+  await expect(chatLinks).toHaveCount(1);
   await expect(contacts.getByText(fixtureAgentName, { exact: true })).toBeVisible();
-  await expect(contacts).toHaveAttribute("aria-current", "page");
+  await expect(chatLinks).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible();
 }
 
@@ -195,7 +196,8 @@ async function expectWelcomeCardAboveComposer(page: Page) {
   const card = page.getByTestId("task-chat-composer-takeover");
   const composer = page.locator(".paperclip-task-chat-composer");
   await expect(page.getByTestId("task-chat-composer-dock").getByTestId("task-chat-composer-takeover")).toHaveCount(1);
-  await expect(card.getByTestId("task-chat-composer-takeover-body").getByRole("radio")).toHaveCount(3);
+  const options = card.getByTestId("task-chat-composer-takeover-body").getByRole("radio").and(card.locator(".tc-question-option"));
+  await expect(options).toHaveCount(4);
   await expect.poll(async () => {
     const [message, choices, input] = await Promise.all([greeting.boundingBox(), card.boundingBox(), composer.boundingBox()]);
     if (!message || !choices || !input) return false;
@@ -283,11 +285,11 @@ test.describe("Chat launch after onboarding wizard", () => {
     await runOnboardingWizard(page, companyName, { source: /Claude/, complete: async () => {
       const code = page.getByRole("textbox", { name: "Authorization code", exact: true });
       await expect(code).toBeVisible({ timeout: 20_000 });
-      await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
       await expect(page.getByRole("button", { name: "Connect", exact: true })).toHaveCount(0);
       const newTab = page.context().waitForEvent("page");
-      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
       const provider = await newTab;
       await provider.bringToFront();
       await page.bringToFront();
@@ -322,6 +324,59 @@ test.describe("Chat launch after onboarding wizard", () => {
     await expectLandsOnChatWithoutDashboardBounce(page);
     await assertOnlyChatExists(page, companyName);
     await page.screenshot({ path: test.info().outputPath("onboarding-chat.png"), fullPage: true });
+  });
+
+  test.describe("browser analytics", () => {
+    test.use({ serviceWorkers: "block" });
+
+    for (const input of ["composer", "welcome answer"] as const) {
+      test(`measures the first displayed reply to the onboarding ${input}`, async ({ page, baseURL }) => {
+        test.setTimeout(180_000);
+        await installLaunchIntercepts(page, baseURL, true);
+        await page.route("**/api/auth/get-session", async route => {
+          const response = await route.fetch();
+          const session = await response.json();
+          await route.fulfill({ response, json: { ...session, browserAnalytics: {
+            token: "test", apiHost: "/analytics-fixture", uiHost: null, environment: "test",
+            stackId: "test", replayEnabled: false,
+          } } });
+        });
+        const captures: { actor: string; properties: Record<string, string> }[] = [];
+        await page.exposeFunction("recordChatDisplay", (actor: string, properties: Record<string, string>) => {
+          captures.push({ actor, properties });
+        });
+        await page.route("**/analytics-fixture/static/array.js", route => route.fulfill({
+          contentType: "text/javascript",
+          body: `window.posthog = { init() {}, register() {}, group() {}, reset() {}, identify(id) { this.actor = id; },
+            capture(event, properties) { if (event === 'agent_chat_reply_displayed') window.recordChatDisplay(this.actor, properties); } };`,
+        }));
+        await runOnboardingWizard(page, `E2E-ChatDisplay-${Date.now()}`);
+        await expect(page).toHaveURL(/\/chats\/[^/]+$/);
+        const choices = page.getByTestId("task-chat-composer-takeover");
+        const sent = page.waitForRequest(req => req.url().endsWith("/api/onboarding/telemetry")
+          && req.postDataJSON()?.event === "agent_chat_message_sent");
+        if (input === "composer") {
+          await choices.getByRole("button", { name: /^Dismiss / }).click();
+          const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
+          await editor.fill("build a website");
+          await page.getByTestId("task-chat-composer-send").click();
+        } else {
+          await choices.getByRole("radio", { name: "Interview me about my goals" }).click();
+          expect(captures).toHaveLength(0);
+          await choices.getByRole("button", { name: /send|submit|continue/i }).click();
+        }
+        const reply = input === "composer" ? typedFixtureReply : choiceReplies.interview;
+        const { chatId, messageId } = (await sent).postDataJSON();
+        expect(chatId).toBeTruthy();
+        expect(messageId).toBeTruthy();
+        await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: 30_000 });
+        await expect.poll(() => captures).toEqual([{ actor: "local-board",
+          properties: { surface: "onboarding_chat", reply_kind: "response_to_user", chat_id: chatId, message_id: messageId } }]);
+        await page.reload();
+        await expect(page.getByText(reply, { exact: true })).toBeVisible();
+        expect(captures).toHaveLength(1);
+      });
+    }
   });
 
   test("warms the welcome during review, then animates it before showing the real choice card", async ({ page, baseURL }) => {
@@ -426,7 +481,8 @@ test.describe("Chat launch after onboarding wizard", () => {
     expect(frames.filter(phase => phase === "welcome").length).toBeGreaterThan(1);
     expect(frames.filter(phase => phase === "choices").length).toBeGreaterThan(1);
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(1);
-    const labels = ["Interview me about my goals", "Tell me what Paperclip can do", "Help me accomplish a task"];
+    const labels = ["Interview me about my goals", "Tell me what Paperclip can do", "Help me accomplish a task", "Other"];
+    await expect(choices.getByText(/goals interview.*signup name and email/i)).toBeVisible();
     const options = choices.getByRole("radio");
     await expect(options).toHaveCount(labels.length);
     for (const [index, label] of labels.entries()) {
@@ -496,7 +552,7 @@ test.describe("Chat launch after onboarding wizard", () => {
       const companyName = `E2E-Welcome-Choice-${Date.now()}`;
       await runOnboardingWizard(page, companyName);
       const choices = page.getByTestId("task-chat-composer-takeover");
-      const field = choices.getByTestId("question-other-answer-composer").locator('[contenteditable="true"]');
+      const field = choices.getByTestId("question-option-answer-composer").locator('[contenteditable="true"]');
       await expect(field).toHaveCount(0);
       await choices.getByRole("radio", { name: option }).click();
       const task = "Build a website for my neighborhood book exchange.";

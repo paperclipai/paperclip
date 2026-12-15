@@ -1,6 +1,7 @@
 import { useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
+import { Cpu } from "lucide-react";
 import { cn } from "../../lib/utils";
 import {
   SOURCE_EXIT_FADE,
@@ -31,6 +32,22 @@ export type ModelSource = {
   /** Override the row's credential mode; null leaves the tag slot empty. */
   credentialMode?: ModelConnectionMode | null;
 };
+
+export const otherModelsTile: ModelSource = {
+  id: "other",
+  label: "Other Models",
+  icon: <Cpu className="size-5" />,
+};
+
+export function AccountProviderTiles({ source, mode, onOtherModels }: {
+  source: ModelSource;
+  mode: ModelConnectionMode;
+  onOtherModels: () => void;
+}) {
+  return <ModelSourceTiles label="Connect your model provider" sources={[source, otherModelsTile]}
+    selectedId={source.id} mode={mode} collapsed={false} animateLayout={false}
+    onSelect={id => { if (id === otherModelsTile.id) onOtherModels(); }} />;
+}
 
 const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {
   subscription: "Subscription",
@@ -139,14 +156,14 @@ function ModelSourceTile({
       >
         {source.label}
       </motion.span>
-      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : <span aria-hidden className="h-4" />}
+      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : null}
     </button>
   );
 }
 
 export function ModelSourceTiles({
   sources,
-  mode,
+  mode = null,
   selectedId,
   onSelect,
   label,
@@ -155,7 +172,8 @@ export function ModelSourceTiles({
   animateLayout = true,
 }: {
   sources: ModelSource[];
-  mode: ModelConnectionMode;
+  /** Optional credential tag shown below each tile. Omit on provider-picker steps. */
+  mode?: ModelConnectionMode | null;
   /** `null` before anything has been picked — the step opens this way. */
   selectedId: string | null;
   onSelect: (id: string) => void;

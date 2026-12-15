@@ -14,6 +14,7 @@ import {
   resolveNativeTimeToFirstTokenStart,
   NATIVE_RUN_SPAN_EVENT_TYPE,
   NATIVE_RUN_TRACE_SCHEMA_VERSION,
+  type NativeRunHistoricalSpan,
 } from "./native-run-trace.js";
 
 type RecordedSpan = {
@@ -643,6 +644,67 @@ describe("deferred diagnostics", () => {
     await trace.record({ name: "heartbeat.queue", startedAtMs: 1_000, endedAtMs: 1_100 }, { deferRunLog: true });
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("coalesces deferred run-log spans into a single onEventBatch call with identical payloads and order", async () => {
+    const singleEvents: AdapterRuntimeEvent[] = [];
+    const batchCalls: AdapterRuntimeEvent[][] = [];
+    const batchSingleCalls: AdapterRuntimeEvent[] = [];
+    const spansInput: NativeRunHistoricalSpan[] = [
+      { name: "heartbeat.queue", parentName: "task.provider_session", startedAtMs: 1_000, endedAtMs: 1_050 },
+      { name: "heartbeat.prepare_before_environment", parentName: "task.prepare", startedAtMs: 1_050, endedAtMs: 1_120, attributes: { mode: "prepare" } },
+      { name: "environment.acquire", parentName: "environment.startup", startedAtMs: 1_120, endedAtMs: 1_250, outcome: "failed", attributes: { operation: "acquire" } },
+    ];
+    const singleTrace = createNativeRunTrace({
+      runId: "batch-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { singleEvents.push(event); },
+    });
+    const batchTrace = createNativeRunTrace({
+      runId: "batch-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { batchSingleCalls.push(event); },
+      onEventBatch: async (events) => { batchCalls.push([...events]); },
+    });
+    for (const trace of [singleTrace, batchTrace]) {
+      const env = trace.start("environment.startup", { parentName: "task.prepare", startedAtMs: 1_120 });
+      for (const span of spansInput) {
+        await trace.record(span, { deferRunLog: true });
+      }
+      await trace.end(env, { endedAtMs: 1_250, deferRunLog: true });
+    }
+    await singleTrace.finish("ok");
+    await batchTrace.finish("ok");
+
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(4);
+    expect(batchCalls[0]).toEqual(singleEvents.slice(0, 4));
+    expect(batchSingleCalls.map((event) => (event.payload as Record<string, unknown>)?.span)).toEqual([
+      "task.provider_session.measured",
+    ]);
+  });
+
+  it("treats onEventBatch persistence errors as non-fatal and continues emitting later spans", async () => {
+    const singleEvents: AdapterRuntimeEvent[] = [];
+    const onEventBatch = vi.fn(async () => {
+      throw new Error("db_temporarily_unavailable");
+    });
+    const trace = createNativeRunTrace({
+      runId: "batch-error-nonfatal",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { singleEvents.push(event); },
+      onEventBatch,
+    });
+    await trace.record({ name: "heartbeat.queue", startedAtMs: 1_000, endedAtMs: 1_010 }, { deferRunLog: true });
+    await trace.record({ name: "heartbeat.prepare_before_environment", startedAtMs: 1_010, endedAtMs: 1_020 }, { deferRunLog: true });
+    await expect(trace.finish("ok")).resolves.toBeUndefined();
+    expect(onEventBatch).toHaveBeenCalledTimes(1);
+    expect(singleEvents.map((event) => (event.payload as Record<string, unknown>)?.span)).toEqual([
+      "task.provider_session.measured",
+    ]);
   });
 
   it("ignores a failed deferred diagnostic and work deferred after finish", async () => {

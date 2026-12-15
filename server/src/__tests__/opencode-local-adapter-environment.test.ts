@@ -99,4 +99,77 @@ describe("opencode_local environment diagnostics", () => {
       await fs.rm(binDir, { recursive: true, force: true });
     }
   }, 10_000);
+
+  it("maps GEMINI_API_KEY to GOOGLE_GENERATIVE_AI_API_KEY for OpenCode probes and respects blank managed isolation", async () => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-env-gemini-cwd-"));
+    const binDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-env-gemini-bin-"));
+    const fakeOpencode = path.join(binDir, "opencode");
+    const script = [
+      "#!/bin/sh",
+      "if [ \"$1\" = \"models\" ]; then",
+      "  echo 'google/gemini-2.5-flash'",
+      "  exit 0",
+      "fi",
+      "if [ -z \"$GOOGLE_GENERATIVE_AI_API_KEY\" ]; then",
+      "  echo 'Google Generative AI API key is missing. Pass it using the apiKey parameter or the GOOGLE_GENERATIVE_AI_API_KEY environment variable.' 1>&2",
+      "  exit 1",
+      "fi",
+      "if [ \"$GOOGLE_GENERATIVE_AI_API_KEY\" != \"explicit-gemini-key\" ]; then",
+      "  echo \"unexpected key: $GOOGLE_GENERATIVE_AI_API_KEY\" 1>&2",
+      "  exit 1",
+      "fi",
+      "printf '{\"type\":\"text\",\"part\":{\"text\":\"hello\"}}\n'",
+      "exit 0",
+      "",
+    ].join("\n");
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGoogleGenAi = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    process.env.GEMINI_API_KEY = "ambient-gemini-key";
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = "ambient-google-gen-ai-key";
+
+    try {
+      await fs.writeFile(fakeOpencode, script, { mode: 0o755 });
+
+      const direct = await testEnvironment({
+        companyId: "company-1",
+        adapterType: "opencode_local",
+        config: {
+          command: fakeOpencode,
+          cwd,
+          model: "google/gemini-2.5-flash",
+          env: {
+            GEMINI_API_KEY: "explicit-gemini-key",
+            XDG_CONFIG_HOME: path.join(cwd, "config"),
+          },
+        },
+      });
+      expect(direct.status).toBe("pass");
+      expect(direct.checks.some((check) => check.code === "opencode_hello_probe_passed")).toBe(true);
+
+      const isolated = await testEnvironment({
+        companyId: "company-1",
+        adapterType: "opencode_local",
+        config: {
+          command: fakeOpencode,
+          cwd,
+          model: "google/gemini-2.5-flash",
+          managedAiConnection: true,
+          env: {
+            GEMINI_API_KEY: "",
+            GOOGLE_GENERATIVE_AI_API_KEY: "",
+            XDG_CONFIG_HOME: path.join(cwd, "config-isolated"),
+          },
+        },
+      });
+      expect(isolated.status).not.toBe("pass");
+      expect(isolated.checks.some((check) => check.code === "opencode_hello_probe_auth_required")).toBe(true);
+    } finally {
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGoogleGenAi === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      else process.env.GOOGLE_GENERATIVE_AI_API_KEY = prevGoogleGenAi;
+      await fs.rm(cwd, { recursive: true, force: true });
+      await fs.rm(binDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

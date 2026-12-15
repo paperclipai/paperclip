@@ -1285,7 +1285,8 @@ describe("device login service", () => {
       }
     });
 
-    it("holds the session active until exactly five minutes, then times out and deletes", async () => {
+    it.each([{}, { environmentDriver: "plugin", ttlSeconds: 3_600 }])(
+      "holds the session until five minutes and bounds agentless plugin leases %j", async options => {
       vi.useFakeTimers();
       try {
         const store = createMemoryStore();
@@ -1293,6 +1294,7 @@ describe("device login service", () => {
         const service = makeService({ store, runtime });
         const companyId = randomUUID();
         const { session, completed } = await service.start({
+          ...options,
           companyId,
           environmentId: randomUUID(),
           adapterType: ADAPTER_TYPE,
