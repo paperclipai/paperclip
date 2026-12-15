@@ -436,7 +436,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
   });
 
   it("excludes web processes from winning leadership in both election queries", async () => {
-    // 0. No process_role recorded (a row from before the column existed): a non-dispatching web row
+    // 0. Pre-migration schema (no process_role column): a non-dispatching web row
     // (dispatching_at is null) with lower epoch MUST NOT win over a dispatching worker!
     const webBoot = await insertControllerInstance({
       liveForMs: 90_000,
@@ -561,7 +561,8 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     });
     expect(await workerWithExclude.isLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBe(true);
 
-    // 2. SQL filters process_role='web' automatically in both resolveSingletonLeaderBootId and evaluateLeadership / withSingletonLeadership.
+    // 2. SQL filters process_role='web' automatically in both
+    // resolveSingletonLeaderBootId and evaluateLeadership / withSingletonLeadership.
     await db.execute(sql`
       update controller_instances set process_role = 'web' where boot_id = ${webBoot}
     `);
