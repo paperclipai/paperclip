@@ -40,7 +40,8 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
-import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
+import { continuationDeliveryDue, deferForUnwakeableAssignee, deferRefusedContinuationDelivery,
+  recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
@@ -482,7 +483,8 @@ export async function deliverReconciledExecutions(
       .limit(25);
     return rows.map(row => row.action);
   };
-  const deferRefusedContinuation = (action: typeof issueRecoveryActions.$inferSelect) => recordContinuationDeliveryAttempt(db, action);
+  const deferRefusedContinuation = (action: typeof issueRecoveryActions.$inferSelect) =>
+    deferRefusedContinuationDelivery(db, action);
   const agentHasRoom = async (action: typeof issueRecoveryActions.$inferSelect, agentId: string, kind: ContinuationClass) => {
     if ((admittedByCompany.get(action.companyId) ?? 0) >= companyLimit) return false;
     // A few at a time per agent, fresh or not: the rest waits here, durably,
@@ -533,10 +535,13 @@ export async function deliverReconciledExecutions(
               eq(issues.id, action.sourceIssueId),
             ),
           );
+        // A continuation is only owed while the task can still take the work:
+        // parking it in backlog forfeits the pending delivery instead of
+        // spending the owner's automatic runs on deprioritized work.
         if (
           !task ||
           task.assigneeAgentId !== action.returnOwnerAgentId ||
-          ["done", "cancelled"].includes(task.status)
+          ["done", "cancelled", "backlog"].includes(task.status)
         ) {
           await db
             .update(issueRecoveryActions)
@@ -578,7 +583,7 @@ export async function deliverReconciledExecutions(
           continue;
         }
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
-        if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
+        if (slot.heldUntil) { await recordContinuationDeliveryAttempt(db, action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -639,7 +644,7 @@ export async function deliverReconciledExecutions(
         });
       } catch {
         if (action.returnOwnerAgentId) seenAgents.add(action.returnOwnerAgentId);
-        await deferRefusedContinuation(action).catch(() => undefined);
+        await recordContinuationDeliveryAttempt(db, action).catch(() => undefined);
         logger.warn(
           { recoveryActionId: action.id },
           "Reconciled execution continuation remains pending for retry",
