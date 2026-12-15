@@ -65,6 +65,7 @@ export interface RecordTableViewProps {
   companyId?: string;
   primaryTitleLabel?: string;
   wrapContent?: boolean;
+  scrollable?: boolean;
   sorts?: readonly RecordSortClause[];
   selectedRecordId?: string | null;
   readOnly?: boolean;
@@ -277,6 +278,7 @@ export function RecordTableView({
   companyId,
   primaryTitleLabel = "Name",
   wrapContent = false,
+  scrollable = true,
   sorts = [],
   selectedRecordId,
   readOnly = false,
@@ -322,12 +324,11 @@ export function RecordTableView({
   const totalTableWidth =
     titleWidth + activeColumns.reduce((sum, col) => sum + getColumnWidth(col.id), 0);
 
-  return (
-    <RecordHorizontalScrollArea>
-      <table
-        className="table-fixed border-collapse border-t border-b border-border text-left text-sm"
-        style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}
-      >
+  const tableElement = (
+    <table
+      className="table-fixed border-collapse border-t border-b border-border text-left text-sm"
+      style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}
+    >
         <colgroup>
           <col
             data-column-key={RECORD_TABLE_TITLE_COLUMN_KEY}
@@ -511,7 +512,12 @@ export function RecordTableView({
           </tfoot>
         ) : null}
       </table>
-    </RecordHorizontalScrollArea>
+  );
+
+  return scrollable ? (
+    <RecordHorizontalScrollArea>{tableElement}</RecordHorizontalScrollArea>
+  ) : (
+    tableElement
   );
 }
 

@@ -549,4 +549,70 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     // Option index should not rebuild on pagination
     expect(optionIndexEntries).toBe(optionBuildsAfterPage1);
   });
+
+  it("renders full-bleed horizontal scroll containers for relation tables in page mode, but not in drawer mode", async () => {
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const relatedSection = container.querySelector('section[aria-label="Related records"]');
+      expect(relatedSection?.textContent).toContain("D+0");
+    });
+
+    expect(container.querySelector(".record-page-layout")).not.toBeNull();
+
+    const relatedSection = container.querySelector('section[aria-label="Related records"]')!;
+    const pageTable = relatedSection.querySelector("table")!;
+    const pageScroller = pageTable.closest(".overflow-x-auto");
+    expect(pageScroller).not.toBeNull();
+    expect(pageScroller?.className).toContain("record-page-bleed");
+    expect(pageScroller?.querySelectorAll(".overflow-x-auto").length).toBe(0);
+    expect(pageTable.closest(".record-page-column")).toBeNull();
+
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const drawerRelated = container.querySelector('section[aria-label="Related records"]');
+      expect(drawerRelated?.textContent).toContain("D+0");
+    });
+
+    expect(container.querySelector(".record-page-layout")).toBeNull();
+    const drawerRelated = container.querySelector('section[aria-label="Related records"]')!;
+    const drawerTable = drawerRelated.querySelector("table")!;
+    const drawerScroller = drawerTable.closest(".overflow-x-auto");
+    expect(drawerScroller).not.toBeNull();
+    expect(drawerRelated.querySelector(".record-page-bleed")).toBeNull();
+    expect(drawerRelated.querySelector(".record-page-bleed-track")).toBeNull();
+  });
 });
