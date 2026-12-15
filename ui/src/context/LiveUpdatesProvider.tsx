@@ -211,20 +211,13 @@ export function useTaskRunLiveUpdates(scope: {
         refreshRuns();
       } else {
         // When navigating within an already-connected SPA session, live events
-        // are already streaming. Avoid forcing a redundant second HTTP refetch
-        // for freshly fetched or actively fetching queries.
-        const now = Date.now();
+        // are already streaming. Avoid queuing a redundant second HTTP refetch
+        // while a read is already in flight, while still catching up idle caches
+        // in case a run started while this task was not visible.
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
           const query = queryClient.getQueryCache().find({ queryKey });
-          if (!query) continue;
-          if (query.state.fetchStatus === "fetching") continue;
-          const isFresh = query.state.status === "success"
-            && query.state.dataUpdatedAt > 0
-            && now - query.state.dataUpdatedAt < 15_000
-            && !isRestoredSavedRead(queryClient, queryKey);
-          if (!isFresh) {
-            void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
-          }
+          if (query?.state.fetchStatus === "fetching") continue;
+          void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
         }
       }
     }

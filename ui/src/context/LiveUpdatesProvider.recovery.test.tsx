@@ -553,11 +553,12 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(activeRead).toHaveBeenCalledTimes(1);
   });
 
-  it("does not force a duplicate live-runs fetch on mount when the websocket is already connected and data is fresh", async () => {
+  it("does not queue a duplicate live-runs fetch on mount when the websocket is already connected and a read is in flight", async () => {
     vi.stubGlobal("WebSocket", Socket);
-    const runRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
+    let resolveInFlight!: (value: unknown) => void;
+    const inFlight = new Promise((resolve) => { resolveInFlight = resolve; });
+    const runRead = vi.fn<() => Promise<unknown>>().mockImplementationOnce(() => inFlight).mockResolvedValue([]);
     const queryKey = queryKeys.issues.liveRuns("DEMO-9");
-    client.setQueryData(queryKey, []);
     function Wrapper({ showTask }: { showTask: boolean }) {
       return (
         <QueryClientProvider client={client}>
@@ -578,7 +579,10 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await act(async () => Socket.instances[0].onopen?.());
     await act(async () => root.render(<Wrapper showTask={true} />));
     await act(async () => vi.advanceTimersByTimeAsync(10));
-    expect(runRead).not.toHaveBeenCalled();
+    expect(runRead).toHaveBeenCalledTimes(1);
+    await act(async () => resolveInFlight([]));
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(runRead).toHaveBeenCalledTimes(1);
   });
 
   it("keeps polling unassigned tasks even with a healthy shared connection", async () => {

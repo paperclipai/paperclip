@@ -1268,6 +1268,7 @@ type IssueDetailChatTabProps = {
   onExpandHistory?: () => void;
   hasEarlierMessages?: boolean;
   initialHistoryPending?: boolean;
+  preferImmediateReveal?: boolean;
   initialMetadataPending?: boolean;
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
@@ -1428,6 +1429,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onExpandHistory,
   hasEarlierMessages = false,
   initialHistoryPending = false,
+  preferImmediateReveal = false,
   initialMetadataPending = false,
   initialHistoryError = false,
   onRetryInitialHistory,
@@ -2721,6 +2723,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             browsers={browsers}
             onOpenBrowser={onOpenBrowser}
             hasOlderComments={hasOlderComments}
+            preferImmediateReveal={preferImmediateReveal}
             initialHistoryPending={!!issueId && (
               initialHistoryPending ||
               commentsInitialLoading ||
@@ -9026,6 +9029,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   historyExpanded={historyExpanded}
                   onExpandHistory={expandHistory}
                   hasEarlierMessages={recentComments.data?.hasMore ?? false}
+                  preferImmediateReveal={Boolean(location.state)}
                   initialHistoryPending={linkedCommentPending}
                   initialMetadataPending={
                     interactionsLoading ||

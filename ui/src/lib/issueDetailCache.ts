@@ -131,6 +131,7 @@ export function seedIssueDetailProjections(
   queryClient: QueryClient,
   issue: Issue,
   issueRef?: string | null,
+  requestedAt?: number,
 ) {
   // Canonical navigation must not discard metadata just fetched through a UUID.
   // Only the response's own refs are aliases; an arbitrary requested ref is not.
@@ -140,14 +141,24 @@ export function seedIssueDetailProjections(
       queryClient.setQueryData(key, issue);
     }
   }
+  const now = Date.now();
+  const canSeedProjection = (key: readonly unknown[]) => {
+    const state = queryClient.getQueryState(key);
+    if (!state || state.data === undefined) return true;
+    if (requestedAt !== undefined && state.dataUpdatedAt >= requestedAt) return false;
+    return now - state.dataUpdatedAt >= ISSUE_DETAIL_STALE_TIME_MS;
+  };
+  const setOptions = requestedAt !== undefined ? { updatedAt: requestedAt } : undefined;
   const planKey = [...queryKeys.issues.documents(issue.id), "plan"];
-  if (issue.planDocument !== undefined) {
-    queryClient.setQueryData(planKey, issue.planDocument);
+  if (issue.planDocument !== undefined && canSeedProjection(planKey)) {
+    queryClient.setQueryData(planKey, issue.planDocument, setOptions);
   }
   if (issue.workProducts !== undefined) {
     for (const ref of collectIssueRefs(issueRef, issue)) {
       const key = queryKeys.issues.workProducts(ref);
-      queryClient.setQueryData(key, issue.workProducts);
+      if (canSeedProjection(key)) {
+        queryClient.setQueryData(key, issue.workProducts, setOptions);
+      }
     }
   }
 }
