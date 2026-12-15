@@ -641,8 +641,17 @@ describe("live-events-peer-bridge", () => {
     }
   });
 
-  it("bounds queued outbound batches under synchronous floods and emits a recovery resync", async () => {
+  it("bounds queued outbound batches under synchronous floods and advances receiver immediately in one resync", async () => {
+    vi.useFakeTimers();
     const sent: PeerLiveEventBatchEnvelope[] = [];
+    const receivedEvents: LiveEvent[] = [];
+    const receivedResyncs: CompanyLiveResyncSignal[] = [];
+    const receiver = createLiveEventPeerBridge({
+      localBootId: "web-flood",
+      reorderTimeoutMs: 500,
+      ingestEvent: (event) => receivedEvents.push(event),
+      ingestResync: (signal) => receivedResyncs.push(signal),
+    });
     const bridge = createLiveEventPeerBridge({
       localBootId: "worker-flood",
       maxBatchItems: 2,
@@ -651,6 +660,9 @@ describe("live-events-peer-bridge", () => {
         localBootId: "worker-flood",
         broadcast: (envelope) => {
           sent.push(envelope);
+          receiver.receiveBatch(envelope);
+          // Verify non-void return values (e.g., broadcastToPeers delivery summaries) are accepted.
+          return { delivered: 1, failed: 0 };
         },
       },
     });
@@ -668,12 +680,334 @@ describe("live-events-peer-bridge", () => {
         {
           kind: "resync",
           originSeq: 8,
+          coversFromSeq: 1,
           companyId: "*",
           reason: "delivery_overflow",
         },
       ]);
       // Final events remain intact in sequence.
       expect(sent.at(-1)?.frames.map((f) => f.originSeq)).toEqual([11, 12]);
+
+      // Receiver applied the coalesced overflow resync + trailing events immediately
+      // with zero stall timer and zero double-resync.
+      expect(receivedResyncs).toHaveLength(1);
+      expect(receivedResyncs[0]).toMatchObject({
+        companyId: "*",
+        reason: "delivery_overflow",
+        originBootId: "worker-flood",
+      });
+      expect(receivedEvents.map((e) => e.payload.seq)).toEqual([9, 10, 11, 12]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      bridge.dispose();
+      receiver.dispose();
+    }
+  });
+
+  it("preserves delivery_overflow resync even when maxPendingBatches is 1", async () => {
+    vi.useFakeTimers();
+    const receivedEvents: LiveEvent[] = [];
+    const receivedResyncs: CompanyLiveResyncSignal[] = [];
+    const receiver = createLiveEventPeerBridge({
+      localBootId: "web-cap1",
+      reorderTimeoutMs: 500,
+      ingestEvent: (event) => receivedEvents.push(event),
+      ingestResync: (signal) => receivedResyncs.push(signal),
+    });
+    const bridge = createLiveEventPeerBridge({
+      localBootId: "worker-cap1",
+      maxBatchItems: 2,
+      maxPendingBatches: 1,
+      transport: {
+        localBootId: "worker-cap1",
+        broadcast: (envelope) => {
+          receiver.receiveBatch(envelope);
+        },
+      },
+    });
+
+    try {
+      for (let i = 1; i <= 6; i += 1) {
+        bridge.enqueueOutbound(makeEvent(i, "company-cap1", `msg-${i}`));
+      }
+      await bridge.flush();
+
+      expect(receivedResyncs).toHaveLength(1);
+      expect(receivedResyncs[0]).toMatchObject({
+        companyId: "*",
+        reason: "delivery_overflow",
+        originBootId: "worker-cap1",
+      });
+      expect(receivedEvents.map((e) => e.payload.seq)).toEqual([5, 6]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      bridge.dispose();
+      receiver.dispose();
+    }
+  });
+
+  it("serializes outbound broadcasts per bridge and reorders a full default 64-item out-of-order batch without false resync", async () => {
+    let activeBroadcasts = 0;
+    let peakConcurrentBroadcasts = 0;
+    const dispatchedFirstSeqs: number[] = [];
+    const releases: Array<() => void> = [];
+
+    const sender = createLiveEventPeerBridge({
+      localBootId: "worker-serial",
+      maxBatchItems: 2,
+      transport: {
+        localBootId: "worker-serial",
+        broadcast: async (envelope) => {
+          activeBroadcasts += 1;
+          peakConcurrentBroadcasts = Math.max(peakConcurrentBroadcasts, activeBroadcasts);
+          dispatchedFirstSeqs.push(envelope.frames[0]!.originSeq);
+          await new Promise<void>((resolve) => {
+            releases.push(resolve);
+          });
+          activeBroadcasts -= 1;
+          return { delivered: 1 };
+        },
+      },
+    });
+
+    // Also prove default maxBatchItems (64) <= default maxReorderItems (128):
+    // a full 64-item Batch 2 arriving before Batch 1 reorders cleanly with 0 resyncs.
+    const defaultDelivered: LiveEvent[] = [];
+    const defaultResyncs: CompanyLiveResyncSignal[] = [];
+    const defaultReceiver = createLiveEventPeerBridge({
+      localBootId: "web-default-window",
+      ingestEvent: (event) => defaultDelivered.push(event),
+      ingestResync: (signal) => defaultResyncs.push(signal),
+    });
+
+    try {
+      for (let i = 1; i <= 6; i += 1) {
+        sender.enqueueOutbound(makeEvent(i));
+      }
+      const flushPromise = sender.flush();
+      await settleMicrotasks();
+
+      // Only Batch 1 is in flight while its HTTP request is unresolved.
+      expect(peakConcurrentBroadcasts).toBe(1);
+      expect(dispatchedFirstSeqs).toEqual([1]);
+
+      releases.shift()!();
+      await settleMicrotasks();
+      expect(peakConcurrentBroadcasts).toBe(1);
+      expect(dispatchedFirstSeqs).toEqual([1, 3]);
+
+      releases.shift()!();
+      await settleMicrotasks();
+      expect(peakConcurrentBroadcasts).toBe(1);
+      expect(dispatchedFirstSeqs).toEqual([1, 3, 5]);
+
+      releases.shift()!();
+      await flushPromise;
+      expect(peakConcurrentBroadcasts).toBe(1);
+
+      const batch1: PeerLiveEventBatchEnvelope = {
+        version: 1,
+        originBootId: "worker-64",
+        sentAt: "2026-10-24T00:00:00.000Z",
+        frames: Array.from({ length: 64 }, (_, i) => ({
+          kind: "event" as const,
+          originSeq: i + 1,
+          event: makeEvent(i + 1),
+        })),
+      };
+      const batch2: PeerLiveEventBatchEnvelope = {
+        version: 1,
+        originBootId: "worker-64",
+        sentAt: "2026-10-24T00:00:00.005Z",
+        frames: Array.from({ length: 64 }, (_, i) => ({
+          kind: "event" as const,
+          originSeq: i + 65,
+          event: makeEvent(i + 65),
+        })),
+      };
+
+      const res2 = defaultReceiver.receiveBatch(batch2);
+      expect(res2).toMatchObject({ accepted: true, applied: 0, buffered: 64, resyncs: 0 });
+      const res1 = defaultReceiver.receiveBatch(batch1);
+      expect(res1).toMatchObject({ accepted: true, applied: 128, buffered: 0, resyncs: 0 });
+      expect(defaultResyncs).toEqual([]);
+      expect(defaultDelivered.map((e) => e.payload.seq)).toEqual(
+        Array.from({ length: 128 }, (_, i) => i + 1),
+      );
+    } finally {
+      sender.dispose();
+      defaultReceiver.dispose();
+    }
+  });
+
+  it("emits a one-time peer_sequence_gap resync when a pre-anchor frame arrives out of order after TTL eviction", () => {
+    let now = 1_000_000;
+    const delivered: LiveEvent[] = [];
+    const resyncs: CompanyLiveResyncSignal[] = [];
+    const bridge = createLiveEventPeerBridge({
+      localBootId: "web-ttl",
+      originTtlMs: 60_000,
+      now: () => now,
+      ingestEvent: (event) => delivered.push(event),
+      ingestResync: (signal) => resyncs.push(signal),
+    });
+
+    try {
+      // Initial traffic from worker-ttl, then idle past originTtlMs and evicted on another origin insert.
+      bridge.receiveBatch({
+        version: 1,
+        originBootId: "worker-ttl",
+        sentAt: "2026-10-24T00:00:00.000Z",
+        frames: [{ kind: "event", originSeq: 1, event: makeEvent(1) }],
+      });
+      now += 120_000;
+      bridge.receiveBatch({
+        version: 1,
+        originBootId: "worker-other",
+        sentAt: "2026-10-24T00:02:00.000Z",
+        frames: [{ kind: "event", originSeq: 1, event: makeEvent(1) }],
+      });
+      expect(bridge.metrics().trackedOrigins).toBe(1);
+
+      // Worker wakes at seq 1001 & 1002, and seq 1002 arrives before seq 1001.
+      const res1002 = bridge.receiveBatch({
+        version: 1,
+        originBootId: "worker-ttl",
+        sentAt: "2026-10-24T00:02:01.000Z",
+        frames: [{ kind: "event", originSeq: 1002, event: makeEvent(1002) }],
+      });
+      expect(res1002).toMatchObject({ accepted: true, applied: 1, resyncs: 0 });
+
+      // Duplicate replay of 1002 is ignored without resync.
+      const dup1002 = bridge.receiveBatch({
+        version: 1,
+        originBootId: "worker-ttl",
+        sentAt: "2026-10-24T00:02:01.001Z",
+        frames: [{ kind: "event", originSeq: 1002, event: makeEvent(1002) }],
+      });
+      expect(dup1002).toMatchObject({ accepted: true, applied: 0, droppedDuplicates: 1, resyncs: 0 });
+      expect(resyncs).toEqual([]);
+
+      // Late pre-anchor seq 1001 triggers one peer_sequence_gap resync (never silent drop!).
+      const late1001 = bridge.receiveBatch({
+        version: 1,
+        originBootId: "worker-ttl",
+        sentAt: "2026-10-24T00:02:01.002Z",
+        frames: [{ kind: "event", originSeq: 1001, event: makeEvent(1001) }],
+      });
+      expect(late1001).toMatchObject({ accepted: true, applied: 0, droppedDuplicates: 1, resyncs: 1 });
+      expect(resyncs).toHaveLength(1);
+      expect(resyncs[0]).toMatchObject({
+        companyId: "*",
+        reason: "peer_sequence_gap",
+        originBootId: "worker-ttl",
+      });
+
+      // Another even-older pre-anchor frame does not double-resync.
+      const late1000 = bridge.receiveBatch({
+        version: 1,
+        originBootId: "worker-ttl",
+        sentAt: "2026-10-24T00:02:01.003Z",
+        frames: [{ kind: "event", originSeq: 1000, event: makeEvent(1000) }],
+      });
+      expect(late1000).toMatchObject({ accepted: true, applied: 0, droppedDuplicates: 1, resyncs: 0 });
+      expect(resyncs).toHaveLength(1);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it("preserves monotonic originSeq when a transport is reattached with the same localBootId", async () => {
+    const delivered: LiveEvent[] = [];
+    const receiver = createLiveEventPeerBridge({
+      localBootId: "web-reattach",
+      ingestEvent: (event) => delivered.push(event),
+      ingestResync: () => {},
+    });
+    const sentSeqs: number[] = [];
+
+    try {
+      const detach1 = attachLiveEventPeerTransport({
+        localBootId: "worker-reattach-same-boot",
+        broadcast: (envelope) => {
+          for (const frame of envelope.frames) sentSeqs.push(frame.originSeq);
+          receiver.receiveBatch(envelope);
+        },
+      });
+      publishLiveEvent({ companyId: "company-r", type: "agent.status", payload: { step: 1 } });
+      publishLiveEvent({ companyId: "company-r", type: "agent.status", payload: { step: 2 } });
+      await flushLiveEventPeerTransport();
+      detach1();
+
+      // Reattach with the exact same localBootId -> originSeq must continue at 3, not reset to 1.
+      const detach2 = attachLiveEventPeerTransport({
+        localBootId: "worker-reattach-same-boot",
+        broadcast: (envelope) => {
+          for (const frame of envelope.frames) sentSeqs.push(frame.originSeq);
+          const result = receiver.receiveBatch(envelope);
+          expect(result.droppedDuplicates).toBe(0);
+        },
+      });
+      publishLiveEvent({ companyId: "company-r", type: "agent.status", payload: { step: 3 } });
+      publishLiveEvent({ companyId: "company-r", type: "agent.status", payload: { step: 4 } });
+      await flushLiveEventPeerTransport();
+      detach2();
+
+      expect(sentSeqs).toEqual([1, 2, 3, 4]);
+      expect(delivered.map((e) => e.payload.step)).toEqual([1, 2, 3, 4]);
+    } finally {
+      receiver.dispose();
+    }
+  });
+
+  it("bounds in-flight broadcasts and queued batches across multiple microtasks when a peer is slow", async () => {
+    let releaseFirst!: () => void;
+    const sent: PeerLiveEventBatchEnvelope[] = [];
+    let callCount = 0;
+
+    const bridge = createLiveEventPeerBridge({
+      localBootId: "worker-slow-peer",
+      maxBatchItems: 2,
+      maxPendingBatches: 2,
+      transport: {
+        localBootId: "worker-slow-peer",
+        broadcast: async (envelope) => {
+          callCount += 1;
+          sent.push(envelope);
+          if (callCount === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+        },
+      },
+    });
+
+    try {
+      // Batch 1 starts in flight on microtask 1.
+      bridge.enqueueOutbound(makeEvent(1));
+      bridge.enqueueOutbound(makeEvent(2));
+      await settleMicrotasks();
+      expect(bridge.metrics().inFlightBroadcasts).toBe(1);
+
+      // While Batch 1 is still stuck in flight, enqueue 5 more batches across separate microtasks.
+      for (let seq = 3; seq <= 12; seq += 2) {
+        bridge.enqueueOutbound(makeEvent(seq));
+        bridge.enqueueOutbound(makeEvent(seq + 1));
+        await settleMicrotasks();
+        // Still only 1 active broadcast in flight; waiting batches stay bounded!
+        expect(bridge.metrics().inFlightBroadcasts).toBe(1);
+      }
+
+      releaseFirst();
+      await bridge.flush();
+
+      // Batch 1 + at most maxPendingBatches (2) + final pending batch sealed on drain.
+      expect(sent.length).toBeLessThanOrEqual(4);
+      expect(sent[0]?.frames.map((f) => f.originSeq)).toEqual([1, 2]);
+      expect(sent.some((env) => env.frames.some((f) => f.kind === "resync" && f.reason === "delivery_overflow"))).toBe(true);
+      expect(sent.at(-1)?.frames.map((f) => f.originSeq)).toEqual([11, 12]);
+      expect(bridge.metrics().inFlightBroadcasts).toBe(0);
     } finally {
       bridge.dispose();
     }

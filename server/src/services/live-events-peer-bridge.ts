@@ -12,7 +12,7 @@ export const PEER_LIVE_EVENTS_TOPIC = "live-events" as const;
 export const DEFAULT_PEER_LIVE_EVENT_MAX_BATCH_ITEMS = 64;
 export const DEFAULT_PEER_LIVE_EVENT_MAX_BATCH_BYTES = 256 * 1024;
 export const DEFAULT_PEER_LIVE_EVENT_MAX_PENDING_BATCHES = 256;
-export const DEFAULT_PEER_LIVE_EVENT_MAX_REORDER_ITEMS = 16;
+export const DEFAULT_PEER_LIVE_EVENT_MAX_REORDER_ITEMS = 128;
 export const DEFAULT_PEER_LIVE_EVENT_REORDER_TIMEOUT_MS = 150;
 export const DEFAULT_PEER_LIVE_EVENT_MAX_TRACKED_ORIGINS = 128;
 export const DEFAULT_PEER_LIVE_EVENT_ORIGIN_TTL_MS = 10 * 60 * 1000;
@@ -29,6 +29,13 @@ export type PeerLiveEventFrame =
   | {
       kind: "resync";
       originSeq: number;
+      /**
+       * Optional inclusive start sequence covered by a coalesced overflow
+       * resync frame (`coversFromSeq <= originSeq`), allowing receivers to
+       * advance immediately through `[coversFromSeq..originSeq]` without
+       * stalling on intentionally dropped intermediate sequence numbers.
+       */
+      coversFromSeq?: number;
       companyId: string;
       reason: LiveEventResyncReason;
     };
@@ -42,7 +49,7 @@ export interface PeerLiveEventBatchEnvelope {
 
 export interface PeerLiveEventTransport {
   localBootId: string;
-  broadcast(envelope: PeerLiveEventBatchEnvelope): Promise<void> | void;
+  broadcast(envelope: PeerLiveEventBatchEnvelope): Promise<unknown> | unknown;
   onError?: (error: unknown, envelope: PeerLiveEventBatchEnvelope) => void;
 }
 
@@ -59,6 +66,7 @@ export interface LiveEventPeerBridgeOptions {
 
 export interface CreateLiveEventPeerBridgeOptions extends LiveEventPeerBridgeOptions {
   localBootId?: string;
+  initialOriginSeq?: number;
   transport?: PeerLiveEventTransport;
   ingestEvent?: (event: LiveEvent) => void;
   ingestResync?: (signal: CompanyLiveResyncSignal) => void;
@@ -96,6 +104,12 @@ export interface LiveEventPeerBridge {
 interface OriginTracker {
   originBootId: string;
   lastAppliedSeq: number;
+  /**
+   * When a tracker is initialized mid-stream (`lastAppliedSeq > 0`), records
+   * the first sequence observed so a late pre-anchor frame triggers a one-time
+   * `peer_sequence_gap` resync instead of being silently dropped as a duplicate.
+   */
+  anchoredSeq: number | null;
   lastSeenAt: number;
   buffered: Map<number, PeerLiveEventFrame>;
   gapTimer: ReturnType<typeof setTimeout> | null;
@@ -109,12 +123,22 @@ function isValidOriginSeq(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
+function frameStartSeq(frame: PeerLiveEventFrame): number {
+  return frame.kind === "resync" && frame.coversFromSeq !== undefined
+    ? frame.coversFromSeq
+    : frame.originSeq;
+}
+
 function normalizeIncomingFrame(raw: unknown): PeerLiveEventFrame | null {
   if (!isPlainRecord(raw) || !isValidOriginSeq(raw.originSeq)) {
     return null;
   }
 
   if (raw.kind === "resync") {
+    const coversFromSeq =
+      isValidOriginSeq(raw.coversFromSeq) && raw.coversFromSeq <= raw.originSeq
+        ? raw.coversFromSeq
+        : undefined;
     if (
       typeof raw.companyId !== "string" ||
       raw.companyId.length === 0 ||
@@ -124,6 +148,7 @@ function normalizeIncomingFrame(raw: unknown): PeerLiveEventFrame | null {
       return {
         kind: "resync",
         originSeq: raw.originSeq,
+        ...(coversFromSeq !== undefined ? { coversFromSeq } : {}),
         companyId: typeof raw.companyId === "string" && raw.companyId.length > 0 ? raw.companyId : "*",
         reason: "peer_sequence_gap",
       };
@@ -131,6 +156,7 @@ function normalizeIncomingFrame(raw: unknown): PeerLiveEventFrame | null {
     return {
       kind: "resync",
       originSeq: raw.originSeq,
+      ...(coversFromSeq !== undefined ? { coversFromSeq } : {}),
       companyId: raw.companyId,
       reason: raw.reason as LiveEventResyncReason,
     };
@@ -228,12 +254,18 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
   );
 
   let disposed = false;
-  let nextOriginSeq = 0;
+  let nextOriginSeq =
+    typeof options.initialOriginSeq === "number" &&
+    Number.isSafeInteger(options.initialOriginSeq) &&
+    options.initialOriginSeq >= 0
+      ? options.initialOriginSeq
+      : 0;
   let pendingFrames: PeerLiveEventFrame[] = [];
   let pendingBytes = baseEnvelopeBytes;
   const readyBatches: PeerLiveEventBatchEnvelope[] = [];
   let microtaskScheduled = false;
-  const inFlightBroadcasts = new Set<Promise<void>>();
+  let drainingOutbound: Promise<void> | null = null;
+  let inFlightBroadcasts = 0;
   const origins = new Map<string, OriginTracker>();
 
   function buildEnvelope(frames: PeerLiveEventFrame[]): PeerLiveEventBatchEnvelope {
@@ -247,38 +279,100 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
 
   function sealPendingBatch() {
     if (pendingFrames.length === 0) return;
+
+    let framesToQueue = pendingFrames;
+    const queuedBytes = pendingBytes;
+    pendingFrames = [];
+    pendingBytes = baseEnvelopeBytes;
+
     if (readyBatches.length >= maxPendingBatches) {
       // Bound outbound memory under extreme synchronous floods by collapsing
-      // the oldest queued prefix into one wildcard resync while preserving
-      // readyBatches.length <= maxPendingBatches.
+      // the oldest queued prefix into one wildcard delivery_overflow resync
+      // carrying `coversFromSeq` so receivers advance immediately with 0ms stall.
+      let firstDroppedSeq: number | undefined;
       let lastDroppedSeq: number | undefined;
       while (readyBatches.length >= Math.max(1, maxPendingBatches - 1)) {
         const dropped = readyBatches.shift();
-        const seq = dropped?.frames.at(-1)?.originSeq;
-        if (seq !== undefined) {
-          lastDroppedSeq = seq;
+        const firstFrame = dropped?.frames[0];
+        const lastFrame = dropped?.frames.at(-1);
+        if (firstFrame && firstDroppedSeq === undefined) {
+          firstDroppedSeq = frameStartSeq(firstFrame);
+        }
+        if (lastFrame) {
+          lastDroppedSeq = lastFrame.originSeq;
         }
         if (maxPendingBatches === 1) break;
       }
-      if (lastDroppedSeq !== undefined && maxPendingBatches > 1) {
-        readyBatches.unshift(
-          buildEnvelope([
-            {
-              kind: "resync",
-              originSeq: lastDroppedSeq,
-              companyId: "*",
-              reason: "delivery_overflow",
-            },
-          ]),
-        );
+
+      if (firstDroppedSeq !== undefined && lastDroppedSeq !== undefined) {
+        const overflowResync: PeerLiveEventFrame = {
+          kind: "resync",
+          originSeq: lastDroppedSeq,
+          coversFromSeq: firstDroppedSeq,
+          companyId: "*",
+          reason: "delivery_overflow",
+        };
+        if (maxPendingBatches > 1) {
+          readyBatches.unshift(buildEnvelope([overflowResync]));
+        } else {
+          // maxPendingBatches === 1: keep a single envelope by prepending the
+          // overflow resync if it fits within maxBatchBytes, otherwise collapse
+          // through the end of framesToQueue into one coalesced resync frame.
+          const overflowBytes = Buffer.byteLength(JSON.stringify(overflowResync));
+          if (queuedBytes + 1 + overflowBytes <= maxBatchBytes) {
+            framesToQueue = [overflowResync, ...framesToQueue];
+          } else {
+            const endSeq = framesToQueue.at(-1)!.originSeq;
+            framesToQueue = [
+              {
+                kind: "resync",
+                originSeq: endSeq,
+                coversFromSeq: firstDroppedSeq,
+                companyId: "*",
+                reason: "delivery_overflow",
+              },
+            ];
+          }
+        }
       }
     }
-    readyBatches.push(buildEnvelope(pendingFrames));
-    pendingFrames = [];
-    pendingBytes = baseEnvelopeBytes;
+
+    readyBatches.push(buildEnvelope(framesToQueue));
   }
 
-  function dispatchQueuedBatches() {
+  async function drainOutboundLoop(): Promise<void> {
+    try {
+      while (!disposed && transport) {
+        if (readyBatches.length === 0) {
+          sealPendingBatch();
+        }
+        const envelope = readyBatches.shift();
+        if (!envelope) break;
+
+        inFlightBroadcasts += 1;
+        try {
+          await Promise.resolve(transport.broadcast(envelope));
+        } catch (error) {
+          transport.onError?.(error, envelope);
+        } finally {
+          inFlightBroadcasts -= 1;
+        }
+      }
+    } finally {
+      drainingOutbound = null;
+      if (
+        !disposed &&
+        transport &&
+        (readyBatches.length > 0 || pendingFrames.length > 0) &&
+        !microtaskScheduled
+      ) {
+        microtaskScheduled = true;
+        queueMicrotask(kickOutboundDrain);
+      }
+    }
+  }
+
+  function kickOutboundDrain() {
     microtaskScheduled = false;
     if (disposed || !transport) {
       pendingFrames = [];
@@ -287,25 +381,15 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
       return;
     }
 
+    if (drainingOutbound) return;
+    if (readyBatches.length === 0 && pendingFrames.length === 0) return;
+
+    // Seal the current tick's pending batch before starting the sequential
+    // drain loop so synchronous publishes coalesce into one bounded envelope.
     sealPendingBatch();
     if (readyBatches.length === 0) return;
 
-    const batches = readyBatches.splice(0, readyBatches.length);
-    for (const envelope of batches) {
-      let broadcastPromise: Promise<void>;
-      try {
-        broadcastPromise = Promise.resolve(transport.broadcast(envelope)).catch((error) => {
-          transport.onError?.(error, envelope);
-        });
-      } catch (error) {
-        transport.onError?.(error, envelope);
-        continue;
-      }
-      inFlightBroadcasts.add(broadcastPromise);
-      void broadcastPromise.finally(() => {
-        inFlightBroadcasts.delete(broadcastPromise);
-      });
-    }
+    drainingOutbound = drainOutboundLoop();
   }
 
   function enqueueOutbound(event: LiveEvent) {
@@ -351,18 +435,19 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     pendingFrames.push(frame);
     pendingBytes += nextSeparator + frameBytes;
 
-    if (!microtaskScheduled) {
+    if (!microtaskScheduled && !drainingOutbound) {
       microtaskScheduled = true;
-      queueMicrotask(dispatchQueuedBatches);
+      queueMicrotask(kickOutboundDrain);
     }
   }
 
   async function flush(): Promise<void> {
-    if (microtaskScheduled || pendingFrames.length > 0 || readyBatches.length > 0) {
-      dispatchQueuedBatches();
-    }
-    while (inFlightBroadcasts.size > 0) {
-      await Promise.all([...inFlightBroadcasts]);
+    while (!disposed && transport) {
+      if (!drainingOutbound && (microtaskScheduled || pendingFrames.length > 0 || readyBatches.length > 0)) {
+        kickOutboundDrain();
+      }
+      if (!drainingOutbound) break;
+      await drainingOutbound;
     }
   }
 
@@ -380,14 +465,45 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     return true;
   }
 
+  function pruneCoveredBufferedFrames(tracker: OriginTracker) {
+    for (const [key, bufferedFrame] of tracker.buffered) {
+      if (bufferedFrame.originSeq <= tracker.lastAppliedSeq) {
+        tracker.buffered.delete(key);
+      }
+    }
+  }
+
+  function findNextContiguousBufferedEntry(
+    tracker: OriginTracker,
+  ): [number, PeerLiveEventFrame] | null {
+    const expectedSeq = tracker.lastAppliedSeq + 1;
+    const exact = tracker.buffered.get(expectedSeq);
+    if (exact) {
+      return [expectedSeq, exact];
+    }
+    for (const [key, frame] of tracker.buffered) {
+      if (
+        frame.kind === "resync" &&
+        frame.coversFromSeq !== undefined &&
+        frame.coversFromSeq <= expectedSeq &&
+        frame.originSeq > tracker.lastAppliedSeq
+      ) {
+        return [key, frame];
+      }
+    }
+    return null;
+  }
+
   function drainContiguous(tracker: OriginTracker): { applied: number; resyncs: number } {
     let applied = 0;
     let resyncs = 0;
-    while (tracker.buffered.has(tracker.lastAppliedSeq + 1)) {
-      const nextSeq = tracker.lastAppliedSeq + 1;
-      const frame = tracker.buffered.get(nextSeq)!;
-      tracker.buffered.delete(nextSeq);
-      tracker.lastAppliedSeq = nextSeq;
+    while (true) {
+      const nextEntry = findNextContiguousBufferedEntry(tracker);
+      if (!nextEntry) break;
+      const [key, frame] = nextEntry;
+      tracker.buffered.delete(key);
+      tracker.lastAppliedSeq = frame.originSeq;
+      pruneCoveredBufferedFrames(tracker);
       const wasResync = applyFrame(frame, tracker.originBootId);
       applied += 1;
       if (wasResync) resyncs += 1;
@@ -412,11 +528,12 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     tracker.gapTimer.unref?.();
   }
 
-  function findMinBufferedSeq(buffered: Map<number, PeerLiveEventFrame>): number | null {
+  function findMinBufferedStartSeq(buffered: Map<number, PeerLiveEventFrame>): number | null {
     let minSeq: number | null = null;
-    for (const seq of buffered.keys()) {
-      if (minSeq === null || seq < minSeq) {
-        minSeq = seq;
+    for (const frame of buffered.values()) {
+      const startSeq = frameStartSeq(frame);
+      if (minSeq === null || startSeq < minSeq) {
+        minSeq = startSeq;
       }
     }
     return minSeq;
@@ -442,9 +559,9 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     let resyncs = 1;
 
     do {
-      const minSeq = findMinBufferedSeq(tracker.buffered);
-      if (minSeq === null) break;
-      tracker.lastAppliedSeq = minSeq - 1;
+      const minStartSeq = findMinBufferedStartSeq(tracker.buffered);
+      if (minStartSeq === null) break;
+      tracker.lastAppliedSeq = minStartSeq - 1;
       const drained = drainContiguous(tracker);
       applied += drained.applied;
       resyncs += drained.resyncs;
@@ -485,7 +602,7 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     }
   }
 
-  function getOrCreateOriginTracker(originBootId: string, firstSeq: number, nowMs: number): OriginTracker {
+  function getOrCreateOriginTracker(originBootId: string, firstStartSeq: number, nowMs: number): OriginTracker {
     const existing = origins.get(originBootId);
     if (existing) {
       existing.lastSeenAt = nowMs;
@@ -501,12 +618,15 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     // If a brand-new origin starts with a small seq (e.g., seq 2 arriving 1ms
     // before seq 1 right after worker startup), anchor at 0 so the reorder
     // buffer can wait briefly for seq 1. If a newly scaled-up receiver joins a
-    // long-running origin mid-stream (e.g., seq 5001), anchor at firstSeq - 1
-    // so it applies immediately without a false resync.
-    const initialLastAppliedSeq = firstSeq <= maxReorderItems + 1 ? 0 : firstSeq - 1;
+    // long-running origin mid-stream (e.g., seq 5001), anchor at firstStartSeq - 1
+    // so it applies immediately without a false resync, and record `anchoredSeq`
+    // so any late pre-anchor frame triggers a one-time gap resync instead of
+    // being silently dropped as a duplicate.
+    const initialLastAppliedSeq = firstStartSeq <= maxReorderItems + 1 ? 0 : firstStartSeq - 1;
     const created: OriginTracker = {
       originBootId,
       lastAppliedSeq: initialLastAppliedSeq,
+      anchoredSeq: initialLastAppliedSeq > 0 ? firstStartSeq : null,
       lastSeenAt: nowMs,
       buffered: new Map(),
       gapTimer: null,
@@ -571,22 +691,47 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
       };
     }
 
-    normalizedFrames.sort((a, b) => a.originSeq - b.originSeq);
+    normalizedFrames.sort((a, b) => frameStartSeq(a) - frameStartSeq(b) || a.originSeq - b.originSeq);
 
-    const tracker = getOrCreateOriginTracker(envelope.originBootId, normalizedFrames[0]!.originSeq, now());
+    const tracker = getOrCreateOriginTracker(
+      envelope.originBootId,
+      frameStartSeq(normalizedFrames[0]!),
+      now(),
+    );
 
     let applied = 0;
     let droppedDuplicates = 0;
     let resyncs = 0;
 
     for (const frame of normalizedFrames) {
-      if (frame.originSeq <= tracker.lastAppliedSeq || tracker.buffered.has(frame.originSeq)) {
+      const startSeq = frameStartSeq(frame);
+
+      if (frame.originSeq <= tracker.lastAppliedSeq) {
+        if (tracker.anchoredSeq !== null && startSeq < tracker.anchoredSeq) {
+          // A frame from before our mid-stream anchor arrived late (e.g. after
+          // TTL eviction). Emit one gap resync instead of silently discarding it.
+          tracker.anchoredSeq = null;
+          ingestResync({
+            companyId: "*",
+            reason: "peer_sequence_gap",
+            originBootId: tracker.originBootId,
+            createdAt: new Date(now()).toISOString(),
+          });
+          resyncs += 1;
+        }
         droppedDuplicates += 1;
         continue;
       }
 
-      if (frame.originSeq === tracker.lastAppliedSeq + 1) {
+      const coversNextExpected =
+        frame.originSeq === tracker.lastAppliedSeq + 1 ||
+        (frame.kind === "resync" &&
+          frame.coversFromSeq !== undefined &&
+          frame.coversFromSeq <= tracker.lastAppliedSeq + 1);
+
+      if (coversNextExpected) {
         tracker.lastAppliedSeq = frame.originSeq;
+        pruneCoveredBufferedFrames(tracker);
         const wasResync = applyFrame(frame, tracker.originBootId);
         applied += 1;
         if (wasResync) resyncs += 1;
@@ -597,7 +742,15 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
         continue;
       }
 
-      tracker.buffered.set(frame.originSeq, frame);
+      if (tracker.buffered.has(startSeq)) {
+        const existingBuffered = tracker.buffered.get(startSeq)!;
+        if (existingBuffered.originSeq >= frame.originSeq) {
+          droppedDuplicates += 1;
+          continue;
+        }
+      }
+
+      tracker.buffered.set(startSeq, frame);
     }
 
     if (tracker.buffered.size > maxReorderItems) {
@@ -633,7 +786,7 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
       trackedOrigins: origins.size,
       bufferedFrames,
       pendingOutboundFrames,
-      inFlightBroadcasts: inFlightBroadcasts.size,
+      inFlightBroadcasts,
       nextOriginSeq,
     };
   }
@@ -662,16 +815,34 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
 }
 
 let defaultBridge: LiveEventPeerBridge | null = null;
+let defaultBridgeBootId: string | null = null;
+const outboundSeqByBootId = new Map<string, number>();
+
+function recordOutboundSeq(bootId: string | null, seq: number) {
+  if (!bootId || seq <= 0) return;
+  const previous = outboundSeqByBootId.get(bootId) ?? 0;
+  const next = Math.max(previous, seq);
+  outboundSeqByBootId.delete(bootId);
+  outboundSeqByBootId.set(bootId, next);
+  while (outboundSeqByBootId.size > DEFAULT_PEER_LIVE_EVENT_MAX_TRACKED_ORIGINS) {
+    const oldestKey = outboundSeqByBootId.keys().next().value;
+    if (oldestKey === undefined) break;
+    outboundSeqByBootId.delete(oldestKey);
+  }
+}
 
 function ensureDefaultBridge(): LiveEventPeerBridge {
   if (!defaultBridge) {
     defaultBridge = createLiveEventPeerBridge();
+    defaultBridgeBootId = null;
   }
   return defaultBridge;
 }
 
 /**
  * Attach a peer IPC transport to the process-wide live-events bus.
+ * Preserves the monotonic `originSeq` counter per `localBootId` across
+ * reattachments so peers never discard post-reattach events as duplicates.
  * Returns an idempotent detach function that restores the zero-overhead N=1 fast path.
  */
 export function attachLiveEventPeerTransport(
@@ -679,16 +850,21 @@ export function attachLiveEventPeerTransport(
   options: LiveEventPeerBridgeOptions = {},
 ): () => void {
   detachLiveEventPeerTransport();
+  const initialOriginSeq = outboundSeqByBootId.get(transport.localBootId) ?? 0;
   const bridge = createLiveEventPeerBridge({
     ...options,
     localBootId: transport.localBootId,
+    initialOriginSeq,
     transport,
     subscribeOutbound: subscribeLocalOutboundLiveEvents,
   });
   defaultBridge = bridge;
+  defaultBridgeBootId = transport.localBootId;
   return () => {
+    recordOutboundSeq(transport.localBootId, bridge.metrics().nextOriginSeq);
     if (defaultBridge === bridge) {
       defaultBridge = null;
+      defaultBridgeBootId = null;
     }
     bridge.dispose();
   };
@@ -696,8 +872,13 @@ export function attachLiveEventPeerTransport(
 
 export function detachLiveEventPeerTransport(): void {
   const current = defaultBridge;
+  const bootId = defaultBridgeBootId;
   defaultBridge = null;
-  current?.dispose();
+  defaultBridgeBootId = null;
+  if (current) {
+    recordOutboundSeq(bootId, current.metrics().nextOriginSeq);
+    current.dispose();
+  }
 }
 
 export async function flushLiveEventPeerTransport(): Promise<void> {
