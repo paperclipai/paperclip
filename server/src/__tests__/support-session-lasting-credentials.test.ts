@@ -4,13 +4,18 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { eq } from "drizzle-orm";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, boardApiKeys, chatEndpoints, chatIdentityLinks, companies, companyMemberships, createDb, invites, joinRequests,
+  agentApiKeys, agents, authUsers, boardApiKeys, chatEndpoints, chatGitHubRegistrations, chatIdentityLinks, chatSlackRegistrations, companies, companyMemberships, companySecrets, createDb, invites, joinRequests,
   mcpOauthGrants, principalPermissionGrants, routines, routineTriggers, toolApplications, toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolProfiles,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
+import { createChatCredentials } from "../services/chat-channels/credentials.js";
+import type { ConnectionManagementContext } from "../services/connection-management.js";
+import { createSlackRegistrationStore } from "../services/connectors/slack/setup/registration.js";
+import { companyPortabilityService } from "../services/company-portability.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { SUPPORT_SESSION_CREDENTIALS_CODE, SUPPORT_SESSION_CREDENTIALS_MESSAGE } from "../services/cloud-support-session.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -42,6 +47,10 @@ vi.mock("../middleware/auth.js", async (importOriginal) => {
  * refuse it to support sessions: call `assertSupportSessionMayMintCredentials`
  * where the credential is created, or in the route when that code does not know
  * who asked.
+ *
+ * This matches text, so it can't see a new helper that wraps an insert, a
+ * credential written under a name that is not listed here, or a missing check at
+ * a listed place. The request tests below cover the check itself.
  */
 const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   "insert(agentApiKeys)": { "services/agents.ts": 1, "services/board-auth.ts": 1, "services/headless-identity.ts": 1 },
@@ -61,6 +70,17 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   ".revealNamedGatewayToken(": { "routes/tool-gateway.ts": 1 },
   ".createPairing(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
   "createWebhookSecret(": { "services/routines.ts": 3 },
+  // Creates an outside agent that then connects with its own sign-in.
+  "invitations.create(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
+  // Provider keys of a chat connection. Both functions refuse support sessions themselves.
+  "persistCredentials(": {
+    "services/chat-channels/credentials.ts": 1, "services/chat-channels/configuration.ts": 2, "services/chat-channels/github/app-setup.ts": 3,
+    "services/chat-channels/github/installation-lifecycle.ts": 1, "services/chat-channels/github/setup-secret.ts": 1,
+  },
+  "saveSecrets(": {
+    "services/connectors/slack/setup/registration.ts": 1, "services/connectors/slack/setup/customer-owned.ts": 1,
+    "services/connectors/slack/setup/managed.ts": 1, "services/connectors/slack/setup/service.ts": 1,
+  },
 };
 
 it("knows every place that creates a lasting credential", async () => {
@@ -147,7 +167,7 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
   }
 
   async function credentialCount() {
-    const tables = [agentApiKeys, boardApiKeys, invites, mcpOauthGrants, toolMcpGatewayTokens, routineTriggers, chatIdentityLinks];
+    const tables = [agentApiKeys, boardApiKeys, invites, mcpOauthGrants, toolMcpGatewayTokens, routineTriggers, chatIdentityLinks, agents, companySecrets, chatGitHubRegistrations, chatSlackRegistrations];
     return Promise.all(tables.map((table) => db.$count(table)));
   }
 
@@ -220,6 +240,25 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
     expect(restored.secretMaterials).toHaveLength(1);
   });
 
+  it("keeps an import that brings a webhook", async () => {
+    const files = {
+      "COMPANY.md": "---\nname: Imported\nslug: imported\n---\n",
+      "tasks/hook/TASK.md": "---\nname: Hook\nslug: hook\nrecurring: true\n---\nAnswer the hook.\n",
+      ".paperclip.yaml": "schema: paperclip/v1\nroutines:\n  hook:\n    triggers:\n      - kind: webhook\n        signingMode: none\n",
+    };
+    const bundle = { source: { type: "inline", files }, include: { company: false, agents: false, projects: false, issues: true, skills: false },
+      target: { mode: "existing_company", companyId }, collisionStrategy: "rename" };
+    const webhooks = () => db.$count(routineTriggers, eq(routineTriggers.kind, "webhook"));
+    const before = await webhooks();
+    await onlyForTheOwner("/companies/import", bundle);
+    expect(await webhooks()).toBe(before + 1);
+    expect(await post(`/companies/${companyId}/imports/apply`, bundle, true)).toMatchObject({ status: 403, body: { code: SUPPORT_SESSION_CREDENTIALS_CODE } });
+    // A catalog team is imported in this mode, where nobody gets a webhook.
+    await expect(companyPortabilityService(db).importBundle(bundle as never, userId, { mode: "agent_safe", sourceCompanyId: companyId }))
+      .rejects.toThrow(/does not allow routine task hook webhook triggers/);
+    expect(await webhooks()).toBe(before + 1);
+  });
+
   it("keeps the approval of a join request and the key that it releases", async () => {
     const claimSecret = `pcp_claim_${randomUUID()}`;
     const [invite] = await db.insert(invites).values({ companyId, inviteType: "company_join", tokenHash: randomUUID(), allowedJoinTypes: "agent",
@@ -236,8 +275,10 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
     const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, provider: "github", assignedAgentId: agentId, publicId: randomUUID(),
       sponsorUserId: userId }).returning();
     const chat = `/chat-endpoints/${endpoint!.id}`;
+    const githubApp = { appId: "1", privateKey: "key", webhookSecret: "w".repeat(16) };
     const requests: [string, unknown][] = [
       [`/execution-workspaces/${randomUUID()}/login-handoff`, {}],
+      [`/companies/${companyId}/dot-invitations`, {}],
       [`/companies/${companyId}/grok-invitations`, {}],
       [`/companies/${companyId}/agents/${agentId}/grok-binding`, {}],
       [`/companies/${companyId}/muse-invitations`, {}],
@@ -250,6 +291,15 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
       [`${chat}/github/identity/start`, {}],
       [`${chat}/github/identity/confirm`, { githubUserId: "1" }],
       [`${chat}/setup-secret`, {}],
+      [`${chat}/setup`, { action: "configure", credentials: githubApp }],
+      [`${chat}/github/app`, githubApp],
+      [`${chat}/github/registration`, { name: "Helper" }],
+      [`${chat}/github/registration/restart`, { registrationId: randomUUID(), appNotCreated: true }],
+      [`${chat}/github/setup`, {}],
+      [`${chat}/slack/registration`, { requestId: randomUUID(), credentials: { configurationToken: "xoxe-test" } }],
+      [`${chat}/slack/install`, {}],
+      [`${chat}/slack/resume`, {}],
+      [`${chat}/slack/managed/authorize`, {}],
     ];
     for (const [path, body] of requests) {
       const before = await credentialCount();
@@ -258,5 +308,15 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
       // The owner gets past the check. The request itself has nothing to work on here.
       expect((await post(path, body, false)).body?.code, path).not.toBe(SUPPORT_SESSION_CREDENTIALS_CODE);
     }
+    // The functions that save a chat connection's keys refuse too, so a new route can't go around the checks above.
+    const actor = { type: "board", source: "cloud_tenant", supportSession: true, userId } as const;
+    const assertOwned = vi.fn(async () => {});
+    const { persistCredentials } = createChatCredentials(db, {} as Parameters<typeof createChatCredentials>[1]);
+    await expect(persistCredentials(endpoint!, githubApp, { assertOwned }, userId, actor)).rejects.toMatchObject({ status: 403 });
+    const { saveSecrets } = createSlackRegistrationStore(db, {} as Parameters<typeof createSlackRegistrationStore>[1]);
+    const managementContext = { actor, reauthorize: async () => {} } as unknown as ConnectionManagementContext;
+    await expect(saveSecrets({} as Parameters<typeof saveSecrets>[0], { botToken: "t" }, { userId, sessionId: null, bypassPermissionCheck: false, managementContext }, { assertOwned }))
+      .rejects.toMatchObject({ status: 403 });
+    expect(assertOwned).not.toHaveBeenCalled();
   });
 });

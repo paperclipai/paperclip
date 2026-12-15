@@ -400,7 +400,7 @@ export function routineSuggestionService(
       assigneeAgentId: spec.assigneeAgentId,
       projectId: spec.projectId,
       trigger: { kind: "schedule", cadenceLabel: spec.cadenceLabel, cronExpression: spec.cronExpression, timezone: spec.timezone },
-    }, actor, onRoutineCreated);
+    }, { ...actor, requester: null }, onRoutineCreated); // A schedule has no secret.
     return { routine, trigger, filed };
   }
 

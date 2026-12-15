@@ -42,6 +42,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
     res.set("Cache-Control", "no-store").json(await invitations.resume(companyId, operatorId));
   });
   router.post(invitePath, async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await inviteScope(req);
     z.object({}).strict().parse(req.body ?? {});
     res.set("Cache-Control", "no-store").json(await invitations.create(companyId, operatorId));

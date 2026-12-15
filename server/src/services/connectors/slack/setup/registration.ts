@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../../../cloud-support-session.js";
 import type { ConnectionManagementContext } from "../../../connection-management.js";
 import { notifyChatVerificationWork } from "../../../chat-work-notifications.js";
 import { createAgentAvatarPool } from "../../../agent-avatar-pool.js";
@@ -86,6 +87,7 @@ export function createSlackRegistrationStore(db: Db, options: SlackSetupOptions)
   async function saveSecrets(row: Registration, values: Record<string, string>, actor: SlackSetupActor, lease: CredentialMutationLeaseGuard,
     patch: Partial<Registration> = {}, account?: SlackAccountState) {
     await actor.managementContext?.reauthorize();
+    assertSupportSessionMayMintCredentials(actor.managementContext?.actor ?? null);
     await db.transaction(async tx => {
       await lease.assertOwned(tx);
       const current = (await tx.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, row.endpointId)).for("update"))[0];

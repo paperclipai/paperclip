@@ -92,7 +92,7 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
       if (!record) throw notFound("Chat endpoint not found");
       return configureWithCredentialLease(endpointId, {
         action: record.endpoint.botExternalId ? "reconnect" : "configure", credentials,
-      }, lease, actor.userId);
+      }, lease, actor.userId, undefined, actor.managementContext?.actor ?? null);
     },
   });
   const { verifySlackRequestUrl } = createSlackCallbackVerification(db, { resolveCredentialRefs, getWebhookPublicBaseUrl, scheduleMessageProcessing, slackRegistration });
