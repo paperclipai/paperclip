@@ -370,7 +370,6 @@ describe("admitMasterDockerBuild", () => {
       sleep: async (ms) => {
         sleeps.push(ms);
         clock += ms;
-        // Simulate run1 finishing after the first poll.
         f.state.runs = [run2, makeRun(103)];
       },
       log: () => {},

@@ -7,11 +7,7 @@ const repository = "paperclipai/paperclip";
 const repositoryId = 1170821064;
 const workflowFile = "docker.yml";
 const workflowPath = `.github/workflows/${workflowFile}`;
-// GitHub reports a multi-job workflow run's status as "queued" whenever any
-// job is waiting for a runner (even while sibling jobs are already in_progress
-// or completed). Query every non-completed, non-pending status so an already-
-// admitted build transitioning between jobs is never invisible to admission.
-const activeRunStatuses = ["in_progress", "queued", "waiting", "requested"];
+const activeRunStatuses = new Set(["in_progress", "queued", "waiting", "requested"]);
 
 export const admitJobName = dockerMasterAdmitJob;
 
@@ -21,7 +17,7 @@ function parseTimestamp(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function isCanonicalMasterDockerRun(run, workflow, expectedStatus) {
+function isCanonicalMasterDockerRun(run, workflow) {
   return Boolean(run) &&
     run.workflow_id === workflow.id &&
     run.path === workflow.path &&
@@ -31,7 +27,7 @@ function isCanonicalMasterDockerRun(run, workflow, expectedStatus) {
     run.head_repository?.full_name === repository &&
     run.head_branch === "master" &&
     run.event === "push" &&
-    run.status === expectedStatus &&
+    activeRunStatuses.has(run.status) &&
     Number.isSafeInteger(run.id) && run.id > 0 &&
     Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
 }
@@ -120,22 +116,14 @@ export async function admitMasterDockerBuild({
         workflow = resolved;
       }
 
-      const seenRunIds = new Set();
-      const otherRuns = [];
-      for (const status of activeRunStatuses) {
-        const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&status=${status}&per_page=100`);
-        if (!Array.isArray(list?.workflow_runs) || !Number.isSafeInteger(list.total_count) ||
-            list.total_count < 0 || list.total_count > 100 ||
-            list.workflow_runs.length !== list.total_count) {
-          throw new Error(`Incomplete master docker.yml ${status} run listing (${list?.workflow_runs?.length ?? 0} returned, ${list?.total_count ?? "unknown"} expected).`);
-        }
-        for (const run of list.workflow_runs) {
-          if (run.id === runId || seenRunIds.has(run.id)) continue;
-          if (!isCanonicalMasterDockerRun(run, workflow, status)) continue;
-          seenRunIds.add(run.id);
-          otherRuns.push(run);
-        }
+      const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&per_page=100`);
+      if (!Array.isArray(list?.workflow_runs) || !Number.isSafeInteger(list.total_count) ||
+          list.total_count < 0 ||
+          list.workflow_runs.length !== Math.min(100, list.total_count)) {
+        throw new Error(`Incomplete master docker.yml run listing (${list?.workflow_runs?.length ?? 0} returned, ${list?.total_count ?? "unknown"} expected).`);
       }
+
+      const otherRuns = list.workflow_runs.filter(run => run.id !== runId && isCanonicalMasterDockerRun(run, workflow));
       const admittedRuns = [];
       for (const run of otherRuns) {
         const jobs = await fetchRunJobs(run, api);
