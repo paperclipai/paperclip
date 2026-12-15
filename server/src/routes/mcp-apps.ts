@@ -16,6 +16,7 @@ import { connectionRequestUserId } from "./connection-management-authz.js";
 import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService, toMcpAppViewSummary } from "../services/mcp-app-views.js";
 import { listToolCallProgress } from "../services/tool-call-progress.js";
+import { readIssuePluginChatEmbeds } from "../services/plugin-task-panels.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 
 const uuidSchema = z.string().uuid();
@@ -61,6 +62,7 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
   };
   router.use("/issues/:issueId/mcp-app-views", readableTask);
   router.use("/issues/:issueId/tool-call-progress", readableTask);
+  router.use("/issues/:issueId/plugin-chat-embeds", readableTask);
 
   async function viewFor(req: Request, res: Response) {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
@@ -169,6 +171,12 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
   router.get("/issues/:issueId/tool-call-progress", async (_req, res) => {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
     res.json(await listToolCallProgress(db, issue.companyId, issue.id));
+  });
+
+  // Runner-authenticated plugin chat-embed activations across runs on this task or agent chat.
+  router.get("/issues/:issueId/plugin-chat-embeds", async (_req, res) => {
+    const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
+    res.json(await readIssuePluginChatEmbeds(db, issue.companyId, issue.id));
   });
 
   router.get("/issues/:issueId/mcp-app-views", async (req, res) => {

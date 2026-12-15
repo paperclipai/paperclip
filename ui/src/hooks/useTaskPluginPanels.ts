@@ -149,7 +149,7 @@ export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = t
   const manualPanels = useMemo(() => savedTask && !errorMessage && agentId ? panels.map(slot => ({
     entityId: agentId,
     ...(!runsError && run ? { runId: run.id } : {}),
-    autoOpen: active && available[slots.indexOf(slot)] === true,
+    autoOpen: active && available[slots.indexOf(slot)] === true && !slot.chatEmbed?.preferInline,
     slot,
   })) : EMPTY_PANELS,
   [savedTask, errorMessage, agentId, panels, run?.id, runsError, active, slots, availableKey]);
