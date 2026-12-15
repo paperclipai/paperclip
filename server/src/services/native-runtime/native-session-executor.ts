@@ -12871,8 +12871,11 @@ async function executePaperclipNativeSessionAttempt(
         if (event.eventType === "harness.diagnostic") {
           const observedAtMs = Date.now();
           await recordNativeProviderPerformanceSpans(trace, parseProviderPerformanceSpans(event.payload, observedAtMs));
-          for (const span of parseAcpxBootstrapTimingSpans(event.payload, nativeSessionExecuteStartedAtMs, observedAtMs)) {
-            await trace.record(span);
+          const acpxBootstrapSpans = parseAcpxBootstrapTimingSpans(event.payload, nativeSessionExecuteStartedAtMs, observedAtMs);
+          if (acpxBootstrapSpans.length > 0) {
+            trace.defer(async () => {
+              await Promise.all(acpxBootstrapSpans.map(span => trace.record(span, { deferRunLog: true })));
+            });
           }
         }
         const textKind = !firstTokenRecorded ? observeDeliverableText(event) : null;

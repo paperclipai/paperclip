@@ -79,9 +79,10 @@ describe("verifyNativeAcpxInstallation lazy resolveExtraArguments", () => {
     try {
       expect(resolveCalls).toBe(1);
       const child = lease.spawn([], { cwd: spec.distributionRoot, env: { PATH: process.env.PATH } });
+      expect(child.stdout).toBeTruthy();
       const stdout = await new Promise<string>((resolve, reject) => {
         let out = "";
-        child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString("utf8"); });
+        child.stdout?.on("data", (chunk: Buffer) => { out += chunk.toString("utf8"); });
         child.on("error", reject);
         child.on("close", (code) => {
           if (code !== 0) reject(new Error(`fake-agy exited with ${code}`));
