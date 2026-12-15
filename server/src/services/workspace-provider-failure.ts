@@ -141,14 +141,6 @@ export const WORKSPACE_RUNTIME_UPDATING_RETRY = {
   retryReason: RUNTIME_UPDATE_WAIT_RETRY_REASON, wakeReason: "runtime_update_retry", maxAttempts: 30, delayMs: 2 * 60_000,
 } as const;
 
-/**
- * Setup failure code for a workspace provider whose selected runtime was not
- * ready yet before any provider work started (for example a transient sandbox
- * placement or readiness failure). Preparation calls carry a deterministic
- * `operationId` and `runtime_unavailable` is marked retryable for the same
- * workspace, so setup retries within the bounded bootstrap budget instead of
- * blocking the task on the first transient blip.
- */
 export const WORKSPACE_RUNTIME_UNAVAILABLE_CODE = "workspace_runtime_unavailable" as const;
 
 export const WORKSPACE_PROVIDER_FAILED_CODE = "workspace_provider_failed" as const;
