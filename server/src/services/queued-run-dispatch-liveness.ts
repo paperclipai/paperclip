@@ -17,6 +17,7 @@ export type UndispatchedQueuedRun = {
   agentId: string;
   issueId: string | null;
   createdAt: Date;
+  holdUntil: Date | null;
 };
 
 export type UndispatchedQueuedRunCursor = { at: string; runId: string };
@@ -36,6 +37,9 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     agentId: heartbeatRuns.agentId,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     createdAt: heartbeatRuns.createdAt,
+    holdUntil: sql<Date | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'wakeHoldUntil') = 'string'
+      then (${heartbeatRuns.contextSnapshot}->>'wakeHoldUntil')::timestamptz end`.mapWith((value: string | Date | null) =>
+      value === null ? null : value instanceof Date ? value : new Date(value)),
     cursorAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
   }).from(heartbeatRuns)
     .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
@@ -95,6 +99,10 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
 
 export type QueuedRunRedrivePlan = { companyIds: string[]; nextAt: number | null };
 
+export function queuedRunReadyAt(run: Pick<UndispatchedQueuedRun, "createdAt" | "holdUntil">): number {
+  return Math.max(run.createdAt.getTime(), run.holdUntil?.getTime() ?? 0);
+}
+
 /** Re-drive deadlines for undispatched queued runs. `refresh` replaces the
  * tracked runs of the companies a dispatch pass just read (or of every company
  * after an instance-wide pass) and keeps the others, so a company-scoped pass
@@ -111,7 +119,8 @@ export function createQueuedRunRedriveSchedule(now: () => number = Date.now) {
       for (const run of runs) {
         const prior = tracked.get(run.runId);
         tracked.set(run.runId, prior ? { ...prior, run }
-          : { run, count: 0, dueAt: run.createdAt.getTime() + QUEUED_RUN_REDRIVE_AFTER_MS });
+          : { run, count: 0, dueAt: run.holdUntil ? queuedRunReadyAt(run)
+            : run.createdAt.getTime() + QUEUED_RUN_REDRIVE_AFTER_MS });
       }
       const companyIds = new Set<string>();
       let nextAt: number | null = null;

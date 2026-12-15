@@ -11,7 +11,7 @@ export const CLEAN_CONTINUATION_CAUSES: ReadonlySet<string> = new Set([AGENT_TOO
 
 export const QUEUED_RUN_ORDER_CONTEXT_KEYS = [
   "issueId", "wakeReason", "previousRunId", "retryOfRunId", "retryReason",
-  "livenessContinuationReason", "livenessContinuationSourceRunId",
+  "livenessContinuationReason", "livenessContinuationSourceRunId", "wakeHoldUntil",
 ] as const;
 
 const text = (value: unknown) => typeof value === "string" && value.trim().length > 0 ? value : null;

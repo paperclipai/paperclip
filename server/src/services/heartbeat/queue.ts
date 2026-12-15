@@ -210,6 +210,7 @@ import type { HeartbeatServiceOptions } from "../heartbeat.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { HeartbeatRetryDependencies } from "./retries.js";
+import { WAKE_HOLD_CONTEXT_KEY, classifyWakeHold, isWakeHeld, wakeHoldOffByEnv, wakeHoldUntil } from "./wake-hold.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
@@ -246,7 +247,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   treeControlSvc: Pick<ReturnType<typeof issueTreeControlService>, "getActivePauseHoldGate">;
   budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">
     & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
-  instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
+  instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">
+    & Partial<Pick<ReturnType<typeof instanceSettingsService>, "getGeneral">>;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
   wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">;
   activeRunExecutions: Set<string>;
@@ -2642,6 +2644,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
+        if (isWakeHeld(candidate.contextSnapshot)) continue;
         const start = await reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) });
         if (start.held) continue;
         claimAttempts += 1;
@@ -4824,6 +4827,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          const wakeHoldKind = isConversation(issue) || wakeHoldOffByEnv() ? null : classifyWakeHold({
+            source, triggerDetail, reason, issueId: issue.id, manualUserWake: opts.manualUserWake,
+            hasExactReceipt: Boolean(executionWaitRequestId || receiptRequest || opts.taskRetryRequestId
+              || opts.queuedCommentInterruptId || opts.queuedCommentRequestId),
+          });
+          const holdUntil = wakeHoldKind && instanceSettings.getGeneral
+            ? wakeHoldUntil(wakeHoldKind, await instanceSettings.getGeneral()) : null;
+
           if (activeExecutionRun) {
             // The resolved action is already a durable retry outbox. Do not merge
             // its fresh-session contract into unrelated work or create a second
@@ -4931,7 +4942,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               wakeCommentId,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
-              contextSnapshot: enrichedContextSnapshot,
+              contextSnapshot: holdUntil ? enrichedContextSnapshot
+                : { ...enrichedContextSnapshot, [WAKE_HOLD_CONTEXT_KEY]: null },
               source,
               triggerDetail,
               payload,
@@ -5137,6 +5149,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             return { kind: "skipped" as const };
           }
+
+          if (holdUntil) enrichedContextSnapshot[WAKE_HOLD_CONTEXT_KEY] = holdUntil.toISOString();
 
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
