@@ -369,15 +369,22 @@ describeEmbeddedPostgres("queued-comment postgres adapter", () => {
       },
     );
     const settled = edit.then(() => null, (error: unknown) => error);
-    // Postgres truncates the full-row select's text before its FROM clause.
-    await vi.waitFor(async () => {
-      const [waiting] = await db.execute<{ count: number }>(sql`
-        select count(*)::int as count from pg_stat_activity
-        where datname = current_database() and wait_event_type = 'Lock'
-          and query ilike 'select "id", "company_id", "agent_id", "scope_kind", %'`);
-      expect(waiting?.count).toBe(1);
-    }, { timeout: 10_000, interval: 25 });
-    mutationBlocked();
+    try {
+      // Postgres truncates the full-row select's text before its FROM clause.
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+            and query ilike 'select "id", "company_id", "agent_id", "scope_kind", %'`);
+        expect(waiting?.count).toBe(1);
+      }, { timeout: 10_000, interval: 25 });
+    } finally {
+      // Release the competitor and let both transactions finish even when the
+      // wait above fails, so no run-row lock outlives the test and blocks the
+      // fixture cleanup in afterEach.
+      mutationBlocked();
+      await Promise.allSettled([competitor, settled]);
+    }
     await competitor;
 
     expect(await settled).toBeNull();
