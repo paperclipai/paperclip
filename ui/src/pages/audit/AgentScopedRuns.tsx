@@ -12,6 +12,7 @@ import { Link } from "@/lib/router";
 import { formatDateTime, issueOriginRoutineId, issueUrl, relativeTime } from "@/lib/utils";
 
 const TASK_BATCH_SIZE = 100;
+const ISSUE_DETAIL_PREFIX = ["issues", "detail"] as const;
 const linkClass = "text-foreground underline decoration-border underline-offset-4 hover:decoration-current";
 const columnsClass = "grid grid-cols-3 gap-3 @2xl:w-72 @2xl:shrink-0";
 
@@ -68,8 +69,16 @@ function collectCachedRunTasks(
 
   for (const id of wantedIds) {
     mergeCandidate(queryClient.getQueryData<unknown>(queryKeys.issues.detail(id)), true);
+    if (needsOrigin.has(id)) {
+      mergeCandidate(queryClient.getQueryData<unknown>([...queryKeys.issues.detail(id), "core"]), true);
+    }
   }
   if (needsOrigin.size === 0) return found;
+
+  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: ISSUE_DETAIL_PREFIX })) {
+    mergeCandidate(cached, true);
+    if (needsOrigin.size === 0) return found;
+  }
 
   for (const [key, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.list(companyId) })) {
     if (Array.isArray(key) && key[2] === "agent-run-tasks") continue;
@@ -201,9 +210,10 @@ export function AgentScopedRuns({ companyId, runs }: { companyId: string; runs: 
   const tasksById = useMemo(() => new Map(
     tasks.pages.flatMap(page => page?.filter(task => task.companyId === companyId).map(task => [task.id, task] as const) ?? []),
   ), [tasks.pages, companyId]);
+  const pendingBatchMask = tasks.pending.map(pending => (pending ? "1" : "0")).join("");
   const pendingTaskIds = useMemo(() => new Set(
-    batches.flatMap((ids, index) => tasks.pending[index] ? ids : []),
-  ), [batches, tasks.pending]);
+    batches.flatMap((ids, index) => pendingBatchMask[index] === "1" ? ids : []),
+  ), [batches, pendingBatchMask]);
   const seededTasksById = useMemo(
     () => collectCachedRunTasks(queryClient, companyId, pendingTaskIds),
     [queryClient, companyId, pendingTaskIds],
