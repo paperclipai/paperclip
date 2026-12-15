@@ -154,7 +154,7 @@ export function useRecentTasks({
   const refreshedEntries = useMemo(() => entries.flatMap((entry) => {
     const issue = confirmed.get(entry.id);
     if (!issue || recentEligibility(issue) !== true || issue.isArchivedForMe) return [];
-    return [{ ...mergeRecentTaskSnapshot(entry, issue), isUnreadForMe: issue.isUnreadForMe }];
+    return [{ ...mergeRecentTaskSnapshot(entry, issue), parentId: issue.parentId, isUnreadForMe: issue.isUnreadForMe }];
   }), [entries, confirmed]);
   useEffect(() => {
     if (!storageKey || !companyId || !summaries || summaryQuery.isPlaceholderData) return;

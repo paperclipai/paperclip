@@ -157,6 +157,15 @@ and device shows the same list in the same order, and a change on one client
 reaches the others through live updates. The first visit after this change
 imports the list that the browser kept locally.
 
+In Standard Recents, opening a recent parent groups its direct subtasks
+under that row. Reviews come first, followed by blocked tasks, other unfinished
+work, then completed and canceled tasks. The sidebar orders the full group
+before showing the first ten. **Show more** gives the remaining count and any
+unread count. **Show less** restores the preview. Selecting a leaf keeps its
+recent parent expanded. A selected row can replace a row of equal priority. Seeing a row
+does not mark it read or add it to history. Leaving the group restores the
+usual activity order.
+
 Standard Recents also shows recent chats and projects.
 The Coordinator sidebar pins **Plugins** above **More** by default. Users can
 unpin it there and pin it again from **More**. The browser remembers their choice.
