@@ -142,4 +142,14 @@ describe("workspace snapshot threads", () => {
     expect(isolated.entries).toBeInstanceOf(Map);
     expect(isolated.entries.size).toBe(1);
   });
+
+  it("declares the worker's TypeScript loader as a production dependency", async () => {
+    // The workspace and the server's runtime bundle load this package from
+    // src/*.ts, so the snapshot worker starts through tsx. The production image
+    // installs only `dependencies`; a devDependency is missing there.
+    const manifest = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+    expect(manifest.exports["."]).toMatch(/\.ts$/);
+    expect(manifest.dependencies?.tsx).toBeDefined();
+    expect(manifest.devDependencies?.tsx).toBeUndefined();
+  });
 });
