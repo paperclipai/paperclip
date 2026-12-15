@@ -9,7 +9,7 @@ import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, compa
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
-import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
 const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
@@ -235,5 +235,51 @@ describe("agent file restore locking", () => {
     expect(objects.downloads).toHaveLength(3);
     expect(await fs.readFile(path.join(path.dirname(root), "file-sync", "durable-generation"), "utf8")).toBe((await head()).generation);
     expect(await stagingLeftovers()).toEqual([]);
+  });
+
+  it("serializes shared projection reads behind an active write so readers never observe partial or removed files", async () => {
+    const store = agentFileStore(db);
+    const instructions = agentInstructionsService(db);
+    const revisions = agentInstructionRevisionService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    let releaseWriter!: () => void;
+    const writerGate = new Promise<void>((resolve) => { releaseWriter = resolve; });
+    let writerInsideLock!: () => void;
+    const writerEntered = new Promise<void>((resolve) => { writerInsideLock = resolve; });
+
+    const writePromise = store.locked(companyId, agentId, board(), true, async (_tx, _agent, managedRoot) => {
+      // Simulate mid-save state where the file has been removed before replacement.
+      await fs.rm(path.join(managedRoot, entryFile), { force: true });
+      writerInsideLock();
+      await writerGate;
+      await fs.writeFile(path.join(managedRoot, entryFile), "# Updated\n", "utf8");
+    });
+
+    await writerEntered;
+
+    let readFinishedEarly = false;
+    const bundlePromise = instructions.getBundle(agentRow!).then((result) => {
+      readFinishedEarly = true;
+      return result;
+    });
+    const currentPromise = revisions.readCurrent(target(), board());
+    const downloadPromise = store.download(companyId, agentId, entryFile, board());
+
+    // Give the shared readers a brief window to prove they wait for the active writer.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(readFinishedEarly).toBe(false);
+
+    releaseWriter();
+    await writePromise;
+
+    const [bundle, current, download] = await Promise.all([bundlePromise, currentPromise, downloadPromise]);
+    expect(bundle.files.some((file) => file.path === entryFile)).toBe(true);
+    expect(current?.content).toBe("# Updated\n");
+    expect(download).not.toBeNull();
+    const chunks: Buffer[] = [];
+    for await (const chunk of download!.stream) chunks.push(Buffer.from(chunk));
+    expect(Buffer.concat(chunks).toString("utf8")).toBe("# Updated\n");
   });
 });

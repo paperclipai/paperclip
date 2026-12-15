@@ -1009,6 +1009,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0542_lovely_omega_flight.sql",
   "0543_flowery_nekra.sql",
   "0544_mean_inertia.sql",
+  "0546_fine_kang.sql",
 ]);
 
 async function applyPendingMigrationsManually(

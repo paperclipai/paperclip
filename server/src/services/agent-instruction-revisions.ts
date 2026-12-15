@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { withAgentFilesRestoredBeforeLock } from "./agent-file-durability.js";
+import { withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -212,7 +212,7 @@ export function agentInstructionRevisionService(db: Db) {
   }
   // The content ETag carries no history. Its writer is the latest save of these
   // exact bytes, never the reader; bytes with no recorded save have no writer.
-  async function withSaveRecord(tx: Tx, row: Revision): Promise<Revision> {
+  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision): Promise<Revision> {
     const [saved] = await tx.select().from(activityLog)
       .where(and(saveRecords(row, row.entryFile), eq(sql<string>`${activityLog.details}->>'contentHash'`, row.contentHash)))
       .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
@@ -238,12 +238,35 @@ export function agentInstructionRevisionService(db: Db) {
     target: InstructionTarget,
     actor: AuthorizationActor,
   ): Promise<AgentInstructionSnapshot | null> {
-    return withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
-      const state = await lockTarget(tx, target, actor);
-      await authorizeRead(tx, actor, target);
-      const row = await currentFile(tx, target, state);
-      return row ? snapshot(await withSaveRecord(tx, row)) : null;
-    }));
+    if (actor.type === "agent" && actor.companyId !== target.companyId) {
+      throw notFound("Agent not found");
+    }
+    return withSharedAgentFileProjectionRead(
+      db,
+      { companyId: target.companyId, id: target.agentId },
+      (agent) => {
+        if (agentInstructionsBundleMode(agent) === "external") {
+          throw unprocessable(
+            "External host instructions do not support revision write-back. Ask an instance administrator to migrate this bundle to managed storage.",
+            { code: "INSTRUCTION_MANAGED_BUNDLE_REQUIRED" },
+          );
+        }
+        return resolveManagedInstructionsRoot(agent);
+      },
+      async (tx, agent, root) => {
+        await authorizeRead(tx, actor, target);
+        const entryFile = instructionPath(deriveBundleState(agent).entryFile);
+        const bytes = await readInstructionBytes(root, entryFile);
+        if (bytes === null) return null;
+        return snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes)));
+      },
+      () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
+        const lockedState = await lockTarget(tx, target, actor);
+        await authorizeRead(tx, actor, target);
+        const row = await currentFile(tx, target, lockedState);
+        return row ? snapshot(await withSaveRecord(tx, row)) : null;
+      })),
+    );
   }
   /** Trusted orchestration read for the already authorized run target. This
    * never seeds or writes, and is not exposed through HTTP or model tools. */
