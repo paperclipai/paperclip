@@ -1865,7 +1865,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     };
   }
 
-  /** Reconciles unbound tasks whose project-derived workspace still points to a previous project after a move on an older release. */
   async function reconcileStaleProjectWorkspaceAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
     const [candidate] = await db.select({
       projectId: issues.projectId,
@@ -1874,20 +1873,25 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       workspaceSelection: issues.workspaceSelection,
       workspacePendingSelection: issues.workspacePendingSelection,
     }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
-    if (!candidate || candidate.executionWorkspaceId != null || candidate.workspacePendingSelection != null
-      || candidate.workspaceSelection?.source !== "project"
-      || candidate.workspaceSelection.selection.kind !== "configured_source") return false;
-    if (!await isProjectDerivedWorkspaceBindingStale(db, { companyId: input.companyId, task: candidate })) return false;
+    const needsReconciliation = async (task: typeof candidate, reader: Db | DbTransaction) => {
+      if (task.executionWorkspaceId != null || task.workspacePendingSelection != null) return false;
+      if (task.projectId && task.projectWorkspaceId == null && task.workspaceSelection == null) return true;
+      return task.workspaceSelection?.source === "project"
+        && task.workspaceSelection.selection.kind === "configured_source"
+        && await isProjectDerivedWorkspaceBindingStale(reader, { companyId: input.companyId, task });
+    };
+    if (!candidate || !await needsReconciliation(candidate, db)) return false;
     const experimental = await instanceSettingsService(db).getExperimental();
     return db.transaction(async tx => {
       const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(
         eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
       )).for("update"));
-      if (!task || !await isProjectDerivedWorkspaceBindingStale(tx, { companyId: input.companyId, task })) return false;
+      if (!task || !await needsReconciliation(task, tx)) return false;
       const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
         companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId: input.runId,
       });
       if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
+      const initializingSource = task.projectWorkspaceId == null && task.workspaceSelection == null;
       const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
         companyId: input.companyId,
         projectId: task.projectId,
@@ -1895,9 +1899,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         assigneeAdapterOverrides: task.assigneeAdapterOverrides,
         executionPolicy: task.executionPolicy,
         isolatedWorkspacesEnabled: experimental.enableIsolatedWorkspaces,
+        ...(initializingSource ? { existingExecutionWorkspaceSettings: task.executionWorkspaceSettings } : {}),
         allowTrustDenial: true,
         resolveSourceWorkspaceStrategy,
       });
+      if (initializingSource && !derived.projectWorkspaceId) return false;
       await notifyStatusCardIssueChange(tx, input.companyId);
       await tx.update(issues).set({
         ...derived,

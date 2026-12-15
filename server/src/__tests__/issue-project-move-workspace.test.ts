@@ -6,10 +6,12 @@ import {
   companies,
   companyMemberships,
   createDb,
+  applyPendingMigrations,
   executionWorkspaces,
   heartbeatRuns,
   instanceSettings,
   issues,
+  nativeRunFinalizations,
   plugins,
   projects,
   projectWorkspaces,
@@ -20,17 +22,24 @@ import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { issueService } from "../services/issues.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { assertTaskWorkspaceExecutionAccess } from "../services/task-workspace-access.js";
+import { preparePluginWorkspace } from "../services/plugin-workspaces.js";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_PROJECT_MOVE_TEST_DATABASE_URL");
 
 describe("project move workspace reconciliation", () => {
   let pg: EmbeddedPostgresTestDatabase;
   let db: Db;
 
   beforeAll(async () => {
-    pg = await startEmbeddedPostgresTestDatabase("paperclip-issue-project-move-");
+    if (externalDatabaseUrl) await applyPendingMigrations(externalDatabaseUrl);
+    pg = externalDatabaseUrl ? { connectionString: externalDatabaseUrl, cleanup: async () => {} }
+      : await startEmbeddedPostgresTestDatabase("paperclip-issue-project-move-");
     db = createDb(pg.connectionString);
   }, 60_000);
 
   afterAll(async () => {
+    await db?.$client.end();
     await pg?.cleanup();
   }, 30_000);
 
@@ -401,6 +410,82 @@ describe("project move workspace reconciliation", () => {
     await expect(
       assertTaskWorkspaceExecutionAccess(db, agentActor, f.companyId, { issueId: created.id }),
     ).rejects.toMatchObject({ status: 403 });
+  });
+
+  it.each([null, { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", branchTemplate: "custom-{{issue.id}}" } }])(
+    "binds an inherited project source before plugin preparation and preserves task settings (%j)", async settings => {
+      const f = await createPluginWorkspaceFixture(db);
+      await db.update(projectWorkspaces).set({ sourceType: "git_repo" }).where(eq(projectWorkspaces.id, f.input.projectWorkspaceId));
+      await db.update(issues).set({ projectWorkspaceId: null, executionWorkspaceSettings: settings }).where(eq(issues.id, f.issueId));
+      const svc = executionWorkspaceService(db);
+      const admission = { companyId: f.companyId, issueId: f.issueId, runId: f.runId };
+      await svc.reconcileStaleProjectWorkspaceAtAdmission(admission);
+      const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      expect(workspace).toMatchObject({ projectWorkspaceId: f.input.projectWorkspaceId, providerRef: `checkout:${workspace!.id}` });
+      expect(f.calls).toHaveLength(1);
+      const [bound] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(bound).toMatchObject({ projectWorkspaceId: f.input.projectWorkspaceId, executionWorkspaceId: workspace!.id,
+        executionWorkspaceSettings: settings });
+      expect(await svc.reconcileStaleProjectWorkspaceAtAdmission(admission)).toBe(false);
+      await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: workspace!.id });
+      const [reused] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(reused.executionWorkspaceId).toBe(workspace!.id);
+    },
+  );
+
+  it.each(["task_directory", "pending", "bound", "legacy_source", "active_run", "recovery", "sourceless"] as const)(
+    "leaves an uninitialized project binding unchanged for %s", async state => {
+      const f = await createPluginWorkspaceFixture(db);
+      if (state === "bound") await preparePluginWorkspace(db, f.workers, f.input);
+      await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, f.issueId));
+      const intent = { version: 1 as const, source: "explicit" as const, selection: { kind: "task_directory" as const } };
+      if (state === "task_directory") await db.update(issues).set({ workspaceSelection: intent }).where(eq(issues.id, f.issueId));
+      if (state === "pending") await db.update(issues).set({ workspacePendingSelection: { version: 1, requestKey: randomUUID(), intent, expectedBindingRevision: 0 } }).where(eq(issues.id, f.issueId));
+      if (state === "legacy_source") await db.update(issues).set({ projectWorkspaceId: f.input.projectWorkspaceId }).where(eq(issues.id, f.issueId));
+      if (state === "active_run" || state === "recovery") {
+        const [previous] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.input.agentId,
+          issueId: f.issueId, nativeIssueId: f.issueId, status: state === "active_run" ? "running" : "failed" }).returning();
+        if (state === "recovery") await db.insert(nativeRunFinalizations).values({ companyId: f.companyId,
+          issueId: f.issueId, runId: previous.id, phase: "retryable_failure" });
+      }
+      if (state === "sourceless") await db.delete(projectWorkspaces).where(eq(projectWorkspaces.id, f.input.projectWorkspaceId));
+      const [before] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await executionWorkspaceService(db).reconcileStaleProjectWorkspaceAtAdmission({
+        companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+      })).toBe(false);
+      const [after] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(after).toEqual(before);
+      expect(f.calls).toHaveLength(state === "bound" ? 1 : 0);
+    },
+  );
+
+  it("binds the configured project default instead of another primary source", async () => {
+    const f = await createPluginWorkspaceFixture(db);
+    const [preferred] = await db.insert(projectWorkspaces).values({ companyId: f.companyId,
+      projectId: f.input.projectId, name: "Preferred source", sourceType: "git_repo",
+      repoUrl: "https://github.com/example/preferred.git" }).returning();
+    await db.update(projects).set({ executionWorkspacePolicy: { enabled: true,
+      storageProviderPluginId: f.pluginId, defaultProjectWorkspaceId: preferred.id } }).where(eq(projects.id, f.input.projectId));
+    await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, f.issueId));
+    expect(await executionWorkspaceService(db).reconcileStaleProjectWorkspaceAtAdmission({
+      companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+    })).toBe(true);
+    const [after] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(after.projectWorkspaceId).toBe(preferred.id);
+  });
+
+  it("still denies plugin preparation outside the assigned agent's project trust boundary", async () => {
+    const f = await createPluginWorkspaceFixture(db);
+    await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, f.issueId));
+    await db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
+      trustBoundary: { mode: "low_trust_review", companyId: f.companyId, projectIds: [randomUUID()] },
+    } } }).where(eq(agents.id, f.input.agentId));
+    expect(await executionWorkspaceService(db).reconcileStaleProjectWorkspaceAtAdmission({
+      companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+    })).toBe(true);
+    await expect(preparePluginWorkspace(db, f.workers, f.input)).rejects.toMatchObject({ status: 403 });
+    expect(f.calls).toHaveLength(0);
+    expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, f.issueId))).toEqual([]);
   });
 
   it("reconciles an already-moved task with a stale project-derived workspace at admission", async () => {
