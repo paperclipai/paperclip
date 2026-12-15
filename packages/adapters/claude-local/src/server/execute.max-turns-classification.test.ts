@@ -231,6 +231,21 @@ describe("claude_local exit after Paperclip's terminal-result cleanup", () => {
     expect(result.signal).toBe("SIGTERM");
   });
 
+  it("keeps the raw exit and signal when cleanup stopped a refused result", async () => {
+    mockExecutionResult({
+      ...buildProcResult({ subtype: "success", is_error: false, stop_reason: "refusal", result: "I can't help with that." }),
+      exitCode: 255,
+      signal: "SIGTERM",
+      terminalResultCleanup: cleanupEvidence,
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.exitCode).toBe(255);
+    expect(result.signal).toBe("SIGTERM");
+    expect(result.errorCode).toBe("claude_refusal");
+  });
+
   it("keeps the raw exit and signal when cleanup ran without seeing a terminal result", async () => {
     mockExecutionResult({
       ...buildProcResult({ subtype: "success", is_error: false, result: "done" }),

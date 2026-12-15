@@ -1188,7 +1188,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
       const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
       const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
-      const stoppedAfterSuccess = parsedSucceeded && proc.terminalResultCleanup?.terminalResultSeen === true;
+      const stoppedAfterSuccess = parsedSucceeded && !claudeRefusal && proc.terminalResultCleanup?.terminalResultSeen === true;
       // Validate-before-persist guard: never persist a sessionId whose transcript
       // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
       // session id; if the last entry contains a non-`msg_`-prefixed
