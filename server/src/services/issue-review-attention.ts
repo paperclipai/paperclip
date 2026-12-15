@@ -53,6 +53,7 @@ import {
 } from "./native-runtime/external-review-wait.js";
 import {
   classifyIssueGraphLiveness,
+  createIssueGraphLivenessIndex,
   createIssueReviewPathClassifier,
   type IssueGraphLivenessInput,
 } from "./recovery/issue-graph-liveness.js";
@@ -834,8 +835,12 @@ export async function listIssueReviewAttentionMap(
       openRecoveryIssues: recoveryPaths,
       now: new Date(),
     };
+    const livenessIndex = createIssueGraphLivenessIndex(livenessInput);
     const findingsByIssueId = new Map(
-      classifyIssueGraphLiveness(livenessInput).map((finding) => [
+      classifyIssueGraphLiveness(livenessInput, {
+        index: livenessIndex,
+        includeOwnerCandidates: false,
+      }).map((finding) => [
         finding.issueId,
         finding,
       ]),
@@ -860,7 +865,9 @@ export async function listIssueReviewAttentionMap(
     );
 
     // One index of the agents and paths for every review of the request.
-    const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
+    const reviewPathsOf = createIssueReviewPathClassifier(livenessInput, {
+      index: livenessIndex,
+    });
     for (const [reviewIndex, issue] of reviewIssues.entries()) {
       const pathFacts = reviewPathsOf(livenessInput.issues[reviewIndex]!);
       const paths: IssueReviewAttentionPath[] = pathFacts.map((path) => {
