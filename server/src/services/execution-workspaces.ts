@@ -1849,6 +1849,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       companyId: input.companyId, issueId: input.task.id, executionRunId: input.task.executionRunId,
     });
     if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.task.id })) return {};
+    const initializingSource =
+      input.task.projectWorkspaceId == null && input.task.workspaceSelection == null;
     const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
       companyId: input.companyId,
       projectId: input.nextProjectId,
@@ -1856,6 +1858,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       assigneeAdapterOverrides: input.assigneeAdapterOverrides,
       executionPolicy: input.executionPolicy,
       isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
+      ...(initializingSource && input.task.executionWorkspaceSettings != null
+        ? { existingExecutionWorkspaceSettings: input.task.executionWorkspaceSettings }
+        : {}),
       allowTrustDenial: true,
       resolveSourceWorkspaceStrategy,
     });

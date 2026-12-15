@@ -40,6 +40,14 @@ type ResolveSourceStrategyFn = (
   reader: DbReader,
 ) => Promise<string>;
 
+function readExecutionWorkspaceMode(settings: unknown): string | null {
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
+    return null;
+  }
+  const mode = (settings as { mode?: unknown }).mode;
+  return typeof mode === "string" ? mode : null;
+}
+
 export async function isProjectDerivedWorkspaceBindingStale(
   tx: DbReader,
   input: {
@@ -51,7 +59,9 @@ export async function isProjectDerivedWorkspaceBindingStale(
       | "projectWorkspaceId"
       | "workspaceSelection"
       | "workspacePendingSelection"
-    >;
+    > & {
+      executionWorkspaceSettings?: unknown;
+    };
     previousProjectId?: string | null;
   },
 ): Promise<boolean> {
@@ -76,10 +86,21 @@ export async function isProjectDerivedWorkspaceBindingStale(
       .limit(1);
     return (source?.projectId ?? null) !== (task.projectId ?? null);
   }
-  // Without a typed workspaceSelection, only reconcile on an explicit project
-  // move when the stored projectWorkspaceId belonged to the previous project.
-  if (input.previousProjectId === undefined || !task.projectWorkspaceId) {
+  if (input.previousProjectId === undefined) {
     return false;
+  }
+  if (!task.projectWorkspaceId) {
+    if (!task.projectId || task.projectId === input.previousProjectId) {
+      return false;
+    }
+    if (readExecutionWorkspaceMode(task.executionWorkspaceSettings) === "agent_default") {
+      return false;
+    }
+    const nextDefaultWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+      companyId: input.companyId,
+      projectId: task.projectId,
+    });
+    return nextDefaultWorkspaceId !== null;
   }
   const [source] = await tx
     .select({ projectId: projectWorkspaces.projectId })

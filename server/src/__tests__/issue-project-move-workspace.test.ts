@@ -578,4 +578,113 @@ describe("project move workspace reconciliation", () => {
     const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(after?.projectWorkspaceId).toBe(f.coreWorkspace.id);
   });
+
+  it("derives a project workspace when moving an unbound task from a sourceless or null project into a workspace-backed project", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const fromEmpty = await svc.create(f.companyId, {
+      title: "Created in sourceless project",
+      projectId: f.emptyProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+    });
+    expect(fromEmpty.projectWorkspaceId).toBeNull();
+    expect(fromEmpty.workspaceSelection).toBeNull();
+
+    const movedFromEmpty = await svc.update(fromEmpty.id, { projectId: f.pluginProject.id });
+    expect(movedFromEmpty).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: fromEmpty.workspaceBindingRevision + 1,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+
+    const fromNull = await svc.create(f.companyId, {
+      title: "Created without project",
+      projectId: null,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+    });
+    expect(fromNull.projectWorkspaceId).toBeNull();
+    expect(fromNull.workspaceSelection).toBeNull();
+
+    const movedFromNull = await svc.update(fromNull.id, { projectId: f.pluginProject.id });
+    expect(movedFromNull).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: fromNull.workspaceBindingRevision + 1,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+  });
+
+  it("preserves saved executionWorkspaceSettings when initializing a workspace binding on project move", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const savedSettings = {
+      mode: "isolated_workspace" as const,
+      workspaceStrategy: { type: "git_worktree" as const, branchTemplate: "custom-{{issue.id}}" },
+      workspaceRuntime: { customFlag: true },
+    };
+    const created = await svc.create(f.companyId, {
+      title: "Sourceless task with saved runtime settings",
+      projectId: f.emptyProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+      executionWorkspaceSettings: savedSettings,
+    });
+
+    const moved = await svc.update(created.id, { projectId: f.pluginProject.id });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: created.workspaceBindingRevision + 1,
+      executionWorkspaceSettings: savedSettings,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+  });
+
+  it("preserves explicit agent_default workspace settings when moving from a sourceless project", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const created = await svc.create(f.companyId, {
+      title: "Agent default task in sourceless project",
+      projectId: f.emptyProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+      executionWorkspaceSettings: { mode: "agent_default" },
+    });
+
+    const moved = await svc.update(created.id, { projectId: f.pluginProject.id });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: null,
+      workspaceSelection: null,
+      workspaceBindingRevision: created.workspaceBindingRevision,
+      executionWorkspaceSettings: { mode: "agent_default" },
+    });
+  });
 });
