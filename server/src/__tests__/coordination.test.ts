@@ -2097,6 +2097,98 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(personalConvReq?.reason).not.toContain("Confidential Owner Personal Dashboard Thread");
     expect(personalConvReq?.reason).not.toContain(personalDashboardIssue.identifier ?? "NEVER");
 
+    // 17h. `role:operator` (from COMPANY_MEMBERSHIP_ROLES) on a restricted subject database is
+    // recognized as a human user role (not a synthetic agent role) and succeeds against a `role:user`
+    // target database!
+    const operatorSubjDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/operator-subj",
+        name: "Operator Subject",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    const userTgtDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/user-tgt",
+        name: "User Target",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${operatorSubjDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "role",
+            principalId: "operator",
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${userTgtDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "role",
+            principalId: "user",
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const opSubjRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${operatorSubjDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "op-s-1", title: "Operator Subject Record" })
+      .expect(201);
+    const usrTgtRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${userTgtDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "usr-t-1", title: "User Target Ready" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: opSubjRec.body.record.id,
+        key: "operator_to_user_cross_db",
+        title: "Operator subject to user target",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "record",
+          recordId: usrTgtRec.body.record.id,
+          cel: 'r.title == "User Target Ready"',
+        },
+      })
+      .expect(201);
+    const opReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${opSubjRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(opReqs.body.requirements[0].outcome).toBe("met");
+
     // 18. Shared responsibility edits & deletes honor responsibility_permissions when enableRecords === true
     const privateOwnerResp = await request(app)
       .post(`/api/companies/${companyId}/responsibilities`)

@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import {
   AGENT_ROLES,
+  COMPANY_MEMBERSHIP_ROLES,
   inspectAndValidateCelExpression,
   type ApprovedRequirementSnapshot,
   type CanonicalRecordView,
@@ -644,7 +645,8 @@ export function createSubjectDatabaseScopeGuard(params: {
     return evaluable;
   };
 
-  const USER_ROLE_TOKENS = new Set(["user", "owner", "admin", "member", "viewer"]);
+  const USER_ROLE_TOKENS = new Set<string>(["user", ...COMPANY_MEMBERSHIP_ROLES]);
+  const AGENT_ROLE_TOKENS = new Set<string>(["agent", ...AGENT_ROLES]);
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const NIL_AGENT_ID = "00000000-0000-0000-0000-000000000000";
   const makeUserActor = (
@@ -777,12 +779,9 @@ export function createSubjectDatabaseScopeGuard(params: {
 
     const userRoleCandidates: Array<string | undefined> = [
       undefined,
-      "owner",
-      "admin",
-      "member",
-      "viewer",
+      ...COMPANY_MEMBERSHIP_ROLES,
       "__unlisted_user_role__",
-      ...[...customRoleTokens].filter((t) => !AGENT_ROLES.includes(t as (typeof AGENT_ROLES)[number])),
+      ...[...customRoleTokens].filter((t) => !AGENT_ROLE_TOKENS.has(t)),
     ];
     for (const isAdmin of [false, true]) {
       for (const membershipRole of userRoleCandidates) {
@@ -849,13 +848,9 @@ export function createSubjectDatabaseScopeGuard(params: {
 
     const nonOwnerUserRoles: Array<string | undefined> = [
       undefined,
-      "admin",
-      "member",
-      "viewer",
+      ...COMPANY_MEMBERSHIP_ROLES.filter((r) => r !== "owner"),
       "__unlisted_user_role__",
-      ...customRoles.filter(
-        (t) => t !== "owner" && !AGENT_ROLES.includes(t as (typeof AGENT_ROLES)[number]),
-      ),
+      ...customRoles.filter((t) => t !== "owner" && !AGENT_ROLE_TOKENS.has(t)),
     ];
     const admitsUnlistedNonOwnerUsers = nonOwnerUserRoles.some((role) =>
       canReadSubject(makeUserActor("__coordination_company_reader__", role)),
