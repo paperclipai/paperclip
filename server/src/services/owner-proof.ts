@@ -45,6 +45,14 @@ export type LocalOwnerStamp = {
   /** Start time of the process group's leader (PID = `processGroupId`). When
    * the owner leads its own group this is `processStartedAt`. */
   processGroupStartedAt?: string | null;
+  /**
+   * True when the owner ran inside an isolated container/PID namespace whose
+   * clean stop or container-level fencing destroys the PID namespace and every
+   * child process group inside it. Defaults to absent/false (fail-closed) so
+   * bare-metal/shared-host records with `processGroupId` never rely on
+   * cross-space controller-instance proofs.
+   */
+  isolatedPidNamespace?: boolean | null;
   /** The platform deployment that ran the owner, when the platform names one. */
   worker?: WorkspaceWorker | null;
   /** The platform volume mounted by that deployment, when the stamp recorded one. */
@@ -249,11 +257,17 @@ export async function proveOwnerGone(
 
 async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe): Promise<OwnerProof> {
   const proof = await proveLocalProcessGone(stamp, probe);
-  if (proof.verdict !== "unprovable" || (!CROSS_SPACE_REASONS.has(proof.reason) && !(stamp.requireRecordedProcessSpace && proof.reason === "process_space_unrecorded")) || !stamp.bootId || !probe.controllerInstance
-    || validPid(stamp.processGroupId ?? null)) return proof;
-  // Another host or PID space: the owner's server boot answers through its lease. Only a record the
-  // server process itself held qualifies; agent processes in a recorded group may outlive it.
-  const instance = await probe.controllerInstance(stamp.bootId, stamp.touchedAt ? new Date(stamp.touchedAt) : null);
+  const canUseControllerProof = validPid(stamp.processGroupId ?? null)
+    ? stamp.isolatedPidNamespace === true && CONFIRMED_CROSS_SPACE_REASONS.has(proof.reason)
+    : CROSS_SPACE_REASONS.has(proof.reason) || (stamp.requireRecordedProcessSpace === true && proof.reason === "process_space_unrecorded");
+  if (proof.verdict !== "unprovable" || !canUseControllerProof || !stamp.bootId || !probe.controllerInstance) return proof;
+  // Another host or PID space: the owner's server boot answers through its lease. A record with a
+  // recorded process group qualifies only when the stamp explicitly attests an isolated PID
+  // namespace (where container stop or fencing destroys every child group inside that namespace)
+  // and this prover confirmed a different host or PID space.
+  const touchedAtMs = stamp.touchedAt ? Date.parse(stamp.touchedAt) : Number.NaN;
+  const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
+  const instance = await probe.controllerInstance(stamp.bootId, touchedAt);
   if (instance === "stopped") return { verdict: "gone", reason: "controller_stopped" };
   if (instance === "fenced") return { verdict: "gone", reason: "controller_fenced" };
   if (instance === "live") return { verdict: "alive", reason: "controller_lease_held" };
@@ -262,7 +276,8 @@ async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe):
   return proof;
 }
 
-const CROSS_SPACE_REASONS = new Set<OwnerProofReason>(["different_process_space", "different_host", "unknown_process_space"]);
+const CONFIRMED_CROSS_SPACE_REASONS = new Set<OwnerProofReason>(["different_process_space", "different_host"]);
+const CROSS_SPACE_REASONS = new Set<OwnerProofReason>([...CONFIRMED_CROSS_SPACE_REASONS, "unknown_process_space"]);
 
 async function proveLocalProcessGone(stamp: LocalOwnerStamp, probe: ProcessProbe): Promise<OwnerProof> {
   if (stamp.bootId && stamp.bootId === probe.bootId) return { verdict: "alive", reason: "current_process" };

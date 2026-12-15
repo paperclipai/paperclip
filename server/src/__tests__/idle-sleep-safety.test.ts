@@ -3,7 +3,7 @@ import { createCipheriv, randomBytes, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentInstructionWorkingCopies, agents, agentApiKeys, agentWakeupRequests, budgetPolicies, companies, companySecretProposals, createDb,
+  agentInstructionWorkingCopies, agents, agentApiKeys, agentWakeupRequests, budgetPolicies, companies, companySecretProposals, controllerInstances, createDb,
   adapterAuthSessions, environments, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots,
   feedbackExports, feedbackVotes, companySkills, companySkillVersions, companySkillRepositorySnapshots,
   heartbeatRuns, issues, issueWatchdogs, issueThreadInteractions, issueQuestionResponseDeliveries,
@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { readIdleSleepSafety, type IdleSleepDrainStatus } from "../services/idle-sleep-safety.js";
 
 const now = Date.UTC(2020, 0, 1);
@@ -1274,6 +1275,88 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     const { companyId } = await seed();
     await db.insert(issues).values({ companyId, title: "Still pending", status: "todo" });
     expect(await scan()).toEqual(present);
+  });
+
+  it("blocks sleep while a peer controller instance holds an active work lease", async () => {
+    await db.insert(controllerInstances).values({
+      bootId: `peer-active-${randomUUID()}`,
+      processSpace: "shared-container-space",
+      pid: 9001,
+      leaseExpiresAt: sql`now() + interval '90 seconds'`,
+    });
+    try {
+      expect(await read()).toEqual(present);
+      const diagnosed = await readIdleSleepSafety(
+        db, owned, () => now, ownerId, emptyLocal, undefined, undefined, false, false, { collectDiagnostics: true },
+      );
+      expect(diagnosed.backgroundWork).toBe("present");
+      expect(diagnosed.diagnostics?.complete).toBe(true);
+      expect(diagnosed.diagnostics?.checks).toContainEqual({
+        reason: "controller_instances.peer_active_lease",
+        state: "present",
+      });
+    } finally {
+      await db.delete(controllerInstances);
+    }
+  });
+
+  it("allows sleep for the current boot and for idle, expired, stopped, or fenced peer controller rows", async () => {
+    await db.insert(controllerInstances).values([
+      // Current boot with a live work lease must not self-deadlock its own drain inspection.
+      {
+        bootId: currentControllerBootId(),
+        processSpace: "shared-container-space",
+        pid: process.pid,
+        leaseExpiresAt: sql`now() + interval '90 seconds'`,
+      },
+      // Idle sibling boot registered by run-start-handover (lease_expires_at = now(), future dispatch lease).
+      {
+        bootId: `peer-idle-handover-${randomUUID()}`,
+        processSpace: "shared-container-space",
+        pid: 9002,
+        leaseExpiresAt: sql`now()`,
+        dispatchingAt: sql`now()`,
+        dispatchLeaseExpiresAt: sql`now() + interval '20 seconds'`,
+      },
+      // Sibling boot whose work settled and lease lapsed.
+      {
+        bootId: `peer-expired-${randomUUID()}`,
+        processSpace: "shared-container-space",
+        pid: 9003,
+        leaseExpiresAt: sql`now() - interval '1 second'`,
+      },
+      // Cleanly stopped sibling boot whose previous lease TTL has not elapsed yet.
+      {
+        bootId: `peer-stopped-${randomUUID()}`,
+        processSpace: "shared-container-space",
+        pid: 9004,
+        leaseExpiresAt: sql`now() + interval '90 seconds'`,
+        stoppedAt: sql`now()`,
+      },
+      // Fenced sibling boot whose previous lease TTL has not elapsed yet.
+      {
+        bootId: `peer-fenced-${randomUUID()}`,
+        processSpace: "shared-container-space",
+        pid: 9005,
+        leaseExpiresAt: sql`now() + interval '90 seconds'`,
+        fencedAt: sql`now()`,
+        fencedByEpoch: 999,
+      },
+    ]);
+    try {
+      expect(await read()).toEqual(none);
+      const diagnosed = await readIdleSleepSafety(
+        db, owned, () => now, ownerId, emptyLocal, undefined, undefined, false, false, { collectDiagnostics: true },
+      );
+      expect(diagnosed.backgroundWork).toBe("none");
+      expect(diagnosed.diagnostics?.complete).toBe(true);
+      expect(diagnosed.diagnostics?.checks).toContainEqual({
+        reason: "controller_instances.peer_active_lease",
+        state: "none",
+      });
+    } finally {
+      await db.delete(controllerInstances);
+    }
   });
 
   it("fails closed when the installed schema is older than the report", async () => {

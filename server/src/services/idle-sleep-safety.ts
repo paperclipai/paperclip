@@ -1,4 +1,5 @@
 import { instanceSettingsService } from "./instance-settings.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 import { nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
 import type { McpWakeAdmission } from "./public-mcp/wake-admission.js";
@@ -470,6 +471,15 @@ export async function readIdleSleepSafety(
         WHERE ${companyHoldMismatch()}`));
       checks.push(workCheck("heartbeat_runs.budget_cancellation", pendingBudgetRunCancellationExistsQuery()));
       checks.push(workCheck("native_response_presentation", nativeResponsePresentationPendingQuery()));
+      // A sibling controller process (such as a worker in a multi-process
+      // deployment) may hold stamped or in-flight work before its durable write
+      // commits. Its lease_expires_at is extended into the future only while it
+      // holds work; current-boot, idle/expired, stopped, and fenced rows do not block.
+      checks.push(workCheck("controller_instances.peer_active_lease", sql`SELECT 1 FROM controller_instances
+        WHERE boot_id <> ${currentControllerBootId()}
+          AND stopped_at IS NULL
+          AND fenced_at IS NULL
+          AND lease_expires_at > now()`));
       // Only the current worker's owned runtime drain can exempt a plugin.
       // Missing workers, old SDKs, and newly installed plugins still block.
       checks.push(workCheck("plugins", quietPlugins.length === 0
