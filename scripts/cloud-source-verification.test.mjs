@@ -530,7 +530,9 @@ describe("release candidate admission", () => {
     for (const file of ["docker.yml", "release.yml"]) {
       const f = fixture();
       assert.equal(await releaseAdmitted(sha, f), false);
-      f.runs[file] = [run(file)];
+      const active = run(file);
+      f.runs[file] = [active];
+      if (file === "docker.yml") f.jobs[active.id] = [job(active, dockerMasterAdmitJob, "success")];
       assert.equal(await releaseAdmitted(sha, f), true);
       assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), file === "docker.yml");
       for (const status of ["queued", "pending", "completed"]) {
@@ -540,10 +542,18 @@ describe("release candidate admission", () => {
     }
   });
 
-  test("a docker.yml run waiting in Admit master image build does not admit downstream release checks yet", async () => {
+  test("a docker.yml run waiting in Admit master image build or with no active jobs does not admit downstream release checks yet", async () => {
     const f = fixture();
     const dockerRun = run("docker.yml");
     f.runs["docker.yml"] = [dockerRun];
+
+    // Empty or queued-only job lists fail closed (GitHub can mark a run
+    // in_progress before its admit job appears in the jobs API).
+    f.jobs[dockerRun.id] = [];
+    assert.equal(await releaseAdmitted(sha, f), false, "empty job list");
+    assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), false, "imageOnly empty job list");
+    f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "queued" }];
+    assert.equal(await releaseAdmitted(sha, f), false, "queued-only legacy job list");
 
     for (const [status, conclusion] of [
       ["queued", null],
@@ -615,6 +625,7 @@ describe("release candidate admission", () => {
           const f = fixture();
           const active = run(file);
           f.runs[file] = [active];
+          if (file === "docker.yml") f.jobs[active.id] = [job(active, dockerMasterAdmitJob, "success")];
           if (changedAttempt) f.current[active.id] = { ...active, run_attempt: 2 };
           const api = f.api;
           let reads = 0;

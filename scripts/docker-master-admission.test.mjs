@@ -349,7 +349,7 @@ describe("admitMasterDockerBuild", () => {
     const workflowYaml = YAML.parse(readFileSync(new URL("../.github/workflows/docker.yml", import.meta.url), "utf8"));
     assert.equal(
       workflowYaml.concurrency.group,
-      "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}",
+      "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}",
     );
     assert.equal(workflowYaml.concurrency["cancel-in-progress"], false);
 

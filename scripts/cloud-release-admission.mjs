@@ -73,13 +73,19 @@ export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, i
     if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") {
       if (file === "docker.yml") {
         const jobs = await producerJobs(current, api);
-        const admitJobs = jobs.filter(job =>
-          job.name === dockerMasterAdmitJob &&
+        const currentJobs = jobs.filter(job =>
           job.run_id === current.id &&
           job.run_attempt === current.run_attempt &&
           job.head_sha === sha,
         );
-        if (admitJobs.length > 0 && !admitJobs.every(job => job.status === "completed" && job.conclusion === "success")) {
+        const admitJobs = currentJobs.filter(job => job.name === dockerMasterAdmitJob);
+        if (admitJobs.length > 0) {
+          if (!admitJobs.every(job => job.status === "completed" && job.conclusion === "success")) {
+            continue;
+          }
+        } else if (!currentJobs.some(job => ["in_progress", "completed"].includes(job.status) && job.conclusion !== "skipped")) {
+          // Require positive evidence of legacy build work when no admit job is
+          // present; an empty or queued-only job list fails closed.
           continue;
         }
       }

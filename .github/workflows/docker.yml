@@ -29,7 +29,7 @@ permissions: {}
 # cadence; mutable `:canary` channel tags are retagged afterwards only if they
 # still match the npm `canary` dist-tag.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
