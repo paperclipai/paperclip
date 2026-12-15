@@ -487,9 +487,10 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       }),
     ).toBe(webBoot);
 
-    // 0c. In a split `role=worker` deployment on a pre-migration schema without
-    // `process_role`, untagged non-dispatching rows (like a live `web` boot) are
-    // never elected when `requireExplicitWorkerEligibility` is active (default for role=worker).
+    // 0c. Eligibility filtering must NEVER grant duplicate standalone leadership
+    // when live non-web peers exist in controller_instances (fail closed with
+    // `no_live_candidates`), and default `processRole: "worker"` still elects
+    // strictly one leader among two valid non-dispatching workers.
     await db.delete(controllerInstances).where(eq(controllerInstances.bootId, otherWorkerBoot));
     await db
       .update(controllerInstances)
@@ -502,19 +503,47 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
         requireExplicitWorkerEligibility: true,
       }),
     ).toBeNull();
-    const splitWorkerElector = createSingletonLeaderElector(workerDbB, {
+    const filteredElectorA = createSingletonLeaderElector(workerDbA, {
+      bootId: webBoot,
+      processRole: "worker",
+      requireExplicitWorkerEligibility: true,
+      strategy: "lowest_epoch",
+    });
+    const filteredElectorB = createSingletonLeaderElector(workerDbB, {
+      bootId: workerBoot,
+      processRole: "worker",
+      requireExplicitWorkerEligibility: true,
+      strategy: "lowest_epoch",
+    });
+    expect(
+      await filteredElectorA.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+    ).toMatchObject({
+      isLeader: false,
+      leaderBootId: null,
+      reason: "no_live_candidates",
+      liveCandidateCount: 0,
+    });
+    expect(
+      await filteredElectorB.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+    ).toMatchObject({
+      isLeader: false,
+      leaderBootId: null,
+      reason: "no_live_candidates",
+      liveCandidateCount: 0,
+    });
+
+    const defaultWorkerA = createSingletonLeaderElector(workerDbA, {
+      bootId: webBoot,
+      processRole: "worker",
+      strategy: "lowest_epoch",
+    });
+    const defaultWorkerB = createSingletonLeaderElector(workerDbB, {
       bootId: workerBoot,
       processRole: "worker",
       strategy: "lowest_epoch",
     });
-    expect(
-      await splitWorkerElector.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
-    ).toMatchObject({
-      isLeader: true,
-      leaderBootId: workerBoot,
-      reason: "standalone_no_live_peers",
-      liveCandidateCount: 0,
-    });
+    expect(await defaultWorkerA.isLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBe(true);
+    expect(await defaultWorkerB.isLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBe(false);
 
     // 1. Explicit excludeBootIds works even without dispatching_at or process_role.
     expect(

@@ -114,14 +114,11 @@ export interface ResolveSingletonLeaderOptions {
   excludeBootIds?: readonly string[];
   /**
    * When true, excludes untagged non-dispatching rows (`process_role is null`
-   * and `dispatching_at is null`) unless explicitly listed in `eligibleBootIds`,
-   * guaranteeing a live `web` process cannot win leadership on pre-migration
-   * schemas where `controller_instances.process_role` is not yet populated.
-   * Automatically defaults to `true` when `PAPERCLIP_PROCESS_ROLE=worker`.
+   * and `dispatching_at is null`) unless explicitly listed in `eligibleBootIds`.
+   * Defaults to `false` so valid non-dispatching workers on pre-migration
+   * schemas still participate in deterministic election.
    */
   requireExplicitWorkerEligibility?: boolean;
-  /** Environment map used to infer `PAPERCLIP_PROCESS_ROLE` when not explicitly passed. */
-  env?: NodeJS.ProcessEnv;
 }
 
 export interface WithSingletonLeadershipOptions {
@@ -151,8 +148,8 @@ export interface CreateSingletonLeaderElectorOptions {
   /**
    * When true, excludes untagged non-dispatching rows (`process_role is null`
    * and `dispatching_at is null`) unless listed in `eligibleBootIds`. Defaults
-   * to `true` when `processRole === "worker"` so live `web` rows cannot win
-   * leadership on pre-migration schemas.
+   * to `false` so valid non-dispatching workers on pre-migration schemas still
+   * participate in deterministic election.
    */
   requireExplicitWorkerEligibility?: boolean;
   /** Start disarmed so calls short-circuit with zero SQL until `arm()` is called. */
@@ -482,7 +479,14 @@ function evaluateRows(
     };
   }
   if (liveCandidates.length === 0) {
-    if (allowStandaloneFallback) {
+    // Distinguish a genuinely empty standalone deployment (or one where the
+    // only other live rows are explicitly `process_role = 'web'`) from live
+    // non-web peers removed by eligibility filters: never grant standalone
+    // leadership when other live non-web peers exist, preventing split-brain.
+    const hasFilteredNonWebPeers = liveRows.some(
+      (row) => isRowRoleEligible(row) && row.bootId !== bootId,
+    );
+    if (allowStandaloneFallback && !hasFilteredNonWebPeers) {
       return {
         scope: normalizedScope,
         bootId,
@@ -557,8 +561,7 @@ export async function resolveSingletonLeaderBootId(
     .orderBy(asc(controllerInstances.epoch), asc(controllerInstances.bootId));
 
   const requireExplicitWorkerEligibility =
-    options.requireExplicitWorkerEligibility
-    ?? (resolveElectorProcessRole(undefined, options.env) === "worker");
+    options.requireExplicitWorkerEligibility ?? false;
   const eligible = selectEligibleLiveCandidates(rows, {
     eligibleBootIds: options.eligibleBootIds,
     excludeBootIds: options.excludeBootIds,
@@ -589,7 +592,7 @@ export function createSingletonLeaderElector(
     options.env,
   );
   const requireExplicitWorkerEligibility =
-    options.requireExplicitWorkerEligibility ?? (processRole === "worker");
+    options.requireExplicitWorkerEligibility ?? false;
   const allowStandaloneFallback = options.allowStandaloneFallback ?? true;
   const defaultRequireElectedLeader = options.requireElectedLeader ?? false;
   let armed = !(options.startDisarmed ?? false);
