@@ -627,7 +627,7 @@ export function RecordDetail() {
   const database = databaseQuery.data ?? null;
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5 pb-20 md:pb-10">
+    <div className="pb-20 md:pb-10">
       <RecordDetailContent
         mode="page"
         companyId={selectedCompanyId!}

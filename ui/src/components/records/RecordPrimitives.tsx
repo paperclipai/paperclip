@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type HTMLAttributes,
+  type ReactNode,
+  type UIEvent,
+} from "react";
 import {
   AlignLeft,
   ArrowDownAZ,
@@ -215,10 +223,12 @@ export function RecordBreadcrumbsNav({
 export function RecordHorizontalScrollArea({
   className,
   children,
+  onScroll,
+  ...rest
 }: {
   className?: string;
   children: ReactNode;
-}) {
+} & HTMLAttributes<HTMLDivElement>) {
   const ref = useRef<HTMLDivElement | null>(null);
   const lastScrollLeftRef = useRef(0);
   const timerRef = useRef<number | null>(null);
@@ -231,7 +241,8 @@ export function RecordHorizontalScrollArea({
     };
   }, []);
 
-  const handleScroll = () => {
+  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    onScroll?.(event);
     const el = ref.current;
     if (!el) return;
     if (el.scrollLeft === lastScrollLeftRef.current) return;
@@ -252,6 +263,7 @@ export function RecordHorizontalScrollArea({
 
   return (
     <div
+      {...rest}
       ref={ref}
       onScroll={handleScroll}
       className={cn("scrollbar-while-scrolling overflow-x-auto overscroll-x-contain", className)}

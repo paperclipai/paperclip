@@ -399,6 +399,9 @@
   --sz-record-drawer-default: 672px;
   --sz-record-drawer-min: 400px;
   --sz-record-drawer-viewport-margin: 48px;
+  --sz-record-page-max-w: 48rem;
+  --sz-record-page-gutter: 1rem;
+  --sz-record-page-gutter-md: 1.5rem;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
@@ -1243,6 +1246,32 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .scrollbar-while-scrolling[data-scroll-active="true"]::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
+}
+
+/* Full-bleed horizontal scroll for referenced record tables on centered record
+   detail pages. The scroll viewport spans edge-to-edge of #main-content
+   (cancelling its p-4 / md:p-6 padding) while the inner track pads the table's
+   start and end so it aligns with the max-w-3xl page column at rest and scrolls
+   past the column margins without scrolling the whole page. */
+.record-relation-bleed-scroll {
+  --record-bleed-gutter: var(--sz-record-page-gutter);
+  margin-inline: calc(var(--record-bleed-gutter) * -1);
+}
+
+@media (min-width: 48rem) {
+  .record-relation-bleed-scroll {
+    --record-bleed-gutter: var(--sz-record-page-gutter-md);
+  }
+}
+
+.record-relation-bleed-inner {
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: max(
+    var(--record-bleed-gutter),
+    calc((100% - var(--sz-record-page-max-w)) / 2)
+  );
 }
 
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's

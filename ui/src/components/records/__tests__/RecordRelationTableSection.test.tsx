@@ -549,4 +549,67 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     // Option index should not rebuild on pagination
     expect(optionIndexEntries).toBe(optionBuildsAfterPage1);
   });
+
+  it("renders full-bleed horizontal scroll containers for relation tables in page mode, but not in drawer mode", async () => {
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const relatedSection = container.querySelector('section[aria-label="Related records"]');
+      expect(relatedSection?.textContent).toContain("D+0");
+    });
+
+    const propertiesSection = container.querySelector('section[aria-label="Record properties"]')!;
+    expect(propertiesSection.className).toContain("max-w-3xl");
+
+    const relatedSection = container.querySelector('section[aria-label="Related records"]')!;
+    const bleedScroller = relatedSection.querySelector('[data-full-bleed="true"]');
+    expect(bleedScroller).not.toBeNull();
+    expect(bleedScroller?.className).toContain("record-relation-bleed-scroll");
+    expect(bleedScroller?.className).toContain("overflow-x-auto");
+    expect(bleedScroller?.querySelector(".record-relation-bleed-inner > table")).not.toBeNull();
+
+    // Drawer mode keeps relation tables constrained inside the drawer without full-bleed breakout
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const drawerRelated = container.querySelector('section[aria-label="Related records"]');
+      expect(drawerRelated?.textContent).toContain("D+0");
+    });
+
+    const drawerRelated = container.querySelector('section[aria-label="Related records"]')!;
+    expect(drawerRelated.querySelector('[data-full-bleed="true"]')).toBeNull();
+    expect(drawerRelated.querySelector(".record-relation-bleed-inner")).toBeNull();
+  });
 });

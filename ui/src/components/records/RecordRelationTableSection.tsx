@@ -40,6 +40,7 @@ export interface RecordRelationTableSectionProps {
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
   disabled?: boolean;
+  fullBleed?: boolean;
   onLink: (columnKey: string, targetRecordId: string) => void;
   onOpenRecord?: (recordId: string) => void;
   /** Optional deterministic instrumentation callbacks for render-cost testing. */
@@ -84,6 +85,7 @@ export function RecordRelationTableSection({
   userLabels,
   agentLabels,
   disabled = false,
+  fullBleed = false,
   onLink,
   onOpenRecord,
   onOptionIndexEntry,
@@ -483,13 +485,14 @@ export function RecordRelationTableSection({
   const resolvedTargetPath = targetDb?.path ?? targetDbPath;
   const targetDbLabel =
     targetDb?.name ?? column.relationTargetDatabaseName ?? column.name;
+  const columnContainerClass = fullBleed ? "mx-auto w-full max-w-3xl" : undefined;
 
   return (
     <div
       aria-label={`${column.name} related records`}
       className="space-y-1.5"
     >
-      <div className="flex items-center justify-between gap-2 px-1">
+      <div className={cn("flex items-center justify-between gap-2 px-1", columnContainerClass)}>
         <div className="flex min-w-0 items-center gap-1.5">
           {visibleItems.length > 0 ? (
             <button
@@ -599,23 +602,25 @@ export function RecordRelationTableSection({
       </div>
 
       {mutationError ? (
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive">
+        <div className={cn("rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive", columnContainerClass)}>
           {mutationError}
         </div>
       ) : null}
 
       {readErrorView ? (
-        <QueryErrorState
-          size="inline"
-          error={readErrorView.error}
-          action={readErrorView.action}
-          onRetry={readErrorView.retry}
-          retrying={readErrorView.retrying}
-        />
+        <div className={columnContainerClass}>
+          <QueryErrorState
+            size="inline"
+            error={readErrorView.error}
+            action={readErrorView.action}
+            onRetry={readErrorView.retry}
+            retrying={readErrorView.retrying}
+          />
+        </div>
       ) : null}
 
       {hasOnlyRedactedItems ? (
-        <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
+        <div className={cn("flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground", columnContainerClass)}>
           <Lock className="size-3 shrink-0" aria-hidden="true" />
           <span>
             Private database · {items.length}{" "}
@@ -623,11 +628,11 @@ export function RecordRelationTableSection({
           </span>
         </div>
       ) : visibleItems.length === 0 ? (
-        <p className="px-2 text-xs text-muted-foreground/60">
+        <p className={cn("px-2 text-xs text-muted-foreground/60", columnContainerClass)}>
           No linked {column.name.toLowerCase()}
         </p>
       ) : collapsed ? null : isTableLoading && fallbackRecords.length === 0 ? (
-        <div className="space-y-1.5 py-1">
+        <div className={cn("space-y-1.5 py-1", columnContainerClass)}>
           <Skeleton className="h-7 w-full" />
           <Skeleton className="h-8 w-full" />
         </div>
@@ -640,6 +645,7 @@ export function RecordRelationTableSection({
             columns={tableColumns}
             primaryTitleLabel={targetDb?.singularName || "Name"}
             wrapContent={viewSettings.wrapContent}
+            fullBleed={fullBleed}
             sorts={effectiveSorts}
             readOnly={targetReadOnly}
             userLabels={userLabels}
@@ -666,7 +672,7 @@ export function RecordRelationTableSection({
           />
 
           {redactedCount > 0 ? (
-            <p className="mt-1 flex items-center gap-1 px-1.5 text-xs text-muted-foreground">
+            <p className={cn("mt-1 flex items-center gap-1 px-1.5 text-xs text-muted-foreground", columnContainerClass)}>
               <Lock className="size-3 shrink-0" aria-hidden="true" />
               <span>
                 +{redactedCount} private{" "}

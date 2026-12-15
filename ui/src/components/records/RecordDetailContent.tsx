@@ -397,6 +397,8 @@ export function RecordDetailContent({
     </DropdownMenu>
   ) : null;
 
+  const pageColumnClass = mode === "page" ? "mx-auto w-full max-w-3xl" : undefined;
+
   return (
     <div className="space-y-5">
       {mode === "drawer" ? (
@@ -422,7 +424,7 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <div className="space-y-2">
+      <div className={cn("space-y-2", pageColumnClass)}>
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             {!canUpdate ? (
@@ -506,7 +508,7 @@ export function RecordDetailContent({
       </div>
 
       {error ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        <div className={cn("flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive", pageColumnClass)}>
           <span>{error}</span>
           {conflictError && onReloadConflict ? (
             <Button type="button" variant="outline" size="xs" onClick={onReloadConflict}>
@@ -516,7 +518,7 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <section aria-label="Record properties" className="space-y-0.5">
+      <section aria-label="Record properties" className={cn("space-y-0.5", pageColumnClass)}>
         {scalarColumns.map((col) => (
           <div
             key={col.id}
@@ -561,27 +563,28 @@ export function RecordDetailContent({
       </section>
 
       {relationColumns.length > 0 ? (
-        <section
-          aria-label="Related records"
-          className="space-y-5 border-t border-border/60 pt-4"
-        >
-          {relationColumns.map((col) => (
-            <RecordRelationTableSection
-              key={col.id}
-              companyId={companyId}
-              record={record}
-              column={col}
-              items={getRecordRelationItems(record, col)}
-              userLabels={userLabels}
-              agentLabels={agentLabels}
-              disabled={pending || !canUpdate}
-              onLink={onLinkRelation}
-            />
-          ))}
+        <section aria-label="Related records">
+          <div aria-hidden="true" className={cn("border-t border-border/60", pageColumnClass)} />
+          <div className="space-y-5 pt-4">
+            {relationColumns.map((col) => (
+              <RecordRelationTableSection
+                key={col.id}
+                companyId={companyId}
+                record={record}
+                column={col}
+                items={getRecordRelationItems(record, col)}
+                userLabels={userLabels}
+                agentLabels={agentLabels}
+                disabled={pending || !canUpdate}
+                fullBleed={mode === "page"}
+                onLink={onLinkRelation}
+              />
+            ))}
+          </div>
         </section>
       ) : null}
 
-      <div className="border-t border-border/60 pt-4">
+      <div className={cn("border-t border-border/60 pt-4", pageColumnClass)}>
         <RecordDocumentSection
           recordId={record.id}
           body={record.body}
