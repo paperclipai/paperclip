@@ -110,7 +110,7 @@ function isAlive(pid: number) {
       return { result, blocked };
     };
     const cleanup = () => { for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { continue; } };
-    return { runId, pids, stop, admit, cleanup };
+    return { runId, pids, environmentId, stop, admit, cleanup };
   }
 
   it("records a verified stop when the SSH lease is released, so the next turn can start", async () => {
@@ -125,6 +125,24 @@ function isAlive(pid: number) {
       const { result, blocked } = await f.admit();
       expect(blocked).not.toContain("remote_cleanup");
       expect(result).toMatchObject({ previousRunId: f.runId });
+    } finally {
+      f.cleanup();
+      await stopSshEnvLabFixture(statePath).catch(() => undefined);
+    }
+  }, 60_000);
+
+  it("does not record a stop when the environment now points at another SSH target", async () => {
+    const statePath = path.join(root, "moved.json");
+    const f = await seed(statePath);
+    try {
+      const [row] = await db.select().from(environments).where(eq(environments.id, f.environmentId));
+      const config = row.config as Record<string, unknown>;
+      await db.update(environments).set({ config: { ...config, port: Number(config.port) + 1 } })
+        .where(eq(environments.id, f.environmentId));
+      const lease = await f.stop();
+      expect(lease.status).toBe("released");
+      expect(hasRemoteTerminationReceipt(lease)).toBe(false);
+      expect(f.pids.filter(isAlive)).toEqual(f.pids);
     } finally {
       f.cleanup();
       await stopSshEnvLabFixture(statePath).catch(() => undefined);
