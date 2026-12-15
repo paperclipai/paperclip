@@ -11,6 +11,10 @@ import {
   workspaceGitSchedulerOptionsFromEnv,
   type WorkspaceGitRunner,
 } from "./workspace-git-operation-scheduler.js";
+import {
+  currentProcessSpaceHash,
+  observedProcessStartedAt,
+} from "./controller-process-identity.js";
 import { WORKSPACE_GIT_SCAN_SATURATED_CODE } from "@paperclipai/adapter-utils/git-workspace-sync";
 
 const tempPaths: string[] = [];
@@ -305,7 +309,14 @@ describe("WorkspaceGitOperationScheduler", () => {
 
     await fs.writeFile(
       path.join(permitDir, "slot-0.lock"),
-      JSON.stringify({ pid: deadPid, token: "crashed-holder", expiresAt: Date.now() + 60_000 }),
+      JSON.stringify({
+        pid: deadPid,
+        hostHash: currentProcessSpaceHash(),
+        token: "crashed-holder",
+        expiresAt: Date.now() + 60_000,
+        childProcessGroupId: null,
+        childStartedAt: null,
+      }),
       "utf8",
     );
 
@@ -355,6 +366,135 @@ describe("WorkspaceGitOperationScheduler", () => {
 
     holderGate.resolve();
     await expect(activeA).resolves.toMatchObject({ stdout: "a" });
+    expect(await fs.readdir(permitDir)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("tracks spawned child PGID, stops orphaned detached git groups before reclaiming, and never kills recycled PIDs", async () => {
+    const workspace = await makeWorkspace();
+    const permitDir = path.join(path.dirname(workspace), "permits-pgid");
+    await fs.mkdir(permitDir, { recursive: true });
+
+    // 1. Verify createSpawnRunner records childProcessGroupId & childStartedAt in the permit file while running.
+    const pidFile = path.join(path.dirname(workspace), "live-child.pid");
+    const spawnScheduler = createWorkspaceGitOperationScheduler({
+      concurrency: 1,
+      containerConcurrencyCap: 1,
+      containerPermitDir: permitDir,
+      killGraceMs: 50,
+      gitBinary: process.execPath,
+      gitArgsPrefix: [
+        "-e",
+        `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`,
+        "--",
+      ],
+    });
+    const controller = new AbortController();
+    const runningScan = spawnScheduler.run({
+      ...scanInput(workspace, "track-pgid"),
+      signal: controller.signal,
+    }).catch((error) => error);
+
+    await vi.waitFor(async () => {
+      const raw = await fs.readFile(path.join(permitDir, "slot-0.lock"), "utf8");
+      const parsed = JSON.parse(raw) as { childProcessGroupId: number | null; childStartedAt: string | null };
+      const expectedPid = Number(await fs.readFile(pidFile, "utf8"));
+      expect(parsed.childProcessGroupId).toBe(expectedPid);
+      expect(typeof parsed.childStartedAt).toBe("string");
+    });
+    controller.abort();
+    await expect(runningScan).resolves.toMatchObject({ code: WORKSPACE_GIT_SCAN_ERROR_CODES.cancelled });
+    await vi.waitFor(() => expect(spawnScheduler.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 }));
+    expect(await fs.readdir(permitDir)).toEqual([]);
+
+    // 2. Crashed worker with still-running detached child group (ignoring SIGTERM):
+    //    contender must stop and await -pgid BEFORE acquiring the permit and starting its own scan.
+    const exitedOwner = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    await once(exitedOwner, "exit");
+    const deadOwnerPid = exitedOwner.pid!;
+
+    const orphan = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], {
+      stdio: "ignore",
+      detached: true,
+    });
+    await once(orphan, "spawn");
+    const orphanExit = once(orphan, "exit");
+    try {
+      const orphanStartMs = await observedProcessStartedAt(orphan.pid!);
+      expect(orphanStartMs).not.toBeNull();
+      await fs.writeFile(
+        path.join(permitDir, "slot-0.lock"),
+        JSON.stringify({
+          pid: deadOwnerPid,
+          hostHash: currentProcessSpaceHash(),
+          token: "crashed-with-orphan",
+          expiresAt: Date.now() + 60_000,
+          childProcessGroupId: orphan.pid!,
+          childStartedAt: new Date(orphanStartMs!).toISOString(),
+        }),
+        "utf8",
+      );
+
+      let orphanAliveWhenNextStarted = true;
+      const contender = createWorkspaceGitOperationScheduler({
+        concurrency: 1,
+        containerConcurrencyCap: 1,
+        containerPermitDir: permitDir,
+        killGraceMs: 50,
+        runner: async () => {
+          try {
+            process.kill(-orphan.pid!, 0);
+            orphanAliveWhenNextStarted = true;
+          } catch {
+            orphanAliveWhenNextStarted = false;
+          }
+          return { stdout: "reclaimed", stderr: "" };
+        },
+      });
+      await expect(contender.run(scanInput(workspace, "after-orphan"))).resolves.toMatchObject({
+        stdout: "reclaimed",
+      });
+      await orphanExit;
+      expect(orphanAliveWhenNextStarted).toBe(false);
+    } finally {
+      try { process.kill(-orphan.pid!, "SIGKILL"); } catch { /* already gone */ }
+    }
+
+    // 3. Recycled PID safety: mismatched childStartedAt must NEVER signal the unrelated live process.
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+      stdio: "ignore",
+      detached: true,
+    });
+    await once(unrelated, "spawn");
+    try {
+      const unrelatedStartMs = await observedProcessStartedAt(unrelated.pid!);
+      expect(unrelatedStartMs).not.toBeNull();
+      await fs.writeFile(
+        path.join(permitDir, "slot-0.lock"),
+        JSON.stringify({
+          pid: deadOwnerPid,
+          hostHash: currentProcessSpaceHash(),
+          token: "stale-recycled-pid",
+          expiresAt: Date.now() + 60_000,
+          childProcessGroupId: unrelated.pid!,
+          childStartedAt: new Date(unrelatedStartMs! - 10_000).toISOString(),
+        }),
+        "utf8",
+      );
+
+      const safeContender = createWorkspaceGitOperationScheduler({
+        concurrency: 1,
+        containerConcurrencyCap: 1,
+        containerPermitDir: permitDir,
+        runner: async () => ({ stdout: "safe", stderr: "" }),
+      });
+      await expect(safeContender.run(scanInput(workspace, "recycled"))).resolves.toMatchObject({ stdout: "safe" });
+      // Unrelated process must still be alive!
+      expect(() => process.kill(unrelated.pid!, 0)).not.toThrow();
+    } finally {
+      const unrelatedExit = once(unrelated, "exit");
+      try { process.kill(-unrelated.pid!, "SIGKILL"); } catch { /* ignore */ }
+      await unrelatedExit;
+    }
     expect(await fs.readdir(permitDir)).toEqual([]);
   });
 

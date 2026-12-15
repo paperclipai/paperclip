@@ -6,6 +6,12 @@ import { setExpensiveWorkspaceGitExecutor } from "@paperclipai/adapter-utils/git
 import { runWorkspaceGitProcess } from "@paperclipai/adapter-utils/workspace-git-stream";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import {
+  currentProcessSpaceHash,
+  observedProcessStartedAt,
+  processStartsDefinitelyDiffer,
+  sameProcessSpace,
+} from "./controller-process-identity.js";
 
 export const WORKSPACE_GIT_SCAN_ERROR_CODES = {
   saturated: "workspace_git_scan_saturated",
@@ -112,6 +118,7 @@ export interface WorkspaceGitRunnerInput {
   killGraceMs: number;
   maxStdoutBytes: number;
   maxStderrBytes: number;
+  onProcessGroupId?: (pgid: number) => void;
 }
 
 export interface WorkspaceGitRunnerResult {
@@ -204,8 +211,9 @@ const MAX_WEB_GIT_CONCURRENCY = 2;
 const WEB_GIT_CONCURRENCY_SHARE = 0.25;
 const WEB_GIT_CACHE_SHARE = 0.2;
 const CONTAINER_PERMIT_RETRY_MS = 20;
-const CONTAINER_PERMIT_PARTIAL_WRITE_GRACE_MS = 2_000;
-const CONTAINER_PERMIT_RECLAIM_STALE_MS = 5_000;
+const CONTAINER_PERMIT_MUTEX_STALE_MS = 5_000;
+const CONTAINER_PERMIT_REAP_STALE_MS = 10_000;
+const CONTAINER_PERMIT_RELEASE_RETRIES = 25;
 
 interface ContainerGitPermitLease {
   slotPath: string;
@@ -214,6 +222,17 @@ interface ContainerGitPermitLease {
 
 interface ContainerGitPermitRecord {
   pid: number;
+  hostHash: string;
+  token: string;
+  expiresAt: number;
+  childProcessGroupId: number | null;
+  childStartedAt: string | null;
+  killSignaledAt?: number;
+}
+
+interface ContainerPermitMutexRecord {
+  pid: number;
+  hostHash: string;
   token: string;
   expiresAt: number;
 }
@@ -225,6 +244,40 @@ function isLocalProcessAlive(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  if (process.platform === "win32") return isLocalProcessAlive(pgid);
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function signalProcessGroup(pgid: number, signal: NodeJS.Signals): "signaled" | "gone" | "eperm" {
+  try {
+    process.kill(process.platform === "win32" ? pgid : -pgid, signal);
+    return "signaled";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ESRCH") return "gone";
+    if (code === "EPERM") return "eperm";
+    return "gone";
+  }
+}
+
+async function writeFileAtomic(targetPath: string, payload: string): Promise<void> {
+  const tmpPath = `${targetPath}.tmp.${randomUUID()}`;
+  await fs.writeFile(tmpPath, payload, { encoding: "utf8" });
+  try {
+    await fs.rename(tmpPath, targetPath);
+  } catch (error) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw error;
   }
 }
 
@@ -252,7 +305,44 @@ function parseContainerPermitRecord(raw: string): ContainerGitPermitRecord | nul
       typeof parsed.expiresAt === "number" &&
       Number.isFinite(parsed.expiresAt)
     ) {
-      return { pid: parsed.pid, token: parsed.token, expiresAt: parsed.expiresAt };
+      const childProcessGroupId =
+        typeof parsed.childProcessGroupId === "number" &&
+        Number.isInteger(parsed.childProcessGroupId) &&
+        parsed.childProcessGroupId > 0
+          ? parsed.childProcessGroupId
+          : null;
+      return {
+        pid: parsed.pid,
+        hostHash: typeof parsed.hostHash === "string" ? parsed.hostHash : "",
+        token: parsed.token,
+        expiresAt: parsed.expiresAt,
+        childProcessGroupId,
+        childStartedAt: typeof parsed.childStartedAt === "string" ? parsed.childStartedAt : null,
+        ...(typeof parsed.killSignaledAt === "number" && Number.isFinite(parsed.killSignaledAt)
+          ? { killSignaledAt: parsed.killSignaledAt }
+          : {}),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseContainerPermitMutexRecord(raw: string): ContainerPermitMutexRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ContainerPermitMutexRecord>;
+    if (
+      typeof parsed.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      typeof parsed.hostHash === "string" &&
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0 &&
+      typeof parsed.expiresAt === "number" &&
+      Number.isFinite(parsed.expiresAt)
+    ) {
+      return { pid: parsed.pid, hostHash: parsed.hostHash, token: parsed.token, expiresAt: parsed.expiresAt };
     }
     return null;
   } catch {
@@ -467,7 +557,12 @@ function abortError(workspaceHash: string): WorkspaceGitScanError {
 function createSpawnRunner(input: { gitBinary: string; gitArgsPrefix: readonly string[] }): WorkspaceGitRunner {
   return async (runInput) => {
     try {
-      return await runWorkspaceGitProcess({ ...runInput, ...input, cwd: runInput.canonicalWorkspacePath });
+      return await runWorkspaceGitProcess({
+        ...runInput,
+        ...input,
+        cwd: runInput.canonicalWorkspacePath,
+        onSpawn: runInput.onProcessGroupId,
+      });
     } catch (error) {
       const candidate = error as { code?: WorkspaceGitScanErrorCode; details?: Record<string, unknown> };
       throw new WorkspaceGitScanError(
@@ -789,7 +884,7 @@ export class WorkspaceGitOperationScheduler {
     scan: PendingScan,
     startedAt: number,
   ): Promise<WorkspaceGitRunnerResult> {
-    const runWithTimeout = (timeoutMs: number) => this.runner({
+    const runWithTimeout = (timeoutMs: number, onProcessGroupId?: (pgid: number) => void) => this.runner({
       canonicalWorkspacePath: scan.canonicalWorkspacePath,
       args: scan.args,
       env: scan.env,
@@ -799,6 +894,7 @@ export class WorkspaceGitOperationScheduler {
       killGraceMs: this.killGraceMs,
       maxStdoutBytes: scan.maxStdoutBytes,
       maxStderrBytes: scan.maxStderrBytes,
+      onProcessGroupId,
     });
     if (this.containerConcurrencyCap === null) {
       return runWithTimeout(scan.timeoutMs);
@@ -820,6 +916,18 @@ export class WorkspaceGitOperationScheduler {
       }
       await sleepAbortable(Math.min(CONTAINER_PERMIT_RETRY_MS, remainingMs), scan.controller.signal);
     }
+    let leaseReleased = false;
+    let pendingChildUpdate: Promise<void> = Promise.resolve();
+    const onProcessGroupId = (pgid: number) => {
+      pendingChildUpdate = pendingChildUpdate.then(async () => {
+        if (leaseReleased) return;
+        await this.updateContainerPermitChild(lease!, pgid, null);
+        if (leaseReleased) return;
+        const startedAtMs = await observedProcessStartedAt(pgid);
+        if (leaseReleased || startedAtMs === null) return;
+        await this.updateContainerPermitChild(lease!, pgid, new Date(startedAtMs).toISOString());
+      }).catch(() => {});
+    };
     try {
       if (scan.controller.signal.aborted) throw abortError(scan.workspaceHash);
       const remainingTimeoutMs = deadline - this.now();
@@ -830,8 +938,10 @@ export class WorkspaceGitOperationScheduler {
           { workspaceHash: scan.workspaceHash, containerConcurrencyCap: this.containerConcurrencyCap },
         );
       }
-      return await runWithTimeout(remainingTimeoutMs);
+      return await runWithTimeout(remainingTimeoutMs, onProcessGroupId);
     } finally {
+      leaseReleased = true;
+      await pendingChildUpdate;
       await this.releaseContainerPermit(lease);
     }
   }
@@ -841,26 +951,164 @@ export class WorkspaceGitOperationScheduler {
     if (cap === null) return null;
     await fs.mkdir(this.containerPermitDir, { recursive: true });
     const token = randomUUID();
-    const payload = JSON.stringify({ pid: process.pid, token, expiresAt: this.now() + ttlMs });
+    const record: ContainerGitPermitRecord = {
+      pid: process.pid,
+      hostHash: currentProcessSpaceHash(),
+      token,
+      expiresAt: this.now() + ttlMs,
+      childProcessGroupId: null,
+      childStartedAt: null,
+    };
+    const payload = JSON.stringify(record);
     const startOffset = Math.floor(Math.random() * cap);
     for (let i = 0; i < cap; i += 1) {
       const slotPath = path.join(this.containerPermitDir, `slot-${(startOffset + i) % cap}.lock`);
-      if (await this.tryCreatePermitFile(slotPath, payload)) {
-        return { slotPath, token };
-      }
-      const state = await this.inspectPermitSlot(slotPath);
-      if (state === "missing" || (state === "stale" && await this.reclaimStalePermitSlot(slotPath))) {
-        if (await this.tryCreatePermitFile(slotPath, payload)) {
-          return { slotPath, token };
+      const outcome = await this.withSlotMutex(slotPath, async () => {
+        const existing = await this.readPermitRecord(slotPath);
+        if (existing === "missing" || await this.canReclaimPermitRecord(slotPath, existing)) {
+          await writeFileAtomic(slotPath, payload);
+          return true;
         }
+        return false;
+      });
+      if (outcome.acquired && outcome.value) {
+        return { slotPath, token };
       }
     }
     return null;
   }
 
-  private async tryCreatePermitFile(slotPath: string, payload: string): Promise<boolean> {
+  private async updateContainerPermitChild(
+    lease: ContainerGitPermitLease,
+    childProcessGroupId: number,
+    childStartedAt: string | null,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < CONTAINER_PERMIT_RELEASE_RETRIES; attempt += 1) {
+      const outcome = await this.withSlotMutex(lease.slotPath, async () => {
+        const existing = await this.readPermitRecord(lease.slotPath);
+        if (existing === "missing" || !existing || existing.token !== lease.token) return;
+        const updated: ContainerGitPermitRecord = {
+          ...existing,
+          childProcessGroupId,
+          childStartedAt: childStartedAt ?? existing.childStartedAt,
+        };
+        await writeFileAtomic(lease.slotPath, JSON.stringify(updated));
+      });
+      if (outcome.acquired) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  private async releaseContainerPermit(lease: ContainerGitPermitLease): Promise<void> {
+    for (let attempt = 0; attempt < CONTAINER_PERMIT_RELEASE_RETRIES; attempt += 1) {
+      const outcome = await this.withSlotMutex(lease.slotPath, async () => {
+        const existing = await this.readPermitRecord(lease.slotPath);
+        if (existing === "missing" || !existing || existing.token !== lease.token) return;
+        await fs.unlink(lease.slotPath).catch(() => {});
+      });
+      if (outcome.acquired) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  private async readPermitRecord(slotPath: string): Promise<ContainerGitPermitRecord | "missing" | null> {
     try {
-      await fs.writeFile(slotPath, payload, { flag: "wx", encoding: "utf8" });
+      const raw = await fs.readFile(slotPath, "utf8");
+      return parseContainerPermitRecord(raw);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : null;
+    }
+  }
+
+  private async canReclaimPermitRecord(
+    slotPath: string,
+    record: ContainerGitPermitRecord | null,
+  ): Promise<boolean> {
+    if (!record) {
+      // Corrupt permit file written outside atomic rename; reclaim only after stale threshold.
+      const stat = await fs.stat(slotPath).catch(() => null);
+      return !stat || Date.now() - stat.mtimeMs > CONTAINER_PERMIT_MUTEX_STALE_MS;
+    }
+    if (!sameProcessSpace(record.hostHash)) {
+      return this.now() > record.expiresAt;
+    }
+    const ownerAlive = isLocalProcessAlive(record.pid);
+    if (ownerAlive) {
+      if (this.now() <= record.expiresAt) return false;
+      if (record.childProcessGroupId !== null && isProcessGroupAlive(record.childProcessGroupId)) {
+        return false;
+      }
+      return true;
+    }
+    // Owner Node process is dead in this PID namespace. Before reclaiming,
+    // prove any detached Git child process group is also gone (terminating
+    // verified orphaned groups cleanly without ever signaling a recycled PID).
+    const pgid = record.childProcessGroupId;
+    if (pgid === null) return true;
+    if (!isProcessGroupAlive(pgid)) return true;
+
+    const leaderAlive = isLocalProcessAlive(pgid);
+    let safeToSignal = !leaderAlive;
+    if (leaderAlive) {
+      const observedStartMs = await observedProcessStartedAt(pgid);
+      if (
+        record.childStartedAt !== null &&
+        observedStartMs !== null &&
+        processStartsDefinitelyDiffer(record.childStartedAt, new Date(observedStartMs))
+      ) {
+        // The PID was recycled by an unrelated process; never signal it.
+        return true;
+      }
+      safeToSignal = record.childStartedAt !== null && observedStartMs !== null;
+    }
+    if (!safeToSignal) {
+      // Cannot prove PID ownership; fail closed until permit expiry.
+      return this.now() > record.expiresAt;
+    }
+    const now = this.now();
+    if (record.killSignaledAt === undefined) {
+      const sigResult = signalProcessGroup(pgid, "SIGTERM");
+      if (sigResult === "gone") return true;
+      if (sigResult === "eperm") return now > record.expiresAt;
+      await writeFileAtomic(slotPath, JSON.stringify({ ...record, killSignaledAt: now }));
+      return false;
+    }
+    if (now - record.killSignaledAt >= this.killGraceMs) {
+      const sigResult = signalProcessGroup(pgid, "SIGKILL");
+      if (sigResult === "gone") return true;
+      if (sigResult === "eperm") return now > record.expiresAt;
+    }
+    return false;
+  }
+
+  private async withSlotMutex<T>(
+    slotPath: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }> {
+    const muPath = `${slotPath}.mu`;
+    const muToken = randomUUID();
+    const muPayload = JSON.stringify({
+      pid: process.pid,
+      hostHash: currentProcessSpaceHash(),
+      token: muToken,
+      expiresAt: Date.now() + CONTAINER_PERMIT_MUTEX_STALE_MS,
+    });
+    if (!(await this.tryCreateFileExclusive(muPath, muPayload))) {
+      await this.reapAbandonedMutex(muPath);
+      if (!(await this.tryCreateFileExclusive(muPath, muPayload))) {
+        return { acquired: false };
+      }
+    }
+    try {
+      return { acquired: true, value: await fn() };
+    } finally {
+      await this.releaseOwnedMutexFile(muPath, muToken);
+    }
+  }
+
+  private async tryCreateFileExclusive(filePath: string, payload: string): Promise<boolean> {
+    try {
+      await fs.writeFile(filePath, payload, { flag: "wx", encoding: "utf8" });
       return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -868,7 +1116,7 @@ export class WorkspaceGitOperationScheduler {
       if (code === "ENOENT") {
         await fs.mkdir(this.containerPermitDir, { recursive: true });
         try {
-          await fs.writeFile(slotPath, payload, { flag: "wx", encoding: "utf8" });
+          await fs.writeFile(filePath, payload, { flag: "wx", encoding: "utf8" });
           return true;
         } catch (retryError) {
           if ((retryError as NodeJS.ErrnoException).code === "EEXIST") return false;
@@ -879,57 +1127,60 @@ export class WorkspaceGitOperationScheduler {
     }
   }
 
-  private async inspectPermitSlot(slotPath: string): Promise<"missing" | "stale" | "live"> {
-    let raw: string;
+  private async releaseOwnedMutexFile(muPath: string, token: string): Promise<void> {
     try {
-      raw = await fs.readFile(slotPath, "utf8");
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "live";
+      const raw = await fs.readFile(muPath, "utf8");
+      const record = parseContainerPermitMutexRecord(raw);
+      if (!record || record.token !== token) return;
+      await fs.unlink(muPath);
+    } catch {
+      // Mutex already removed.
     }
-    const record = parseContainerPermitRecord(raw);
-    if (record) {
-      return !isLocalProcessAlive(record.pid) || this.now() > record.expiresAt ? "stale" : "live";
-    }
-    const stat = await fs.stat(slotPath).catch(() => null);
-    if (!stat) return "missing";
-    return Date.now() - stat.mtimeMs > CONTAINER_PERMIT_PARTIAL_WRITE_GRACE_MS ? "stale" : "live";
   }
 
-  private async reclaimStalePermitSlot(slotPath: string): Promise<boolean> {
-    const reclaimPath = `${slotPath}.reclaim`;
+  private async reapAbandonedMutex(muPath: string): Promise<void> {
+    const candidate = await this.inspectMutexForReap(muPath);
+    if (!candidate) return;
+    const reapPath = `${muPath}.reap`;
     try {
-      await fs.writeFile(reclaimPath, String(process.pid), { flag: "wx", encoding: "utf8" });
+      await fs.writeFile(reapPath, String(process.pid), { flag: "wx", encoding: "utf8" });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-        const stat = await fs.stat(reclaimPath).catch(() => null);
-        if (stat && Date.now() - stat.mtimeMs > CONTAINER_PERMIT_RECLAIM_STALE_MS) {
-          await fs.unlink(reclaimPath).catch(() => {});
+        const stat = await fs.stat(reapPath).catch(() => null);
+        if (stat && Date.now() - stat.mtimeMs > CONTAINER_PERMIT_REAP_STALE_MS) {
+          await fs.unlink(reapPath).catch(() => {});
         }
       }
-      return false;
+      return;
     }
     try {
-      const state = await this.inspectPermitSlot(slotPath);
-      if (state === "missing") return true;
-      if (state !== "stale") return false;
-      await fs.unlink(slotPath);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ENOENT";
+      const current = await this.inspectMutexForReap(muPath);
+      if (current && current.token === candidate.token) {
+        await fs.unlink(muPath).catch(() => {});
+      }
     } finally {
-      await fs.unlink(reclaimPath).catch(() => {});
+      await fs.unlink(reapPath).catch(() => {});
     }
   }
 
-  private async releaseContainerPermit(lease: ContainerGitPermitLease): Promise<void> {
+  private async inspectMutexForReap(muPath: string): Promise<{ token: string | null } | null> {
+    let raw: string;
     try {
-      const raw = await fs.readFile(lease.slotPath, "utf8");
-      const record = parseContainerPermitRecord(raw);
-      if (!record || record.token !== lease.token) return;
-      await fs.unlink(lease.slotPath);
+      raw = await fs.readFile(muPath, "utf8");
     } catch {
-      // Permit slot was already removed or reclaimed.
+      return null;
     }
+    const stat = await fs.stat(muPath).catch(() => null);
+    if (!stat) return null;
+    const record = parseContainerPermitMutexRecord(raw);
+    if (record) {
+      const ownerDead = sameProcessSpace(record.hostHash) && !isLocalProcessAlive(record.pid);
+      if (ownerDead || Date.now() > record.expiresAt) {
+        return { token: record.token };
+      }
+      return null;
+    }
+    return Date.now() - stat.mtimeMs > CONTAINER_PERMIT_MUTEX_STALE_MS ? { token: null } : null;
   }
 
   private finishSuccess(
