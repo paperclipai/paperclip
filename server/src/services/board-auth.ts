@@ -112,9 +112,9 @@ export function boardApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
       scopes: boardApiKeys.scopes,
       expiresAt: boardApiKeys.expiresAt,
       revokedAt: boardApiKeys.revokedAt,
-      user: sql<{ id: string; name: string | null; email: string | null } | null>`(select jsonb_build_object('id', ${authUsers.id}, 'name', ${authUsers.name}, 'email', ${authUsers.email}) from ${authUsers} where ${authUsers.id} = ${boardApiKeys.userId})`,
-      isInstanceAdmin: sql<boolean>`exists (select 1 from ${instanceUserRoles} where ${instanceUserRoles.userId} = ${boardApiKeys.userId} and ${instanceUserRoles.role} = 'instance_admin')`,
-      memberships: sql<Array<{ companyId: string; membershipRole: string | null; status: string }> | null>`(select coalesce(jsonb_agg(jsonb_build_object('companyId', ${companyMemberships.companyId}, 'membershipRole', ${companyMemberships.membershipRole}, 'status', ${companyMemberships.status})), '[]'::jsonb) from ${companyMemberships} where ${companyMemberships.principalType} = 'user' and ${companyMemberships.principalId} = ${boardApiKeys.userId} and ${companyMemberships.status} = 'active')`,
+      user: sql<{ id: string; name: string | null; email: string | null } | null>`(select jsonb_build_object('id', ${authUsers}."id", 'name', ${authUsers}."name", 'email', ${authUsers}."email") from ${authUsers} where ${authUsers}."id" = ${boardApiKeys}."user_id")`,
+      isInstanceAdmin: sql<boolean>`exists (select 1 from ${instanceUserRoles} where ${instanceUserRoles}."user_id" = ${boardApiKeys}."user_id" and ${instanceUserRoles}."role" = 'instance_admin')`,
+      memberships: sql<Array<{ companyId: string; membershipRole: string | null; status: string }> | null>`(select coalesce(jsonb_agg(jsonb_build_object('companyId', ${companyMemberships}."company_id", 'membershipRole', ${companyMemberships}."membership_role", 'status', ${companyMemberships}."status")), '[]'::jsonb) from ${companyMemberships} where ${companyMemberships}."principal_type" = 'user' and ${companyMemberships}."principal_id" = ${boardApiKeys}."user_id" and ${companyMemberships}."status" = 'active')`,
     })
     .from(boardApiKeys)
     .where(and(eq(boardApiKeys.keyHash, keyHash), isNull(boardApiKeys.revokedAt)));

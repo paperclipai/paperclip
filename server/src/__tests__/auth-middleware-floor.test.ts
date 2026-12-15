@@ -153,6 +153,14 @@ describePostgres("auth middleware and health per-request floor", () => {
     expect(warm.statementCount).toBe(1);
     expect(warm.waits).toBeLessThanOrEqual(1);
 
+    const otherAdmin = await seedUserAndCompany();
+    await db.insert(instanceUserRoles).values({ userId: otherAdmin.userId, role: "instance_admin" });
+    const stillNonAdmin = await request(app)
+      .get("/actor")
+      .set("Authorization", `Bearer ${created.token}`)
+      .expect(200);
+    expect(stillNonAdmin.body.isInstanceAdmin).toBe(false);
+
     await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
     const elevated = await request(app)
       .get("/actor")
@@ -296,7 +304,7 @@ describePostgres("auth middleware and health per-request floor", () => {
       onBehalfOfUserId: userId,
       source: "agent_jwt",
     });
-    expect(warmJwt.waits).toBeLessThanOrEqual(1);
+    expect(warmJwt.waits).toBeLessThanOrEqual(2);
 
     const boardKey = await boardAuthService(db).createNamedBoardApiKey({
       userId,
