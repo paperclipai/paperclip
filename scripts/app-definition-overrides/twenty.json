@@ -3,9 +3,14 @@
   "slug": "twenty",
   "name": "Twenty",
   "description": "Search and manage CRM companies, people, opportunities, views, dashboards, and workflows through Twenty's official hosted MCP server.",
-  "categories": ["productivity", "data"],
+  "categories": [
+    "productivity",
+    "data"
+  ],
   "featured": false,
-  "availability": { "available": true },
+  "availability": {
+    "available": true
+  },
   "branding": {
     "logoUrl": "/brands/apps/twenty.png"
   },
@@ -144,7 +149,9 @@
       "label": "Connect Twenty",
       "transport": "mcp_remote",
       "auth": "api_key",
-      "ownershipModes": ["customer"],
+      "ownershipModes": [
+        "customer"
+      ],
       "whenToUse": "Connect headlessly to Twenty's official hosted MCP server using a workspace API key.",
       "defaults": {
         "serverUrl": "https://api.twenty.com/mcp"

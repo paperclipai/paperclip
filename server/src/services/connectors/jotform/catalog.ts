@@ -48,7 +48,7 @@ export const jotformOperations = [
     "List forms owned by the connected Jotform account with optional offset, limit, and sort order.",
     "read",
     z.object({
-      offset: z.number().int().min(0).max(10_000).optional().describe("Zero-based pagination offset (default 0)."),
+      offset: z.number().int().min(0).optional().describe("Zero-based pagination offset (default 0)."),
       limit: z.number().int().min(1).max(100).optional().describe("Maximum forms to return (1-100, default 20)."),
       orderby: z.enum(["id", "username", "title", "status", "created_at", "updated_at", "new", "count"]).optional().describe("Field to order forms by."),
     }).strict(),
@@ -78,7 +78,7 @@ export const jotformOperations = [
     "read",
     z.object({
       formId: formIdSchema.describe("Numeric Jotform form ID."),
-      offset: z.number().int().min(0).max(10_000).optional().describe("Zero-based pagination offset (default 0)."),
+      offset: z.number().int().min(0).optional().describe("Zero-based pagination offset (default 0)."),
       limit: z.number().int().min(1).max(100).optional().describe("Maximum submissions to return (1-100, default 20)."),
       orderby: z.enum(["id", "created_at", "updated_at", "status"]).optional().describe("Field to order submissions by."),
     }).strict(),

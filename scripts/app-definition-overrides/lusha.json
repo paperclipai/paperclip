@@ -109,7 +109,8 @@
           "type": "password",
           "required": true,
           "placeholder": "Paste your Lusha API key",
-          "secret": true
+          "secret": true,
+          "helperMd": "Copy your Lusha API key from Dashboard -> API. Enrichment calls consume account credits based on your Lusha plan."
         }
       ],
       "keyPlacement": {

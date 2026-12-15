@@ -266,7 +266,11 @@ export function typeformClient(
             return built;
           });
         }
-        result = summarizeForm(await send("/forms", "POST", payload));
+        const createdForm = record(await send("/forms", "POST", payload));
+        if (typeof createdForm.id !== "string" || createdForm.id.trim().length === 0) {
+          throw failure(504, "typeform_outcome_unknown", "Typeform create form returned no record ID; outcome is unknown.");
+        }
+        result = summarizeForm(createdForm);
         break;
       }
       case "typeform_update_form_title": {
@@ -276,7 +280,11 @@ export function typeformClient(
         break;
       }
       case "typeform_create_workspace": {
-        result = summarizeWorkspace(await send("/workspaces", "POST", { name: args.name }));
+        const createdWorkspace = record(await send("/workspaces", "POST", { name: args.name }));
+        if (typeof createdWorkspace.id !== "string" || createdWorkspace.id.trim().length === 0) {
+          throw failure(504, "typeform_outcome_unknown", "Typeform create workspace returned no record ID; outcome is unknown.");
+        }
+        result = summarizeWorkspace(createdWorkspace);
         break;
       }
       default:

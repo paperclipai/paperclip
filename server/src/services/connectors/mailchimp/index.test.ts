@@ -215,4 +215,23 @@ describe("Mailchimp REST connector", () => {
       "https://us5.api.mailchimp.com/3.0/lists/a6d386148a/members?count=50&offset=10100",
     ]);
   });
+
+  it("returns mailchimp_outcome_unknown when create campaign returns empty or missing id", async () => {
+    const payload = {
+      listId: "a6d386148a",
+      subjectLine: "Update",
+      fromName: "Paperclip",
+      replyTo: "team@paperclip.ing",
+    };
+    const emptyClient = mailchimpClient(AUTH_HEADERS, vi.fn(async () => new Response("", { status: 200 })));
+    await expect(emptyClient.invoke("mailchimp_create_campaign", payload)).rejects.toMatchObject({
+      status: 504,
+      details: { code: "mailchimp_outcome_unknown" },
+    });
+    const missingIdClient = mailchimpClient(AUTH_HEADERS, vi.fn(async () => jsonResponse({})));
+    await expect(missingIdClient.invoke("mailchimp_create_campaign", payload)).rejects.toMatchObject({
+      status: 504,
+      details: { code: "mailchimp_outcome_unknown" },
+    });
+  });
 });

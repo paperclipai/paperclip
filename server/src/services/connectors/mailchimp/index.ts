@@ -249,14 +249,17 @@ export function mailchimpClient(
         };
         if (args.title !== undefined) settings.title = args.title;
         if (args.previewText !== undefined) settings.preview_text = args.previewText;
-        result = pick(
+        const createdCampaign = record(
           await send("/campaigns", "POST", {
             type: "regular",
             recipients: { list_id: args.listId },
             settings,
           }),
-          campaignFields,
         );
+        if (typeof createdCampaign.id !== "string" || createdCampaign.id.trim().length === 0) {
+          throw failure(504, "mailchimp_outcome_unknown", "Mailchimp create campaign returned no record ID; outcome is unknown.");
+        }
+        result = pick(createdCampaign, campaignFields);
         break;
       }
       case "mailchimp_set_campaign_content": {

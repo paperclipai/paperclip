@@ -42,7 +42,7 @@
           "required": true,
           "placeholder": "eyJ0eXAiOiJKV1QiLCJhbGciOi...",
           "secret": true,
-          "helperMd": "Generate an API token in MailerLite under Integrations → API."
+          "helperMd": "MailerLite API tokens grant account-level access to the MailerLite REST API until revoked."
         }
       ],
       "keyPlacement": {

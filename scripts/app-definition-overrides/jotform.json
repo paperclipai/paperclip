@@ -43,7 +43,7 @@
           "required": true,
           "placeholder": "Your Jotform API key",
           "secret": true,
-          "helperMd": "Create an API key under My Account -> API on jotform.com. Read Access keys support all read tools; Full Access is required for creating submissions."
+          "helperMd": "Create a Jotform API key under My Account -> API. Read Access supports all 7 read tools; Full Access is required for jotform_create_form_submission. Destructive form/submission deletion is excluded in v1."
         }
       ],
       "keyPlacement": {
@@ -56,5 +56,10 @@
         "docs": "https://api.jotform.com/docs/"
       }
     }
-  ]
+  ],
+  "agentInstructions": {
+    "id": "jotform-default-v1",
+    "version": 1,
+    "text": "Use Jotform to inspect forms, questions, account usage, and submissions, or submit new form entries:\n- Start with read-only tools (`jotform_get_user`, `jotform_get_usage`, `jotform_list_forms`, `jotform_get_form`, `jotform_list_form_questions`, `jotform_list_form_submissions`, `jotform_get_submission`) before creating submissions.\n- Always call `jotform_list_form_questions` before `jotform_create_form_submission` so you use exact question IDs/keys.\n- If `jotform_create_form_submission` fails or times out with `jotform_outcome_unknown`, inspect `jotform_list_form_submissions` before retrying to avoid duplicate submissions."
+  }
 }

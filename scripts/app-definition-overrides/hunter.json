@@ -44,7 +44,7 @@
           "required": true,
           "placeholder": "Your Hunter API key",
           "secret": true,
-          "helperMd": "Find or create an API key at https://hunter.io/api-keys."
+          "helperMd": "Hunter API keys grant access to the team's credits, leads, lists, and sequences until revoked."
         }
       ],
       "keyPlacement": {
@@ -206,5 +206,10 @@
       "Update-Sequence-Follow-Up",
       "Update-Webhook"
     ]
+  },
+  "agentInstructions": {
+    "id": "hunter-default-v1",
+    "version": 1,
+    "text": "Use Hunter to discover and verify professional emails, enrich companies/contacts, and manage leads and outreach sequences:\n- Start with zero-credit read tools (`Get-Account-Details`, `Get-Usage`, `Email-Count`, `List-Leads-Lists`, `List-Leads`, `List-Sequences`) to inspect credits and existing state before running credit-consuming lookups (`Domain-Search`, `Email-Finder`, `Email-Verifier`, `Reveal-Emails`).\n- Before retrying a failed creation call, check existing records to avoid duplicates: use `Lead-Exists` / `List-Leads` (or prefer `Create-Lead-If-Missing`) for leads, `List-Leads-Lists` for lead lists, `List-Company-Lists` for company lists, and `List-Sequences` for sequences.\n- Confirm target IDs and recipient lists before invoking destructive or outbound actions (`Start-Sequence`, `Add-Sequence-Recipients`, `Push-Leads-To-CRM`, `Delete-Lead`, `Bulk-Delete-Leads`)."
   }
 }

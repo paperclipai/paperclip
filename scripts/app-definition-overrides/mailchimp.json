@@ -46,7 +46,7 @@
           "required": true,
           "placeholder": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-us5",
           "secret": true,
-          "helperMd": "Create an API key in Mailchimp under Account -> Extras -> API keys. The data-center suffix (e.g. `-us5`) automatically routes requests to your regional Mailchimp server."
+          "helperMd": "Create a Mailchimp API key in Account -> Extras -> API keys (ending with your data-center suffix like -us5). Paperclip stores the key in its encrypted vault and derives the regional Mailchimp API endpoint automatically."
         }
       ],
       "keyPlacement": {

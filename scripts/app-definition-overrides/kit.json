@@ -43,7 +43,7 @@
           "required": true,
           "placeholder": "Your Kit V4 API key",
           "secret": true,
-          "helperMd": "Create a V4 API key under Settings -> Developer at https://app.kit.com/account_settings/developer_settings."
+          "helperMd": "Create a Kit V4 API key under Settings -> Developer. Paperclip invokes only reviewed read endpoints and subscriber/tag writes; destructive unsubscribe/deletion actions are excluded in v1."
         }
       ],
       "keyPlacement": {
@@ -56,5 +56,10 @@
         "docs": "https://developers.kit.com/v4"
       }
     }
-  ]
+  ],
+  "agentInstructions": {
+    "id": "kit-default-v1",
+    "version": 1,
+    "text": "Use Kit (ConvertKit) to inspect subscribers, tags, forms, sequences, and broadcasts, or upsert subscribers and manage tags:\n- Start with read-only tools (`kit_get_account`, `kit_list_subscribers`, `kit_get_subscriber`, `kit_list_tags`, `kit_list_forms`, `kit_list_sequences`, `kit_list_broadcasts`) before mutating subscriber or tag state.\n- If `kit_upsert_subscriber`, `kit_create_tag`, or `kit_tag_subscriber` fails or returns `kit_outcome_unknown`, check `kit_list_subscribers` or `kit_list_tags` before retrying to avoid duplicate tags or unintended updates."
+  }
 }

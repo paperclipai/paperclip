@@ -215,5 +215,16 @@ describe("Jotform REST connector", () => {
       status: 504,
       details: { code: "jotform_deadline_exceeded" },
     });
+
+    // Pagination beyond 10,000 offset succeeds
+    const seenUrls: string[] = [];
+    const paged = jotformClient({ APIKEY: secret }, async (input) => {
+      seenUrls.push(String(input));
+      return jsonResponse({ content: [{ id: "99999", form_id: "123", status: "ACTIVE" }] });
+    });
+    const laterPage = await paged.invoke("jotform_list_form_submissions", { formId: "123", offset: 15_000, limit: 50 });
+    expect(seenUrls[0]).toContain("offset=15000");
+    expect(seenUrls[0]).toContain("limit=50");
+    expect((laterPage as { count: number }).count).toBe(1);
   });
 });

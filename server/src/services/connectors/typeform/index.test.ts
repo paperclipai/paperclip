@@ -178,5 +178,28 @@ describe("Typeform REST connector", () => {
       vi.fn(async () => new Response("x".repeat(4 * 1024 * 1024 + 64), { status: 200, headers: { "Content-Type": "application/json" } })),
     );
     await expect(hugeClient.invoke("typeform_list_forms", {})).rejects.toThrow(/4 MiB/);
+
+    const emptyCreateClient = typeformClient({ Authorization: `Bearer ${token}` }, vi.fn(async () => new Response("", { status: 200 })));
+    await expect(emptyCreateClient.invoke("typeform_create_form", { title: "Demo" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "typeform_outcome_unknown" },
+    });
+    await expect(emptyCreateClient.invoke("typeform_create_workspace", { name: "Ops" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "typeform_outcome_unknown" },
+    });
+
+    const incompleteCreateClient = typeformClient(
+      { Authorization: `Bearer ${token}` },
+      vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })),
+    );
+    await expect(incompleteCreateClient.invoke("typeform_create_form", { title: "Demo" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "typeform_outcome_unknown" },
+    });
+    await expect(incompleteCreateClient.invoke("typeform_create_workspace", { name: "Ops" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "typeform_outcome_unknown" },
+    });
   });
 });
