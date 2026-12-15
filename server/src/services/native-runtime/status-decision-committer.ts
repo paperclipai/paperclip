@@ -2727,24 +2727,27 @@ export async function commitNativeStatusDecision(input: {
       }
     }
 
-    for (const [index, effect] of materialized.entries()) {
+    if (materialized.length > 0) {
+      const deliveredAt = new Date();
       await tx
         .insert(statusDecisionEffects)
-        .values({
-          companyId: input.companyId,
-          issueId: input.issueId,
-          decisionId: decisionRow.id,
-          ordinal: index + 1,
-          effectKind: effect.effectKind,
-          targetType: effect.targetType,
-          targetId: effect.targetId,
-          idempotencyKey: `native-status:${decisionRow.id}:${index + 1}`,
-          payload: effect.payload,
-          deliveryState: effect.deliveryState ?? "delivered",
-          attemptCount: 1,
-          deliveredAt: effect.deliveryState === "skipped" ? null : new Date(),
-          lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
-        })
+        .values(
+          materialized.map((effect, index) => ({
+            companyId: input.companyId,
+            issueId: input.issueId,
+            decisionId: decisionRow.id,
+            ordinal: index + 1,
+            effectKind: effect.effectKind,
+            targetType: effect.targetType,
+            targetId: effect.targetId,
+            idempotencyKey: `native-status:${decisionRow.id}:${index + 1}`,
+            payload: effect.payload,
+            deliveryState: effect.deliveryState ?? "delivered",
+            attemptCount: 1,
+            deliveredAt: effect.deliveryState === "skipped" ? null : deliveredAt,
+            lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
+          })),
+        )
         .onConflictDoNothing();
     }
     const shadowOnly = input.decision.effects.some(
@@ -2861,8 +2864,9 @@ export async function commitNativeStatusDecision(input: {
   });
 
   for (const publication of publications) publishActivity(publication);
-  for (const terminalRun of terminalRunsToEmit)
-    await emitAgentTaskRun(input.db, terminalRun);
+  if (terminalRunsToEmit.length > 0) {
+    await Promise.all(terminalRunsToEmit.map((terminalRun) => emitAgentTaskRun(input.db, terminalRun)));
+  }
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
   return committed;
