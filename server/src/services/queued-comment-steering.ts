@@ -73,7 +73,23 @@ async function resolveRemoteSteeringOwnerBootId(
  * uncertain (`steering_timeout`) so callers preserve the pending identity until
  * the saved acknowledgement settles it.
  */
-function toPeerSteeringError(reason: string | undefined): NativeSessionSteeringError {
+function toPeerSteeringError(
+  reason: string | undefined,
+  httpMeta?: { status?: number; errorCode?: string },
+): NativeSessionSteeringError {
+  if (reason === "http_error") {
+    const status = httpMeta?.status;
+    // Definite pre-handler rejections (4xx such as 401/404/413/429 nonce_cache_full,
+    // or 503 peer_ipc_unconfigured) never invoked the steering handler, so callers
+    // can safely release the reserved identity instead of stranding steering.
+    const definitePreHandlerRejection =
+      (typeof status === "number" && status >= 400 && status < 500) ||
+      (status === 503 && httpMeta?.errorCode === "peer_ipc_unconfigured");
+    if (definitePreHandlerRejection) {
+      return new NativeSessionSteeringError("steering_temporarily_unavailable", "The owning peer rejected the steering request before delivery.");
+    }
+    return new NativeSessionSteeringError("steering_timeout", "Steering delivery to the owning peer had an uncertain outcome.");
+  }
   switch (reason) {
     case "steering_unsupported":
       return new NativeSessionSteeringError("steering_unsupported", "This provider does not support same-turn steering.");
@@ -93,7 +109,6 @@ function toPeerSteeringError(reason: string | undefined): NativeSessionSteeringE
     case "steering_timeout":
     case "timeout":
     case "network_error":
-    case "http_error":
     default:
       return new NativeSessionSteeringError("steering_timeout", "Steering delivery to the owning peer had an uncertain outcome.");
   }
@@ -208,7 +223,7 @@ export async function deliverSteeredMessage(db: Db, input: {
       },
     );
     if (!sent.ok) {
-      throw toPeerSteeringError(sent.reason);
+      throw toPeerSteeringError(sent.reason, { status: sent.status, errorCode: sent.errorCode });
     }
     if (sent.result?.delivered && sent.result.steeredTurnId) {
       if (onAcknowledged) void Promise.resolve().then(onAcknowledged).catch(() => undefined);

@@ -9,6 +9,7 @@ import express from "express";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { createApp } from "../app.js";
+import { drainHttpRequestWork } from "../middleware/idle-admission.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -39,6 +40,7 @@ import {
   PEER_IPC_HEADERS,
   PEER_IPC_MESSAGE_PATH,
   PEER_IPC_PROTOCOL_VERSION,
+  registerPeerTopicHandler,
   resetPeerIpcForTests,
   resolveControllerCohortId,
   resolveControllerInternalUrl,
@@ -1089,6 +1091,79 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
       expect((droppedErr as NativeSessionSteeringError).code).toBe("steering_timeout");
       expect(steeringDeliveryIsUncertain(droppedErr, true)).toBe(true);
 
+      // Definite pre-handler HTTP rejection (429 nonce_cache_full) MUST NOT look uncertain
+      // so callers release the reserved identity instead of stranding future steering.
+      const reject429Server = await startNodeServer((_req, res) => {
+        res.statusCode = 429;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: false, error: "nonce_cache_full" }));
+      });
+      activeServers.push(reject429Server.server);
+      const reject429BootId = randomUUID();
+      await db.insert(controllerInstances).values({
+        bootId: reject429BootId,
+        processSpace: "reject429-space",
+        pid: 4243,
+        leaseExpiresAt: sql`now()`,
+        internalUrl: reject429Server.origin,
+        processRole: "worker",
+        cohortId: "cohort-1",
+      });
+      await db.update(heartbeatRuns).set({ controllerBootId: reject429BootId }).where(eq(heartbeatRuns.id, runId));
+      let rejected429Err: unknown;
+      try {
+        await deliverSteeredMessage(db, {
+          companyId,
+          runId,
+          messageId: randomUUID(),
+          message: "Rejected by full nonce cache",
+          identity: null,
+          peerIpc: peerA.peer,
+          localBootId: peerA.bootId,
+        });
+      } catch (err) {
+        rejected429Err = err;
+      }
+      expect(rejected429Err).toBeInstanceOf(NativeSessionSteeringError);
+      expect((rejected429Err as NativeSessionSteeringError).code).toBe("steering_temporarily_unavailable");
+      expect(steeringDeliveryIsUncertain(rejected429Err, true)).toBe(false);
+
+      // Post-handler 500 error MUST remain uncertain (steering_timeout).
+      const error500Server = await startNodeServer((_req, res) => {
+        res.statusCode = 500;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: false, error: "handler_failed" }));
+      });
+      activeServers.push(error500Server.server);
+      const error500BootId = randomUUID();
+      await db.insert(controllerInstances).values({
+        bootId: error500BootId,
+        processSpace: "error500-space",
+        pid: 4244,
+        leaseExpiresAt: sql`now()`,
+        internalUrl: error500Server.origin,
+        processRole: "worker",
+        cohortId: "cohort-1",
+      });
+      await db.update(heartbeatRuns).set({ controllerBootId: error500BootId }).where(eq(heartbeatRuns.id, runId));
+      let err500: unknown;
+      try {
+        await deliverSteeredMessage(db, {
+          companyId,
+          runId,
+          messageId: randomUUID(),
+          message: "Failed inside handler",
+          identity: null,
+          peerIpc: peerA.peer,
+          localBootId: peerA.bootId,
+        });
+      } catch (err) {
+        err500 = err;
+      }
+      expect(err500).toBeInstanceOf(NativeSessionSteeringError);
+      expect((err500 as NativeSessionSteeringError).code).toBe("steering_timeout");
+      expect(steeringDeliveryIsUncertain(err500, true)).toBe(true);
+
       // Definite pre-delivery failure (peer_not_found) stays steering_temporarily_unavailable (not uncertain).
       await db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
       let missingPeerErr: unknown;
@@ -1191,6 +1266,35 @@ dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Pos
           expect(sent.result).toMatchObject({ delivered: true, abortedAdapter: true });
         }
         expect(liveControl.controller.signal.aborted).toBe(true);
+
+        // Verify drainHttpRequestWork waits for an in-flight authenticated peer request before shutdown.
+        let enteredHandler!: () => void;
+        let releaseHandler!: () => void;
+        const handlerEntered = new Promise<void>((resolve) => { enteredHandler = resolve; });
+        const handlerReleased = new Promise<void>((resolve) => { releaseHandler = resolve; });
+        const unregisterSlow = registerPeerTopicHandler("slow-shutdown-check", async () => {
+          enteredHandler();
+          await handlerReleased;
+          return { drained: true };
+        });
+        try {
+          const inFlight = peerA.sendToPeer(db, workerBootId, "slow-shutdown-check", { check: 1 });
+          await handlerEntered;
+          let shutdownDrained = false;
+          const drainPromise = drainHttpRequestWork(app, AbortSignal.timeout(5_000)).then(() => {
+            shutdownDrained = true;
+          });
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          expect(shutdownDrained).toBe(false);
+          releaseHandler();
+          const slowResult = await inFlight;
+          expect(slowResult.ok).toBe(true);
+          await drainPromise;
+          expect(shutdownDrained).toBe(true);
+        } finally {
+          releaseHandler?.();
+          unregisterSlow();
+        }
       } finally {
         stopTaskDrain();
       }

@@ -558,12 +558,13 @@ export async function createApp(
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
-  // Authenticated internal peer-to-peer mesh endpoint. Mounted before
-  // idleAdmissionMiddleware and express.json() so a draining worker still
-  // receives peer Stop/control messages (peer-ipc tracks authenticated work
-  // via trackIdleWork) and verifies HMAC headers before reading raw bytes.
-  app.use(createPeerIpcRouter());
   app.use(idleAdmissionMiddleware);
+  // Authenticated internal peer-to-peer mesh endpoint. Mounted after
+  // idleAdmissionMiddleware (which allows POST /internal/peer/v1/messages
+  // through idle drain as a control request while tracking it for
+  // drainHttpRequestWork shutdown) and before express.json() so HMAC
+  // signatures are verified before reading raw body bytes.
+  app.use(createPeerIpcRouter());
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);

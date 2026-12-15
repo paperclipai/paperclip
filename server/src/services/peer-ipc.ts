@@ -72,7 +72,7 @@ export type PeerSendFailureReason =
 
 export type PeerSendResult<TResult = unknown> =
   | { ok: true; bootId: string; status: number; result?: TResult }
-  | { ok: false; bootId: string; reason: PeerSendFailureReason; status?: number; error?: string };
+  | { ok: false; bootId: string; reason: PeerSendFailureReason; status?: number; error?: string; errorCode?: string };
 
 export type PeerBroadcastFilter = {
   processRole?: ControllerProcessRole | ControllerProcessRole[];
@@ -827,11 +827,21 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
           invalidatePeerCache(db, peer.bootId);
         }
         const text = await response.text().catch(() => "");
+        let errorCode: string | undefined;
+        try {
+          const parsedErr = JSON.parse(text) as { error?: unknown };
+          if (typeof parsedErr?.error === "string" && parsedErr.error.length > 0) {
+            errorCode = parsedErr.error;
+          }
+        } catch {
+          // Non-JSON error body from an intermediary/proxy.
+        }
         return {
           ok: false,
           bootId: peer.bootId,
           reason: "http_error",
           status: response.status,
+          ...(errorCode ? { errorCode } : {}),
           error: text.slice(0, 200) || `HTTP ${response.status}`,
         };
       }
@@ -1113,9 +1123,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
   function createRouter(routerOptions: { path?: string } = {}): Router {
     const router = Router();
     const mountPath = routerOptions.path ?? PEER_IPC_MESSAGE_PATH;
-    router.all(mountPath, (req: Request, res: Response) => {
-      void handleVerifiedDispatch(req, res, false);
-    });
+    router.all(mountPath, (req: Request, res: Response) => handleVerifiedDispatch(req, res, false));
     return router;
   }
 
