@@ -1,5 +1,5 @@
 {
-  "id": "3ca79548-1706-49cf-a365-4fa313713c70",
+  "id": "a9ecb5f1-85ff-4cf1-add3-b58af4d1c260",
   "prevId": "88cad7ef-b0bb-475b-ad5c-a38e062cb09b",
   "version": "7",
   "dialect": "postgresql",
@@ -24158,6 +24158,24 @@
         "dispatch_lease_expires_at": {
           "name": "dispatch_lease_expires_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "internal_url": {
+          "name": "internal_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "process_role": {
+          "name": "process_role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cohort_id": {
+          "name": "cohort_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -69142,12 +69160,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'[]'::jsonb"
-        },
-        "credential_destinations": {
-          "name": "credential_destinations",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "health_status": {
           "name": "health_status",
