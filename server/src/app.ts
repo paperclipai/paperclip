@@ -1537,7 +1537,7 @@ export async function createApp(
     logger.error({ err }, "Failed to initialize plugin tool dispatcher");
   });
   const devWatcher = managedAutoInstallKeys !== null ? null : createPluginDevWatcher(
-    lifecycle,
+    pluginLifecycleManager(db, { loader, workerManager }),
     async (pluginId) =>
       (await pluginRegistry.getById(pluginId))?.packagePath ?? null,
     undefined,
