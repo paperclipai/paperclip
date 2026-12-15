@@ -27,6 +27,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
+import { readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
 
 const sqlStringList = (values: readonly string[]) =>
   sql.join(values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)), sql`, `);
@@ -422,6 +423,45 @@ function classifyBlockerCandidate(action: BlockerAction) {
   };
 }
 
+/**
+ * Restore holds whose saved files are permanently lost and that a fresh
+ * continuation of a newer run of the same task has already moved past.
+ *
+ * Such a hold has nothing left to restore. Its own remedy is to continue the
+ * task from its recorded work without those files, and the fresh continuation
+ * of the newer run does exactly that: it starts from the task's last save and
+ * never applies unverified files. Keeping the hold would withhold that
+ * continuation forever: it
+ * names the older run, so the continuation never owns it, and the older run
+ * is no longer the task's latest, so nothing else settles it.
+ * A hold a person took over, or one whose files may still be recovered,
+ * keeps blocking.
+ */
+async function supersededLostFilesHoldIds(db: Db, companyId: string, actions: readonly BlockerAction[]): Promise<Set<string>> {
+  const candidates = actions.filter((action) => !action.ownerUserId && classifyCandidateAction(action).isRestoreHold
+    && isGuid(action.evidence.runId ?? action.evidence.sourceRunId) && savedFilesUnrecoverable(readSystemRecovery(action.evidence)));
+  if (!candidates.length) return new Set();
+  const heldRunId = canonicalExecutionUuid(sql`coalesce(hold.evidence->>'runId', hold.evidence->>'sourceRunId')`);
+  const continuedRunId = canonicalExecutionUuid(sql`continued.evidence#>>'{freshContinuation,sourceRunId}'`);
+  const rows = await db.execute<{ id: string }>(sql`select hold.id from ${issueRecoveryActions} hold
+    join ${heartbeatRuns} held on held.company_id = hold.company_id and held.id = ${heldRunId}
+    where hold.company_id = ${companyId}
+      and hold.id in (${sql.join(candidates.map((action) => sql`${action.id}::uuid`), sql`, `)})
+      and exists (select 1 from ${issueRecoveryActions} continued
+        join ${heartbeatRuns} newer on newer.company_id = continued.company_id and newer.id = ${continuedRunId}
+        where continued.company_id = hold.company_id and continued.source_issue_id = hold.source_issue_id
+          and continued.id <> hold.id
+          and (newer.native_issue_id = hold.source_issue_id or newer.issue_id = hold.source_issue_id
+            or newer.context_snapshot->>'issueId' = hold.source_issue_id::text)
+          and (newer.created_at, newer.id) > (held.created_at, held.id))`);
+  return new Set([...rows].map((row) => row.id));
+}
+
+async function withoutSupersededLostFilesHolds(db: Db, companyId: string, actions: BlockerAction[]): Promise<BlockerAction[]> {
+  const superseded = await supersededLostFilesHoldIds(db, companyId, actions);
+  return superseded.size ? actions.filter((action) => !superseded.has(action.id)) : actions;
+}
+
 async function listExecutionOwnershipBlockers(
   db: Db,
   companyId: string,
@@ -626,7 +666,7 @@ export async function listExecutionBlockersForIssues(
   let chatBindingRows: Awaited<ReturnType<typeof loadChatBindings>>;
 
   if (options?.restoreHoldsOnly) {
-    const candidateActions = await loadCandidateRecoveryActions(true);
+    const candidateActions = await withoutSupersededLostFilesHolds(db, companyId, await loadCandidateRecoveryActions(true));
     if (!candidateActions.length) return result;
     const entries = candidateActions.map((action) => ({ action, meta: classifyBlockerCandidate(action) }));
     const toVerify = entries.filter((entry) => entry.meta.needsSqlVerification);
@@ -672,7 +712,7 @@ export async function listExecutionBlockersForIssues(
     chatBindingRows = fetchedChatBindings;
   } else {
     const [candidateActions, issueRows, ownershipByIssue] = await Promise.all([
-      loadCandidateRecoveryActions(false),
+      loadCandidateRecoveryActions(false).then((actions) => withoutSupersededLostFilesHolds(db, companyId, actions)),
       loadIssues(uniqueIds),
       options?.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, uniqueIds),
     ]);
