@@ -563,5 +563,24 @@ describe.skipIf(!support.supported)("task-workspace-access batching, query count
         { issueId, workspaceId: executionWorkspaceId },
       ),
     ).rejects.toThrow("Task workspace run identity is unavailable");
+
+    // Non-UUID workspaceId / projectWorkspaceId must still reject with 403 binding errors (not PG 22P02).
+    await expect(
+      assertTaskWorkspaceExecutionAccess(
+        db,
+        actor,
+        companyId,
+        { issueId, workspaceId: "not-a-uuid" },
+      ),
+    ).rejects.toThrow("Task workspace binding is unavailable");
+
+    await expect(
+      assertTaskWorkspaceExecutionAccess(
+        db,
+        actor,
+        companyId,
+        { issueId, projectWorkspaceId: "not-a-uuid" },
+      ),
+    ).rejects.toThrow("Task workspace source binding is unavailable");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

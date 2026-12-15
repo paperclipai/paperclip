@@ -149,6 +149,12 @@ export async function assertExecutionWorkspaceRecordAccess(
 }
 
 /** Authorize this task's selected execution inputs without classifying disk contents. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string | null | undefined): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
 export async function assertTaskWorkspaceExecutionAccess(
   db: Db | DbTransaction,
   actor: AuthorizationActor,
@@ -169,10 +175,7 @@ export async function assertTaskWorkspaceExecutionAccess(
     const rawPrefetchedWorkspaceId = parsedSelection
       ? parsedSelection.success && parsedSelection.data.kind === "existing" ? parsedSelection.data.workspaceId : null
       : input.workspaceId ?? null;
-    const prefetchedWorkspaceId =
-      rawPrefetchedWorkspaceId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawPrefetchedWorkspaceId)
-        ? rawPrefetchedWorkspaceId
-        : null;
+    const prefetchedWorkspaceId = isUuid(rawPrefetchedWorkspaceId) ? rawPrefetchedWorkspaceId : null;
 
     const [[task], [agent], [run], [workspace]] = await Promise.all([
       measureRunPhase("workspace.access.task_read", async () => db.select({
@@ -215,7 +218,7 @@ export async function assertTaskWorkspaceExecutionAccess(
         ? preliminarySelection.kind === "configured_source" ? preliminarySelection.projectWorkspaceId : workspace?.projectWorkspaceId ?? null
         : input.projectWorkspaceId ?? workspace?.projectWorkspaceId ?? task.projectWorkspaceId;
 
-    const [source] = selectedSourceId ? await measureRunPhase("workspace.access.source_read", async () => db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
+    const [source] = isUuid(selectedSourceId) ? await measureRunPhase("workspace.access.source_read", async () => db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
       .from(projectWorkspaces).where(and(eq(projectWorkspaces.id, selectedSourceId), eq(projectWorkspaces.companyId, companyId)))) : [];
 
     const projectIds = [...new Set([task.projectId, workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))];
