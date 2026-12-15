@@ -193,6 +193,47 @@ it.each(["missing", "routing"] as const)("removes stale remote authentication wh
   expect(readFileSync(join(f.remote, "config.toml"), "utf8")).toBe(readFileSync(join(f.root, "codex-home", "config.toml"), "utf8"));
 });
 
+it("rebuilds missing codex-home/skills during replacement-sandbox recovery without replacing runtime context", async () => {
+  const f = await filesystemFixture();
+  expect(existsSync(join(f.remote, "skills"))).toBe(false);
+  expect(existsSync(join(f.root, "codex-home", "skills", "test", "SKILL.md"))).toBe(true);
+  await stageRemoteLaunchAssets({ ...f.input, scope: "recovery" });
+  expect(existsSync(join(f.remote, "skills", "test", "SKILL.md"))).toBe(true);
+  expect(readFileSync(join(f.remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+  expect(statSync(join(f.remote, "skills", "test", "SKILL.md")).mode & 0o777).toBe(0o444);
+  expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
+});
+
+it("rebuilds missing codex-home/skills from runtimeContext with nested runtimeName and rewritten SKILL.md name when a replacement controller lacks the local skills tree", async () => {
+  const f = await filesystemFixture();
+  const nestedSkillRoot = join(f.root, "nested-skill-source");
+  mkdirSync(nestedSkillRoot, { recursive: true });
+  writeFileSync(join(nestedSkillRoot, "SKILL.md"), "---\nname: review\ndescription: Nested review skill\n---\n\nRun review checks.\n");
+  f.input.runtimeContext!.source.skills = [
+    ...f.input.runtimeContext!.source.skills,
+    {
+      ...f.input.runtimeContext!.source.skills[0]!,
+      key: "group/review",
+      runtimeName: "group/review--abc123",
+      bundle: {
+        ...f.input.runtimeContext!.source.skills[0]!.bundle,
+        rootPath: nestedSkillRoot,
+      },
+    },
+  ];
+  await releaseMaterializedNativeRuntimeSkills(join(f.root, "codex-home", "skills"));
+  expect(existsSync(join(f.root, "codex-home", "skills"))).toBe(false);
+  expect(existsSync(join(f.remote, "skills"))).toBe(false);
+  await stageRemoteLaunchAssets({ ...f.input, scope: "recovery" });
+  expect(existsSync(join(f.remote, "skills", "test", "SKILL.md"))).toBe(true);
+  expect(readFileSync(join(f.remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+  const nestedRecovered = readFileSync(join(f.remote, "skills", "group", "review--abc123", "SKILL.md"), "utf8");
+  expect(nestedRecovered).toContain('name: "group/review--abc123"');
+  expect(nestedRecovered).toContain("Run review checks.");
+  expect(statSync(join(f.remote, "skills", "group", "review--abc123", "SKILL.md")).mode & 0o777).toBe(0o444);
+  expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
+});
+
 describe("remote launch asset staging", () => {
   it("delivers the selected Codex skills to the same discoverable path used by explicit turn input", async () => {
     const f = await filesystemFixture();
@@ -432,5 +473,102 @@ describe("remote launch asset staging", () => {
     f.stageDirectory.mockRejectedValueOnce(new Error("context failure"));
     await expect(stageRemoteLaunchAssets(f.input)).rejects.toBe(failure);
     expect(f.stageDirectory).toHaveBeenCalledOnce();
+  });
+
+  it("parallelizes 25 multi-file skill uploads and overlaps codex skills with runtimeContext while preserving ordering invariants", async () => {
+    const f = await filesystemFixture();
+    f.input.runner.allowConcurrentSyncOperations = true;
+    const baseSkill = f.source.skills[0]!;
+    const skills: typeof f.source.skills = [];
+    for (let i = 0; i < 25; i += 1) {
+      const skillRoot = join(f.root, `bench-skill-${i}`);
+      mkdirSync(join(skillRoot, "scripts"), { recursive: true });
+      writeFileSync(
+        join(skillRoot, "SKILL.md"),
+        `---\nname: raw-${i}\ndescription: Skill ${i}\n---\nBody ${i}\n`,
+      );
+      writeFileSync(join(skillRoot, "scripts", "run.sh"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+      skills.push({
+        ...baseSkill,
+        key: `company/skill-${i}`,
+        runtimeName: i % 5 === 0 ? `group-${i}/skill-${i}` : `skill-${i}`,
+        bundle: { ...baseSkill.bundle, rootPath: skillRoot },
+      });
+    }
+    f.source.skills = skills;
+    f.input.runtimeContext!.target.skills = skills.map((skill, index) => ({
+      ...skill,
+      bundle: { ...skill.bundle, rootPath: `/session/filesystem/context/skills/${index}-digest` },
+    }));
+    await releaseMaterializedNativeRuntimeSkills(join(f.root, "codex-home", "skills"));
+    await prepareIsolatedCodexHome({ context: f.source, codexHome: join(f.root, "codex-home") });
+
+    let inFlightContextSkills = 0;
+    let maxInFlightContextSkills = 0;
+    let inFlightTotalDirs = 0;
+    let maxInFlightTotalDirs = 0;
+    let codexAndContextOverlapped = false;
+    let codexUploadInFlight = false;
+    let clearedAt = 0;
+    let configStagedAt = 0;
+    let lastContextSkillStagedAt = 0;
+    let manifestStagedAt = 0;
+    let caStagedAt = 0;
+    let seq = 0;
+    const batchFull = deferred();
+    const releaseBatch = deferred();
+
+    const realExecute = f.input.runner.execute;
+    f.input.runner.execute = vi.fn(async (cmd) => {
+      const res = await realExecute(cmd);
+      if (cmd.command === "node") clearedAt = ++seq;
+      return res;
+    });
+    f.input.stageDirectory = vi.fn(async ({ targetPath }) => {
+      inFlightTotalDirs += 1;
+      maxInFlightTotalDirs = Math.max(maxInFlightTotalDirs, inFlightTotalDirs);
+      const isCodexSkills = targetPath === join(f.remote, "skills");
+      const isContextSkill = targetPath.startsWith("/session/filesystem/context/skills/");
+      if (isCodexSkills) {
+        codexUploadInFlight = true;
+        if (inFlightContextSkills > 0) codexAndContextOverlapped = true;
+      }
+      if (isContextSkill) {
+        inFlightContextSkills += 1;
+        maxInFlightContextSkills = Math.max(maxInFlightContextSkills, inFlightContextSkills);
+        if (codexUploadInFlight) codexAndContextOverlapped = true;
+      }
+      if (inFlightContextSkills === 8 && codexUploadInFlight) {
+        batchFull.resolve();
+      }
+      if (isContextSkill || isCodexSkills) {
+        await releaseBatch.promise;
+      }
+      if (isCodexSkills) codexUploadInFlight = false;
+      if (isContextSkill) {
+        inFlightContextSkills -= 1;
+        lastContextSkillStagedAt = ++seq;
+      }
+      inFlightTotalDirs -= 1;
+    });
+    f.input.stageFile = vi.fn(async ({ targetPath }) => {
+      if (targetPath.endsWith("/config.toml")) configStagedAt = ++seq;
+      if (targetPath.endsWith("/runtime-context.json")) manifestStagedAt = ++seq;
+      if (targetPath.endsWith("/ca.pem")) caStagedAt = ++seq;
+    });
+
+    const pending = stageRemoteLaunchAssets(f.input);
+    await batchFull.promise;
+    releaseBatch.resolve();
+    await pending;
+
+    expect(maxInFlightContextSkills).toBe(8);
+    expect(maxInFlightTotalDirs).toBe(9);
+    expect(codexAndContextOverlapped).toBe(true);
+    expect(clearedAt).toBeGreaterThan(0);
+    expect(configStagedAt).toBeGreaterThan(clearedAt);
+    expect(manifestStagedAt).toBeGreaterThan(lastContextSkillStagedAt);
+    expect(caStagedAt).toBeGreaterThan(manifestStagedAt);
+    expect(f.input.stageDirectory).toHaveBeenCalledTimes(27);
   });
 });

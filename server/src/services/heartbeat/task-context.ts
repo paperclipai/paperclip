@@ -19,6 +19,7 @@ import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
 import { loadDashboardConversationGuidance } from "../responsibility-dashboard-guidance.js";
 import { loadStatusRefreshReminder, loadStatusUpdateGuidance } from "../responsibility-status-guidance.js";
+import { loadResponsibilityStandardsForIssueInTx } from "../coordination/responsibility-access.js";
 import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
@@ -217,6 +218,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     responsibilityStatusUpdateGuidanceResult,
     responsibilityDashboardGuidanceResult,
     responsibilityStatusReminderResult,
+    responsibilityStandardsGuidanceResult,
     conversationConfirmationsResult,
     taskPlanResult,
     standingChecksResult,
@@ -302,6 +304,28 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         agentId: agent.id,
       })
       : Promise.resolve(null),
+    experimentalInstanceSettings.enableResponsibilities === true &&
+      issueRef &&
+      issueContext &&
+      !isConversation(issueContext)
+      ? loadResponsibilityStandardsForIssueInTx(db, agent.companyId, issueRef.id, {
+          actorType: "agent",
+          actorId: agent.id,
+          userId: null,
+          agentId: agent.id,
+          isInstanceAdmin: false,
+          isLocalImplicit: false,
+        }).then((items) =>
+          items.length > 0
+            ? items
+                .map(
+                  (item) =>
+                    `<responsibility_standards title=${JSON.stringify(item.title)}>\n${item.standardsMarkdown.trim()}\n</responsibility_standards>`,
+                )
+                .join("\n\n")
+            : null,
+        )
+      : Promise.resolve(null),
     issueRef && isConversation(issueContext)
       ? getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : Promise.resolve(null),
@@ -329,6 +353,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const responsibilityStatusUpdateGuidance = unwrapSettled(responsibilityStatusUpdateGuidanceResult);
   const responsibilityDashboardGuidance = unwrapSettled(responsibilityDashboardGuidanceResult);
   const responsibilityStatusReminder = unwrapSettled(responsibilityStatusReminderResult);
+  const responsibilityStandardsGuidance = unwrapSettled(responsibilityStandardsGuidanceResult);
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
@@ -428,6 +453,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     responsibilityDashboardGuidance,
     // On other work under a responsibility this agent reports on: a short reminder to refresh its status.
     responsibilityStatusReminder,
+    responsibilityStandardsGuidance,
     conversationConfirmations,
     onboardingChat,
     onboardingStartingPoint: welcome?.startingPoint,

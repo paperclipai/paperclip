@@ -32,6 +32,7 @@ import {
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
+import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
@@ -450,30 +451,35 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     : Promise.resolve(null);
   // Approved skills from connected apps load beside company skills. A skill
   // that cannot load now is left out with a warning; it never fails the run.
-  const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
-    : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
-      .catch((error) => {
-        logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
-        return null;
-      });
-  const [preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity] = await withSlackPreparationScope(
+  let mcpSkillsPreparation!: Promise<Awaited<ReturnType<typeof resolveMcpConnectionSkillsForRun>>>;
+  const [preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity] = await withToolDiscoveryScope(
     db,
     { companyId: agent.companyId, agentId: agent.id, runId: run.id },
-    () => {
-      const skillsPreparation = (preconfiguredHome ? Promise.resolve([])
-        : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
-        .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
-      const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
-      const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
-        ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
-        : Promise.resolve(undefined);
-      return Promise.allSettled([
-        skillsPreparation,
-        assignmentsPreparation,
-        assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
-        agentIdentityPreparation,
-      ]);
-    },
+    () => withSlackPreparationScope(
+      db,
+      { companyId: agent.companyId, agentId: agent.id, runId: run.id },
+      () => {
+        mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
+          : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
+            .catch((error) => {
+              logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
+              return null;
+            });
+        const skillsPreparation = (preconfiguredHome ? Promise.resolve([])
+          : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
+          .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
+        const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
+        const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
+          ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
+          : Promise.resolve(undefined);
+        return Promise.allSettled([
+          skillsPreparation,
+          assignmentsPreparation,
+          assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
+          agentIdentityPreparation,
+        ]);
+      },
+    ),
   );
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
   if (preparedAssignments.status === "rejected") throw preparedAssignments.reason;

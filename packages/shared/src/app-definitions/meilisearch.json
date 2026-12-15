@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "slug": "meilisearch",
+  "name": "Meilisearch",
+  "description": "Search indexes, inspect documents and task status, and create indexes or upsert documents in Meilisearch Cloud.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/meilisearch.png"
+  },
+  "urlPatterns": [
+    "https://cloud.meilisearch.com/*",
+    "https://*.meilisearch.io/*"
+  ],
+  "docsUrl": "https://www.meilisearch.com/docs/reference/api/overview",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.meilisearch.com/docs/reference/api/overview",
+    "quarantineNewEntries": true,
+    "read": [
+      "meilisearch_get_version",
+      "meilisearch_list_indexes",
+      "meilisearch_get_index_stats",
+      "meilisearch_list_documents",
+      "meilisearch_search",
+      "meilisearch_list_tasks"
+    ],
+    "write": [
+      "meilisearch_create_index",
+      "meilisearch_add_documents"
+    ],
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "meilisearch-default-v1",
+    "version": 1,
+    "text": "Use Meilisearch read tools freely to inspect server version, indexes, index statistics, documents, search results, and recent task statuses. Before creating an index or adding/replacing documents, verify the target index UID and primary key so you do not overwrite unrelated records, and pass only non-secret document or query data. Because Meilisearch write operations are asynchronous and non-idempotent on timeouts, if a write fails or times out with an unknown outcome, inspect recent tasks before retrying to avoid duplicate writes."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Meilisearch API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Meilisearch Cloud project using its project host and an API key.",
+      "defaults": {
+        "serverUrl": "https://cloud.meilisearch.com"
+      },
+      "tenantFields": [
+        {
+          "key": "projectHost",
+          "label": "Meilisearch Cloud host",
+          "type": "text",
+          "required": true,
+          "placeholder": "ms-xxxx.nyc.meilisearch.io",
+          "helperMd": "Copy the project host URL (for example, ms-xxxx.nyc.meilisearch.io) from your Meilisearch Cloud project overview.",
+          "validation": {
+            "maxLength": 253
+          }
+        }
+      ],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Meilisearch API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter your Meilisearch Cloud API key",
+          "secret": true,
+          "helperMd": "Use a Search-only API key for read-only access or a scoped Admin API key from Meilisearch Cloud project settings."
+        }
+      ],
+      "guidanceMd": "Enter your Meilisearch Cloud project host (*.meilisearch.io) and API key. Paperclip verifies access with GET /version and defaults all 8 tools (6 read, 2 write) to Allowed; narrow write permissions anytime on Permissions.",
+      "warnings": [
+        "Use a Search-only API key if you only want read/search access, or a scoped Admin API key if agents should create indexes and upsert documents. Adding documents overwrites existing documents with matching primary keys."
+      ],
+      "consoleLinks": {
+        "keys": "https://cloud.meilisearch.com/",
+        "docs": "https://www.meilisearch.com/docs/reference/api/overview"
+      },
+      "riskTier": "S2",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and inspect Meilisearch Cloud indexes, documents, and tasks, and create indexes or upsert documents."
+      }
+    }
+  ]
+}

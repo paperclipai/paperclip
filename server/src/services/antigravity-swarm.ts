@@ -135,8 +135,21 @@ export async function loadAntigravitySwarmCommentMarkers(
   companyId: string,
   issueId: string,
 ): Promise<ReadonlySet<string>> {
+  const byIssue = await loadAntigravitySwarmCommentMarkersForIssues(db, companyId, [issueId]);
+  return byIssue.get(issueId) ?? new Set<string>();
+}
+
+export async function loadAntigravitySwarmCommentMarkersForIssues(
+  db: Db,
+  companyId: string,
+  issueIds: readonly string[],
+): Promise<Map<string, ReadonlySet<string>>> {
+  const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
+  const byIssue = new Map<string, Set<string>>();
+  if (uniqueIssueIds.length === 0) return byIssue;
   const rows = await db
     .select({
+      issueId: activityLog.entityId,
       actorId: activityLog.actorId,
       commentId: sql<string | null>`${activityLog.details} ->> 'commentId'`,
     })
@@ -145,18 +158,23 @@ export async function loadAntigravitySwarmCommentMarkers(
       and(
         eq(activityLog.companyId, companyId),
         eq(activityLog.entityType, "issue"),
-        eq(activityLog.entityId, issueId),
+        uniqueIssueIds.length === 1
+          ? eq(activityLog.entityId, uniqueIssueIds[0]!)
+          : inArray(activityLog.entityId, uniqueIssueIds),
         eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
         eq(activityLog.actorType, "user"),
       ),
     );
-  const markers = new Set<string>();
   for (const row of rows) {
-    if (row.commentId) {
-      markers.add(`${row.actorId}\0${row.commentId}`);
+    if (!row.commentId) continue;
+    let markers = byIssue.get(row.issueId);
+    if (!markers) {
+      markers = new Set<string>();
+      byIssue.set(row.issueId, markers);
     }
+    markers.add(`${row.actorId}\0${row.commentId}`);
   }
-  return markers;
+  return byIssue;
 }
 
 export function applyAntigravitySwarmMarkers<

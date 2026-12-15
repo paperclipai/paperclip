@@ -21,6 +21,7 @@ import { workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { readTaskDrain } from "./task-admission.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
+import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
@@ -36,7 +37,33 @@ const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 export type ExecutionProjectionPhase = "finalizations" | "queue_lines" | "predecessor_cleanup";
 type Run = ExecutionProjectionRunInput;
-type Coordinator = typeof nativeRunFinalizations.$inferSelect;
+type Coordinator = Pick<
+  typeof nativeRunFinalizations.$inferSelect,
+  | "runId"
+  | "issueId"
+  | "phase"
+  | "attempt"
+  | "leaseExpiresAt"
+  | "resultId"
+  | "decisionId"
+  | "failureCode"
+  | "failureDetail"
+  | "controlDeadlineAt"
+  | "nextAttemptAt"
+>;
+const coordinatorColumns = {
+  runId: nativeRunFinalizations.runId,
+  issueId: nativeRunFinalizations.issueId,
+  phase: nativeRunFinalizations.phase,
+  attempt: nativeRunFinalizations.attempt,
+  leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+  resultId: nativeRunFinalizations.resultId,
+  decisionId: nativeRunFinalizations.decisionId,
+  failureCode: nativeRunFinalizations.failureCode,
+  failureDetail: nativeRunFinalizations.failureDetail,
+  controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
+  nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+};
 type WaitingExternalProvider = "muse" | "openai_dot";
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -121,6 +148,7 @@ export async function executionProjectionsForRuns(
   const responseWaitRuns = runs.filter((run) => run.status === "succeeded"
     && run.resultJson?.finalizationReasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && issueIdOf(run));
   const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!))];
+  const runIdsText = runs.map((run) => run.id);
 
   // Wave 1: run every independent projection lookup in parallel instead of
   // serializing 7+ sequential database round-trips.
@@ -138,7 +166,7 @@ export async function executionProjectionsForRuns(
     responseWaitIssues,
   ] = await timePhase("finalizations", () => Promise.all([
     read(async () => db
-      .select()
+      .select(coordinatorColumns)
       .from(nativeRunFinalizations)
       .where(
         and(
@@ -180,6 +208,8 @@ export async function executionProjectionsForRuns(
               "escalated",
               "resolved",
             ]),
+            sql`(${issueRecoveryActions.evidence}->>'runId' = any(${sql.param(runIdsText)}::text[])
+              or ${issueRecoveryActions.evidence}->>'sourceRunId' = any(${sql.param(runIdsText)}::text[]))`,
           ),
         )
         .orderBy(desc(issueRecoveryActions.updatedAt)))
@@ -362,8 +392,19 @@ export async function executionProjectionsForRuns(
   ]);
 
   const settlingPredecessorKeys = new Set<string>();
+  const cleanupRequiredKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
     if (candidates.some((id) => pendingPredecessorIds.has(id))) settlingPredecessorKeys.add(runId);
+  }
+  for (const run of queuedRuns) {
+    const issueId = issueIdOf(run);
+    if (!issueId) continue;
+    const cleanupBlock = nativeSessionCleanupBlock({ companyId, issueId });
+    if (cleanupBlock === "operator_required") {
+      cleanupRequiredKeys.add(run.id);
+    } else if (cleanupBlock === "pending") {
+      settlingPredecessorKeys.add(run.id);
+    }
   }
 
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
@@ -397,6 +438,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        cleanupRequiredKeys.has(run.id),
       ),
     );
   }
@@ -427,6 +469,7 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  predecessorCleanupRequired = false,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -676,6 +719,12 @@ export function projectExecution(
       ? "The server is restarting for an update. This turn starts automatically on the replacement server."
       : "The server restarted and is finishing recovery. This turn starts automatically when recovery completes.";
     return set("queued", "Waiting for server restart");
+  }
+  if (run.status === "queued" && predecessorCleanupRequired) {
+    projection.cause = "previous_run_cleanup_required";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.";
+    return set("recovery_needed", "Previous run cleanup needs attention");
   }
   if (run.status === "queued" && waitingForPredecessor) {
     projection.cause = "previous_run_settling";

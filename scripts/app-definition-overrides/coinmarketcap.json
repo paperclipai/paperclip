@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "coinmarketcap",
+  "name": "CoinMarketCap",
+  "description": "Query live cryptocurrency prices, market cap listings, global market metrics, coin metadata, and price conversions via the CoinMarketCap Pro REST API.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/coinmarketcap.png"
+  },
+  "urlPatterns": [
+    "https://coinmarketcap.com/*",
+    "https://pro.coinmarketcap.com/*",
+    "https://pro-api.coinmarketcap.com/*"
+  ],
+  "docsUrl": "https://coinmarketcap.com/api/documentation/v1/",
+  "agentInstructions": {
+    "id": "coinmarketcap-default-v1",
+    "version": 1,
+    "text": "All CoinMarketCap tools are read-only. Use coinmarketcap_get_key_info (0 credits) to check remaining monthly credits and per-minute rate limits. Batch multiple tickers in a single coinmarketcap_get_quotes or coinmarketcap_get_metadata call using comma-separated symbols (e.g. 'BTC,ETH,SOL') instead of making separate calls per asset, and keep limit small in coinmarketcap_list_listings and coinmarketcap_list_map to conserve credits. Use coinmarketcap_get_global_metrics for aggregate market cap and dominance, and coinmarketcap_convert_price for currency conversions. If a call fails with 401/403, report that the API key is invalid or the CoinMarketCap plan does not include that endpoint; on 429 rate/credit limits, stop and report the limit rather than retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect CoinMarketCap",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect CoinMarketCap market data using your CoinMarketCap Pro API key (X-CMC_PRO_API_KEY).",
+      "defaults": {
+        "serverUrl": "https://pro-api.coinmarketcap.com/v1"
+      },
+      "guidanceMd": "Sign in to the CoinMarketCap Developer Portal (pro.coinmarketcap.com), copy your API key from the Overview dashboard, and paste it below. Paperclip stores the key in its encrypted vault and authenticates requests with the `X-CMC_PRO_API_KEY` header.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "CoinMarketCap API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your CoinMarketCap Pro API key",
+          "secret": true,
+          "helperMd": "Copy your CoinMarketCap Pro API key from https://pro.coinmarketcap.com/account. All connector actions are strictly read-only."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-CMC_PRO_API_KEY"
+      },
+      "consoleLinks": {
+        "keys": "https://pro.coinmarketcap.com/account",
+        "docs": "https://coinmarketcap.com/api/documentation/v1/"
+      }
+    }
+  ]
+}

@@ -458,6 +458,22 @@ it.each([true, false])("coordinates compact cards before first reveal and retain
   expect(container.querySelector('[data-testid="mock-editor"]')).toBe(editor);
 });
 
+it("reveals immediately on frame 0 on SPA navigation when history is already cached and fonts are ready", () => {
+  render(
+    <TaskChatThread
+      issueId="warm-cached-issue"
+      comments={createLongThreadComments()}
+      threadHeader={<h2>Cached task title</h2>}
+      initialHistoryPending={false}
+      preferImmediateReveal
+      onAdd={async () => {}}
+    />,
+  );
+  expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
+  expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
+  expect(container.textContent).toContain("Cached task title");
+});
+
 it.each([false, true])("waits for fonts but bounds a stalled request (stalled=%s)", async (stalled) => {
   const original = Object.getOwnPropertyDescriptor(document, "fonts");
   const fonts = { status: "loading" };

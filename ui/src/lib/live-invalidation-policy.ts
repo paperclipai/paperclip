@@ -59,8 +59,14 @@ export function isInboxMineLocation(pathname: string, search: string = ""): bool
 }
 
 /** Whether the route renders the shared `/decisions` attention feed query. */
-export function isAttentionFeedLocation(pathname: string): boolean {
-  return toCompanyRelativePath(pathname) === "/decisions";
+export function isAttentionFeedLocation(pathname: string, search: string = ""): boolean {
+  if (toCompanyRelativePath(pathname) !== "/decisions") return false;
+  if (!search) return true;
+  try {
+    return new URLSearchParams(search).get("folder") !== "history";
+  } catch {
+    return true;
+  }
 }
 
 /** Whether the route renders the shared `/issues?view=needs_attention` task index query. */
@@ -79,7 +85,7 @@ export function isAttentionTasksLocation(pathname: string, search: string = ""):
  * attention-affecting event.
  */
 export function isAttentionSurfaceLocation(pathname: string, search: string = ""): boolean {
-  if (isAttentionFeedLocation(pathname) || isAttentionTasksLocation(pathname, search)) {
+  if (isAttentionFeedLocation(pathname, search) || isAttentionTasksLocation(pathname, search)) {
     return true;
   }
   return toCompanyRelativePath(pathname).startsWith("/decisions/");
