@@ -116,6 +116,33 @@ test("nightly-only suites manifest excludes listed suites only in PR mode and re
     assert.ok(!prGeneral.selectedGeneralServerSuites.includes(sampleGeneralSuite));
     assert.deepEqual(prGeneral.excludedNightlySuites, [sampleGeneralSuite]);
 
+    // When a PR edits a nightly-only suite directly, PR mode retains that suite.
+    const prSelfChanged = dryRunJson(
+      ["--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1"],
+      { ...prEnv, PAPERCLIP_CI_CHANGED_FILES_JSON: JSON.stringify([sampleGeneralSuite]) },
+    );
+    assert.ok(prSelfChanged.selectedGeneralServerSuites.includes(sampleGeneralSuite));
+    assert.deepEqual(prSelfChanged.excludedNightlySuites, []);
+
+    // When a PR edits a source file imported within 2 hops of a nightly-only suite
+    // (e.g. remote-workspace-snapshot-storage.ts -> remote-workspaces.ts -> remote-workspaces.integration.test.ts),
+    // that affected nightly suite is retained while unrelated nightly suites stay excluded.
+    const prAffected = dryRunJson(
+      ["--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1"],
+      {
+        GITHUB_WORKFLOW: "PR",
+        PAPERCLIP_CI_CHANGED_FILES_JSON: JSON.stringify(["server/src/services/remote-workspace-snapshot-storage.ts"]),
+      },
+    );
+    assert.ok(
+      prAffected.selectedGeneralServerSuites.includes("server/src/services/remote-workspaces.integration.test.ts"),
+      "expected remote-workspaces.integration.test.ts to be retained when remote-workspace-snapshot-storage.ts changes",
+    );
+    assert.ok(
+      prAffected.excludedNightlySuites.includes("server/src/__tests__/agent-chat-messages.test.ts"),
+      "expected unrelated nightly suites to remain excluded in PR mode",
+    );
+
     const prSerialized = dryRunJson(["--mode", "serialized", "--shard-index", "0", "--shard-count", "1"], prEnv);
     assert.ok(!prSerialized.selectedSerializedSuites.includes(sampleSerializedSuite));
     assert.equal(prSerialized.serializedSuiteCount, fullSerialized.serializedSuiteCount - 1);

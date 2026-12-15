@@ -37,11 +37,12 @@ export function refineTestPlan({
         assert.ok(graph, `Missing project graph: ${project}`);
         const inventory = new Set(graph.inventory);
         const affected = new Set(graph.selected);
+        const directlyRelated = new Set([...(graph.related ?? []), ...(graph.inputRelated ?? [])]);
         for (const file of files) {
           assert.ok(inventory.has(file), `Runner/Vitest inventory disagreement: ${file}`);
           assert.ok(!projectByFile.has(file), `Ambiguous owner: ${file}`);
           projectByFile.set(file, project);
-          if (affected.has(file) && !excludedSuites.has(file)) selected.push(file);
+          if (affected.has(file) && (!excludedSuites.has(file) || directlyRelated.has(file))) selected.push(file);
         }
       }
       const partitions = partitionSelection([...projectByFile.keys()], selected, original.length, durations[group]);

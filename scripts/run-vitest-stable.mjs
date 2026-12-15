@@ -9,8 +9,10 @@ import { invocationEnv } from "./ci-profile/record.mjs";
 import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
 import {
   PR_WORKFLOW_NAME,
+  affectedNightlySuites,
   isNightlyExclusionEnabled,
   loadNightlyOnlySuites,
+  parseChangedFilesFromEnv,
   resolveNightlyOnlySuitesPath,
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
@@ -152,7 +154,17 @@ try {
   fail(error.message);
 }
 const nightlyExclusionActive = isNightlyExclusionEnabled();
-const activeNightlyOnlySuites = nightlyExclusionActive ? allNightlyOnlySuites : new Set();
+const changedFilesForNightlyRetention = nightlyExclusionActive ? parseChangedFilesFromEnv() : [];
+const retainedNightlyOnlySuites = nightlyExclusionActive
+  ? affectedNightlySuites({
+      repoRoot,
+      nightlySuites: allNightlyOnlySuites,
+      changedFiles: changedFilesForNightlyRetention,
+    })
+  : new Set();
+const activeNightlyOnlySuites = nightlyExclusionActive
+  ? new Set([...allNightlyOnlySuites].filter((suite) => !retainedNightlyOnlySuites.has(suite)))
+  : new Set();
 
 function activeNativeRunnerSuites() {
   return nativeRunnerSuites.filter((file) => !activeNightlyOnlySuites.has(file));
