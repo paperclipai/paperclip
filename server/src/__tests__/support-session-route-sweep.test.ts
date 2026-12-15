@@ -1,0 +1,213 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import express from "express";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  activityLog, agentRuntimeState, agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, executionWorkspaces,
+  heartbeatRunEvents, heartbeatRuns, issues, projects, workspaceOperations,
+} from "@paperclipai/db";
+import { createApp } from "../app.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>(),
+  runsThatUsedGoogleWorkspace: async (_db: unknown, _companyId: string, ids: string[]) => new Set(ids.filter((id) => googleRunIds.has(id))),
+}));
+// The header stands in for the marker that Cloud puts on a support session.
+vi.mock("../middleware/auth.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../middleware/auth.js")>();
+  return {
+    ...actual,
+    actorMiddleware: (...args: Parameters<typeof actual.actorMiddleware>): express.RequestHandler => {
+      const resolve = actual.actorMiddleware(...args);
+      return (req, res, next) => void resolve(req, res, (error?: unknown) => {
+        if (req.actor?.type === "board") {
+          req.actor = { ...req.actor, source: "cloud_tenant", isInstanceAdmin: true, ...(req.get("x-test-support") ? { supportSession: true } : {}) };
+        }
+        next(error);
+      });
+    },
+  };
+});
+
+const embedded = await getEmbeddedPostgresTestSupport();
+const describePostgres = embedded.supported ? describe : describe.skip;
+
+/** Text that only a run which used Google Workspace wrote down. */
+const QUOTE = "Reply to the bank";
+
+type Layer = { route?: { path: string | string[]; methods: Record<string, boolean> }; handle: unknown };
+
+/** Every GET path that the app registered, with the prefixes of the routers it sits in. */
+function registeredGetPaths(root: unknown, prefixOf: Map<unknown, string>, prefix = ""): string[] {
+  return ((root as { stack?: Layer[] }).stack ?? []).flatMap((layer) => {
+    if (layer.route) return layer.route.methods.get ? [layer.route.path].flat().map((path) => prefix + path) : [];
+    return registeredGetPaths(layer.handle, prefixOf, prefix + (prefixOf.get(layer.handle) ?? ""));
+  });
+}
+
+describePostgres("every GET route and a Paperclip support session", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let directory: string;
+  let app: express.Express;
+  let server: Server;
+  let origin = "";
+  const prefixOf = new Map<unknown, string>();
+  const networkFetch = globalThis.fetch;
+  const userId = randomUUID();
+  const ids: Record<string, string> = {};
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("support-session-route-sweep-");
+    db = createDb(database.connectionString);
+    directory = await mkdtemp(join(tmpdir(), "support-session-route-sweep-"));
+    vi.stubEnv("PAPERCLIP_HOME", directory);
+    // A route under test never reaches another host.
+    vi.stubGlobal("fetch", async () => { throw new Error("offline"); });
+    const routers = (express.Router as unknown as { prototype: { use: (...args: unknown[]) => unknown } }).prototype;
+    const use = routers.use;
+    const recording = vi.spyOn(routers, "use").mockImplementation(function (this: unknown, ...args: unknown[]) {
+      if (typeof args[0] === "string") for (const handler of args.slice(1)) prefixOf.set(handler, args[0] === "/" ? "" : args[0]);
+      return use.apply(this, args);
+    });
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    app = await createApp(db, {
+      uiMode: "none", serverPort: 0, bindHost: "127.0.0.1", allowedHostnames: [],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true,
+      companyDeletionEnabled: false, managedPluginAutoInstall: [],
+      storageService: createStorageService(createLocalDiskStorageProvider(join(directory, "storage"))),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async () => ({ session: { id: "session", userId }, user: { id: userId, name: "Operator", email: `${userId}@example.test` } }) as never,
+    }) as unknown as express.Express;
+    recording.mockRestore();
+    await app.locals.bundledPluginsStartup;
+    server = app.listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    await seed();
+  }, 120_000);
+
+  afterAll(async () => {
+    server?.closeAllConnections();
+    await new Promise((resolve) => server ? server.close(resolve) : resolve(null));
+    await app?.locals.paperclipShutdown?.();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await db?.$client.end();
+    await database?.cleanup();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  async function seed() {
+    const [company] = await db.insert(companies).values({ name: "Sweep", issuePrefix: "SWP" }).returning();
+    const companyId = company!.id;
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Inbox agent", role: "engineer", status: "error", errorReason: QUOTE,
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+    const agentId = agent!.id;
+    const [project] = await db.insert(projects).values({ companyId, name: "Inbox" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, projectId: project!.id, title: "Check the inbox", identifier: "SWP-1", issueNumber: 1,
+      status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId }).returning();
+    const issueId = issue!.id;
+    const content = { error: QUOTE, nextAction: QUOTE, livenessReason: QUOTE, stdoutExcerpt: QUOTE, stderrExcerpt: QUOTE,
+      resultJson: { summary: QUOTE, result: QUOTE, message: QUOTE, failureCause: QUOTE },
+      contextSnapshot: { issueId, prompt: QUOTE, paperclipContinuationSummary: QUOTE } };
+    const [failed, running] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId, issueId, scopeKind: "issue", invocationSource: "assignment", status: "failed", responsibleUserId: userId,
+        startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000), ...content },
+      { companyId, agentId, issueId, scopeKind: "issue", invocationSource: "assignment", status: "running", responsibleUserId: userId,
+        startedAt: new Date(), ...content },
+    ]).returning();
+    for (const run of [failed!, running!]) {
+      googleRunIds.add(run.id);
+      await db.insert(heartbeatRunEvents).values([
+        { companyId, agentId, runId: run.id, seq: 1, eventType: "message", stream: "stdout", message: QUOTE, payload: { text: QUOTE } },
+        { companyId, agentId, runId: run.id, seq: 2, eventType: "lifecycle", message: `Bounded retry exhausted: ${QUOTE}` },
+      ]);
+      for (const actor of [{ actorType: "agent", actorId: agentId, agentId }, { actorType: "user", actorId: userId }]) {
+        await db.insert(activityLog).values({ companyId, ...actor, runId: run.id, action: "tool_gateway.call_allowed", entityType: "issue",
+          entityId: issueId, details: { tool: "gmail", argumentsSummary: { summary: QUOTE } } });
+      }
+    }
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, projectId: project!.id, name: "Inbox",
+      mode: "isolated_workspace", strategyType: "git_worktree" }).returning();
+    const [operation] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspace!.id, heartbeatRunId: failed!.id, issueId,
+      phase: "workspace_provision", status: "failed", command: QUOTE, stdoutExcerpt: QUOTE, stderrExcerpt: QUOTE }).returning();
+    await db.insert(agentRuntimeState).values({ agentId, companyId, adapterType: "process", lastRunId: failed!.id, lastRunStatus: "failed",
+      lastError: QUOTE, stateJson: { note: QUOTE } });
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "process", taskKey: issueId, lastRunId: failed!.id,
+      lastError: QUOTE, goalJson: { objective: QUOTE, lastReason: QUOTE }, sessionParamsJson: { note: QUOTE } });
+    await db.update(issues).set({ executionRunId: running!.id }).where(eq(issues.id, issueId));
+    Object.assign(ids, { companies: companyId, agents: agentId, issues: issueId, projects: project!.id, users: userId,
+      "heartbeat-runs": failed!.id, runs: failed!.id, "execution-workspaces": workspace!.id, "workspace-operations": operation!.id });
+  }
+
+  /** The path with each parameter filled from the segment before it, or null when the fixture has no such record. */
+  function filled(path: string): string | null {
+    const segments = path.split("/");
+    const values = segments.map((segment, index) => {
+      if (!segment.includes(":") && !/[*{(]/.test(segment)) return segment;
+      return segment === ":companyId" ? ids.companies : /^:[A-Za-z]+$/.test(segment) ? ids[segments[index - 1]!] : undefined;
+    });
+    return values.every((value) => value !== undefined) ? values.join("/") : null;
+  }
+
+  /** What a path returns, plain and with the filters that some lists need before they show every row. */
+  async function read(path: string, support: boolean): Promise<string> {
+    const filters = [`companyId=${ids.companies}`, `ids=${ids.issues}`, "all=true", "actorScope=all"];
+    return (await Promise.all(["", ...filters].map((query) => readOnce(`${path}?${query}`, support)))).join("\n");
+  }
+
+  async function readOnce(path: string, support: boolean): Promise<string> {
+    const abort = AbortSignal.timeout(5_000);
+    let text = "";
+    try {
+      const response = await networkFetch(`${origin}${path}`, { signal: abort, headers: support ? { "x-test-support": "1" } : {} });
+      // An event stream never ends by itself, so keep what arrived before the limit.
+      for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) text += chunk;
+    } catch (error) {
+      if (!abort.aborted) throw error;
+    }
+    return text;
+  }
+
+  it("shows the owner what a Google Workspace run wrote, and a support session none of it", async () => {
+    const paths = [...new Set(registeredGetPaths((app as unknown as { router: unknown }).router, prefixOf))];
+    // Reading the routes from the app is what makes a new route join this test.
+    expect(paths.length).toBeGreaterThan(500);
+    const targets = paths.filter((path) => path.includes(":") || path.startsWith("/api/")).flatMap((path) => {
+      const target = filled(path);
+      return target ? [{ path, target }] : [];
+    });
+    const shownToOwner: string[] = [];
+    const shownToSupport: string[] = [];
+    const queue = [...targets];
+    await Promise.all(Array.from({ length: 6 }, async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        if ((await read(next.target, false)).includes(QUOTE)) shownToOwner.push(next.path);
+        if ((await read(next.target, true)).includes(QUOTE)) shownToSupport.push(next.path);
+      }
+    }));
+    // These prove that the fixture and the filled paths reach the content.
+    expect(shownToOwner.sort()).toEqual(expect.arrayContaining([
+      "/api/agents/:id", "/api/agents/:id/runtime-state", "/api/agents/:id/task-sessions", "/api/companies/:companyId/activity",
+      "/api/companies/:companyId/agents", "/api/companies/:companyId/attention", "/api/companies/:companyId/audit/agent-actions",
+      "/api/companies/:companyId/heartbeat-runs", "/api/companies/:companyId/inbox/mine", "/api/companies/:companyId/issues",
+      "/api/companies/:companyId/live-runs",
+      "/api/execution-workspaces/:id/workspace-operations", "/api/heartbeat-runs/:runId", "/api/heartbeat-runs/:runId/events",
+      "/api/heartbeat-runs/:runId/workspace-operations", "/api/issues/:id/activity",
+      "/api/issues/:id/runs", "/api/issues/:issueId/active-run", "/api/issues/:issueId/execution", "/api/issues/:issueId/live-runs",
+      "/api/issues/:ref/chat-bootstrap",
+    ]));
+    expect(shownToSupport.sort()).toEqual([]);
+  }, 180_000);
+});
