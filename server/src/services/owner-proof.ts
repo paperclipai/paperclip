@@ -47,10 +47,14 @@ export type LocalOwnerStamp = {
   processGroupStartedAt?: string | null;
   /**
    * True when the owner ran inside an isolated container/PID namespace whose
-   * clean stop or container-level fencing destroys the PID namespace and every
-   * child process group inside it. Defaults to absent/false (fail-closed) so
-   * bare-metal/shared-host records with `processGroupId` never rely on
-   * cross-space controller-instance proofs.
+   * teardown destroys every child process group inside it.
+   *
+   * Defaults to absent/false (fail-closed) so bare-metal/shared-host records
+   * with `processGroupId` never rely on cross-space controller-instance proofs.
+   * Even when true, a cross-space `processGroupId` stamp only accepts
+   * `controller_stopped`/`controller_fenced` when either the stamped owner was
+   * PID 1 of that isolated PID namespace (so its exit destroys the namespace)
+   * or `probe.processSpaceStopped` proves the entire PID namespace stopped.
    */
   isolatedPidNamespace?: boolean | null;
   /** The platform deployment that ran the owner, when the platform names one. */
@@ -155,6 +159,13 @@ export type ProcessProbe = {
   deployment?: { worker: WorkspaceWorker; exclusiveVolume: boolean; volumeId?: string | null } | null;
   /** The lease state of another server boot (controller_instances), when this server can read it. */
   controllerInstance?: (bootId: string, touchedAt: Date | null) => Promise<ControllerInstanceState | null>;
+  /**
+   * Positive proof that an entire isolated PID namespace (container) has stopped,
+   * destroying every sibling process and detached child process group inside it
+   * (for example, a verified platform `WorkspaceWorkerStopProof` or container
+   * teardown receipt). Required for non-PID-1 stamps that carry `processGroupId`.
+   */
+  processSpaceStopped?: (processSpace: string, stamp: LocalOwnerStamp) => Promise<boolean>;
   /** Report without changing any lease row (a read-only reconciliation pass). */
   readOnly?: boolean;
 };
@@ -257,14 +268,32 @@ export async function proveOwnerGone(
 
 async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe): Promise<OwnerProof> {
   const proof = await proveLocalProcessGone(stamp, probe);
-  const canUseControllerProof = validPid(stamp.processGroupId ?? null)
-    ? stamp.isolatedPidNamespace === true && CONFIRMED_CROSS_SPACE_REASONS.has(proof.reason)
-    : CROSS_SPACE_REASONS.has(proof.reason) || (stamp.requireRecordedProcessSpace === true && proof.reason === "process_space_unrecorded");
-  if (proof.verdict !== "unprovable" || !canUseControllerProof || !stamp.bootId || !probe.controllerInstance) return proof;
-  // Another host or PID space: the owner's server boot answers through its lease. A record with a
-  // recorded process group qualifies only when the stamp explicitly attests an isolated PID
-  // namespace (where container stop or fencing destroys every child group inside that namespace)
-  // and this prover confirmed a different host or PID space.
+  if (proof.verdict !== "unprovable" || !stamp.bootId || !probe.controllerInstance) return proof;
+  const hasProcessGroup = validPid(stamp.processGroupId ?? null);
+  if (hasProcessGroup) {
+    if (stamp.isolatedPidNamespace !== true || !CONFIRMED_CROSS_SPACE_REASONS.has(proof.reason) || !stamp.processSpace) {
+      return proof;
+    }
+    // A per-worker stop or fence inside a multi-worker container (pid > 1) does not
+    // tear down the container's PID namespace, so detached child groups can survive
+    // alongside sibling workers. Require either PID 1 exit (kernel tears down the
+    // isolated PID namespace atomically) or explicit namespace-stop proof.
+    let namespaceStopped = stamp.pid === 1;
+    if (!namespaceStopped && probe.processSpaceStopped) {
+      try {
+        namespaceStopped = (await probe.processSpaceStopped(stamp.processSpace, stamp)) === true;
+      } catch {
+        namespaceStopped = false;
+      }
+    }
+    if (!namespaceStopped) return proof;
+  } else if (
+    !CROSS_SPACE_REASONS.has(proof.reason)
+    && !(stamp.requireRecordedProcessSpace === true && proof.reason === "process_space_unrecorded")
+  ) {
+    return proof;
+  }
+  // Another host or PID space: the owner's server boot answers through its lease.
   const touchedAtMs = stamp.touchedAt ? Date.parse(stamp.touchedAt) : Number.NaN;
   const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
   const instance = await probe.controllerInstance(stamp.bootId, touchedAt);

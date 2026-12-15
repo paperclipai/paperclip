@@ -330,7 +330,7 @@ describe("proveOwnerGone: cross-container isolatedPidNamespace opt-in vs bare-me
     host: "old-container",
     processSpace: "old-container-space",
     bootId: "old-container-boot",
-    pid: 4242,
+    pid: 1,
     processGroupId: 4242,
     touchedAt: "2026-11-07T09:50:00.000Z",
     ...overrides,
@@ -344,15 +344,17 @@ describe("proveOwnerGone: cross-container isolatedPidNamespace opt-in vs bare-me
 
   it.each([undefined, null, false])("preserves bare-metal fail-closed unprovable when processGroupId is set and isolatedPidNamespace is %s", async isolatedPidNamespace => {
     const controllerInstance = vi.fn(async () => "stopped" as const);
+    const processSpaceStopped = vi.fn(async () => true);
     expect(await proveOwnerGone(
       crossContainerStamp({ isolatedPidNamespace }),
-      newContainerProbe({ controllerInstance }),
+      newContainerProbe({ controllerInstance, processSpaceStopped }),
     )).toEqual({ verdict: "unprovable", reason: "different_host" });
     expect(await proveOwnerGone(
       crossContainerStamp({ host: "same-host", isolatedPidNamespace }),
-      newContainerProbe({ host: "same-host", controllerInstance }),
+      newContainerProbe({ host: "same-host", controllerInstance, processSpaceStopped }),
     )).toEqual({ verdict: "unprovable", reason: "different_process_space" });
     expect(controllerInstance).not.toHaveBeenCalled();
+    expect(processSpaceStopped).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -360,13 +362,46 @@ describe("proveOwnerGone: cross-container isolatedPidNamespace opt-in vs bare-me
     ["fenced", { verdict: "gone", reason: "controller_fenced" }],
     ["live", { verdict: "alive", reason: "controller_lease_held" }],
     ["grace", { verdict: "alive", reason: "controller_lease_grace" }],
-  ] as const)("uses controller-instance %s proof across containers when isolatedPidNamespace is explicitly true", async (state, expected) => {
+  ] as const)("uses controller-instance %s proof across containers when PID 1 opted into isolatedPidNamespace", async (state, expected) => {
     const controllerInstance = vi.fn(async () => state);
     expect(await proveOwnerGone(
-      crossContainerStamp({ host: "same-host", isolatedPidNamespace: true }),
+      crossContainerStamp({ host: "same-host", pid: 1, isolatedPidNamespace: true }),
       newContainerProbe({ host: "same-host", controllerInstance }),
     )).toEqual(expected);
     expect(controllerInstance).toHaveBeenCalledWith("old-container-boot", new Date("2026-11-07T09:50:00.000Z"));
+  });
+
+  it("refuses per-worker stop/fence for non-PID-1 multi-worker container stamps without namespace-stop proof, and accepts when processSpaceStopped confirms teardown", async () => {
+    const controllerInstance = vi.fn(async () => "fenced" as const);
+    const nonInitStamp = crossContainerStamp({ host: "same-host", pid: 202, isolatedPidNamespace: true });
+
+    // Without namespace-stop proof, a single fenced worker in a shared container PID namespace
+    // could leave sibling workers and detached child process groups running.
+    expect(await proveOwnerGone(nonInitStamp, newContainerProbe({ host: "same-host", controllerInstance })))
+      .toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    expect(await proveOwnerGone(nonInitStamp, newContainerProbe({
+      host: "same-host",
+      controllerInstance,
+      processSpaceStopped: async () => false,
+    }))).toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    // Errors in namespace-stop proof also fail closed.
+    expect(await proveOwnerGone(nonInitStamp, newContainerProbe({
+      host: "same-host",
+      controllerInstance,
+      processSpaceStopped: async () => { throw new Error("platform check failed"); },
+    }))).toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    expect(controllerInstance).not.toHaveBeenCalled();
+
+    // Once namespace teardown is positively proven (e.g. verified platform container stop proof),
+    // controller-instance fencing/stop proves the group-bearing stamp gone.
+    const processSpaceStopped = vi.fn(async () => true);
+    expect(await proveOwnerGone(nonInitStamp, newContainerProbe({
+      host: "same-host",
+      controllerInstance,
+      processSpaceStopped,
+    }))).toEqual({ verdict: "gone", reason: "controller_fenced" });
+    expect(processSpaceStopped).toHaveBeenCalledWith("old-container-space", nonInitStamp);
+    expect(controllerInstance).toHaveBeenCalledOnce();
   });
 
   it("also resolves controller-instance proof across different hosts when isolatedPidNamespace is true, and stays fail-closed on expired/missing lease", async () => {
@@ -389,19 +424,21 @@ describe("proveOwnerGone: cross-container isolatedPidNamespace opt-in vs bare-me
 
   it("stays fail-closed for processGroupId when PID space is unknown or unrecorded even if isolatedPidNamespace is true", async () => {
     const controllerInstance = vi.fn(async () => "stopped" as const);
+    const processSpaceStopped = vi.fn(async () => true);
     expect(await proveOwnerGone(
       crossContainerStamp({ processSpace: "unknown", isolatedPidNamespace: true }),
-      newContainerProbe({ controllerInstance }),
+      newContainerProbe({ controllerInstance, processSpaceStopped }),
     )).toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
     expect(await proveOwnerGone(
       crossContainerStamp({ isolatedPidNamespace: true }),
-      newContainerProbe({ processSpace: "unknown", controllerInstance }),
+      newContainerProbe({ processSpace: "unknown", controllerInstance, processSpaceStopped }),
     )).toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
     expect(await proveOwnerGone(
       crossContainerStamp({ processSpace: null, processSpaceUnrecorded: true, requireRecordedProcessSpace: true, isolatedPidNamespace: true }),
-      newContainerProbe({ controllerInstance }),
+      newContainerProbe({ controllerInstance, processSpaceStopped }),
     )).toEqual({ verdict: "unprovable", reason: "process_space_unrecorded" });
     expect(controllerInstance).not.toHaveBeenCalled();
+    expect(processSpaceStopped).not.toHaveBeenCalled();
   });
 });
 
