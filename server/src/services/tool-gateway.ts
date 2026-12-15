@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import { googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
@@ -4883,6 +4884,16 @@ export function createToolGatewayService(
     return connectionGrantCredentialRef(grant, ref);
   }
 
+  async function assertGatewayCredentialDestination(connection: typeof toolConnections.$inferSelect) {
+    try {
+      await assertCredentialDestination(db, connection);
+    } catch (error) {
+      if (error instanceof HttpError) throw new ToolGatewayHttpError(error.status, error.message,
+        String(asRecord(error.details)?.code ?? "credential_destination_changed"), asRecord(error.details) ?? {});
+      throw error;
+    }
+  }
+
   async function resolveGrantSecretValue(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -5150,6 +5161,7 @@ export function createToolGatewayService(
       (connection.config.sourceTemplateKey === "github" ||
         connection.transportConfig?.sourceTemplateKey === "github");
     try {
+      await assertGatewayCredentialDestination(connection);
       const captured = githubOperationCredentials.get(session);
       const headers =
         !resolveOptions.forceRefresh && captured?.grant.id === grant.id

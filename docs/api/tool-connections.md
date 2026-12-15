@@ -37,6 +37,22 @@ source check keeps work content masked when the count is missing or positive.
 The count and the connection list are separate queries, so concurrent changes
 can temporarily make them differ.
 
+## Change a Connection's Address
+
+```
+PATCH /api/tool-connections/{connectionId}
+```
+
+A saved credential is only sent to the origin (scheme, host and port) it was saved for. While a connection holds a credential, a change to `config` or `transportConfig` that moves or removes its server, sign-in or token address, its region or tenant host, its app, or its connection method returns `409` with `details.code` `credential_destination_changed`. Other settings, and another path on the same origin, can still change. To use another address, add the app again as a new connection.
+
+Health checks, action refreshes and tool calls compare the address again before they use the credential. If it does not match, they send nothing and report `credential_destination_changed`. Add the app again to continue, or change the connection back to the address the credential was saved for. Reconnecting does not move a connection.
+
+The sign-in server is part of the address. If a new sign-in finds another server while the connection holds a credential, the sign-in is refused with `409` before anything is saved. Existing sign-ins keep working at their own server.
+
+A credential saved for one connection can be used by another only at the same address. Sign-in tokens cannot be shared between connections.
+
+A connection saved before origins were recorded keeps working. Its address is recorded when the server starts. A gallery app must be at an address its provider uses, including regional and tenant hosts. A custom server keeps the address it has.
+
 ## Remove a Connection
 
 ```

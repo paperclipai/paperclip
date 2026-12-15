@@ -2809,7 +2809,8 @@ describe("native external-chat response wait (part 2)", () => {
               const waiting = await db.execute(sql`select query from pg_stat_activity
                 where application_name = ${applicationName} and wait_event_type = 'Lock'`);
               expect(writerFinished || waiting.length > 0).toBe(true);
-              if (waiting.length) expect(String(waiting[0]!.query)).toContain('update "tool_connections"');
+              // The writer locks the connection before it updates it, so either statement may wait.
+              if (waiting.length) expect(String(waiting[0]!.query)).toMatch(/update "tool_connections"|from "tool_connections" .*for update/s);
               serialized = !writerFinished && waiting.length > 0;
               if (serialized) {
                 const blockers = await db.execute(sql`select pg_blocking_pids(pid) as blockers from pg_stat_activity where application_name = ${applicationName} and wait_event_type = 'Lock'`);
