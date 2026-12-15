@@ -257,14 +257,26 @@ const mirrorRemoteCodexSkills = `${validateRemoteCodexHome}
 const skills = path.join(current, "skills");
 const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
 if (!skillsStat || skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw Error("unsafe_skills_root");
+const ctxRoot = path.resolve(process.argv[4]);
+if (!fs.lstatSync(ctxRoot, { throwIfNoEntry: false })) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
+const realCtxRoot = fs.realpathSync(ctxRoot);
+if (!fs.lstatSync(realCtxRoot).isDirectory()) throw Error("unsafe_skill_source");
 const mappings = JSON.parse(process.argv[3]);
+const resolvedSources = [];
 for (const item of mappings) {
   if (typeof item.runtimeName !== "string" || !item.runtimeName || item.runtimeName.includes("\\0") || path.isAbsolute(item.runtimeName)) throw Error("unsafe_skill_name");
   const segments = item.runtimeName.split("/");
   if (segments.some(seg => !seg || seg === "." || seg === "..")) throw Error("unsafe_skill_name");
-  const srcStat = fs.lstatSync(item.sourceRemotePath, { throwIfNoEntry: false });
-  if (!srcStat) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
-  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) throw Error("unsafe_skill_source");
+  const srcRel = path.relative(ctxRoot, path.resolve(item.sourceRemotePath));
+  if (!srcRel || srcRel === ".." || srcRel.startsWith(".." + path.sep) || path.isAbsolute(srcRel)) throw Error("unsafe_skill_source");
+  let srcCur = realCtxRoot;
+  for (const seg of srcRel.split(path.sep)) {
+    srcCur = path.join(srcCur, seg);
+    const st = fs.lstatSync(srcCur, { throwIfNoEntry: false });
+    if (!st) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
+    if (st.isSymbolicLink() || !st.isDirectory()) throw Error("unsafe_skill_source");
+  }
+  resolvedSources.push({ runtimeName: item.runtimeName, sourceDir: srcCur, skillMdBase64: item.skillMdBase64 ?? null });
 }
 function ensureParent(base, segments) {
   let dir = base;
@@ -298,13 +310,33 @@ function copySealed(srcDir, dstDir, skillMdBase64) {
   }
   fs.chmodSync(dstDir, 0o555);
 }
-for (const item of mappings) {
+for (const item of resolvedSources) {
   const segments = item.runtimeName.split("/");
   const parent = ensureParent(skills, segments.slice(0, -1));
-  copySealed(item.sourceRemotePath, path.join(parent, segments[segments.length - 1]), item.skillMdBase64 ?? null);
+  copySealed(item.sourceDir, path.join(parent, segments[segments.length - 1]), item.skillMdBase64);
 }
 fs.chmodSync(skills, 0o700);
 process.stdout.write("mirrored\\n");
+`;
+
+const sealRemoteCodexSkillDirs = `${validateRemoteCodexHome}
+const skills = path.join(current, "skills");
+const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
+if (!skillsStat || skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw Error("unsafe_skills_root");
+const names = JSON.parse(process.argv[3]);
+for (const runtimeName of names) {
+  if (typeof runtimeName !== "string" || !runtimeName || runtimeName.includes("\\0") || path.isAbsolute(runtimeName)) throw Error("unsafe_skill_name");
+  const segments = runtimeName.split("/");
+  if (segments.some(seg => !seg || seg === "." || seg === "..")) throw Error("unsafe_skill_name");
+  let dir = skills;
+  for (let i = 0; i < segments.length; i += 1) {
+    dir = path.join(dir, segments[i]);
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) throw Error("unsafe_skills_root");
+    fs.chmodSync(dir, i === segments.length - 1 ? 0o555 : 0o700);
+  }
+}
+fs.chmodSync(skills, 0o700);
 `;
 
 export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise<void> {
@@ -504,6 +536,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         codexSkillsContext.targetPath,
         codexSkillsContext.workspaceRoot,
         JSON.stringify(mirrorable),
+        context.filesystemRoot,
       ],
       bypassSession: true,
       timeoutMs: 10_000,
@@ -527,14 +560,30 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
           });
         },
       );
+      const sealed = await input.runner.execute({
+        command: "node",
+        args: [
+          "-e",
+          sealRemoteCodexSkillDirs,
+          codexSkillsContext.targetPath,
+          codexSkillsContext.workspaceRoot,
+          JSON.stringify(divergent),
+        ],
+        bypassSession: true,
+        timeoutMs: 10_000,
+      });
+      if (sealed.exitCode !== 0 || sealed.timedOut) {
+        throw new Error("runner_remote_codex_skills_mirror_failed");
+      }
     }
   };
   await verifyCodexSkills();
   if (allowConcurrent) {
-    if (codexSkillsContext) {
-      await clearCodexSkills();
-    }
-    const outcomes = await Promise.allSettled([materializeLaunchState(), stageRuntimeContext()]);
+    const prepareCodexHome = async () => {
+      if (codexSkillsContext) await clearCodexSkills();
+      await materializeLaunchState();
+    };
+    const outcomes = await Promise.allSettled([prepareCodexHome(), stageRuntimeContext()]);
     for (const outcome of outcomes) {
       if (outcome.status === "rejected") throw outcome.reason;
     }

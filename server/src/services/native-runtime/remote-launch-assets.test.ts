@@ -498,6 +498,8 @@ describe("remote launch asset staging", () => {
     }
     f.source.skills = skills;
     const remoteContextRoot = join(f.root, "remote", "context");
+    writeFileSync(join(f.root, "runtime-context.json"), "{}\n");
+    f.input.runtimeContext!.filesystemRoot = remoteContextRoot;
     f.input.runtimeContext!.target.instructions.bundle.rootPath = join(remoteContextRoot, "instructions");
     f.input.runtimeContext!.target.skills = skills.map((skill, index) => ({
       ...skill,
@@ -581,6 +583,8 @@ describe("remote launch asset staging", () => {
       { ...baseSkill, key: "company/second", runtimeName: "second", bundle: { ...baseSkill.bundle, rootPath: secondRoot } },
     ];
     const remoteContextRoot = join(f.root, "remote", "context");
+    writeFileSync(join(f.root, "runtime-context.json"), "{}\n");
+    f.input.runtimeContext!.filesystemRoot = remoteContextRoot;
     f.input.runtimeContext!.target.instructions.bundle.rootPath = join(remoteContextRoot, "instructions");
     f.input.runtimeContext!.target.skills = f.source.skills.map((skill, index) => ({
       ...skill,
@@ -607,12 +611,16 @@ describe("remote launch asset staging", () => {
     ]);
     expect(readFileSync(join(f.remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
     expect(readFileSync(join(f.remote, "skills", "second", "extra.txt"), "utf8")).toBe("codex-divergent-version");
+    expect(statSync(join(f.remote, "skills", "second")).mode & 0o777).toBe(0o555);
+    expect(statSync(join(f.remote, "skills")).mode & 0o777).toBe(0o700);
   });
 
-  it("rejects a symlink inside the remote runtime-context skill source during local mirroring", async () => {
+  it("rejects a symlink inside the remote runtime-context skill source or ancestor during local mirroring", async () => {
     const f = await filesystemFixture();
     const remoteContextRoot = join(f.root, "remote", "context");
     const remoteSkillDir = join(remoteContextRoot, "skills", "0-digest");
+    writeFileSync(join(f.root, "runtime-context.json"), "{}\n");
+    f.input.runtimeContext!.filesystemRoot = remoteContextRoot;
     f.input.runtimeContext!.target.instructions.bundle.rootPath = join(remoteContextRoot, "instructions");
     f.input.runtimeContext!.target.skills = [{
       ...f.source.skills[0]!,
@@ -628,5 +636,22 @@ describe("remote launch asset staging", () => {
       }
     });
     await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("runner_remote_codex_skills_mirror_failed");
+
+    const f2 = await filesystemFixture();
+    const ctxRoot2 = join(f2.root, "remote2", "context");
+    const outside2 = join(f2.root, "outside2");
+    mkdirSync(join(outside2, "0-digest"), { recursive: true });
+    writeFileSync(join(outside2, "0-digest", "SKILL.md"), "redirected");
+    mkdirSync(ctxRoot2, { recursive: true });
+    symlinkSync(outside2, join(ctxRoot2, "skills"));
+    writeFileSync(join(f2.root, "runtime-context.json"), "{}\n");
+    f2.input.runtimeContext!.filesystemRoot = ctxRoot2;
+    f2.input.runtimeContext!.target.instructions.bundle.rootPath = join(ctxRoot2, "instructions");
+    f2.input.runtimeContext!.target.skills = [{
+      ...f2.source.skills[0]!,
+      bundle: { ...f2.source.skills[0]!.bundle, rootPath: join(ctxRoot2, "skills", "0-digest") },
+    }];
+    f2.input.stageDirectory = vi.fn(async () => undefined);
+    await expect(stageRemoteLaunchAssets(f2.input)).rejects.toThrow("runner_remote_codex_skills_mirror_failed");
   });
 });
