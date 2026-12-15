@@ -31,7 +31,7 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
-import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -14105,8 +14105,23 @@ export function issueService(db: Db) {
         };
       };
 
+      // The update locks the task row and then the actor's run row. Run-side
+      // writers can hold the run row and wait on the task, so PostgreSQL may
+      // pick this transaction as a deadlock victim. It rolled back entirely,
+      // so run it again from the request's own state.
+      const patchBeforeUpdate = { ...patch };
+      const queuedPublicationCount = activityPublications.length;
+      const queuedPostCommitActionCount = queuedPostCommitActions.length;
       const result = await (dbOrTx === db
-        ? db.transaction(runUpdate)
+        ? retryDeadlockVictim((attempt) => {
+          if (attempt > 1) {
+            for (const key of Object.keys(patch)) delete patch[key as keyof typeof patch];
+            Object.assign(patch, patchBeforeUpdate);
+            activityPublications.length = queuedPublicationCount;
+            queuedPostCommitActions.length = queuedPostCommitActionCount;
+          }
+          return db.transaction(runUpdate);
+        })
         : runUpdate(dbOrTx));
       if (dbOrTx === db && !postCommitActivityPublications) {
         for (const publication of ownedActivityPublications)
