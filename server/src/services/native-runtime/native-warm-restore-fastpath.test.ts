@@ -1,7 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import { describe, expect, it } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { restoreWarmRunnerdController } from "./native-session-executor.js";
+import { shouldFastPathWarmControllerRestore } from "./native-session-executor.js";
 
 function makeExecution(overrides?: Partial<{ runId: string; sessionId: string; mode: "warm" | "per_turn" }>) {
   return {
@@ -18,7 +17,7 @@ function makeExecution(overrides?: Partial<{ runId: string; sessionId: string; m
     },
     workspace: { cwd: "/workspace" },
     provider: { kind: "codex", model: "gpt-5.4" },
-  } as unknown as Parameters<typeof restoreWarmRunnerdController>[0]["execution"];
+  } as unknown as Parameters<typeof shouldFastPathWarmControllerRestore>[0]["execution"];
 }
 
 function makeSandboxTarget(outcome: "resumed" | "created" | "replacement" | undefined): AdapterExecutionTarget {
@@ -33,155 +32,101 @@ function makeSandboxTarget(outcome: "resumed" | "created" | "replacement" | unde
   } as unknown as AdapterExecutionTarget;
 }
 
-function makeMatchingIdentity(runId: string, sessionId = "session-1") {
+function makeSshTarget(): AdapterExecutionTarget {
   return {
-    normalizedSessionId: sessionId,
-    runId,
-    runnerInstanceId: "runner-1",
-    environmentLeaseId: "lease-1",
+    kind: "remote",
+    transport: "ssh",
+    environmentId: "env-ssh-1",
+    remoteCwd: "/workspace",
+    streamRunLogs: false,
+    spec: { host: "example.test", user: "runner" },
+  } as unknown as AdapterExecutionTarget;
+}
+
+function makeIdentity(overrides?: Partial<{ normalizedSessionId: string; runId: string; runnerInstanceId: string; environmentLeaseId: string }>) {
+  return {
+    normalizedSessionId: overrides?.normalizedSessionId ?? "session-1",
+    runId: overrides?.runId ?? "run-1",
+    runnerInstanceId: overrides?.runnerInstanceId ?? "runner-1",
+    environmentLeaseId: overrides?.environmentLeaseId ?? "lease-1",
   };
 }
 
-describe("restoreWarmRunnerdController fast path", () => {
-  const fakeDb = {} as Db;
-
-  it("skips restoreDurableHarnessForExecution on active in-memory warm hit reusing a live sandbox", async () => {
-    const restoreDurableHarness = vi.fn(async () => undefined);
-    const restoreControllerProjections = vi.fn(async () => false);
-    const restoreRunnerCheckpoint = vi.fn(async () => null);
-    const restoreRemoteSuspendedCheckpoint = vi.fn(async () => undefined);
-    const readDurableIdentity = vi.fn(() => makeMatchingIdentity("run-1"));
-
-    await restoreWarmRunnerdController(
-      {
-        db: fakeDb,
-        execution: makeExecution({ runId: "run-2" }),
-        runnerExecutionTarget: makeSandboxTarget("resumed"),
-      },
-      {
-        restoreDurableHarness,
-        idleWarmOwnerRunId: () => "run-1",
-        readDurableIdentity,
-        restoreControllerProjections,
-        restoreRunnerCheckpoint,
-        restoreRemoteSuspendedCheckpoint,
-      },
-    );
-
-    expect(restoreDurableHarness).not.toHaveBeenCalled();
-    expect(restoreControllerProjections).not.toHaveBeenCalled();
-    expect(restoreRunnerCheckpoint).not.toHaveBeenCalled();
-    expect(restoreRemoteSuspendedCheckpoint).not.toHaveBeenCalled();
-    expect(readDurableIdentity).toHaveBeenCalledTimes(1);
+describe("shouldFastPathWarmControllerRestore", () => {
+  it("returns true for an active retained warm owner reusing an explicitly resumed sandbox with matching on-disk identity", () => {
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-2" }),
+      runnerExecutionTarget: makeSandboxTarget("resumed"),
+      retiredContinuityBreak: false,
+      retainedRunId: "run-1",
+      existingIdentity: makeIdentity({ runId: "run-1" }),
+    })).toBe(true);
   });
 
-  it("runs full durable harness and controller projection restore when no in-memory warm owner exists", async () => {
-    const restoreDurableHarness = vi.fn(async () => undefined);
-    const restoreControllerProjections = vi.fn(async () => true);
-    const restoreRemoteSuspendedCheckpoint = vi.fn(async () => undefined);
-
-    await restoreWarmRunnerdController(
-      {
-        db: fakeDb,
-        execution: makeExecution({ runId: "run-2" }),
-        runnerExecutionTarget: makeSandboxTarget("resumed"),
-      },
-      {
-        restoreDurableHarness,
-        idleWarmOwnerRunId: () => undefined,
-        readDurableIdentity: () => null,
-        restoreControllerProjections,
-        restoreRemoteSuspendedCheckpoint,
-      },
-    );
-
-    expect(restoreDurableHarness).toHaveBeenCalledTimes(1);
-    expect(restoreControllerProjections).toHaveBeenCalledTimes(1);
-    expect(restoreRemoteSuspendedCheckpoint).toHaveBeenCalledTimes(1);
+  it("returns true for an active retained warm owner on a non-sandbox remote target with matching on-disk identity", () => {
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-2" }),
+      runnerExecutionTarget: makeSshTarget(),
+      retiredContinuityBreak: false,
+      retainedRunId: "run-1",
+      existingIdentity: makeIdentity({ runId: "run-1" }),
+    })).toBe(true);
   });
 
-  it.each(["created", "replacement"] as const)(
-    "still restores durable harness backups when sandbox lease acquisition outcome is %s",
-    async (outcome) => {
-      const restoreDurableHarness = vi.fn(async () => undefined);
-      const restoreRunnerCheckpoint = vi.fn(async () => null);
-
-      await restoreWarmRunnerdController(
-        {
-          db: fakeDb,
-          execution: makeExecution({ runId: "run-2" }),
-          runnerExecutionTarget: makeSandboxTarget(outcome),
-        },
-        {
-          restoreDurableHarness,
-          idleWarmOwnerRunId: () => "run-1",
-          readDurableIdentity: () => makeMatchingIdentity("run-1"),
-          restoreRunnerCheckpoint,
-        },
-      );
-
-      expect(restoreDurableHarness).toHaveBeenCalledTimes(1);
-      expect(restoreRunnerCheckpoint).not.toHaveBeenCalled();
+  it.each(["created", "replacement", undefined] as const)(
+    "returns false for sandbox targets without explicit resumed provenance (outcome=%s)",
+    (outcome) => {
+      expect(shouldFastPathWarmControllerRestore({
+        execution: makeExecution({ runId: "run-2" }),
+        runnerExecutionTarget: makeSandboxTarget(outcome),
+        retiredContinuityBreak: false,
+        retainedRunId: "run-1",
+        existingIdentity: makeIdentity({ runId: "run-1" }),
+      })).toBe(false);
     },
   );
 
-  it("falls back to durable harness and runner checkpoint restore when on-disk identity is stale or missing", async () => {
-    const restoreDurableHarness = vi.fn(async () => undefined);
-    const restoreRunnerCheckpoint = vi.fn(async () => null);
-    const readDurableIdentity = vi.fn()
-      .mockReturnValueOnce(makeMatchingIdentity("run-stale"))
-      .mockReturnValueOnce(makeMatchingIdentity("run-stale"));
+  it("returns false when no retained warm owner exists or retiredContinuityBreak is set", () => {
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-2" }),
+      runnerExecutionTarget: makeSandboxTarget("resumed"),
+      retiredContinuityBreak: false,
+      retainedRunId: undefined,
+      existingIdentity: makeIdentity({ runId: "run-1" }),
+    })).toBe(false);
 
-    await restoreWarmRunnerdController(
-      {
-        db: fakeDb,
-        execution: makeExecution({ runId: "run-3" }),
-        runnerExecutionTarget: makeSandboxTarget("resumed"),
-      },
-      {
-        restoreDurableHarness,
-        idleWarmOwnerRunId: () => "run-2",
-        readDurableIdentity,
-        restoreRunnerCheckpoint,
-      },
-    );
-
-    expect(restoreDurableHarness).toHaveBeenCalledTimes(1);
-    expect(restoreRunnerCheckpoint).toHaveBeenCalledTimes(1);
-    expect(restoreRunnerCheckpoint).toHaveBeenCalledWith(
-      fakeDb,
-      { companyId: "company-1", issueId: "issue-1", runId: "run-2" },
-      expect.any(String),
-      "session-1",
-    );
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-2" }),
+      runnerExecutionTarget: makeSandboxTarget("resumed"),
+      retiredContinuityBreak: true,
+      retainedRunId: "run-1",
+      existingIdentity: makeIdentity({ runId: "run-1" }),
+    })).toBe(false);
   });
 
-  it("re-checks warm owner after restoreDurableHarness when the owner is evicted mid-restore", async () => {
-    let ownerRunId: string | undefined = "run-1";
-    const restoreDurableHarness = vi.fn(async () => {
-      // Simulate the idle warm session owner being evicted while durable harness restore is awaiting I/O.
-      ownerRunId = undefined;
-    });
-    const restoreControllerProjections = vi.fn(async () => true);
-    const restoreRemoteSuspendedCheckpoint = vi.fn(async () => undefined);
+  it("returns false when on-disk identity is missing, stale, or belongs to a different session", () => {
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-3" }),
+      runnerExecutionTarget: makeSandboxTarget("resumed"),
+      retiredContinuityBreak: false,
+      retainedRunId: "run-2",
+      existingIdentity: null,
+    })).toBe(false);
 
-    await restoreWarmRunnerdController(
-      {
-        db: fakeDb,
-        execution: makeExecution({ runId: "run-2" }),
-        runnerExecutionTarget: makeSandboxTarget("resumed"),
-      },
-      {
-        restoreDurableHarness,
-        idleWarmOwnerRunId: () => ownerRunId,
-        readDurableIdentity: () => null,
-        restoreControllerProjections,
-        restoreRemoteSuspendedCheckpoint,
-      },
-    );
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-3" }),
+      runnerExecutionTarget: makeSandboxTarget("resumed"),
+      retiredContinuityBreak: false,
+      retainedRunId: "run-2",
+      existingIdentity: makeIdentity({ runId: "run-1" }),
+    })).toBe(false);
 
-    expect(restoreDurableHarness).toHaveBeenCalledTimes(1);
-    expect(restoreControllerProjections).toHaveBeenCalledTimes(1);
-    expect(restoreRemoteSuspendedCheckpoint).toHaveBeenCalledTimes(1);
+    expect(shouldFastPathWarmControllerRestore({
+      execution: makeExecution({ runId: "run-3", sessionId: "session-1" }),
+      runnerExecutionTarget: makeSandboxTarget("resumed"),
+      retiredContinuityBreak: false,
+      retainedRunId: "run-2",
+      existingIdentity: makeIdentity({ runId: "run-2", normalizedSessionId: "session-other" }),
+    })).toBe(false);
   });
 });

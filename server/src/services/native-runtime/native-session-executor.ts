@@ -8439,64 +8439,72 @@ function hasRetiredSessionContinuityBreak(
   return false;
 }
 
+export function shouldFastPathWarmControllerRestore(input: {
+  execution: NativeExecutionInput;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredContinuityBreak: boolean;
+  retainedRunId: string | undefined;
+  existingIdentity: Record<string, unknown> | null;
+}): boolean {
+  if (input.retiredContinuityBreak || !input.retainedRunId) return false;
+  if (input.runnerExecutionTarget?.kind !== "remote") return false;
+  // Require explicit proven sandbox lease reuse for sandbox targets; created,
+  // replacement, or unproven leases still prefetch durable failover backups.
+  if (input.runnerExecutionTarget.transport === "sandbox"
+    && input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome !== "resumed") {
+    return false;
+  }
+  return durableIdentityMatchesSession(input.existingIdentity, input.execution)
+    && input.existingIdentity.runId === input.retainedRunId;
+}
+
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
-export async function restoreWarmRunnerdController(input: {
+async function restoreWarmRunnerdController(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
-}, deps?: {
-  restoreDurableHarness?: typeof restoreDurableHarnessForExecution;
-  idleWarmOwnerRunId?: typeof idleWarmNativeSessionOwnerRunId;
-  readDurableIdentity?: typeof readRunnerdDurableIdentity;
-  restoreControllerProjections?: typeof restoreNativeControllerProjections;
-  restoreRunnerCheckpoint?: typeof restoreNativeRunnerCheckpoint;
-  restoreRemoteSuspendedCheckpoint?: typeof restoreRemoteSuspendedRunnerCheckpoint;
 }): Promise<void> {
   if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
-  const readIdentity = deps?.readDurableIdentity ?? readRunnerdDurableIdentity;
-  const resolveIdleOwner = deps?.idleWarmOwnerRunId ?? idleWarmNativeSessionOwnerRunId;
-  const restoreDurableHarness = deps?.restoreDurableHarness ?? restoreDurableHarnessForExecution;
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
-  const preRestoreRetainedRunId = resolveIdleOwner(input);
-  const acquisitionOutcome = input.runnerExecutionTarget.transport === "sandbox"
-    ? input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome ?? null
-    : null;
-  // Fast-path an active in-memory warm owner reusing its live sandbox when the
-  // durable runnerd identity on disk already matches that owner: failover
-  // backups are only consumed for created/replacement sandboxes, and the
-  // checkpoint restore steps below are no-ops once identity.runId === preRestoreRetainedRunId.
-  if (!retiredContinuityBreak && preRestoreRetainedRunId && acquisitionOutcome !== "created" && acquisitionOutcome !== "replacement") {
-    const existingIdentity = readIdentity(root);
-    if (durableIdentityMatchesSession(existingIdentity, input.execution) && existingIdentity.runId === preRestoreRetainedRunId) {
-      return;
-    }
+  // Fast-path an active in-memory warm owner reusing a proven resumed sandbox
+  // when the durable identity on disk already matches that owner. Retaining
+  // that owner makes the checkpoint restore steps below no-ops; if a resumed
+  // sandbox later discovers incomplete remote harness state, that path lazily
+  // restores the durable backup before deciding recovery or fail-closed.
+  if (shouldFastPathWarmControllerRestore({
+    execution: input.execution,
+    runnerExecutionTarget: input.runnerExecutionTarget,
+    retiredContinuityBreak,
+    retainedRunId: idleWarmNativeSessionOwnerRunId(input),
+    existingIdentity: readRunnerdDurableIdentity(root),
+  })) {
+    return;
   }
   if (!retiredContinuityBreak) {
-    await restoreDurableHarness(input.db, input.execution, root);
+    await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
-  const identity = readIdentity(root);
-  const reference = identity ?? readIdentity(root, true);
-  if (!resolveIdleOwner(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
-    if (await (deps?.restoreControllerProjections ?? restoreNativeControllerProjections)(input.db, input.execution, root, {
+  const identity = readRunnerdDurableIdentity(root);
+  const reference = identity ?? readRunnerdDurableIdentity(root, true);
+  if (!idleWarmNativeSessionOwnerRunId(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
+    if (await restoreNativeControllerProjections(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: reference !== null || retiredContinuityBreak,
     })) {
       if (retiredContinuityBreak) {
-        await restoreDurableHarness(input.db, input.execution, root);
+        await restoreDurableHarnessForExecution(input.db, input.execution, root);
       }
-      await (deps?.restoreRemoteSuspendedCheckpoint ?? restoreRemoteSuspendedRunnerCheckpoint)(input, root);
+      await restoreRemoteSuspendedRunnerCheckpoint(input, root);
       return;
     }
   }
   if (!durableIdentityMatchesSession(reference, input.execution)) return;
-  const retainedRunId = resolveIdleOwner(input);
+  const retainedRunId = idleWarmNativeSessionOwnerRunId(input);
   let runId = retainedRunId ?? reference.runId;
-  let issueId = retainedRunId
-    ? warmNativeSessions.get(nativeSessionScopeKey(input.execution))?.issueId ?? input.execution.binding.issueId
+  let issueId = retainedRunId ? warmNativeSessions.get(nativeSessionScopeKey(input.execution))!.issueId
     : input.execution.binding.issueId;
   if (!retainedRunId) {
     const saved = nativeSessionCheckpointPath(input.execution);
@@ -8516,12 +8524,12 @@ export async function restoreWarmRunnerdController(input: {
   // the same run ID. Without a retained owner, refresh it from its canonical
   // checkpoint; current-run state still belongs to the active controller.
   if (identity?.runId !== runId || (!retainedRunId && runId !== input.execution.binding.runId)) {
-    const restored = await (deps?.restoreRunnerCheckpoint ?? restoreNativeRunnerCheckpoint)(input.db,
+    const restored = await restoreNativeRunnerCheckpoint(input.db,
       { companyId: input.execution.binding.companyId, issueId, runId }, root, nativeSessionKey(input.execution));
     // A legacy file-backed root still follows its existing prior-owner checks.
     if (!restored && !identity) throw new Error("native_runner_checkpoint_missing");
   }
-  if (!retainedRunId) await (deps?.restoreRemoteSuspendedCheckpoint ?? restoreRemoteSuspendedRunnerCheckpoint)(input, root);
+  if (!retainedRunId) await restoreRemoteSuspendedRunnerCheckpoint(input, root);
 }
 
 async function restoreNativeControllerProjections(
@@ -19751,21 +19759,31 @@ async function createRunnerdBackendWithinSessionClaim(
                       !state.runnerState ||
                       !state.providerSessionIdentity
                     ) {
-                      const provenRestart = restartableBootstrapState(state) && !backupAvailable
+                      let resumedBackupAvailable = backupAvailable;
+                      if (!resumedBackupAvailable) {
+                        // A warm fast path may have skipped eager failover backup
+                        // prefetch when a live owner was retained; lazily load any
+                        // durable backup now that resumed remote state is incomplete.
+                        await restoreDurableHarnessForExecution(input.db, input.execution, root);
+                        resumedBackupAvailable = harnessBackupCandidates(root).some(
+                          (candidate) => existsSync(resolve(candidate, "manifest.json")),
+                        );
+                      }
+                      const provenRestart = restartableBootstrapState(state) && !resumedBackupAvailable
                         && await moveInterruptedBootstrapSessionAside()
                         && takeRemoteBootstrapRestartProof(input.execution.binding.runId);
                       // A resumed allocation that never held this session (for example
                       // the created lease of a run that failed before restoring) takes
                       // the backup under the same retired-or-idle source proof.
                       const restoresRetiredSource = !provenRestart && state.incompleteReason === "unavailable"
-                        && backupAvailable && remoteTarget.reusableLeaseConfigured === true
+                        && resumedBackupAvailable && remoteTarget.reusableLeaseConfigured === true
                         && await retiredSourceBackupAuthorized();
                       if (restoresRetiredSource) {
                         await measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
                           attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
                             lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason: "state_absent" },
                         });
-                      } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
+                      } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || resumedBackupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
                         throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
