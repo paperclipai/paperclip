@@ -171,7 +171,9 @@ export async function assertPredicateReferencedResourcesReadableInTx(params: {
         const [found] = await tx
           .select({
             databaseId: records.databaseId,
+            ownerDatabaseId: requirements.ownerDatabaseId,
             ownerResponsibilityId: requirements.ownerResponsibilityId,
+            localRecordId: requirements.localRecordId,
           })
           .from(recordRequirements)
           .innerJoin(records, eq(records.id, recordRequirements.recordId))
@@ -185,15 +187,7 @@ export async function assertPredicateReferencedResourcesReadableInTx(params: {
           .limit(1);
         if (found) {
           await ensureDbReadable(found.databaseId);
-          if (found.ownerResponsibilityId) {
-            await assertResponsibilityCoordinationAccessInTx({
-              tx,
-              responsibilityId: found.ownerResponsibilityId,
-              companyId,
-              actor,
-              action: "read",
-            });
-          }
+          await assertActorCanReadRequirementOwnerInTx(tx, companyId, found, actor);
         }
         return;
       }

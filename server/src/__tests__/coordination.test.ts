@@ -33,6 +33,10 @@ import {
   reconcileDependentsForEntityInTx,
   RoutineBatchRunFailedError,
 } from "../services/coordination/index.js";
+import {
+  createCollectionSnapshotCache,
+  loadCollectionCanonicalViewsInTx,
+} from "../services/coordination/canonical-record.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { bindIdleDeadlineOwner } from "../services/idle-deadline-owner.js";
@@ -3037,5 +3041,61 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .delete(`/api/responsibilities/${openRespId}/databases/${openDbId}`)
       .set("Authorization", `Bearer ${writerAgentToken}`)
       .expect(403);
+
+    // 9. Restricted requirement owner check on kind:'requirement' predicate + shared collection snapshot budget
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .send({
+        key: "probe_secret_rr",
+        title: "Probe Secret RR",
+        kind: "state",
+        ownerDatabaseId: openDbId,
+        predicate: { kind: "requirement", recordRequirementId: hydratedSecret.id },
+      })
+      .expect(403);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "owner_ref_secret_rr",
+        title: "Owner Ref Secret RR",
+        kind: "state",
+        ownerDatabaseId: openDbId,
+        predicate: { kind: "requirement", recordRequirementId: hydratedSecret.id },
+        autoAttach: { databaseId: openDbId },
+      })
+      .expect(201);
+    const afterOwnerRefList = await request(app)
+      .get(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    const ownerRefHydrated = afterOwnerRefList.body.requirements.find(
+      (r: { requirement: { key: string } }) => r.requirement.key === "owner_ref_secret_rr",
+    );
+    expect(ownerRefHydrated.outcome).toBe("unmet");
+    expect(ownerRefHydrated.reason).toContain("outside this database's read scope");
+    expect(ownerRefHydrated.reason).not.toContain("Secret Exec Approval");
+
+    const snapCache = createCollectionSnapshotCache(600);
+    const snapViews1 = await loadCollectionCanonicalViewsInTx(
+      db as unknown as Parameters<typeof loadCollectionCanonicalViewsInTx>[0],
+      companyId,
+      recId,
+      { kind: "database", databaseId: openDbId },
+      snapCache,
+    );
+    expect(snapViews1.length).toBeGreaterThan(500);
+    expect(snapCache.baseViewsByDatabaseId.size).toBe(1);
+    await expect(
+      loadCollectionCanonicalViewsInTx(
+        db as unknown as Parameters<typeof loadCollectionCanonicalViewsInTx>[0],
+        companyId,
+        recId,
+        { kind: "database", databaseId: openDbId },
+        snapCache,
+      ),
+    ).rejects.toThrow(/Collection evaluation budget exceeded/);
   });
 });

@@ -283,6 +283,25 @@ function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClau
 }
 
 export const MAX_COLLECTION_EVAL_RECORDS = 5_000;
+export const MAX_RECONCILE_COLLECTION_ROWS_EVALUATED = 250_000;
+
+export interface CollectionSnapshotCache {
+  baseViewsByDatabaseId: Map<string, Promise<CanonicalRecordView[]>>;
+  filteredViewsByKey: Map<string, CanonicalRecordView[]>;
+  collectionRowsEvaluated: number;
+  maxCollectionRowsEvaluated: number;
+}
+
+export function createCollectionSnapshotCache(
+  maxCollectionRowsEvaluated = MAX_RECONCILE_COLLECTION_ROWS_EVALUATED,
+): CollectionSnapshotCache {
+  return {
+    baseViewsByDatabaseId: new Map(),
+    filteredViewsByKey: new Map(),
+    collectionRowsEvaluated: 0,
+    maxCollectionRowsEvaluated,
+  };
+}
 
 export class CollectionLimitExceededError extends Error {
   readonly limit: number;
@@ -298,53 +317,56 @@ export async function loadCollectionCanonicalViewsInTx(
   companyId: string,
   subjectRecordId: string,
   source: CoordinationCollectionSource,
+  snapshotCache?: CollectionSnapshotCache,
 ): Promise<CanonicalRecordView[]> {
+  let result: CanonicalRecordView[];
   if (source.kind === "relation") {
     const fromId = source.fromRecordId === "self" ? subjectRecordId : source.fromRecordId;
     const loadedFrom = await loadCanonicalRecordViewInTx(tx, companyId, fromId);
     if (!loadedFrom) return [];
-    const relCol = loadedFrom.activeColumns.find(
-      (c) => c.kind === "relation" && c.key === source.columnKey,
-    );
+    const relCol = loadedFrom.activeColumns.find((c) => c.kind === "relation" && c.key === source.columnKey);
     if (!relCol) return [];
     const relMap = await loadOneHopRelationsInTx(tx, companyId, fromId, [relCol]);
     const val = relMap[relCol.key];
-    if (!val) return [];
-    return Array.isArray(val) ? val : [val];
+    result = !val ? [] : Array.isArray(val) ? val : [val];
+  } else {
+    const filterKey = `${source.databaseId}:${source.filters?.length ? JSON.stringify(source.filters) : ""}`;
+    const cachedFiltered = snapshotCache?.filteredViewsByKey.get(filterKey);
+    if (cachedFiltered) {
+      result = cachedFiltered;
+    } else {
+      let basePromise = snapshotCache?.baseViewsByDatabaseId.get(source.databaseId);
+      if (!basePromise) {
+        basePromise = (async () => {
+          const dbRecordIds = await tx
+            .select({ id: records.id })
+            .from(records)
+            .where(and(eq(records.companyId, companyId), eq(records.databaseId, source.databaseId), isNull(records.archivedAt)))
+            .orderBy(asc(records.position), asc(records.createdAt))
+            .limit(MAX_COLLECTION_EVAL_RECORDS + 1);
+          if (dbRecordIds.length > MAX_COLLECTION_EVAL_RECORDS) {
+            throw new CollectionLimitExceededError(MAX_COLLECTION_EVAL_RECORDS);
+          }
+          const batch = await loadCanonicalRecordViewsBatchInTx(tx, companyId, dbRecordIds.map((r) => r.id));
+          return dbRecordIds.map((r) => batch.get(r.id)?.view).filter((v): v is CanonicalRecordView => Boolean(v));
+        })();
+        snapshotCache?.baseViewsByDatabaseId.set(source.databaseId, basePromise);
+      }
+      const views = await basePromise;
+      result = !source.filters?.length
+        ? views
+        : views.filter((view) => source.filters!.every((clause) => matchesFilterClause(view, clause)));
+      snapshotCache?.filteredViewsByKey.set(filterKey, result);
+    }
   }
 
-  // Database collection source: evaluate the complete active collection up to MAX_COLLECTION_EVAL_RECORDS
-  // and fail closed explicitly if exceeded, never returning a silently truncated subset.
-  const dbRecordIds = await tx
-    .select({ id: records.id })
-    .from(records)
-    .where(
-      and(
-        eq(records.companyId, companyId),
-        eq(records.databaseId, source.databaseId),
-        isNull(records.archivedAt),
-      ),
-    )
-    .orderBy(asc(records.position), asc(records.createdAt))
-    .limit(MAX_COLLECTION_EVAL_RECORDS + 1);
-
-  if (dbRecordIds.length > MAX_COLLECTION_EVAL_RECORDS) {
-    throw new CollectionLimitExceededError(MAX_COLLECTION_EVAL_RECORDS);
+  if (snapshotCache) {
+    snapshotCache.collectionRowsEvaluated += result.length;
+    if (snapshotCache.collectionRowsEvaluated > snapshotCache.maxCollectionRowsEvaluated) {
+      throw new Error("Collection evaluation budget exceeded for single request.");
+    }
   }
-
-  const batch = await loadCanonicalRecordViewsBatchInTx(
-    tx,
-    companyId,
-    dbRecordIds.map((r) => r.id),
-  );
-  const views = dbRecordIds
-    .map((r) => batch.get(r.id)?.view)
-    .filter((v): v is CanonicalRecordView => Boolean(v));
-
-  if (!source.filters || source.filters.length === 0) {
-    return views;
-  }
-  return views.filter((view) => source.filters!.every((clause) => matchesFilterClause(view, clause)));
+  return result;
 }
 
 export function hashCanonicalColumnValue(value: unknown): string {
@@ -733,115 +755,92 @@ export function createSubjectDatabaseScopeGuard(params: {
     return true;
   };
 
+  let audienceActorsPromise: Promise<RecordServiceActor[]> | null = null;
+  const getSubjectAudienceActors = (): Promise<RecordServiceActor[]> => {
+    if (!audienceActorsPromise) {
+      audienceActorsPromise = (async () => {
+        const subjectDb = await loadDbMeta(subjectDatabaseId);
+        if (!subjectDb) return [];
+        const [subjectPerms, activeUserMembers, adminRows, companyAgents] = await Promise.all([
+          loadPermissionRows(subjectDb.id),
+          tx
+            .select({ principalId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
+            .from(companyMemberships)
+            .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.status, "active"))),
+          tx.select({ userId: instanceUserRoles.userId }).from(instanceUserRoles).where(eq(instanceUserRoles.role, "instance_admin")),
+          tx.select({ id: agents.id, role: agents.role }).from(agents).where(eq(agents.companyId, companyId)),
+        ]);
+        const canReadSubject = (actor: RecordServiceActor): boolean =>
+          evaluateEffectivePermissions(actor, subjectDb, subjectPerms).read;
+        const customRoles = subjectPerms
+          .filter((p) => p.principalType === "role" && p.principalId)
+          .map((p) => p.principalId.toLowerCase())
+          .filter((t) => t !== "*" && t !== "user" && t !== "agent");
+        const nonOwnerUserRoles: Array<string | undefined> = [
+          undefined,
+          ...COMPANY_MEMBERSHIP_ROLES.filter((r) => r !== "owner"),
+          "__unlisted_user_role__",
+          ...customRoles.filter((t) => t !== "owner" && !AGENT_ROLE_TOKENS.has(t)),
+        ];
+        const admitsUnlistedNonOwnerUsers = nonOwnerUserRoles.some((role) =>
+          canReadSubject(makeUserActor("__coordination_company_reader__", role)),
+        );
+        const unlistedAgentRoles: Array<string | undefined> = [
+          undefined,
+          "__unlisted_agent_role__",
+          ...AGENT_ROLES,
+          ...customRoles.filter((t) => !USER_ROLE_TOKENS.has(t)),
+        ];
+        const admitsUnlistedAgents = unlistedAgentRoles.some((role) =>
+          canReadSubject(makeAgentActor(NIL_AGENT_ID, role)),
+        );
+        const audienceActors: RecordServiceActor[] = [];
+        const genericInstanceAdmin = makeUserActor("__coordination_instance_admin__", undefined, true, false);
+        if (canReadSubject(genericInstanceAdmin)) audienceActors.push(genericInstanceAdmin);
+        const localImplicitActor = makeUserActor("__coordination_local_implicit__", undefined, false, true);
+        if (canReadSubject(localImplicitActor)) audienceActors.push(localImplicitActor);
+        if (admitsUnlistedNonOwnerUsers) {
+          audienceActors.push(makeUserActor("__coordination_company_reader__", "viewer"));
+        } else {
+          const membershipByUser = new Map(activeUserMembers.map((r) => [r.principalId, r.membershipRole?.toLowerCase() ?? undefined]));
+          const adminUserIds = new Set(adminRows.map((r) => r.userId));
+          const candidateUserIds = new Set<string>([
+            ...membershipByUser.keys(),
+            ...adminUserIds,
+            ...(subjectDb.createdByUserId ? [subjectDb.createdByUserId] : []),
+            ...subjectPerms.filter((p) => p.principalType === "user" && p.principalId).map((p) => p.principalId),
+          ]);
+          for (const uid of candidateUserIds) {
+            const userActor = makeUserActor(uid, membershipByUser.get(uid), adminUserIds.has(uid));
+            if (canReadSubject(userActor)) audienceActors.push(userActor);
+          }
+        }
+        if (admitsUnlistedAgents) {
+          audienceActors.push(makeAgentActor(NIL_AGENT_ID));
+        } else {
+          const roleByAgent = new Map(companyAgents.map((a) => [a.id, a.role?.toLowerCase() ?? undefined]));
+          const candidateAgentIds = new Set<string>([
+            ...roleByAgent.keys(),
+            ...subjectPerms.filter((p) => p.principalType === "agent" && UUID_RE.test(p.principalId)).map((p) => p.principalId),
+          ]);
+          for (const aid of candidateAgentIds) {
+            const agentActor = makeAgentActor(aid, roleByAgent.get(aid));
+            if (canReadSubject(agentActor)) audienceActors.push(agentActor);
+          }
+        }
+        return audienceActors;
+      })();
+    }
+    return audienceActorsPromise;
+  };
+
   const assertIssueReadableFromSubjectScope = async (issueId: string): Promise<void> => {
-    const subjectDb = await loadDbMeta(subjectDatabaseId);
-    if (!subjectDb) {
-      throw new Error("Referenced task is outside this database's read scope.");
-    }
-    const [subjectPerms, activeUserMembers, adminRows, companyAgents] = await Promise.all([
-      loadPermissionRows(subjectDb.id),
-      tx
-        .select({
-          principalId: companyMemberships.principalId,
-          membershipRole: companyMemberships.membershipRole,
-        })
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.status, "active"),
-          ),
-        ),
-      tx
-        .select({ userId: instanceUserRoles.userId })
-        .from(instanceUserRoles)
-        .where(eq(instanceUserRoles.role, "instance_admin")),
-      tx
-        .select({ id: agents.id, role: agents.role })
-        .from(agents)
-        .where(eq(agents.companyId, companyId)),
-    ]);
-
-    const canReadSubject = (actor: RecordServiceActor): boolean =>
-      evaluateEffectivePermissions(actor, subjectDb, subjectPerms).read;
-    const customRoles = subjectPerms
-      .filter((p) => p.principalType === "role" && p.principalId)
-      .map((p) => p.principalId.toLowerCase())
-      .filter((t) => t !== "*" && t !== "user" && t !== "agent");
-
-    const nonOwnerUserRoles: Array<string | undefined> = [
-      undefined,
-      ...COMPANY_MEMBERSHIP_ROLES.filter((r) => r !== "owner"),
-      "__unlisted_user_role__",
-      ...customRoles.filter((t) => t !== "owner" && !AGENT_ROLE_TOKENS.has(t)),
-    ];
-    const admitsUnlistedNonOwnerUsers = nonOwnerUserRoles.some((role) =>
-      canReadSubject(makeUserActor("__coordination_company_reader__", role)),
-    );
-    const unlistedAgentRoles: Array<string | undefined> = [
-      undefined,
-      "__unlisted_agent_role__",
-      ...AGENT_ROLES,
-      ...customRoles.filter((t) => !USER_ROLE_TOKENS.has(t)),
-    ];
-    const admitsUnlistedAgents = unlistedAgentRoles.some((role) =>
-      canReadSubject(makeAgentActor(NIL_AGENT_ID, role)),
-    );
-
-    const audienceActors: RecordServiceActor[] = [];
-    const genericInstanceAdmin = makeUserActor("__coordination_instance_admin__", undefined, true, false);
-    if (canReadSubject(genericInstanceAdmin)) audienceActors.push(genericInstanceAdmin);
-
-    const localImplicitActor = makeUserActor("__coordination_local_implicit__", undefined, false, true);
-    if (canReadSubject(localImplicitActor)) audienceActors.push(localImplicitActor);
-
-    if (admitsUnlistedNonOwnerUsers) {
-      audienceActors.push(makeUserActor("__coordination_company_reader__", "viewer"));
-    } else {
-      const membershipByUser = new Map(
-        activeUserMembers.map((r) => [r.principalId, r.membershipRole?.toLowerCase() ?? undefined]),
-      );
-      const adminUserIds = new Set(adminRows.map((r) => r.userId));
-      const candidateUserIds = new Set<string>([
-        ...membershipByUser.keys(),
-        ...adminUserIds,
-        ...(subjectDb.createdByUserId ? [subjectDb.createdByUserId] : []),
-        ...subjectPerms
-          .filter((p) => p.principalType === "user" && p.principalId)
-          .map((p) => p.principalId),
-      ]);
-      for (const uid of candidateUserIds) {
-        const userActor = makeUserActor(uid, membershipByUser.get(uid), adminUserIds.has(uid));
-        if (canReadSubject(userActor)) audienceActors.push(userActor);
-      }
-    }
-
-    if (admitsUnlistedAgents) {
-      audienceActors.push(makeAgentActor(NIL_AGENT_ID));
-    } else {
-      const roleByAgent = new Map(
-        companyAgents.map((a) => [a.id, a.role?.toLowerCase() ?? undefined]),
-      );
-      const candidateAgentIds = new Set<string>([
-        ...roleByAgent.keys(),
-        ...subjectPerms
-          .filter((p) => p.principalType === "agent" && UUID_RE.test(p.principalId))
-          .map((p) => p.principalId),
-      ]);
-      for (const aid of candidateAgentIds) {
-        const agentActor = makeAgentActor(aid, roleByAgent.get(aid));
-        if (canReadSubject(agentActor)) audienceActors.push(agentActor);
-      }
-    }
-
+    const audienceActors = await getSubjectAudienceActors();
     if (audienceActors.length === 0) {
       throw new Error("Referenced task is outside this database's read scope.");
     }
     const readConds = await Promise.all(
-      audienceActors.map((a) =>
-        issueReadSqlCondition(tx as unknown as Db, toAuthorizationActorForRecords(a, companyId)),
-      ),
+      audienceActors.map((a) => issueReadSqlCondition(tx as unknown as Db, toAuthorizationActorForRecords(a, companyId))),
     );
     const [readable] = await tx
       .select({ id: issues.id })
@@ -853,7 +852,7 @@ export function createSubjectDatabaseScopeGuard(params: {
     }
   };
 
-  return { canReadDatabase, assertIssueReadableFromSubjectScope };
+  return { canReadDatabase, getSubjectAudienceActors, assertIssueReadableFromSubjectScope };
 }
 
 export function computeTopologicalSccs(
