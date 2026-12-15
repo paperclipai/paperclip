@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Isolates the 90s real-clock quiet-window soak (~117s) from maintenance-server-routes.test.ts so serialized CI shards run it in parallel under the 180s per-file budget.
 import { createDb } from "@paperclipai/db";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
