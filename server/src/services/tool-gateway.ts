@@ -1499,10 +1499,6 @@ interface ToolDiscoveryScope {
   companyId: string;
   agentId: string;
   runId: string;
-  version: number;
-  configStamp: string | null;
-  fullConnectionStamp: string | null;
-  connectionStamps: Map<string, string>;
   agentChecked: Map<string, Promise<void>>;
   runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
@@ -1511,163 +1507,18 @@ interface ToolDiscoveryScope {
   connectionTools: Map<string, Promise<ToolGatewayDescriptor[]>>;
   toolsForAgent: Map<string, Promise<ToolGatewayDescriptor[]>>;
   decisionCache: ToolAccessDecisionCache;
+  activeDecisionHolders: number;
 }
 
 const toolDiscoveryScopes = new AsyncLocalStorage<ToolDiscoveryScope>();
 
-async function readToolDiscoveryFreshness(
-  db: Db,
-  companyId: string,
-  candidateConnectionIds?: ReadonlySet<string>,
-): Promise<{
-  configStamp: string;
-  connectionStamps: Map<string, string>;
-  fullConnectionStamp: string | null;
-}> {
-  const scopedIds = candidateConnectionIds && candidateConnectionIds.size > 0
-    ? [...candidateConnectionIds]
-    : null;
-  const connFilter = scopedIds
-    ? and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, scopedIds))
-    : eq(toolConnections.companyId, companyId);
-  const grantFilter = scopedIds
-    ? and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, scopedIds))
-    : eq(connectionGrants.companyId, companyId);
-  const catalogFilter = scopedIds
-    ? and(eq(toolCatalogEntries.companyId, companyId), inArray(toolCatalogEntries.connectionId, scopedIds))
-    : eq(toolCatalogEntries.companyId, companyId);
-
-  const [configRows, connRows] = await Promise.all([
-    db.execute(sql<{ stamp: string }>`
-      select concat_ws(
-        ';',
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolPolicies.id}, ${toolPolicies.policyType}, ${toolPolicies.priority}, ${toolPolicies.enabled}, ${toolPolicies.selectors}::text, ${toolPolicies.conditions}::text, ${toolPolicies.config}::text, ${toolPolicies.updatedAt}), 0)), 0)::text from ${toolPolicies} where ${toolPolicies.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolProfiles.id}, ${toolProfiles.status}, ${toolProfiles.defaultAction}, ${toolProfiles.updatedAt}), 0)), 0)::text from ${toolProfiles} where ${toolProfiles.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolProfileEntries.id}, ${toolProfileEntries.profileId}, ${toolProfileEntries.selectorType}, ${toolProfileEntries.effect}, ${toolProfileEntries.connectionId}, ${toolProfileEntries.catalogEntryId}, ${toolProfileEntries.toolName}, ${toolProfileEntries.riskLevel}, ${toolProfileEntries.conditions}::text, ${toolProfileEntries.updatedAt}), 0)), 0)::text from ${toolProfileEntries} where ${toolProfileEntries.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolProfileBindings.id}, ${toolProfileBindings.profileId}, ${toolProfileBindings.targetType}, ${toolProfileBindings.targetId}, ${toolProfileBindings.priority}, ${toolProfileBindings.updatedAt}), 0)), 0)::text from ${toolProfileBindings} where ${toolProfileBindings.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolApplications.id}, ${toolApplications.status}, ${toolApplications.updatedAt}), 0)), 0)::text from ${toolApplications} where ${toolApplications.companyId} = ${companyId})
-      ) as stamp
-    `),
-    db.execute(sql<{ connection_id: string; stamp: string }>`
-      with c as (
-        select ${toolConnections.id} as connection_id,
-               concat_ws('|', ${toolConnections.status}, ${toolConnections.enabled}, ${toolConnections.healthStatus}, ${toolConnections.credentialPolicy}, ${toolConnections.updatedAt}) as c_stamp
-        from ${toolConnections}
-        where ${connFilter}
-      ),
-      g as (
-        select ${connectionGrants.connectionId} as connection_id,
-               count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${connectionGrants.id}, ${connectionGrants.status}, ${connectionGrants.isDefault}, ${connectionGrants.updatedAt}), 0)), 0)::text as g_stamp
-        from ${connectionGrants}
-        where ${grantFilter}
-        group by ${connectionGrants.connectionId}
-      ),
-      e as (
-        select ${toolCatalogEntries.connectionId} as connection_id,
-               count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolCatalogEntries.id}, ${toolCatalogEntries.status}, ${toolCatalogEntries.quarantinedAt}, ${toolCatalogEntries.versionHash}, ${toolCatalogEntries.updatedAt}), 0)), 0)::text as e_stamp
-        from ${toolCatalogEntries}
-        where ${catalogFilter}
-        group by ${toolCatalogEntries.connectionId}
-      )
-      select coalesce(c.connection_id, g.connection_id, e.connection_id)::text as connection_id,
-             concat_ws(';', coalesce(c.c_stamp, ''), coalesce(g.g_stamp, ''), coalesce(e.e_stamp, '')) as stamp
-      from c
-      full outer join g on g.connection_id = c.connection_id
-      full outer join e on e.connection_id = coalesce(c.connection_id, g.connection_id)
-    `),
-  ]);
-
-  const configStamp = String(Array.from(configRows)[0]?.stamp ?? "");
-  const connectionStamps = new Map<string, string>();
-  for (const row of Array.from(connRows)) {
-    connectionStamps.set(String(row.connection_id), String(row.stamp ?? ""));
-  }
-  const fullConnectionStamp = scopedIds
-    ? null
-    : [...connectionStamps.entries()]
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([id, stamp]) => `${id}=${stamp}`)
-        .join("\n");
-  return { configStamp, connectionStamps, fullConnectionStamp };
-}
-
 /**
- * Verifies live policy, profile, application, connection, grant, and catalog
- * freshness before reusing a run-scoped discovery cache across phases.
- * When `candidateConnectionIds` is provided, only those connections' catalog
- * and grant rows are scanned, avoiding full-company catalog scans on small lookups.
- */
-async function ensureToolDiscoveryScopeFresh(
-  db: Db,
-  scope: ToolDiscoveryScope | null,
-  candidateConnectionIds?: ReadonlySet<string>,
-): Promise<void> {
-  if (!scope) return;
-  const { configStamp, connectionStamps, fullConnectionStamp } = await readToolDiscoveryFreshness(
-    db,
-    scope.companyId,
-    candidateConnectionIds,
-  );
-  let stale = false;
-  if (scope.configStamp !== null && scope.configStamp !== configStamp) {
-    stale = true;
-  }
-  if (!stale && fullConnectionStamp !== null) {
-    if (scope.fullConnectionStamp !== null && scope.fullConnectionStamp !== fullConnectionStamp) {
-      stale = true;
-    } else if (scope.connectionStamps.size > 0) {
-      for (const [id, prev] of scope.connectionStamps) {
-        if (connectionStamps.get(id) !== prev) {
-          stale = true;
-          break;
-        }
-      }
-    }
-  } else if (!stale && candidateConnectionIds && candidateConnectionIds.size > 0) {
-    const hasCachedData =
-      scope.connectedMcpTools.size > 0 ||
-      scope.connectionTools.size > 0 ||
-      scope.decisionCache.size > 0;
-    if (hasCachedData) {
-      for (const id of candidateConnectionIds) {
-        const current = connectionStamps.get(id) ?? "";
-        const previous = scope.connectionStamps.get(id);
-        if (previous !== undefined && previous !== current) {
-          stale = true;
-          break;
-        }
-        if (previous === undefined && scope.fullConnectionStamp !== null && current !== "") {
-          stale = true;
-          break;
-        }
-      }
-    }
-  }
-  if (stale) {
-    scope.version += 1;
-    scope.connectedMcpTools.clear();
-    scope.connectionTools.clear();
-    scope.decisionCache.clear();
-    scope.connectionStamps.clear();
-    scope.fullConnectionStamp = null;
-  }
-  scope.configStamp = configStamp;
-  if (fullConnectionStamp !== null) {
-    scope.fullConnectionStamp = fullConnectionStamp;
-    scope.connectionStamps.clear();
-    for (const [id, stamp] of connectionStamps) {
-      scope.connectionStamps.set(id, stamp);
-    }
-  } else if (candidateConnectionIds) {
-    for (const id of candidateConnectionIds) {
-      scope.connectionStamps.set(id, connectionStamps.get(id) ?? "");
-    }
-  }
-}
-
-/**
- * Run-scoped discovery cache for a single run's preparation/startup pass.
- * Never shared across runs, companies, or agents; fails closed on any mismatch.
+ * Run-scoped in-flight single-flight deduplication for a single run's
+ * concurrent preparation/discovery calls. Entries are evicted as soon as
+ * each in-flight promise settles (and the shared policy decision cache is
+ * cleared when concurrent callers drop to zero), so sequential authorization
+ * phases always read fresh live state from Postgres and never serve stale
+ * policies, grants, applications, or connection configs.
  */
 export function withToolDiscoveryScope<T>(
   db: Db,
@@ -1690,10 +1541,6 @@ export function withToolDiscoveryScope<T>(
       companyId: scope.companyId,
       agentId: scope.agentId,
       runId: scope.runId,
-      version: 0,
-      configStamp: null,
-      fullConnectionStamp: null,
-      connectionStamps: new Map(),
       agentChecked: new Map(),
       runContext: new Map(),
       capturedIdentity: new Map(),
@@ -1702,6 +1549,7 @@ export function withToolDiscoveryScope<T>(
       connectionTools: new Map(),
       toolsForAgent: new Map(),
       decisionCache: createToolAccessDecisionCache(),
+      activeDecisionHolders: 0,
     },
     action,
   );
@@ -1716,10 +1564,6 @@ export function invalidateToolDiscoveryScope(
   if (scope?.companyId && active.companyId !== scope.companyId) return;
   if (scope?.agentId && active.agentId !== scope.agentId) return;
   if (scope?.runId && active.runId !== scope.runId) return;
-  active.version += 1;
-  active.configStamp = null;
-  active.fullConnectionStamp = null;
-  active.connectionStamps.clear();
   active.agentChecked.clear();
   active.runContext.clear();
   active.capturedIdentity.clear();
@@ -1727,7 +1571,7 @@ export function invalidateToolDiscoveryScope(
   active.connectedMcpTools.clear();
   active.connectionTools.clear();
   active.toolsForAgent.clear();
-  active.decisionCache.clear();
+  active.decisionCache = createToolAccessDecisionCache();
 }
 
 function matchingToolDiscoveryScope(
@@ -1755,23 +1599,34 @@ function cachedInToolDiscoveryScope<T>(
   if (!scope || !map) return compute();
   const existing = map.get(key);
   if (existing) return existing;
-  const version = scope.version;
-  const pending = compute().then(
-    (value) => {
-      if (scope.version !== version && map.get(key) === pending) {
-        map.delete(key);
-      }
-      return value;
-    },
-    (error) => {
-      if (map.get(key) === pending) {
-        map.delete(key);
-      }
-      throw error;
-    },
-  );
+  const pending = compute().finally(() => {
+    if (map.get(key) === pending) {
+      map.delete(key);
+    }
+  });
   map.set(key, pending);
   return pending;
+}
+
+async function withScopedDecisionCache<T>(
+  scope: ToolDiscoveryScope | null,
+  action: (cache: ToolAccessDecisionCache) => Promise<T>,
+): Promise<T> {
+  if (!scope) return action(createToolAccessDecisionCache());
+  if (scope.activeDecisionHolders === 0) {
+    scope.decisionCache = createToolAccessDecisionCache();
+  }
+  const cache = scope.decisionCache;
+  scope.activeDecisionHolders += 1;
+  try {
+    return await action(cache);
+  } finally {
+    scope.activeDecisionHolders = Math.max(0, scope.activeDecisionHolders - 1);
+    if (scope.activeDecisionHolders === 0 && scope.decisionCache === cache) {
+      scope.decisionCache.clear();
+      scope.decisionCache = createToolAccessDecisionCache();
+    }
+  }
 }
 
 function sortedIdsCacheKey(ids: ReadonlySet<string>): string {
@@ -4117,21 +3972,18 @@ export function createToolGatewayService(
     };
   }
 
-  function discoveryDecisionCache(session: ToolGatewaySession): ToolAccessDecisionCache {
-    return matchingToolDiscoveryScope(db, session)?.decisionCache ?? createToolAccessDecisionCache();
-  }
-
   async function searchableOnDemandTools(
     session: ToolGatewaySession,
   ): Promise<ToolGatewayDescriptor[]> {
-    await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session));
     const tools = (await connectionToolsForContext(session)).filter(
       isOnDemandRemoteTool,
     );
-    const decisions = await decideToolsForListing(
-      tools,
-      (tool) => policyInputForTool({ session, tool }),
-      discoveryDecisionCache(session),
+    const decisions = await withScopedDecisionCache(matchingToolDiscoveryScope(db, session), (decisionCache) =>
+      decideToolsForListing(
+        tools,
+        (tool) => policyInputForTool({ session, tool }),
+        decisionCache,
+      ),
     );
     return decisions
       .filter(
@@ -4303,7 +4155,6 @@ export function createToolGatewayService(
     if (session.agentId) {
       await measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId));
     }
-    await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session));
     const [connectionTools, agentTools] = await Promise.all([
       connectionToolsForContext(session),
       toolsForAgent(session.companyId, session.agentId, session.runId),
@@ -4318,48 +4169,49 @@ export function createToolGatewayService(
       (!candidateToolNames || candidateToolNames.has(tool.name)) &&
       (session.agentId || (tool.providerType !== "paperclip_self" && tool.providerType !== "paperclip_plugin")),
     );
-    const decisionCache = discoveryDecisionCache(session);
-    const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
-      tools,
-      (tool) => policyInputForTool({ session, tool }),
-      decisionCache,
-      signal,
-    ));
-    const visibleTools = decisions
-      .filter(
-        ({ decision }) =>
-          decision.allowed || decision.decision === "require_approval",
-      )
-      .map(({ tool, decision }) =>
-        decision.decision === "require_approval"
-          ? {
-              ...tool,
-              description: [
-                tool.description?.trim(),
-                TOOL_APPROVAL_DESCRIPTION_SUFFIX,
-              ]
-                .filter(Boolean)
-                .join(" "),
-            }
-          : tool,
-      );
-    if (onDemandTargets.length > 0) {
-      const targetDecisions = await measureRunPhase("connectors.discovery.on_demand_policy", () => decideToolsForListing(
-        onDemandTargets,
+    return withScopedDecisionCache(matchingToolDiscoveryScope(db, session), async (decisionCache) => {
+      const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
+        tools,
         (tool) => policyInputForTool({ session, tool }),
         decisionCache,
         signal,
       ));
-      if (
-        targetDecisions.some(
+      const visibleTools = decisions
+        .filter(
           ({ decision }) =>
             decision.allowed || decision.decision === "require_approval",
         )
-      ) {
-        visibleTools.push(...virtualTools);
+        .map(({ tool, decision }) =>
+          decision.decision === "require_approval"
+            ? {
+                ...tool,
+                description: [
+                  tool.description?.trim(),
+                  TOOL_APPROVAL_DESCRIPTION_SUFFIX,
+                ]
+                  .filter(Boolean)
+                  .join(" "),
+              }
+            : tool,
+        );
+      if (onDemandTargets.length > 0) {
+        const targetDecisions = await measureRunPhase("connectors.discovery.on_demand_policy", () => decideToolsForListing(
+          onDemandTargets,
+          (tool) => policyInputForTool({ session, tool }),
+          decisionCache,
+          signal,
+        ));
+        if (
+          targetDecisions.some(
+            ({ decision }) =>
+              decision.allowed || decision.decision === "require_approval",
+          )
+        ) {
+          visibleTools.push(...virtualTools);
+        }
       }
-    }
-    return deduplicateToolDescriptors(visibleTools);
+      return deduplicateToolDescriptors(visibleTools);
+    });
   }
 
   async function executeBuiltinTool(
@@ -7257,13 +7109,14 @@ export function createToolGatewayService(
   /** Connections whose tools this agent may use now (allowed or ask first) and whose grant resolves. */
   async function usableConnectionsForAgent(session: ToolGatewaySession, candidates: Array<typeof toolConnections.$inferSelect>) {
     const candidateIds = new Set(candidates.map((connection) => connection.id));
-    await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session), candidateIds);
     const tools = (await connectionToolsForContext(session, candidateIds, candidates))
       .filter((tool) => tool.connectionId && candidateIds.has(tool.connectionId));
-    const decisions = await decideToolsForListing(
-      tools,
-      (tool) => policyInputForTool({ session, tool }),
-      discoveryDecisionCache(session),
+    const decisions = await withScopedDecisionCache(matchingToolDiscoveryScope(db, session), (decisionCache) =>
+      decideToolsForListing(
+        tools,
+        (tool) => policyInputForTool({ session, tool }),
+        decisionCache,
+      ),
     );
     const visible = new Set(decisions.flatMap(({ tool, decision }) =>
       (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
@@ -12874,16 +12727,17 @@ export function createToolGatewayService(
         ...binding, ...runContext, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
       });
       const candidateIds = new Set(candidates.map((connection) => connection.id));
-      await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session), candidateIds);
       // Prompt assembly needs authorization, not a full discovery listing. Share
       // descriptors and policy decisions, but only authorize candidate sources;
       // discovery admission pressure must not remove guidance or reset sessions.
       const tools = (await connectionToolsForContext(session, candidateIds, candidates))
         .filter((tool) => tool.connectionId && candidateIds.has(tool.connectionId));
-      const decisions = await decideToolsForListing(
-        tools,
-        (tool) => policyInputForTool({ session, tool }),
-        discoveryDecisionCache(session),
+      const decisions = await withScopedDecisionCache(matchingToolDiscoveryScope(db, session), (decisionCache) =>
+        decideToolsForListing(
+          tools,
+          (tool) => policyInputForTool({ session, tool }),
+          decisionCache,
+        ),
       );
       const visible = new Set(decisions.flatMap(({ tool, decision }) =>
         (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
