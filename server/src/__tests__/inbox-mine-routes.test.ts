@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
+import { agents, authUsers, chatConversations, chatEndpoints, companies, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueLabels, issues, labels, toolApplications, toolConnections } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -11,6 +11,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
 import * as heartbeatServices from "../services/heartbeat.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
@@ -399,5 +400,104 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     // Unauthenticated callers are rejected with 401.
     const anonApp = appFor(null);
     await request(anonApp).get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine`).expect(401);
+  });
+
+  it("keeps Mine snapshot SQL count bounded without redundant eligible joins and preserves external conversation state", async () => {
+    const f = await seed("Snapshot fast path");
+    const app = appFor(f.userId);
+    const agent = await addAgent(f.companyId);
+    const [label] = await ctx.db.insert(labels).values({
+      companyId: f.companyId,
+      name: "urgent",
+      color: "#ef4444",
+    }).returning();
+    const archivedParent = await addTask(f.companyId, f.userId, { title: "Archived parent fast path", status: "done" });
+    await ctx.db.insert(issueInboxArchives).values({
+      companyId: f.companyId,
+      issueId: archivedParent.id,
+      userId: f.userId,
+    });
+    const childTask = await addTask(f.companyId, f.userId, {
+      title: "Child task fast path",
+      parentId: archivedParent.id,
+      assigneeAgentId: agent.id,
+    });
+    await ctx.db.insert(issueLabels).values([
+      { companyId: f.companyId, issueId: childTask.id, labelId: label!.id },
+      { companyId: f.companyId, issueId: archivedParent.id, labelId: label!.id },
+    ]);
+    await ctx.db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: archivedParent.id,
+      authorUserId: f.userId,
+      body: "Parent comment",
+    });
+
+    await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+
+    const captured = await captureClientQueries(ctx.db, async () =>
+      request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200),
+    );
+    const snapshot = captured.result.body as InboxMineSnapshot;
+    expect(snapshot.issues.map((row) => row.id)).toEqual([childTask.id]);
+    expect(snapshot.issues[0]?.labels?.map((row) => row.id)).toEqual([label!.id]);
+    expect(snapshot.issues[0]?.externalConversationState).toBeNull();
+    expect(snapshot.contextIssues.map((row) => row.id)).toEqual([archivedParent.id]);
+    expect(snapshot.contextIssues[0]?.labels?.map((row) => row.id)).toEqual([label!.id]);
+    expect(snapshot.contextIssues[0]?.lastActivityAt).toBeTruthy();
+
+    expect(captured.queries.length).toBeLessThanOrEqual(11);
+    const candidateQuery = captured.queries.find((q) => q.query.includes("direct_issue_participants"));
+    expect(candidateQuery).toBeDefined();
+    expect(candidateQuery!.query).not.toContain("LEFT JOIN eligible _pe");
+    expect(candidateQuery!.query).toContain("array_agg(");
+    const liveDescQuery = captured.queries.find((q) => q.query.includes("live_ancestors"));
+    expect(liveDescQuery).toBeDefined();
+    expect(liveDescQuery!.query).toContain("unnest(");
+    expect(captured.queries.some((q) => q.query.includes("chat_publications"))).toBe(false);
+
+    const [appRow] = await ctx.db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "Slack",
+      type: "chat",
+    }).returning();
+    const connId = randomUUID();
+    await ctx.db.insert(toolConnections).values({
+      id: connId,
+      companyId: f.companyId,
+      applicationId: appRow!.id,
+      uid: connId,
+      name: "Slack",
+      transport: "chat_sdk",
+      connectionPurpose: "channel",
+    });
+    const endpointId = randomUUID();
+    await ctx.db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId: f.companyId,
+      connectionId: connId,
+      provider: "slack",
+      publicId: endpointId,
+      assignedAgentId: agent.id,
+      status: "active",
+    });
+    await ctx.db.insert(chatConversations).values({
+      companyId: f.companyId,
+      endpointId,
+      externalConversationId: "C123",
+      externalThreadId: "1700000000.000100",
+      externalLabel: "#inbox-test",
+      issueId: childTask.id,
+      state: "active",
+    });
+
+    const withSlack = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+    const legacyWithSlack = await request(app).get(`/api/companies/${f.companyId}/issues`).query({
+      touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER,
+      view: "index", sortField: "updated", sortDir: "desc", limit: 100,
+      includeRoutineExecutions: true, includeLiveDescendantSummary: true,
+    }).expect(200);
+    expect(withSlack.body.issues).toEqual(legacyWithSlack.body);
+    expect(withSlack.body.issues[0]?.externalConversationState).toBe("active");
   });
 });
