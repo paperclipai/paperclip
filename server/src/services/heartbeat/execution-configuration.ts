@@ -137,6 +137,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     sshRunnerHomeMode = useSshHostAuth && supportsPaperclipRunnerPreconfiguredHome(agent.adapterConfig, { companyId: agent.companyId }) ? "preconfigured" : "isolated";
   }
   const instructionsConfig = await permittedInstructionsConfig(agent, input.config.sourceWorkspaceConfig);
+  if (instructionsConfig.blocked) {
+    // The agent has instruction content saved on the host outside managed
+    // storage. Running without it could do harm unnoticed, so stop the run
+    // with a plain message instead of carrying on.
+    throw new ConfigurationIncompleteFailure(
+      "This agent's instructions are saved outside Paperclip's managed storage and cannot be loaded for this run. Open the agent's Instructions tab and save them, then run the task again.",
+      { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" });
+  }
   if (instructionsConfig.omitted) {
     await input.services.appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
       message: "This agent's instructions are saved outside Paperclip's managed storage, so this run did not load them. Save them in the agent's Instructions tab.",

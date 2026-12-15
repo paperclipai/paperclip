@@ -345,31 +345,59 @@ export function agentInstructionsBundleMode(agent: AgentLike): BundleMode | null
 export async function permittedInstructionsConfig(
   agent: AgentLike,
   config: Record<string, unknown>,
-): Promise<{ config: Record<string, unknown>; omitted: boolean }> {
+): Promise<{ config: Record<string, unknown>; omitted: boolean; blocked: boolean }> {
   const configured = [config[FILE_KEY], config[ROOT_KEY]].map(asString).filter((value): value is string => Boolean(value));
-  if (configured.length === 0 || !(await hostCommandsRestricted())) return { config, omitted: false };
+  if (configured.length === 0 || !(await hostCommandsRestricted())) return { config, omitted: false, blocked: false };
   const root = resolveManagedInstructionsRoot(agent);
   const realRoot = await fs.realpath(root).catch(() => root);
   const inside = (base: string, candidate: string) => {
     const relative = path.relative(base, candidate);
     return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
   };
-  const managed = async (candidate: string) => {
-    if (!path.isAbsolute(candidate) || !inside(root, path.resolve(candidate))) return false;
+  const within = async (base: string, realBase: string, candidate: string) => {
+    if (!path.isAbsolute(candidate) || !inside(base, path.resolve(candidate))) return false;
     const real = await fs.realpath(candidate).catch(() => null);
-    return real === null || inside(realRoot, real);
+    return real === null || inside(realBase, real);
   };
-  if ((await Promise.all(configured.map(managed))).every(Boolean)) return { config, omitted: false };
+  const managed = (candidate: string) => within(root, realRoot, candidate);
+  if ((await Promise.all(configured.map(managed))).every(Boolean)) return { config, omitted: false, blocked: false };
   const next = { ...config };
   const state = deriveBundleState({ ...agent, adapterConfig: config });
   const entry = path.resolve(root, state.entryFile);
   // A managed bundle saved by an earlier host names that host's folder. Its
   // files live in this agent's managed storage now.
   if (agentInstructionsBundleMode({ ...agent, adapterConfig: config }) === "managed" && await managed(entry)) {
-    return { config: { ...next, [ROOT_KEY]: root, [FILE_KEY]: entry }, omitted: false };
+    return { config: { ...next, [ROOT_KEY]: root, [FILE_KEY]: entry }, omitted: false, blocked: false };
+  }
+  // Instructions saved anywhere under this company's own managed area are
+  // Paperclip-managed storage on this host, so they load safely in place.
+  const companyRoot = path.resolve(resolvePaperclipInstanceRoot(), "companies", agent.companyId);
+  const realCompanyRoot = await fs.realpath(companyRoot).catch(() => companyRoot);
+  if ((await Promise.all(configured.map((candidate) => within(companyRoot, realCompanyRoot, candidate)))).every(Boolean)) {
+    return { config, omitted: false, blocked: false };
   }
   for (const key of [MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY]) delete next[key];
-  return { config: next, omitted: true };
+  // The saved path is on the host, outside Paperclip's managed storage. If the
+  // agent actually has instruction content there, running without it could do
+  // harm unnoticed, so block the run. If nothing loads from that path, the
+  // adapter never used it, so drop the keys and carry on.
+  if (await externalInstructionsHaveContent(agent, config)) return { config: next, omitted: false, blocked: true };
+  return { config: next, omitted: true, blocked: false };
+}
+
+/** True when the saved external path actually holds loadable instruction text. */
+async function externalInstructionsHaveContent(agent: AgentLike, config: Record<string, unknown>): Promise<boolean> {
+  const state = deriveBundleState({ ...agent, adapterConfig: config });
+  const candidates = [
+    state.resolvedEntryPath,
+    asString(config[FILE_KEY]) ? resolveHomeAwarePath(asString(config[FILE_KEY])!) : null,
+    state.rootPath && state.entryFile ? path.resolve(resolveHomeAwarePath(state.rootPath), state.entryFile) : null,
+  ].filter((value): value is string => Boolean(value) && path.isAbsolute(value!));
+  for (const candidate of candidates) {
+    const stat = await fs.stat(candidate).catch(() => null);
+    if (stat?.isFile() && stat.size > 0) return true;
+  }
+  return false;
 }
 
 async function recoverManagedBundleState(agent: AgentLike, state: BundleState): Promise<BundleState> {

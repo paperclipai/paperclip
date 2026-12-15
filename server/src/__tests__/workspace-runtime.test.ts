@@ -3981,6 +3981,44 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     });
   });
 
+  it("finishes cleanup with a saved command skipped and recorded when the managed sandbox is required", async () => {
+    const repoRoot = await createTempRepo();
+    const marker = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-marker-")), "ran");
+    const operations: Array<{ phase: string; status: string }> = [];
+    const recorder = {
+      attachExecutionWorkspaceId: async () => {},
+      recordOperation: async (input: any) => {
+        const result = await input.run(async () => {});
+        operations.push({ phase: input.phase, status: result.status ?? "succeeded" });
+        return { id: randomUUID(), phase: input.phase, status: result.status ?? "succeeded" } as any;
+      },
+    } as any;
+    const workspace = await realizeExecutionWorkspace({
+      base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+      config: { workspaceStrategy: { type: "git_worktree", branchTemplate: "{{issue.identifier}}-{{slug}}" } },
+      issue: { id: "issue-cl", identifier: "PAP-cl", title: "Cleanup" },
+      agent: { id: "agent-cl", name: "Codex", companyId: "company-cl" },
+    });
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        workspace: {
+          companyId: "company-cl", id: "execution-workspace-cl", cwd: workspace.cwd, providerType: "git_worktree",
+          providerRef: workspace.worktreePath, branchName: workspace.branchName, repoUrl: workspace.repoUrl,
+          baseRef: workspace.repoRef, projectId: workspace.projectId, projectWorkspaceId: workspace.workspaceId,
+          sourceIssueId: "issue-cl", metadata: { createdByRuntime: workspace.branchCreatedByRuntime, gitBranchOwnershipVersion: 1 },
+        },
+        projectWorkspace: { cwd: repoRoot, cleanupCommand: `touch ${marker}` },
+        recorder,
+      });
+      expect(cleanup.cleaned).toBe(true);
+      // The saved cleanup command never ran on the host.
+      await expect(fs.stat(marker)).rejects.toThrow();
+      // The skip is recorded in the workspace's own log, not silent.
+      expect(operations).toContainEqual({ phase: "workspace_teardown", status: "skipped" });
+    } finally { restoreFloor(); }
+  });
+
   it("deletes a runtime-created branch at its verified tip after a reuse realization", async () => {
     const repoRoot = await createTempRepo();
     const realizationInput = {

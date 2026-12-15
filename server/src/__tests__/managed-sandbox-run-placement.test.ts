@@ -29,7 +29,7 @@ const ENVIRONMENTS = {
 describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when the managed sandbox is required", () => {
   useWorkspacePreparationHarness();
 
-  async function prepare(adapterType: string, kind: keyof typeof ENVIRONMENTS, managedSandboxOnly = true) {
+  async function prepare(adapterType: string, kind: keyof typeof ENVIRONMENTS, managedSandboxOnly = true, adapterConfig?: Record<string, unknown>) {
     const { input } = await fixture();
     const [row] = await db.insert(environments).values({ name: `Managed ${randomUUID()}`, status: "active", ...ENVIRONMENTS[kind] }).returning();
     const environment = (await environmentService(db).getById(row!.id))!;
@@ -48,6 +48,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
     } as unknown as EnvironmentRuntimeService;
     input.services.envOrchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
     input.agent.adapterType = adapterType;
+    if (adapterConfig) input.agent.adapterConfig = { ...(input.agent.adapterConfig as Record<string, unknown>), ...adapterConfig };
     input.environment.selectedEnvironmentId = environment.id;
     input.environment.selectedEnvironmentForConfig = environment;
     input.environment.environmentResolution = { environmentId: environment.id, source: "managed" };
@@ -63,6 +64,17 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
   it.each(OUTBOUND.flatMap((adapter) => [[adapter, "sandbox"], [adapter, "computer"]] as const))(
     "still runs %s, which starts no host process, on a managed %s", async (adapter, kind) => {
       expect((await prepare(adapter, kind)).executionTarget).toBeNull();
+    }, 30_000);
+
+  // Paperclip Runner provider variants reported under their own telemetry name
+  // (aws_agentcore, antigravity_runtime) or folded into the "other" bucket all
+  // resolve to the managed sandbox, never to a host target.
+  it.each([["aws_agentcore"], ["antigravity"], ["cursor"]] as const)(
+    "runs a Paperclip Runner %s provider on a managed sandbox", async (provider) => {
+      const config = provider === "antigravity" || provider === "cursor"
+        ? { provider: "acpx", acpxAgent: provider } : { provider };
+      expect((await prepare("paperclip_runner", "sandbox", true, config)).executionTarget)
+        .toMatchObject({ kind: "remote", transport: "sandbox" });
     }, 30_000);
 
   it.each([...HOST.map((adapter) => [adapter, "sandbox"] as const), ["process", "computer"] as const, ["claude_local", "computer"] as const])(
@@ -129,18 +141,37 @@ describe("permittedInstructionsConfig", () => {
     const config = { instructionsBundleMode: "managed", instructionsRootPath: managed,
       instructionsEntryFile: "AGENTS.md", instructionsFilePath: path.join(managed, "AGENTS.md") };
     const result = await permittedInstructionsConfig(agent, config);
-    expect(result).toEqual({ config, omitted: false });
+    expect(result).toEqual({ config, omitted: false, blocked: false });
     expect(result.config).toBe(config);
   });
 
-  it("leaves out a path elsewhere, including one reached through a link", async () => {
+  it("blocks the run when a host path outside managed storage holds instructions", async () => {
     const { agent, managed, outside } = await agentWithFiles(true);
     const linked = path.join(managed, "linked.md");
     await symlink(outside, linked);
-    for (const file of [outside, linked, path.join(managed, "..", "..", "x.md")]) {
+    for (const file of [outside, linked]) {
       expect(await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: file }), file)
-        .toEqual({ config: { model: "m" }, omitted: true });
+        .toEqual({ config: { model: "m" }, omitted: false, blocked: true });
     }
+  });
+
+  it("carries on when an outside path has no instruction content to load", async () => {
+    const { agent, outside } = await agentWithFiles(true);
+    expect(await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: `${outside}.missing` }))
+      .toEqual({ config: { model: "m" }, omitted: true, blocked: false });
+  });
+
+  it("loads instructions saved elsewhere under the same company's managed area", async () => {
+    const { agent, managed } = await agentWithFiles(true);
+    const companyRoot = path.resolve(managed, "..", "..", "..");
+    const otherRoot = path.join(companyRoot, "agents", randomUUID(), "instructions");
+    await mkdir(otherRoot, { recursive: true });
+    await writeFile(path.join(otherRoot, "AGENTS.md"), "company-managed");
+    const config = { instructionsBundleMode: "external", instructionsRootPath: otherRoot,
+      instructionsEntryFile: "AGENTS.md", instructionsFilePath: path.join(otherRoot, "AGENTS.md") };
+    const result = await permittedInstructionsConfig(agent, config);
+    expect(result).toEqual({ config, omitted: false, blocked: false });
+    expect(result.config).toBe(config);
   });
 
   it("uses the managed copy when the saved folder belongs to an earlier host, or names another file", async () => {
@@ -148,7 +179,7 @@ describe("permittedInstructionsConfig", () => {
     const earlier = `/earlier-host/companies/${agent.companyId}/agents/${agent.id}/instructions`;
     for (const [rootPath, file] of [[earlier, `${earlier}/AGENTS.md`], [managed, outside]]) {
       expect(await permittedInstructionsConfig(agent, { instructionsBundleMode: "managed", instructionsRootPath: rootPath,
-        instructionsEntryFile: "AGENTS.md", instructionsFilePath: file })).toEqual({ omitted: false, config: {
+        instructionsEntryFile: "AGENTS.md", instructionsFilePath: file })).toEqual({ omitted: false, blocked: false, config: {
         instructionsBundleMode: "managed", instructionsRootPath: managed, instructionsEntryFile: "AGENTS.md",
         instructionsFilePath: path.join(managed, "AGENTS.md") } });
     }

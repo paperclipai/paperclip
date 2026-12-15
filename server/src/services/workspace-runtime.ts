@@ -3310,6 +3310,20 @@ async function recordWorkspaceCommandOperation(
   if (await hostCommandsRestricted()) {
     if (input.whenRestricted !== "skip") throw hostWorkspaceCommandUnavailable();
     logger.info({ phase: input.phase }, "Left out a host workspace command; this instance runs them in the managed sandbox");
+    // Record the skip in the workspace's own log so a cleanup or setup step
+    // that was left out is visible, not silent. The run itself continues.
+    if (recorder) {
+      return recorder.recordOperation({
+        phase: input.phase,
+        command: input.command,
+        cwd: input.cwd,
+        metadata: { ...(input.metadata ?? {}), hostWorkspaceCommandSkipped: true },
+        run: async () => ({
+          status: "skipped",
+          system: "Skipped on this instance: workspace commands run inside the managed sandbox, not on the server host.",
+        }),
+      });
+    }
     return null;
   }
   if (!recorder) {
