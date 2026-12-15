@@ -499,18 +499,19 @@ jobs:
           trap 'rm -rf "$directory"' EXIT
           # Fetch all five trusted planner files in one GraphQL call instead of
           # five REST /contents requests against the per-repo GITHUB_TOKEN quota.
-          bundle="$(gh api graphql \
+          gh api graphql \
             -F "f0=${trusted}:.github/scripts/ci-plan.mjs" \
             -F "f1=${trusted}:.github/scripts/ci-inputs.mjs" \
             -F "f2=${trusted}:.github/scripts/ci-diff.mjs" \
             -F "f3=${trusted}:.github/ci-task-matrix.json" \
             -F "f4=${trusted}:turbo.json" \
-            -f query='query($f0:String!,$f1:String!,$f2:String!,$f3:String!,$f4:String!){repository(owner:"paperclipai",name:"paperclip"){f0:object(expression:$f0){... on Blob{text}} f1:object(expression:$f1){... on Blob{text}} f2:object(expression:$f2){... on Blob{text}} f3:object(expression:$f3){... on Blob{text}} f4:object(expression:$f4){... on Blob{text}}}}')" || fallback
-          node --input-type=module - "$directory" <<'NODE' <<< "$bundle" || fallback
+            -f query='query($f0:String!,$f1:String!,$f2:String!,$f3:String!,$f4:String!){repository(owner:"paperclipai",name:"paperclip"){f0:object(expression:$f0){... on Blob{text}} f1:object(expression:$f1){... on Blob{text}} f2:object(expression:$f2){... on Blob{text}} f3:object(expression:$f3){... on Blob{text}} f4:object(expression:$f4){... on Blob{text}}}}' \
+            > "$directory/.planner-bundle.json" || fallback
+          node --input-type=module - "$directory" "$directory/.planner-bundle.json" <<'NODE' || fallback
           import { readFileSync, writeFileSync } from 'node:fs';
           import path from 'node:path';
           const dir = process.argv[2];
-          const repo = JSON.parse(readFileSync(0, 'utf8'))?.data?.repository;
+          const repo = JSON.parse(readFileSync(process.argv[3], 'utf8'))?.data?.repository;
           const files = [
             ['f0', 'ci-plan.mjs'],
             ['f1', 'ci-inputs.mjs'],
@@ -524,24 +525,26 @@ jobs:
             writeFileSync(path.join(dir, name), text);
           }
           NODE
+          rm -f "$directory/.planner-bundle.json"
           # Read the exact tested merge and base trees. A bare tree diff has no API file cap,
           # and fetching both endpoints directly supports multi-PR squash merge groups.
           git init --bare "$directory/repository.git" >/dev/null || fallback
           if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
             mkdir -p "$directory/trusted/scripts/ci" "$directory/trusted/.github/scripts" || fallback
-            mg_bundle="$(gh api graphql \
+            gh api graphql \
               -F "m0=${trusted}:scripts/ci/merge-queue-health.mjs" \
               -F "m1=${trusted}:scripts/cloud-source-verification.mjs" \
               -F "m2=${trusted}:scripts/github-actions-reader.mjs" \
               -F "m3=${trusted}:scripts/cloud-release-admission.mjs" \
               -F "m4=${trusted}:scripts/cloud-readiness-runner-loss.mjs" \
               -F "m5=${trusted}:.github/scripts/runner-loss-rerun.mjs" \
-              -f query='query($m0:String!,$m1:String!,$m2:String!,$m3:String!,$m4:String!,$m5:String!){repository(owner:"paperclipai",name:"paperclip"){m0:object(expression:$m0){... on Blob{text}} m1:object(expression:$m1){... on Blob{text}} m2:object(expression:$m2){... on Blob{text}} m3:object(expression:$m3){... on Blob{text}} m4:object(expression:$m4){... on Blob{text}} m5:object(expression:$m5){... on Blob{text}}}}')" || fallback
-            node --input-type=module - "$directory/trusted" <<'NODE' <<< "$mg_bundle" || fallback
+              -f query='query($m0:String!,$m1:String!,$m2:String!,$m3:String!,$m4:String!,$m5:String!){repository(owner:"paperclipai",name:"paperclip"){m0:object(expression:$m0){... on Blob{text}} m1:object(expression:$m1){... on Blob{text}} m2:object(expression:$m2){... on Blob{text}} m3:object(expression:$m3){... on Blob{text}} m4:object(expression:$m4){... on Blob{text}} m5:object(expression:$m5){... on Blob{text}}}}' \
+              > "$directory/.mg-bundle.json" || fallback
+            node --input-type=module - "$directory/trusted" "$directory/.mg-bundle.json" <<'NODE' || fallback
           import { readFileSync, writeFileSync } from 'node:fs';
           import path from 'node:path';
           const dir = process.argv[2];
-          const repo = JSON.parse(readFileSync(0, 'utf8'))?.data?.repository;
+          const repo = JSON.parse(readFileSync(process.argv[3], 'utf8'))?.data?.repository;
           const files = [
             ['m0', 'scripts/ci/merge-queue-health.mjs'],
             ['m1', 'scripts/cloud-source-verification.mjs'],
@@ -556,6 +559,7 @@ jobs:
             writeFileSync(path.join(dir, rel), text);
           }
           NODE
+            rm -f "$directory/.mg-bundle.json"
             verified_base="$(GITHUB_TOKEN="$GH_TOKEN" node "$directory/trusted/scripts/ci/merge-queue-health.mjs" --print-verified-base)" || fallback
             [[ "$verified_base" =~ ^[0-9a-f]{40}$ ]] || fallback
             export EVENT_BASE_SHA="$verified_base"
