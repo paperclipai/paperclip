@@ -6,6 +6,8 @@ import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCou
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
+import { useOpenSubtasks } from "@/hooks/useOpenSubtasks";
+import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
@@ -181,6 +183,15 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projectVisits,
     scope,
   }), [agentList, chatList, recentTasks, projectList, projectVisits, scope]);
+  const activeRef = parseIssuePathIdFromPath(location.pathname);
+  const parent = session.isSuccess && activeRef
+    ? recentTasks.find(task => task.id === activeRef || task.identifier === activeRef)
+    : undefined;
+  const open = useOpenSubtasks(parent);
+  const [expandedFor, setExpandedFor] = useState<string | null>(null);
+  const expanded = expandedFor === parent?.id;
+  const preview = expanded ? open : open.slice(0, 10);
+  const previewIds = new Set(preview.map(task => task.id));
   const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
@@ -222,7 +233,16 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList>
-        {recents.map(item => item.kind === "task"
+        {parent && open.length > 0 && <div role="group" aria-label={`Open subtasks of ${parent.title}`} className="mb-1 border-b border-border pb-1">
+          <div className="px-3 py-1 text-xs text-muted-foreground">Open subtasks ({open.length})</div>
+          {preview.map(task => <RecentTaskPinRow key={`${scope}:${task.id}`} task={task} pins={pinnedNavigation} />)}
+          {open.length > 10 && <button type="button" aria-expanded={expanded}
+            className="design-sidebar-item w-full text-left text-xs"
+            onClick={() => setExpandedFor(expanded ? null : parent.id)}>
+            {expanded ? "Show less" : `Show ${open.length - preview.length} more open subtasks`}
+          </button>}
+        </div>}
+        {recents.filter(item => item.kind !== "task" || !previewIds.has(item.id)).map(item => item.kind === "task"
           ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
           : item.kind === "chat"
             ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
