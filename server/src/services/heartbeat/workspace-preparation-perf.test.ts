@@ -237,7 +237,8 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
       run: run2,
       task: {
         ...f.input.task,
-        issueRef: updatedIssue!,
+        // Clear executionWorkspacePreference so warm reuse also exercises bindTaskWorkspace overlap.
+        issueRef: { ...updatedIssue!, executionWorkspacePreference: null },
         context: { issueId: f.issue.id, projectId: f.project.id },
       },
       reuse: {
@@ -252,14 +253,16 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
         }),
       },
     };
+    maxConcurrent = 0;
     const warmStarted = performance.now();
     const warm = await prepareHeartbeatWorkspace(db, warmInput);
     const warmMs = performance.now() - warmStarted;
     expect(warm.persistedExecutionWorkspace?.id).toBe(reusable.id);
     expect(Boolean(warm.reusedExecutionWorkspace)).toBe(true);
+    expect(maxConcurrent).toBeGreaterThanOrEqual(2);
 
     console.info(
-      `[workspace-prep-perf] cold=${coldMs.toFixed(1)}ms (maxConcurrent=${maxConcurrent}), warm=${warmMs.toFixed(1)}ms`,
+      `[workspace-prep-perf] cold=${coldMs.toFixed(1)}ms, warm=${warmMs.toFixed(1)}ms (warmMaxConcurrent=${maxConcurrent})`,
     );
   });
 

@@ -1658,7 +1658,7 @@ async function prepareHeartbeatWorkspaceLocked(
     ? db.select().from(projectWorkspaces).where(and(
         eq(projectWorkspaces.companyId, agent.companyId),
         eq(projectWorkspaces.projectId, executionWorkspace.projectId!),
-      )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
+      )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)).then((rows) => rows)
     : null;
   // Prevent unhandled rejection if task repository admission throws first.
   repositoryRowsPromise?.catch(() => undefined);
