@@ -1908,7 +1908,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         allowTrustDenial: true,
         resolveSourceWorkspaceStrategy,
       });
-      if (initializingSource && !derived.projectWorkspaceId) return false;
+      if (initializingSource) {
+        if (!derived.projectWorkspaceId) return false;
+        // An unconfigured source (no path, no repository) gives the task nothing
+        // to prepare from, so leave the task unbound as if the project had none.
+        const [source] = await tx.select({ cwd: projectWorkspaces.cwd, repoUrl: projectWorkspaces.repoUrl })
+          .from(projectWorkspaces)
+          .where(and(eq(projectWorkspaces.id, derived.projectWorkspaceId), eq(projectWorkspaces.companyId, input.companyId)))
+          .limit(1);
+        if (!source?.cwd?.trim() && !source?.repoUrl?.trim()) return false;
+      }
       await notifyStatusCardIssueChange(tx, input.companyId);
       await tx.update(issues).set({
         ...derived,
