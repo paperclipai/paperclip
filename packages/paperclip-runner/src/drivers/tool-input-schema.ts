@@ -161,7 +161,7 @@ export function admitToolInputSchema(
     rememberCompiledSchema(cacheKey, { ok: false, bytes: 0 });
     return { ok: false, reason: "uncompilable" };
   } finally {
-    if (hadId) forgetCompiledSchema(ajv, compiled);
+    forgetCompiledSchema(ajv, compiled);
   }
   deepFreeze(compiled);
   const returnedSchema = options?.omitSchema
