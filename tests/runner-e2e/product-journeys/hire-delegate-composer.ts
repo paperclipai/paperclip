@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { errors, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { parseAgentMentionHref, parseProjectMentionHref } from "../../../packages/shared/src/project-mentions.js";
 import { submitChatComposer } from "../user-actions.js";
 import { JourneyError } from "./types.js";
@@ -72,7 +72,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
     }));
   } catch (error) {
     if (error instanceof JourneyError || operation === "save-intent") throw error;
-    const receipt = { operation, cause: error instanceof errors.TimeoutError ? "timeout" : "browser-error" };
+    const receipt = { operation, cause: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "browser-error" };
     throw new JourneyError("failed", "journey_operation_failed", async directory => {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       await writeFile(path.join(directory, "hire-handoff-failure.json"), JSON.stringify(receipt), { mode: 0o600 });
