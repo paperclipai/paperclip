@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
+  companyMemberships,
   documents,
   issues,
   recordColumns,
@@ -591,7 +592,10 @@ export function createSubjectDatabaseScopeGuard(params: {
   const { tx, companyId, subjectDatabaseId } = params;
   type DbMeta = { id: string; accessMode: string; createdByUserId: string | null };
   const dbMetaCache = new Map<string, DbMeta | null>();
-  const permCache = new Map<string, Array<{ principalType: string; principalId: string }>>();
+  const permCache = new Map<
+    string,
+    Array<{ principalType: string; principalId: string; canRead: boolean }>
+  >();
   const scopeDecisionCache = new Map<string, boolean>();
 
   const loadDbMeta = async (dbId: string): Promise<DbMeta | null> => {
@@ -610,25 +614,27 @@ export function createSubjectDatabaseScopeGuard(params: {
     return val;
   };
 
-  const loadReadGrants = async (dbId: string) => {
+  const loadPermissionRows = async (dbId: string) => {
     const cached = permCache.get(dbId);
     if (cached) return cached;
     const rows = await tx
       .select({
         principalType: recordDatabasePermissions.principalType,
         principalId: recordDatabasePermissions.principalId,
+        canRead: recordDatabasePermissions.canRead,
       })
       .from(recordDatabasePermissions)
       .where(
         and(
           eq(recordDatabasePermissions.companyId, companyId),
           eq(recordDatabasePermissions.databaseId, dbId),
-          eq(recordDatabasePermissions.canRead, true),
         ),
       );
     permCache.set(dbId, rows);
     return rows;
   };
+
+  const USER_ROLE_TOKENS = new Set(["user", "owner", "admin", "member", "viewer"]);
 
   const canReadDatabase = async (targetDbId: string): Promise<boolean> => {
     if (targetDbId === subjectDatabaseId) return true;
@@ -653,20 +659,65 @@ export function createSubjectDatabaseScopeGuard(params: {
       scopeDecisionCache.set(targetDbId, false);
       return false;
     }
-    const [subjectGrants, targetGrants] = await Promise.all([
-      loadReadGrants(subjectDb.id),
-      loadReadGrants(targetDb.id),
+    const [subjectPerms, targetPerms] = await Promise.all([
+      loadPermissionRows(subjectDb.id),
+      loadPermissionRows(targetDb.id),
     ]);
-    const hasWildcardTarget = targetGrants.some(
-      (g) => g.principalType === "member_role" && g.principalId === "*",
+    const subjectReadGrants = subjectPerms.filter((g) => g.canRead);
+    const targetDirectByKey = new Map(
+      targetPerms
+        .filter((g) => g.principalType === "user" || g.principalType === "agent")
+        .map((g) => [`${g.principalType}:${g.principalId}`, g.canRead]),
     );
-    const targetGrantKeys = new Set(
-      targetGrants.map((g) => `${g.principalType}:${g.principalId.toLowerCase()}`),
+    const targetReadRoles = new Set(
+      targetPerms
+        .filter((g) => g.canRead && g.principalType === "role")
+        .map((g) => g.principalId.toLowerCase()),
     );
-    const ok = subjectGrants.every((sg) => {
-      if (sg.principalType === "user" && sg.principalId === targetDb.createdByUserId) return true;
-      if (hasWildcardTarget) return true;
-      return targetGrantKeys.has(`${sg.principalType}:${sg.principalId.toLowerCase()}`);
+    const targetHasDirectDenialForUser = targetPerms.some(
+      (g) => !g.canRead && g.principalType === "user" && g.principalId !== targetDb.createdByUserId,
+    );
+    const targetHasDirectDenialForAgent = targetPerms.some(
+      (g) => !g.canRead && g.principalType === "agent",
+    );
+
+    const ok = subjectReadGrants.every((sg) => {
+      if (sg.principalType === "user") {
+        if (sg.principalId === targetDb.createdByUserId) return true;
+        const direct = targetDirectByKey.get(`user:${sg.principalId}`);
+        if (direct !== undefined) return direct;
+        return targetReadRoles.has("*") || targetReadRoles.has("user");
+      }
+      if (sg.principalType === "agent") {
+        const direct = targetDirectByKey.get(`agent:${sg.principalId}`);
+        if (direct !== undefined) return direct;
+        return targetReadRoles.has("*") || targetReadRoles.has("agent");
+      }
+      if (sg.principalType === "role") {
+        const token = sg.principalId.toLowerCase();
+        if (token === "*") {
+          return (
+            !targetHasDirectDenialForUser &&
+            !targetHasDirectDenialForAgent &&
+            targetReadRoles.has("*")
+          );
+        }
+        if (USER_ROLE_TOKENS.has(token)) {
+          if (targetHasDirectDenialForUser) return false;
+          return (
+            targetReadRoles.has("*") ||
+            targetReadRoles.has("user") ||
+            targetReadRoles.has(token)
+          );
+        }
+        if (targetHasDirectDenialForAgent) return false;
+        return (
+          targetReadRoles.has("*") ||
+          targetReadRoles.has("agent") ||
+          targetReadRoles.has(token)
+        );
+      }
+      return false;
     });
     scopeDecisionCache.set(targetDbId, ok);
     return ok;
@@ -684,45 +735,81 @@ export function createSubjectDatabaseScopeGuard(params: {
       isInstanceAdmin: false,
       isLocalImplicit: false,
     };
+    const genericAgent: RecordServiceActor = {
+      actorType: "agent",
+      actorId: "00000000-0000-0000-0000-000000000000",
+      userId: null,
+      agentId: "00000000-0000-0000-0000-000000000000",
+      isInstanceAdmin: false,
+      isLocalImplicit: false,
+    };
     if (!subjectDb || subjectDb.accessMode !== "restricted") {
-      audienceActors.push(genericViewer);
+      audienceActors.push(genericViewer, genericAgent);
     } else {
-      const subjectGrants = await loadReadGrants(subjectDb.id);
-      if (subjectGrants.some((g) => g.principalType === "member_role")) {
-        audienceActors.push(genericViewer);
-      }
-      if (subjectDb.createdByUserId) {
+      const [subjectPerms, activeOwners] = await Promise.all([
+        loadPermissionRows(subjectDb.id),
+        tx
+          .select({ principalId: companyMemberships.principalId })
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.companyId, companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.status, "active"),
+              eq(companyMemberships.membershipRole, "owner"),
+            ),
+          ),
+      ]);
+      const subjectReadGrants = subjectPerms.filter((g) => g.canRead);
+      const addedUsers = new Set<string>();
+      const addedAgents = new Set<string>();
+      const pushUser = (uid: string) => {
+        if (addedUsers.has(uid)) return;
+        addedUsers.add(uid);
         audienceActors.push({
           actorType: "user",
-          actorId: subjectDb.createdByUserId,
-          userId: subjectDb.createdByUserId,
+          actorId: uid,
+          userId: uid,
           agentId: null,
           isInstanceAdmin: false,
           isLocalImplicit: false,
         });
-      }
-      for (const g of subjectGrants) {
-        if (g.principalType === "user" && g.principalId !== subjectDb.createdByUserId) {
-          audienceActors.push({
-            actorType: "user",
-            actorId: g.principalId,
-            userId: g.principalId,
-            agentId: null,
-            isInstanceAdmin: false,
-            isLocalImplicit: false,
-          });
+      };
+      const pushAgent = (aid: string) => {
+        if (addedAgents.has(aid)) return;
+        addedAgents.add(aid);
+        audienceActors.push({
+          actorType: "agent",
+          actorId: aid,
+          userId: null,
+          agentId: aid,
+          isInstanceAdmin: false,
+          isLocalImplicit: false,
+        });
+      };
+
+      if (subjectDb.createdByUserId) pushUser(subjectDb.createdByUserId);
+      for (const ownerRow of activeOwners) pushUser(ownerRow.principalId);
+
+      for (const g of subjectReadGrants) {
+        if (g.principalType === "user") {
+          pushUser(g.principalId);
         } else if (g.principalType === "agent") {
-          audienceActors.push({
-            actorType: "agent",
-            actorId: g.principalId,
-            userId: null,
-            agentId: g.principalId,
-            isInstanceAdmin: false,
-            isLocalImplicit: false,
-          });
+          pushAgent(g.principalId);
+        } else if (g.principalType === "role") {
+          const token = g.principalId.toLowerCase();
+          if (token === "*") {
+            audienceActors.push(genericViewer, genericAgent);
+          } else if (USER_ROLE_TOKENS.has(token)) {
+            audienceActors.push(genericViewer);
+          } else {
+            audienceActors.push(genericAgent);
+          }
+        } else {
+          audienceActors.push(genericViewer, genericAgent);
         }
       }
-      if (audienceActors.length === 0) audienceActors.push(genericViewer);
+      if (audienceActors.length === 0) audienceActors.push(genericViewer, genericAgent);
     }
     const readConds = await Promise.all(
       audienceActors.map((a) =>

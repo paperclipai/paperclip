@@ -247,49 +247,35 @@ export async function evaluateRecordRequirementLiveInTx(params: {
   });
   const canSubjectReadDatabase = scopeGuard.canReadDatabase;
 
-  const referencedRecordRelKeys = new Set<string>();
-  const collectRelKeys = (p: CoordinationPredicate) => {
-    if (p.kind === "record") {
-      for (const k of inspectAndValidateCelExpression(p.cel).referencedRelationKeys) {
-        referencedRecordRelKeys.add(k);
-      }
-    } else if (p.kind === "all" || p.kind === "any") {
-      p.predicates.forEach(collectRelKeys);
-    } else if (p.kind === "not") {
-      collectRelKeys(p.predicate);
-    }
-  };
-  collectRelKeys(requirement.predicate);
-
   let predResult: Awaited<ReturnType<typeof evaluateCoordinationPredicate>>;
   try {
     predResult = await evaluateCoordinationPredicate(requirement.predicate, {
       now,
       subjectRecord: subjectView,
       scopeFinalized: recordRequirement.scopeFinalized,
-      resolveRecord: async (recordId) => {
+      resolveRecord: async (recordId, referencedRelationKeys = []) => {
         const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
         if (!loaded) return { record: null, relations: {} };
         if (!(await canSubjectReadDatabase(loaded.row.databaseId))) {
           throw new Error("Referenced record is outside this database's read scope.");
         }
-        const allowedColumns = [];
+        const relKeySet = new Set(referencedRelationKeys);
+        const columnsToLoad = [];
         for (const col of loaded.activeColumns) {
-          if (col.kind !== "relation" || !col.relationTargetDatabaseId) {
-            allowedColumns.push(col);
-            continue;
-          }
-          if (await canSubjectReadDatabase(col.relationTargetDatabaseId)) {
-            allowedColumns.push(col);
-          } else if (referencedRecordRelKeys.has(col.key)) {
+          if (col.kind !== "relation" || !relKeySet.has(col.key)) continue;
+          if (
+            col.relationTargetDatabaseId &&
+            !(await canSubjectReadDatabase(col.relationTargetDatabaseId))
+          ) {
             throw new Error("Referenced relation is outside this database's read scope.");
           }
+          columnsToLoad.push(col);
         }
         const relations = await loadOneHopRelationsInTx(
           tx,
           companyId,
           loaded.row.id,
-          allowedColumns,
+          columnsToLoad,
         );
         return { record: loaded.view, relations };
       },

@@ -150,7 +150,10 @@ export interface PredicateEvaluationContext {
   now: Date;
   subjectRecord: CanonicalRecordView;
   scopeFinalized: boolean;
-  resolveRecord: (recordId: string) => Promise<{
+  resolveRecord: (
+    recordId: string,
+    referencedRelationKeys?: readonly string[],
+  ) => Promise<{
     record: CanonicalRecordView | null;
     relations: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   }>;
@@ -187,7 +190,8 @@ export async function evaluateCoordinationPredicate(
   switch (predicate.kind) {
     case "record": {
       const targetId = predicate.recordId === "self" ? ctx.subjectRecord.id : predicate.recordId;
-      const loaded = await ctx.resolveRecord(targetId);
+      const inspected = inspectAndValidateCelExpression(predicate.cel);
+      const loaded = await ctx.resolveRecord(targetId, inspected.referencedRelationKeys);
       if (!loaded.record) {
         return {
           satisfied: false,

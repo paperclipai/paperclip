@@ -1723,6 +1723,154 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     );
     expect(vacuousReq?.outcome).toBe("unmet");
 
+    // 17c. Restricted database with a `role:agent` read grant rejects owner private task details
+    const roleRestrictedDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/role-agent-restricted",
+        name: "Role Agent Restricted",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${roleRestrictedDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "role",
+            principalId: "agent",
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const roleRestrictedRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${roleRestrictedDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "rr-1", title: "Role Restricted Record" })
+      .expect(201);
+    const ownerPrivateIssue = await issueService(db).create(companyId, {
+      title: "Top Secret Owner Private Task",
+      visibility: "private",
+      responsibleUserId: ownerUserId,
+      trustExplicitResponsibleUserId: true,
+      status: "done",
+      priority: "medium",
+      createdByUserId: ownerUserId,
+    });
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: roleRestrictedRec.body.record.id,
+        key: "owner_private_task_on_role_db",
+        title: "Check owner private task",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "task",
+          issueId: ownerPrivateIssue.id,
+          cel: 'issue.status == "done"',
+        },
+      })
+      .expect(201);
+    const agentViewRoleReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${roleRestrictedRec.body.record.id}/requirements`)
+      .set("authorization", `Bearer ${unprivAgentToken}`)
+      .expect(200);
+    expect(agentViewRoleReqs.body.requirements[0].outcome).toBe("unmet");
+    expect(agentViewRoleReqs.body.requirements[0].reason).not.toContain("Top Secret Owner Private Task");
+    expect(agentViewRoleReqs.body.requirements[0].reason).not.toContain(
+      ownerPrivateIssue.identifier ?? "NEVER",
+    );
+
+    // 17d. Per-record relation key tracking: an `all` predicate checking `r.title` on record A (which
+    // has an unreferenced `assets` relation column pointing to a restricted DB) and `rel.assets` on
+    // record B (pointing to an open DB) evaluates cleanly to `met`!
+    const openDbA = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/open-a",
+        name: "Open A",
+        columns: [
+          {
+            key: "assets",
+            name: "Restricted Assets",
+            kind: "relation",
+            relationTargetDatabaseId: restrictedPeerDb.body.id,
+          },
+        ],
+      })
+      .expect(201);
+    const openDbB = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/open-b",
+        name: "Open B",
+        columns: [
+          {
+            key: "assets",
+            name: "Open Assets",
+            kind: "relation",
+            relationTargetDatabaseId: openProbeDb.body.id,
+          },
+        ],
+      })
+      .expect(201);
+    const recA = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDbA.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "rec-a", title: "Ready A" })
+      .expect(201);
+    const recB = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDbB.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "rec-b", title: "Ready B" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: recB.body.record.id,
+        key: "per_record_rel_check",
+        title: "Per-record relation isolation",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "all",
+          predicates: [
+            {
+              kind: "record",
+              recordId: recA.body.record.id,
+              cel: 'r.title == "Ready A"',
+            },
+            {
+              kind: "record",
+              recordId: "self",
+              cel: "size(rel.assets) == 0",
+            },
+          ],
+        },
+      })
+      .expect(201);
+    const recBReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${recB.body.record.id}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    expect(recBReqs.body.requirements[0].outcome).toBe("met");
+
     // 18. Shared responsibility edits & deletes honor responsibility_permissions when enableRecords === true
     const privateOwnerResp = await request(app)
       .post(`/api/companies/${companyId}/responsibilities`)
