@@ -80,7 +80,7 @@ describe("prepareManagedAiRuntime with ambientLocalLogin", () => {
       agentId: "agent-1",
       adapterType: "paperclip_runner",
       binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
-      config: { provider: "acpx", acpxAgent: "claude", env: { ANTHROPIC_API_KEY: "stale-key" } },
+      config: { provider: "acpx", acpxAgent: "claude", env: { ANTHROPIC_API_KEY: "stale-key", CODEX_HOME: "" } },
       responsibleUserId: "alice",
     });
     try {
@@ -91,6 +91,10 @@ describe("prepareManagedAiRuntime with ambientLocalLogin", () => {
       expect(env).not.toHaveProperty("CLAUDE_CONFIG_DIR");
       expect(env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
       expect(env).not.toHaveProperty("HOME");
+      expect(env).not.toHaveProperty("CODEX_HOME");
+      expect(env).not.toHaveProperty("XDG_CONFIG_HOME");
+      expect(env).not.toHaveProperty("XDG_DATA_HOME");
+      expect(env).not.toHaveProperty("XDG_CACHE_HOME");
       expect(resolveManagedAiCredentialHome(prepared)).toBeUndefined();
     } finally {
       await prepared.cleanup();

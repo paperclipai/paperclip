@@ -365,8 +365,12 @@ export async function prepareManagedAiRuntime(
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
+    const PRECONFIGURED_RUNNER_HOME_KEYS = ["HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] as const;
     const blankedAuthEnv = ambientLocalLogin
-      ? ambientLocalBlankedEnv(input.binding.provider === "anthropic" ? ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] : [])
+      ? ambientLocalBlankedEnv([
+          ...(input.binding.provider === "anthropic" ? ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] : []),
+          ...(ambientRunnerHomeMode === "preconfigured" ? PRECONFIGURED_RUNNER_HOME_KEYS : []),
+        ])
       : Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""]));
     const env: Record<string, unknown> = {
       ...stripAiAuthBindings(input.config.env),
