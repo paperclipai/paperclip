@@ -234,7 +234,7 @@
     "packages/shared/src/app-definitions/netlify.json": "c79e7b9a4c70909ceaa36fd8be4b5ca2014c404f",
     "packages/shared/src/app-definitions/new-relic.json": "4041fbe039b55a8f2b68c95f20666c1b36642dce",
     "packages/shared/src/app-definitions/ngrok.json": "9cf2864d3011b25dea91bf9b2262f9c9768726e9",
-    "packages/shared/src/app-definitions/nhost.json": "1807b138ccc05ed9e3d904931e26853d1c873235",
+    "packages/shared/src/app-definitions/nhost.json": "49ee69e433894c93a3232380c44ba4a5f0b83ad6",
     "packages/shared/src/app-definitions/notion.json": "54d07923fc2f79fc95c6bbf0098eb3c179af3a7d",
     "packages/shared/src/app-definitions/novu.json": "144d109ecc1678244e30ae84c15112f903c9c3af",
     "packages/shared/src/app-definitions/oauth-generic.json": "b9a7ece3c237bd152c6870e0df1e286b822d3b91",

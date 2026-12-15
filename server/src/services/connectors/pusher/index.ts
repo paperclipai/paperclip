@@ -250,14 +250,13 @@ function signPusherUrl(
     params.set("body_md5", createHash("md5").update(bodyText, "utf8").digest("hex"));
   }
   const sortedEntries = Array.from(params.entries()).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const canonicalQuery = sortedEntries.map(([k, v]) => `${k}=${v}`).join("&");
-  const stringToSign = `${method.toUpperCase()}\n${parsed.pathname}\n${canonicalQuery}`;
-  const signature = createHmac("sha256", secret).update(stringToSign, "utf8").digest("hex");
-
   const finalUrl = new URL(parsed.origin + parsed.pathname);
   for (const [k, v] of sortedEntries) {
     finalUrl.searchParams.set(k, v);
   }
+  const canonicalQuery = finalUrl.searchParams.toString();
+  const stringToSign = `${method.toUpperCase()}\n${parsed.pathname}\n${canonicalQuery}`;
+  const signature = createHmac("sha256", secret).update(stringToSign, "utf8").digest("hex");
   finalUrl.searchParams.set("auth_signature", signature);
   return finalUrl.toString();
 }

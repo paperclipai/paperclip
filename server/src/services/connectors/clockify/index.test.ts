@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { restConnectorFor } from "../rest-registry.js";
 import {
+  CLOCKIFY_API_URL,
   CLOCKIFY_METHOD,
   CLOCKIFY_TOOLS,
   clockifyClient,
@@ -23,9 +24,11 @@ function jsonResponse(body: unknown, status = 200) {
 
 describe("Clockify REST connector", () => {
   it("registers in restConnectorFor, checks methodKey, and validates risk + catalog currency", () => {
-    const conn = { transport: "rest_api", config: { sourceTemplateKey: "clockify", methodKey: CLOCKIFY_METHOD } };
+    const conn = { transport: "rest_api", config: { sourceTemplateKey: "clockify", connectionMethodKey: CLOCKIFY_METHOD, url: CLOCKIFY_API_URL } };
     expect(isClockifyConnection(conn)).toBe(true);
-    expect(isClockifyConnection({ transport: "rest_api", config: { sourceTemplateKey: "clockify", methodKey: "other" } })).toBe(false);
+    expect(isClockifyConnection({ transport: "rest_api", config: { sourceTemplateKey: "clockify", connectionMethodKey: "other", url: CLOCKIFY_API_URL } })).toBe(false);
+    expect(isClockifyConnection({ transport: "rest_api", config: { sourceTemplateKey: "clockify", url: CLOCKIFY_API_URL } })).toBe(false);
+    expect(isClockifyConnection({ transport: "rest_api", config: { sourceTemplateKey: "clockify", connectionMethodKey: CLOCKIFY_METHOD, url: "https://evil.example.com" } })).toBe(false);
     expect(isClockifyConnection({ transport: "mcp_remote", config: { sourceTemplateKey: "clockify" } })).toBe(false);
 
     const registered = restConnectorFor(conn);

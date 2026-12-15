@@ -306,4 +306,31 @@ describe("pusher connector", () => {
       details: { code: "pusher_output_limit" },
     });
   });
+
+  it("signs percent-encoded query strings identically to the transmitted URL", async () => {
+    const fixedTs = 1797177000;
+    let capturedUrl = "";
+    const client = pusherClient(
+      { Authorization: `Bearer ${TEST_URL}` },
+      async (url) => {
+        capturedUrl = url;
+        return jsonResponse({ channels: {} });
+      },
+      undefined,
+      undefined,
+      () => fixedTs,
+    );
+    await client.invoke("pusher_list_channels", {
+      info: ["user_count", "subscription_count"],
+    });
+    const parsed = new URL(capturedUrl);
+    const sig = parsed.searchParams.get("auth_signature");
+    parsed.searchParams.delete("auth_signature");
+    const transmittedQuery = parsed.searchParams.toString();
+    expect(transmittedQuery).toContain("info=user_count%2Csubscription_count");
+    const expectedSig = createHmac("sha256", TEST_SECRET)
+      .update(`GET\n${parsed.pathname}\n${transmittedQuery}`, "utf8")
+      .digest("hex");
+    expect(sig).toBe(expectedSig);
+  });
 });

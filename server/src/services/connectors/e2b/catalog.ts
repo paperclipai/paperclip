@@ -209,7 +209,15 @@ export function isE2bConnection(connection: {
   if (connection.transport !== "rest_api") return false;
   const config = connection.config;
   if (!config || config.sourceTemplateKey !== "e2b") return false;
-  return config.methodKey === undefined || config.methodKey === E2B_METHOD;
+  const methodKey =
+    typeof config.connectionMethodKey === "string"
+      ? config.connectionMethodKey
+      : typeof config.methodKey === "string"
+        ? config.methodKey
+        : null;
+  if (methodKey !== E2B_METHOD) return false;
+  const url = typeof config.url === "string" ? config.url.replace(/\/+$/, "") : null;
+  return url === E2B_API_URL;
 }
 
 export function isCurrentE2bCatalogEntry(entry: {

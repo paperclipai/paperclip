@@ -211,19 +211,16 @@ describe("Salesflare Track B REST connector", () => {
     }
     expect(calls).toBe(0);
 
-    // Invalid {} payloads -> 502 salesflare_invalid_response on reads, 502 salesflare_outcome_unknown on writes
     await expect(guardClient.probe()).rejects.toMatchObject({ status: 502, details: { code: "salesflare_invalid_response" } });
     await expect(guardClient.invoke("salesflare_list_accounts", {})).rejects.toMatchObject({ status: 502, details: { code: "salesflare_invalid_response" } });
     await expect(guardClient.invoke("salesflare_create_account", { name: "Acme" })).rejects.toMatchObject({ status: 502, details: { code: "salesflare_outcome_unknown" } });
 
-    // Array with {} -> 502 salesflare_invalid_response
     const badItemClient = salesflareClient(HEADERS, async () => jsonResponse([{}]));
     await expect(badItemClient.invoke("salesflare_list_contacts", {})).rejects.toMatchObject({
       status: 502,
       details: { code: "salesflare_invalid_response" },
     });
 
-    // HTTP 401 and 429
     const authErrClient = salesflareClient(HEADERS, async () => jsonResponse({ message: "Unauthorized" }, 401));
     await expect(authErrClient.probe()).rejects.toMatchObject({ status: 401, details: { code: "salesflare_auth_failed" } });
 
@@ -233,7 +230,6 @@ describe("Salesflare Track B REST connector", () => {
       details: { code: "salesflare_rate_limited" },
     });
 
-    // Pre-aborted write -> 504 salesflare_deadline_exceeded with 0 calls
     let abortedCalls = 0;
     const preAborted = new AbortController();
     preAborted.abort();
@@ -247,7 +243,6 @@ describe("Salesflare Track B REST connector", () => {
     });
     expect(abortedCalls).toBe(0);
 
-    // In-flight write abort AFTER dispatch -> 504 salesflare_outcome_unknown, 1 call, internal header stripped
     let inFlightCalls = 0;
     let seenWriteTokenHeader: string | null = "not-checked";
     const inFlightController = new AbortController();
@@ -268,7 +263,6 @@ describe("Salesflare Track B REST connector", () => {
     expect(inFlightCalls).toBe(1);
     expect(seenWriteTokenHeader).toBeNull();
 
-    // 4 MiB response cap
     const hugeClient = salesflareClient(HEADERS, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 128), {
         status: 200,

@@ -187,7 +187,15 @@ export function isClockifyConnection(connection: {
   if (connection.transport !== "rest_api") return false;
   const config = connection.config;
   if (!config || config.sourceTemplateKey !== "clockify") return false;
-  return config.methodKey === undefined || config.methodKey === CLOCKIFY_METHOD;
+  const methodKey =
+    typeof config.connectionMethodKey === "string"
+      ? config.connectionMethodKey
+      : typeof config.methodKey === "string"
+        ? config.methodKey
+        : null;
+  if (methodKey !== CLOCKIFY_METHOD) return false;
+  const url = typeof config.url === "string" ? config.url.replace(/\/+$/, "") : null;
+  return url === CLOCKIFY_API_URL;
 }
 
 export function isCurrentClockifyCatalogEntry(entry: {

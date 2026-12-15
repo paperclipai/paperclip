@@ -97,8 +97,10 @@
       "nhost_query_graphql"
     ],
     "write": [
-      "nhost_mutate_graphql",
       "nhost_reload_metadata"
+    ],
+    "destructive": [
+      "nhost_mutate_graphql"
     ]
   },
   "agentInstructions": {

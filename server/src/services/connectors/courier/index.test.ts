@@ -363,4 +363,12 @@ describe("Courier REST connector", () => {
       details: { code: "courier_outcome_unknown" },
     });
   });
+
+  it("redacts echoed API keys from successful JSON responses", async () => {
+    const client = courierClient({ Authorization: `Bearer ${TEST_KEY}` }, async () =>
+      jsonResponse({ profile: { email: "user@example.com", note: `leaked ${TEST_KEY}` } }),
+    );
+    const result = await client.invoke("courier_get_profile", { userId: "user_1" });
+    expect(JSON.stringify(result)).not.toContain(TEST_KEY);
+  });
 });

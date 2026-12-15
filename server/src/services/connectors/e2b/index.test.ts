@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { restConnectorFor } from "../rest-registry.js";
 import {
+  E2B_API_URL,
   E2B_METHOD,
   E2B_TOOLS,
   e2bClient,
@@ -18,9 +19,11 @@ function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, 
 
 describe("E2B REST connector", () => {
   it("registers in restConnectorFor, checks methodKey, and validates risk + catalog currency", () => {
-    const conn = { transport: "rest_api", config: { sourceTemplateKey: "e2b", methodKey: E2B_METHOD } };
+    const conn = { transport: "rest_api", config: { sourceTemplateKey: "e2b", connectionMethodKey: E2B_METHOD, url: E2B_API_URL } };
     expect(isE2bConnection(conn)).toBe(true);
-    expect(isE2bConnection({ transport: "rest_api", config: { sourceTemplateKey: "e2b", methodKey: "other" } })).toBe(false);
+    expect(isE2bConnection({ transport: "rest_api", config: { sourceTemplateKey: "e2b", connectionMethodKey: "other", url: E2B_API_URL } })).toBe(false);
+    expect(isE2bConnection({ transport: "rest_api", config: { sourceTemplateKey: "e2b", url: E2B_API_URL } })).toBe(false);
+    expect(isE2bConnection({ transport: "rest_api", config: { sourceTemplateKey: "e2b", connectionMethodKey: E2B_METHOD, url: "https://evil.example.com" } })).toBe(false);
     expect(isE2bConnection({ transport: "mcp_remote", config: { sourceTemplateKey: "e2b" } })).toBe(false);
 
     const registered = restConnectorFor(conn);

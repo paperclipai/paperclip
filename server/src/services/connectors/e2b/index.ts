@@ -149,8 +149,6 @@ export function e2bClient(
 ) {
   const apiKey = extractApiKey(headers);
 
-  // Swap Authorization -> X-API-Key on the wire while letting createGovernedRestTransport
-  // handle secret redaction, deadlines, 4 MiB caps, and write uncertainty semantics.
   const e2bRequest: E2bRequest = (url, init) => {
     const outgoing: Record<string, string> = {};
     if (init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {

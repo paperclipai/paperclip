@@ -111,7 +111,6 @@ export function extractTopLevelGraphqlKeywords(source: string): Set<string> {
       keywords.add("unknown");
     }
 
-    // Advance past operation/fragment header (name, variable defs, directives) to its selection set `{ ... }`
     let parenDepth = 0;
     while (i < len) {
       const ch = cleaned[i]!;
@@ -141,7 +140,7 @@ function operation(
   name: string,
   title: string,
   description: string,
-  risk: "read" | "write",
+  risk: "read" | "write" | "destructive",
   schema: z.ZodType,
 ) {
   return { name: `nhost_${name}`, title, description, risk, schema };
@@ -194,7 +193,7 @@ export const nhostOperations = [
     "mutate_graphql",
     "Run GraphQL mutation",
     "Execute a GraphQL mutation against the connected Nhost project's Hasura endpoint.",
-    "write",
+    "destructive",
     z.object({
       mutation: graphqlDocSchema.describe("GraphQL mutation document."),
       variables: variablesSchema.describe("Optional GraphQL variables object."),
@@ -231,11 +230,11 @@ export const NHOST_TOOLS = nhostOperations.map((op) => ({
   inputSchema: toJsonSchema(op.schema),
   annotations: {
     readOnlyHint: op.risk === "read",
-    destructiveHint: false,
+    destructiveHint: op.risk === "destructive",
   },
 }));
 
-export function nhostRisk(name: string): "read" | "write" {
+export function nhostRisk(name: string): "read" | "write" | "destructive" {
   const op = nhostOperationByName.get(name);
   if (!op) {
     throw new Error(`Unknown Nhost tool: ${name}`);

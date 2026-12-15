@@ -55,11 +55,13 @@ describe("Nhost Track B REST/GraphQL connector", () => {
       "nhost_reload_metadata",
     ]);
 
+    expect(nhostRisk("nhost_mutate_graphql")).toBe("destructive");
+    expect(nhostRisk("nhost_reload_metadata")).toBe("write");
     for (const tool of NHOST_TOOLS) {
       const risk = nhostRisk(tool.name);
       expect(tool.annotations).toEqual({
         readOnlyHint: risk === "read",
-        destructiveHint: false,
+        destructiveHint: risk === "destructive",
       });
       expect(
         isCurrentNhostCatalogEntry({
@@ -182,7 +184,6 @@ describe("Nhost Track B REST/GraphQL connector", () => {
     expect(queryRes.data.todos[0]?.title).not.toContain(ADMIN_SECRET);
     expect(queryRes.data.todos[0]?.title).not.toContain(encodeURIComponent(ADMIN_SECRET));
 
-    // Valid query named "mutation" must be allowed on read-only query tool
     const namedQueryRes = await client.invoke("nhost_query_graphql", {
       query: "query mutation { __typename }",
     }) as { data: unknown };
@@ -218,7 +219,6 @@ describe("Nhost Track B REST/GraphQL connector", () => {
       return jsonResponse({});
     }, SUBDOMAIN, REGION);
 
-    // Block GraphQL mutation and subscription on read-only tool (including CR line-ending comment bypass)
     await expect(guardClient.invoke("nhost_query_graphql", {
       query: "mutation DeleteAll { delete_todos(where: {}) { affected_rows } }",
     })).rejects.toMatchObject({ status: 422, details: { code: "nhost_mutation_not_allowed" } });
@@ -231,20 +231,17 @@ describe("Nhost Track B REST/GraphQL connector", () => {
       query: "subscription Watch { todos { id } }",
     })).rejects.toMatchObject({ status: 422, details: { code: "nhost_mutation_not_allowed" } });
 
-    // Oversized variables on read-only POST rejected with 413 nhost_input_limit and 0 upstream calls
     await expect(guardClient.invoke("nhost_query_graphql", {
       query: "query Big($blob: String) { __typename }",
       variables: { blob: "x".repeat(4 * 1024 * 1024 + 128) },
     })).rejects.toMatchObject({ status: 413, details: { code: "nhost_input_limit" } });
 
-    // Require mutation keyword on write tool
     await expect(guardClient.invoke("nhost_mutate_graphql", {
       mutation: "query NotAMutation { todos { id } }",
     })).rejects.toMatchObject({ status: 422, details: { code: "nhost_invalid_arguments" } });
 
     expect(calls).toBe(0);
 
-    // Unexpected {} response -> 502 nhost_invalid_response on reads, 502 nhost_outcome_unknown on writes
     await expect(guardClient.invoke("nhost_get_version", {})).rejects.toMatchObject({
       status: 502,
       details: { code: "nhost_invalid_response" },
@@ -254,7 +251,6 @@ describe("Nhost Track B REST/GraphQL connector", () => {
       details: { code: "nhost_outcome_unknown" },
     });
 
-    // Pre-aborted write -> 504 nhost_deadline_exceeded with 0 calls
     let abortedCalls = 0;
     const preAborted = new AbortController();
     preAborted.abort();
@@ -268,7 +264,6 @@ describe("Nhost Track B REST/GraphQL connector", () => {
     });
     expect(abortedCalls).toBe(0);
 
-    // 4 MiB cap
     const hugeClient = nhostClient(HEADERS, async () =>
       new Response("x".repeat(4 * 1024 * 1024 + 128), {
         status: 200,

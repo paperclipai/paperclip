@@ -184,7 +184,7 @@ export function courierClient(
         ...(jsonBody !== undefined ? { jsonBody } : {}),
         ...(writeId ? { headers: { [WRITE_ID_HEADER]: writeId } } : {}),
       });
-      return response.body;
+      return transport.sanitize(response.body);
     } catch (error) {
       if (error instanceof HttpError) {
         const details = record(error.details) ?? {};
