@@ -97,7 +97,7 @@ describe("Boundless fast responses", () => {
   });
 
   it("fails closed for a routed account without an endpoint", () => {
-    const routeless = { provider: "openai", method: "api_key", routing: { kind: "gateway", protocol: "chat", auth: "bearer", models: [] } } as const;
+    const routeless: Parameters<typeof fastResponseModel>[0]["metadata"] = { provider: "openai", method: "api_key", routing: { kind: "gateway", protocol: "chat", auth: "bearer", models: [] } };
     expect(() => fastResponseModel({ metadata: routeless, credential: "k", model: "m" }, vi.fn<typeof fetch>())).toThrow(/no endpoint/);
   });
 });
@@ -244,7 +244,10 @@ describe("Sign in with Boundless", () => {
       () => json({ id: "key_1", name: "Paperclip key", key: "bl-new-key", baseUrl: "https://api.inference.boundless.network/v1" }),
     ]);
     const result = await pollBoundlessSignIn(scope, secret, second.status === "pending" ? second.sessionToken : "", approved.request);
-    expect(result).toEqual({ status: "authorized", apiKey: "bl-new-key", keyName: "Paperclip key" });
+    // The save uses the original sign-in start, kept across every re-sealed
+    // poll, so an older sign-in cannot replace a newer connection.
+    const startedAt = openBoundlessSession(secret, scope, start.sessionToken)!.startedAt;
+    expect(result).toEqual({ status: "authorized", apiKey: "bl-new-key", keyName: "Paperclip key", startedAt: new Date(startedAt) });
     expect(String(approved.calls[0]!.init.body)).toContain("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code");
     expect(approved.calls[1]).toMatchObject({ url: "https://inference.boundless.network/api/setup/key", init: { method: "POST", headers: expect.objectContaining({ Authorization: "Bearer oauth-access" }) } });
   });
@@ -288,7 +291,7 @@ describe("Sign in with Boundless", () => {
     const { start } = await started();
     const request = vi.fn<typeof fetch>();
     await expect(pollBoundlessSignIn({ ...scope, userId: "intruder" }, secret, start.sessionToken, request)).resolves.toMatchObject({ status: "failed", code: "invalid_session" });
-    const expired = sealBoundlessSession(secret, scope, { v: 1, tokenEndpoint: metadataDoc.token_endpoint, deviceCode: "d", expiresAt: Date.now() - 1, interval: 5 });
+    const expired = sealBoundlessSession(secret, scope, { v: 1, tokenEndpoint: metadataDoc.token_endpoint, deviceCode: "d", expiresAt: Date.now() - 1, startedAt: Date.now(), interval: 5 });
     await expect(pollBoundlessSignIn(scope, secret, expired, request)).resolves.toMatchObject({ status: "failed", code: "expired" });
     expect(request).not.toHaveBeenCalled();
   });

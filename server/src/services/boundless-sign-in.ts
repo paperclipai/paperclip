@@ -33,7 +33,7 @@ const EXCHANGE_WINDOW_MS = 90_000;
 /** Server-internal poll result; only `authorized` carries the new key. */
 export type BoundlessSignInPoll =
   | Extract<BoundlessSignInStatus, { status: "pending" | "failed" }>
-  | { status: "authorized"; apiKey: string; keyName: string | null };
+  | { status: "authorized"; apiKey: string; keyName: string | null; startedAt: Date };
 
 const FAILURE_MESSAGES: Record<BoundlessSignInFailure, string> = {
   invalid_session: "This Boundless sign-in is no longer valid. Start sign-in again.",
@@ -55,6 +55,8 @@ const sessionSchema = z.object({
   tokenEndpoint: z.string().url(),
   deviceCode: z.string().min(1).max(4096),
   expiresAt: z.number().int(),
+  /** When sign-in started; an older sign-in must not replace a newer save. */
+  startedAt: z.number().int(),
   interval: z.number().int().min(1).max(MAX_INTERVAL_SECONDS),
   accessToken: z.string().min(1).max(16384).optional(),
 }).strict();
@@ -182,7 +184,7 @@ export async function startBoundlessSignIn(
   // page with the code applied.
   const authorizeUrl = `${BOUNDLESS_CONSOLE_URL}/authorize?redirect_url=${encodeURIComponent(verificationUriComplete)}&user_code=${encodeURIComponent(userCode)}`;
   return {
-    sessionToken: sealBoundlessSession(secret, scope, { v: 1, tokenEndpoint, deviceCode: body.device_code, expiresAt, interval }),
+    sessionToken: sealBoundlessSession(secret, scope, { v: 1, tokenEndpoint, deviceCode: body.device_code, expiresAt, startedAt: Date.now(), interval }),
     userCode,
     verificationUri,
     authorizeUrl,
@@ -203,7 +205,12 @@ async function exchange(secret: string, scope: Scope, session: Session & { acces
   });
   if (status === 200 || status === 201) {
     if (typeof body.key !== "string" || !body.key.trim()) throw new SignInFailure("provider_error");
-    return { status: "authorized", apiKey: body.key.trim(), keyName: typeof body.name === "string" ? body.name.slice(0, 160) : null };
+    return {
+      status: "authorized",
+      apiKey: body.key.trim(),
+      keyName: typeof body.name === "string" ? body.name.slice(0, 160) : null,
+      startedAt: new Date(session.startedAt),
+    };
   }
   const code = errorCode(body);
   // Retry the exchange with the same token while the new account settles or

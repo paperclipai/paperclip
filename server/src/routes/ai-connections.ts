@@ -408,7 +408,6 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       const userId = await assertAiConnectionCreateAccess(db, req, companyId, input);
       await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, { method: "api_key", provider: "openai", routing: boundlessRouting });
       res.setHeader("Cache-Control", "no-store");
-      const attemptStartedAt = new Date();
       const result = await pollBoundlessSignIn({ companyId, userId }, resolveDecisionSigningSecret(), sessionToken);
       if (result.status !== "authorized") {
         const status: BoundlessSignInStatus = result;
@@ -421,7 +420,8 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         createAiConnectionSchema.parse({ ...input, provider: "openai", method: "api_key", routing: boundlessRouting, apiKey: result.apiKey }),
         result.apiKey,
         undefined,
-        attemptStartedAt,
+        // The original sign-in start, so an older sign-in cannot replace a newer save.
+        result.startedAt,
         connectionRequestContext(req),
       );
       const status: BoundlessSignInStatus = { status: "connected", connectionId: saved.connectionId, grantId: saved.grantId, method: "api_key" };
