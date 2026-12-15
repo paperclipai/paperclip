@@ -7,6 +7,7 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { preparedStatement } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
@@ -803,14 +804,169 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
     .limit(1).then(rows => rows.length > 0);
 }
 
-/** Filter every externally reachable task query with the same privacy predicate. */
-export async function readInstanceAdmin(db: Db | DbTransaction, userId: string): Promise<boolean> {
-  return readCachedInstanceAdmin(db, userId, () => db
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type AuthorizationDb = Db | DbTransaction;
+
+function supportsPreparedStatements(db: AuthorizationDb): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const authorizationInstanceAdminStatement = preparedStatement((db: AuthorizationDb) =>
+  db
     .select({ id: instanceUserRoles.id })
     .from(instanceUserRoles)
-    .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+    .where(and(eq(instanceUserRoles.userId, sql.placeholder("userId")), eq(instanceUserRoles.role, "instance_admin")))
     .limit(1)
-    .then((rows) => rows.length > 0));
+    .prepare("authorization_instance_admin"),
+);
+
+const authorizationActiveMembershipStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select()
+    .from(companyMemberships)
+    .where(
+      and(
+        eq(companyMemberships.companyId, sql.placeholder("companyId")),
+        eq(companyMemberships.principalType, sql.placeholder("principalType")),
+        eq(companyMemberships.principalId, sql.placeholder("principalId")),
+        eq(companyMemberships.status, "active"),
+      ),
+    )
+    .prepare("authorization_active_membership"),
+);
+
+const authorizationAuthUserStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({ id: authUsers.id })
+    .from(authUsers)
+    .where(eq(authUsers.id, sql.placeholder("userId")))
+    .prepare("authorization_auth_user"),
+);
+
+const authorizationPrincipalGrantStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select()
+    .from(principalPermissionGrants)
+    .where(
+      and(
+        eq(principalPermissionGrants.companyId, sql.placeholder("companyId")),
+        eq(principalPermissionGrants.principalType, sql.placeholder("principalType")),
+        eq(principalPermissionGrants.principalId, sql.placeholder("principalId")),
+        eq(principalPermissionGrants.permissionKey, sql.placeholder("permissionKey")),
+      ),
+    )
+    .prepare("authorization_principal_grant"),
+);
+
+const authorizationLoadAgentStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({
+      id: agents.id,
+      companyId: agents.companyId,
+      role: agents.role,
+      status: agents.status,
+      reportsTo: agents.reportsTo,
+      permissions: agents.permissions,
+    })
+    .from(agents)
+    .where(eq(agents.id, sql.placeholder("agentId")))
+    .prepare("authorization_load_agent"),
+);
+
+const authorizationLoadProjectStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({
+      id: projects.id,
+      companyId: projects.companyId,
+      executionWorkspacePolicy: projects.executionWorkspacePolicy,
+    })
+    .from(projects)
+    .where(eq(projects.id, sql.placeholder("projectId")))
+    .prepare("authorization_load_project"),
+);
+
+const authorizationLoadIssueStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({
+      id: issues.id,
+      companyId: issues.companyId,
+      projectId: issues.projectId,
+      parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+      conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId,
+      checkoutRunId: issues.checkoutRunId,
+      status: issues.status,
+      executionPolicy: issues.executionPolicy,
+      originKind: issues.originKind,
+      originId: issues.originId,
+    })
+    .from(issues)
+    .where(eq(issues.id, sql.placeholder("issueId")))
+    .prepare("authorization_load_issue"),
+);
+
+const authorizationLoadRunPolicyStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+    })
+    .from(heartbeatRuns)
+    .where(eq(heartbeatRuns.id, sql.placeholder("runId")))
+    .prepare("authorization_load_run_policy"),
+);
+
+const authorizationLoadRunIssueIdStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({
+      issueId: heartbeatRuns.issueId,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
+    })
+    .from(heartbeatRuns)
+    .where(eq(heartbeatRuns.id, sql.placeholder("runId")))
+    .prepare("authorization_load_run_issue_id"),
+);
+
+const authorizationLoadProjectPolicyStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+    .from(projects)
+    .where(and(eq(projects.id, sql.placeholder("projectId")), eq(projects.companyId, sql.placeholder("companyId"))))
+    .prepare("authorization_load_project_policy"),
+);
+
+const authorizationLoadIssuePolicyStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({ executionPolicy: issues.executionPolicy })
+    .from(issues)
+    .where(and(eq(issues.id, sql.placeholder("issueId")), eq(issues.companyId, sql.placeholder("companyId"))))
+    .prepare("authorization_load_issue_policy"),
+);
+
+export const authorizationPreparedStatements = {
+  loadAgent: authorizationLoadAgentStatement,
+  loadRunPolicy: authorizationLoadRunPolicyStatement,
+  loadIssue: authorizationLoadIssueStatement,
+  activeMembership: authorizationActiveMembershipStatement,
+};
+
+/** Filter every externally reachable task query with the same privacy predicate. */
+export async function readInstanceAdmin(db: Db | DbTransaction, userId: string): Promise<boolean> {
+  return readCachedInstanceAdmin(db, userId, () =>
+    (supportsPreparedStatements(db)
+      ? authorizationInstanceAdminStatement(db).execute({ userId })
+      : db
+        .select({ id: instanceUserRoles.id })
+        .from(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+        .limit(1)
+    ).then((rows) => rows.length > 0));
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
@@ -900,8 +1056,6 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
   };
 }
 
-type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-
 type ReadAuthorizationSnapshot = {
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable: boolean }>;
   projects: Map<string, ProjectAuthorizationRow & ProjectPrivacyRow & { readable: boolean }>;
@@ -974,9 +1128,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     for (let offset = 0; offset < runIds.length; offset += 500) {
       const ids = runIds.slice(offset, offset + 500);
       for (const id of ids) runs.set(id, null);
-      const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
-      }).from(heartbeatRuns).where(ids.length === 1 ? eq(heartbeatRuns.id, ids[0]!) : inArray(heartbeatRuns.id, ids));
+      const rows = ids.length === 1 && supportsPreparedStatements(db)
+        ? await authorizationLoadRunPolicyStatement(db).execute({ runId: ids[0]! })
+        : await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+            contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+          }).from(heartbeatRuns).where(ids.length === 1 ? eq(heartbeatRuns.id, ids[0]!) : inArray(heartbeatRuns.id, ids));
       for (const row of rows) runs.set(row.id, row);
     }
     const allBypassPrivacy = batchActors.every((actor) =>
@@ -1082,28 +1238,29 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return batchRead(key, () => readOncePerRequest(key, () => readCachedActiveMembership(
       db,
       { companyId, principalType, principalId },
-      () => db
-        .select()
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, principalType),
-            eq(companyMemberships.principalId, principalId),
-            eq(companyMemberships.status, "active"),
-          ),
-        )
-        .then((rows) => rows[0] ?? null),
+      () => (supportsPreparedStatements(db)
+        ? authorizationActiveMembershipStatement(db).execute({ companyId, principalType, principalId })
+        : db
+          .select()
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.companyId, companyId),
+              eq(companyMemberships.principalType, principalType),
+              eq(companyMemberships.principalId, principalId),
+              eq(companyMemberships.status, "active"),
+            ),
+          )
+      ).then((rows) => rows[0] ?? null),
     )));
   }
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {
     const [user, membershipRow] = await Promise.all([
-      db
-        .select({ id: authUsers.id })
-        .from(authUsers)
-        .where(eq(authUsers.id, userId))
-        .then((rows) => rows[0] ?? null),
+      (supportsPreparedStatements(db)
+        ? authorizationAuthUserStatement(db).execute({ userId })
+        : db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, userId))
+      ).then((rows) => rows[0] ?? null),
       getActiveMembership(companyId, "user", userId),
     ]);
     const membership = membershipRow
@@ -1164,18 +1321,21 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     permissionKey: PermissionKey,
   ) {
     return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () =>
-      readCachedPermissionGrant(db, { companyId, principalType, principalId, permissionKey }, () => db
-        .select()
-        .from(principalPermissionGrants)
-        .where(
-          and(
-            eq(principalPermissionGrants.companyId, companyId),
-            eq(principalPermissionGrants.principalType, principalType),
-            eq(principalPermissionGrants.principalId, principalId),
-            eq(principalPermissionGrants.permissionKey, permissionKey),
-          ),
-        )
-        .then((rows) => rows[0] ?? null)));
+      readCachedPermissionGrant(db, { companyId, principalType, principalId, permissionKey }, () =>
+        (supportsPreparedStatements(db)
+          ? authorizationPrincipalGrantStatement(db).execute({ companyId, principalType, principalId, permissionKey })
+          : db
+            .select()
+            .from(principalPermissionGrants)
+            .where(
+              and(
+                eq(principalPermissionGrants.companyId, companyId),
+                eq(principalPermissionGrants.principalType, principalType),
+                eq(principalPermissionGrants.principalId, principalId),
+                eq(principalPermissionGrants.permissionKey, permissionKey),
+              ),
+            )
+        ).then((rows) => rows[0] ?? null)));
   }
 
   async function decidePrincipalGrant(input: {
@@ -1250,70 +1410,80 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function loadAgent(agentId: string): Promise<AgentAuthorizationRow | null> {
     return batchRead(`agent:${agentId}`, async () => {
-      return db
-        .select({
-          id: agents.id,
-          companyId: agents.companyId,
-          role: agents.role,
-          status: agents.status,
-          reportsTo: agents.reportsTo,
-          permissions: agents.permissions,
-        })
-        .from(agents)
-        .where(eq(agents.id, agentId))
-        .then((rows) => rows[0] ?? null);
+      return (supportsPreparedStatements(db)
+        ? authorizationLoadAgentStatement(db).execute({ agentId })
+        : db
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            role: agents.role,
+            status: agents.status,
+            reportsTo: agents.reportsTo,
+            permissions: agents.permissions,
+          })
+          .from(agents)
+          .where(eq(agents.id, agentId))
+      ).then((rows) => rows[0] ?? null);
     });
   }
 
   async function loadProject(projectId: string): Promise<ProjectAuthorizationRow | null> {
     if (readSnapshot?.projects.has(projectId)) return readSnapshot.projects.get(projectId)!;
-    return db
-      .select({
-        id: projects.id,
-        companyId: projects.companyId,
-        executionWorkspacePolicy: projects.executionWorkspacePolicy,
-      })
-      .from(projects)
-      .where(eq(projects.id, projectId))
-      .then((rows) => rows[0] ?? null);
+    return (supportsPreparedStatements(db)
+      ? authorizationLoadProjectStatement(db).execute({ projectId })
+      : db
+        .select({
+          id: projects.id,
+          companyId: projects.companyId,
+          executionWorkspacePolicy: projects.executionWorkspacePolicy,
+        })
+        .from(projects)
+        .where(eq(projects.id, projectId))
+    ).then((rows) => rows[0] ?? null);
   }
 
   async function loadIssue(issueId: string): Promise<IssueAuthorizationRow | null> {
     if (readSnapshot?.issues.has(issueId)) return readSnapshot.issues.get(issueId)!;
-    return db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        conversationAgentId: issues.conversationAgentId,
-        conversationUserId: issues.conversationUserId,
-        checkoutRunId: issues.checkoutRunId,
-        status: issues.status,
-        executionPolicy: issues.executionPolicy,
-        originKind: issues.originKind,
-        originId: issues.originId,
-      })
-      .from(issues)
-      .where(eq(issues.id, issueId))
-      .then((rows) => rows[0] ?? null);
+    return (supportsPreparedStatements(db)
+      ? authorizationLoadIssueStatement(db).execute({ issueId })
+      : db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          parentId: issues.parentId,
+          assigneeAgentId: issues.assigneeAgentId,
+          assigneeUserId: issues.assigneeUserId,
+          conversationAgentId: issues.conversationAgentId,
+          conversationUserId: issues.conversationUserId,
+          checkoutRunId: issues.checkoutRunId,
+          status: issues.status,
+          executionPolicy: issues.executionPolicy,
+          originKind: issues.originKind,
+          originId: issues.originId,
+        })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+    ).then((rows) => rows[0] ?? null);
   }
 
   async function loadRunPolicy(runId: string | null | undefined, companyId: string, agentId: string) {
     return batchRead(`run:${companyId}:${agentId}:${runId}`, async () => {
       if (!runId) return null;
-      const row = readSnapshot?.runs.has(runId) ? readSnapshot.runs.get(runId) : await db
-        .select({
-          id: heartbeatRuns.id,
-          companyId: heartbeatRuns.companyId,
-          agentId: heartbeatRuns.agentId,
-          contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
-        })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0] ?? null);
+      const row = readSnapshot?.runs.has(runId)
+        ? readSnapshot.runs.get(runId)
+        : await (supportsPreparedStatements(db)
+          ? authorizationLoadRunPolicyStatement(db).execute({ runId })
+          : db
+            .select({
+              id: heartbeatRuns.id,
+              companyId: heartbeatRuns.companyId,
+              agentId: heartbeatRuns.agentId,
+              contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+            })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, runId))
+        ).then((rows) => rows[0] ?? null);
       if (!row || row.companyId !== companyId || row.agentId !== agentId) return null;
       const context = isPlainRecord(row.contextSnapshot) ? row.contextSnapshot : null;
       return isPlainRecord(context?.executionPolicy)
@@ -1325,16 +1495,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function loadRunIssueId(runId: string | null | undefined, companyId: string, agentId: string) {
     if (!runId) return null;
-    const row = await db
-      .select({
-        issueId: heartbeatRuns.issueId,
-        companyId: heartbeatRuns.companyId,
-        agentId: heartbeatRuns.agentId,
-        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
-      })
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null);
+    const row = await (supportsPreparedStatements(db)
+      ? authorizationLoadRunIssueIdStatement(db).execute({ runId })
+      : db
+        .select({
+          issueId: heartbeatRuns.issueId,
+          companyId: heartbeatRuns.companyId,
+          agentId: heartbeatRuns.agentId,
+          contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+    ).then((rows) => rows[0] ?? null);
     if (!row || row.companyId !== companyId || row.agentId !== agentId) return null;
     const context = isPlainRecord(row.contextSnapshot) ? row.contextSnapshot : null;
     const issueId = row.issueId ?? (typeof context?.issueId === "string"
@@ -1365,20 +1537,24 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   async function loadProjectAuthorizationPolicy(companyId: string, projectId: string) {
-    const row = await db
-      .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
-      .from(projects)
-      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
-      .then((rows) => rows[0] ?? null);
+    const row = await (supportsPreparedStatements(db)
+      ? authorizationLoadProjectPolicyStatement(db).execute({ projectId, companyId })
+      : db
+        .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .from(projects)
+        .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
+    ).then((rows) => rows[0] ?? null);
     return readPolicyObject(row?.executionWorkspacePolicy, "authorizationPolicy");
   }
 
   async function loadIssueAuthorizationPolicy(companyId: string, issueId: string) {
-    const row = await db
-      .select({ executionPolicy: issues.executionPolicy })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
-      .then((rows) => rows[0] ?? null);
+    const row = await (supportsPreparedStatements(db)
+      ? authorizationLoadIssuePolicyStatement(db).execute({ issueId, companyId })
+      : db
+        .select({ executionPolicy: issues.executionPolicy })
+        .from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+    ).then((rows) => rows[0] ?? null);
     return readPolicyObject(row?.executionPolicy, "authorizationPolicy");
   }
 
