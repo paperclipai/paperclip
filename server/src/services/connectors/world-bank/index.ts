@@ -73,13 +73,27 @@ function parseWorldBankEnvelope(raw: unknown): {
     const val = asNonEmptyString(msg.value) ?? "World Bank rejected the requested parameter.";
     throw failure(400, "world_bank_invalid_parameter", `World Bank error (${key}): ${val.slice(0, 240)}`);
   }
-  const itemsRaw = raw.length > 1 && Array.isArray(raw[1]) ? raw[1] : [];
+  if (raw.length < 2) {
+    throw failure(502, "world_bank_invalid_response", "World Bank response is missing the data payload.");
+  }
+  const page = asFiniteNumber(first.page);
+  const pages = asFiniteNumber(first.pages);
+  const perPage = asFiniteNumber(first.per_page);
+  const total = asFiniteNumber(first.total);
+  let itemsRaw: unknown[];
+  if (Array.isArray(raw[1])) {
+    itemsRaw = raw[1];
+  } else if (raw[1] === null && (total === 0 || pages === 0)) {
+    itemsRaw = [];
+  } else {
+    throw failure(502, "world_bank_invalid_response", "World Bank response data payload is not an array.");
+  }
   return {
     meta: {
-      page: asFiniteNumber(first.page),
-      pages: asFiniteNumber(first.pages),
-      perPage: asFiniteNumber(first.per_page),
-      total: asFiniteNumber(first.total),
+      page,
+      pages,
+      perPage,
+      total,
       lastUpdated: asNonEmptyString(first.lastupdated) ?? null,
     },
     items: itemsRaw.map((item) => record(item)),

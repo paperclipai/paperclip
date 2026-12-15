@@ -22,12 +22,13 @@ function connectorError(status: number, code: string, message: string): HttpErro
   return new HttpError(status, message, { code });
 }
 
-function retryDelayMs(response: Response, attempt: number): number {
+function retryDelayMs(response: Response, attempt: number): number | null {
   const retryAfter = response.headers.get("retry-after");
   if (retryAfter) {
     const seconds = Number(retryAfter);
     if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(Math.round(seconds * 1000), CROSSREF_MAX_RETRY_DELAY_MS);
+      const waitMs = Math.round(seconds * 1000);
+      return waitMs <= CROSSREF_MAX_RETRY_DELAY_MS ? waitMs : null;
     }
   }
   return Math.min(500 * attempt, CROSSREF_MAX_RETRY_DELAY_MS);
@@ -261,7 +262,7 @@ export function crossrefClient(
     for (let attempt = 1; response.status === 429 && attempt <= CROSSREF_MAX_429_RETRIES; attempt += 1) {
       const delay = retryDelayMs(response, attempt);
       const remaining = deadlineAt - Date.now();
-      if (signal.aborted || remaining <= delay + 100) {
+      if (delay === null || signal.aborted || remaining <= delay + 100) {
         break;
       }
       await response.body?.cancel?.().catch(() => {});
@@ -379,8 +380,11 @@ export function crossrefClient(
           order: input.order,
         });
         const message = asRecord(data.message);
-        const rawItems = Array.isArray(message?.items) ? message.items : [];
-        const totalResults = asFiniteNumber(message?.["total-results"]);
+        if (!message || !Array.isArray(message.items)) {
+          throw connectorError(502, "crossref_bad_response", "Crossref works search returned no items array.");
+        }
+        const rawItems = message.items;
+        const totalResults = asFiniteNumber(message["total-results"]);
         return transport.sanitize({
           totalResults,
           itemsReturned: rawItems.length,
@@ -410,8 +414,11 @@ export function crossrefClient(
           offset: offset > 0 ? offset : undefined,
         });
         const message = asRecord(data.message);
-        const rawItems = Array.isArray(message?.items) ? message.items : [];
-        const totalResults = asFiniteNumber(message?.["total-results"]);
+        if (!message || !Array.isArray(message.items)) {
+          throw connectorError(502, "crossref_bad_response", "Crossref works search returned no items array.");
+        }
+        const rawItems = message.items;
+        const totalResults = asFiniteNumber(message["total-results"]);
         return transport.sanitize({
           totalResults,
           itemsReturned: rawItems.length,
@@ -430,8 +437,11 @@ export function crossrefClient(
           offset: offset > 0 ? offset : undefined,
         });
         const message = asRecord(data.message);
-        const rawItems = Array.isArray(message?.items) ? message.items : [];
-        const totalResults = asFiniteNumber(message?.["total-results"]);
+        if (!message || !Array.isArray(message.items)) {
+          throw connectorError(502, "crossref_bad_response", "Crossref works search returned no items array.");
+        }
+        const rawItems = message.items;
+        const totalResults = asFiniteNumber(message["total-results"]);
         return transport.sanitize({
           totalResults,
           itemsReturned: rawItems.length,

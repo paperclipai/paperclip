@@ -223,5 +223,18 @@ describe("World Bank REST connector", () => {
       }),
     );
     await expect(hugeClient.invoke("world_bank_list_countries", {})).rejects.toMatchObject({ status: 502 });
+
+    const malformedClient = worldBankClient({}, async () => jsonResponse([{}], 200));
+    await expect(malformedClient.invoke("world_bank_list_countries", {})).rejects.toMatchObject({
+      status: 502,
+      details: { code: "world_bank_invalid_response" },
+    });
+
+    const noDataClient = worldBankClient({}, async () =>
+      jsonResponse([{ page: 1, pages: 0, per_page: 25, total: 0 }, null], 200),
+    );
+    const noData = (await noDataClient.invoke("world_bank_list_countries", {})) as Record<string, unknown>;
+    expect(noData.countries).toEqual([]);
+    expect(noData.total).toBe(0);
   });
 });

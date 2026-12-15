@@ -380,4 +380,31 @@ describe("Crossref reviewed REST connector", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not retry early when Retry-After exceeds budget and rejects malformed list payloads", async () => {
+    let calls = 0;
+    const rateLimited = crossrefClient({}, async () => {
+      calls += 1;
+      return new Response("Too Many Requests", {
+        status: 429,
+        headers: { "Retry-After": "30" },
+      });
+    });
+    await expect(rateLimited.probe()).rejects.toMatchObject({ status: 429 });
+    expect(calls).toBe(1);
+
+    const malformed = crossrefClient({}, async () => jsonResponse({}));
+    await expect(malformed.invoke("crossref_search_works", { query: "test" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "crossref_bad_response" },
+    });
+    await expect(malformed.invoke("crossref_search_journals", { query: "test" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "crossref_bad_response" },
+    });
+    await expect(malformed.invoke("crossref_search_funders", { query: "test" })).rejects.toMatchObject({
+      status: 502,
+      details: { code: "crossref_bad_response" },
+    });
+  });
 });

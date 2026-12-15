@@ -237,9 +237,13 @@ export function isDiffbotConnection(connection: {
   transport: string;
   config?: Record<string, unknown>;
 }): boolean {
-  return (
-    connection.transport === "rest_api" &&
-    connection.config?.sourceTemplateKey === "diffbot" &&
-    (connection.config?.methodId === undefined || connection.config.methodId === DIFFBOT_METHOD)
-  );
+  if (connection.transport !== "rest_api") return false;
+  if (connection.config?.sourceTemplateKey !== "diffbot") return false;
+  const methodKey =
+    typeof connection.config.connectionMethodKey === "string"
+      ? connection.config.connectionMethodKey
+      : typeof connection.config.methodId === "string"
+        ? connection.config.methodId
+        : null;
+  return methodKey === DIFFBOT_METHOD;
 }

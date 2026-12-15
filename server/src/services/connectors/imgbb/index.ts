@@ -47,8 +47,10 @@ export function isSafePublicImageUrl(raw: string): boolean {
   if (parsed.username || parsed.password) return false;
   const rawHost = parsed.hostname.toLowerCase();
   if (!rawHost) return false;
-  const unbracketed =
-    rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  const unbracketed = (
+    rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost
+  ).replace(/\.+$/, "");
+  if (!unbracketed) return false;
   if (
     unbracketed === "localhost" ||
     unbracketed.endsWith(".localhost") ||
