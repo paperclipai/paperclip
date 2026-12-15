@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { CompactIssue, HeartbeatRun } from "@paperclipai/shared";
+import type { CompactIssue, HeartbeatRun, Issue, IssueSummary } from "@paperclipai/shared";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { issuesApi } from "@/api/issues";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentScopedRuns } from "./AgentScopedRuns";
 
 vi.mock("@/lib/router", () => ({
@@ -13,7 +14,9 @@ vi.mock("@/lib/router", () => ({
 }));
 vi.mock("@/api/issues", () => ({ issuesApi: { listCompact: vi.fn() } }));
 
-beforeEach(() => vi.mocked(issuesApi.listCompact).mockReset());
+beforeEach(() => {
+  vi.mocked(issuesApi.listCompact).mockReset();
+});
 
 const companyId = "company";
 const startedAt = new Date("2026-12-10T10:00:00Z");
@@ -41,13 +44,22 @@ afterEach(async () => {
   cleanup = undefined;
 });
 
-async function renderRuns(runs: HeartbeatRun[]) {
+async function renderRuns(runs: HeartbeatRun[], seedCache?: (queryClient: QueryClient) => void) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  seedCache?.(queryClient);
   const container = document.createElement("div");
   const root = createRoot(container);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let unmounted = false;
+  const unmount = async () => {
+    if (unmounted) return;
+    unmounted = true;
+    await act(async () => {
+      root.unmount();
+    });
+  };
   cleanup = async () => {
-    await act(async () => root.unmount());
+    await unmount();
     queryClient.clear();
     vi.unstubAllGlobals();
   };
@@ -55,7 +67,7 @@ async function renderRuns(runs: HeartbeatRun[]) {
     root.render(<QueryClientProvider client={queryClient}><AgentScopedRuns companyId={companyId} runs={runs} /></QueryClientProvider>);
   });
   await render();
-  return { container, render };
+  return { container, render, unmount, queryClient };
 }
 
 async function waitForRow(container: HTMLElement, index: number, title: string) {
@@ -181,4 +193,93 @@ it("keeps tasks from the successful batch visible and retries the failed batch",
   expect(fetchTasks).toHaveBeenLastCalledWith(companyId, expect.objectContaining({
     ids: [readableTasks[100].id],
   }), expect.anything());
+});
+
+it("seeds task titles and routine links immediately from cached company queries without flashing Loading task and aborts in-flight listCompact on unmount", async () => {
+  const listCachedId = "11111111-1111-4111-8111-111111111111";
+  const detailCachedId = "22222222-2222-4222-8222-222222222222";
+  const summaryCachedId = "33333333-3333-4333-8333-333333333333";
+  const foreignCachedId = "44444444-4444-4444-8444-444444444444";
+
+  let capturedSignal: AbortSignal | undefined;
+  vi.mocked(issuesApi.listCompact).mockImplementation((_companyId, _filters, options) => {
+    capturedSignal = options?.signal;
+    return new Promise<CompactIssue[]>((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      }, { once: true });
+    });
+  });
+
+  const runs = [
+    run("11111111-run", { issueId: listCachedId }),
+    run("22222222-run", { issueId: detailCachedId, triggeredByRoutine: true }),
+    run("33333333-run", { issueId: summaryCachedId }),
+    run("44444444-run", { issueId: foreignCachedId }),
+  ];
+
+  const { container, unmount } = await renderRuns(runs, (queryClient) => {
+    queryClient.setQueryData(
+      [...queryKeys.issues.list(companyId), "participant-agent", "agent"],
+      [{
+        id: listCachedId,
+        companyId,
+        identifier: "TASK-10",
+        title: "Cached participant task",
+        status: "in_progress",
+      }] as Partial<Issue>[],
+    );
+    queryClient.setQueryData(
+      queryKeys.issues.detail(detailCachedId),
+      {
+        id: detailCachedId,
+        companyId,
+        identifier: "TASK-20",
+        title: "Cached routine execution",
+        status: "done",
+        originKind: "routine_execution",
+        originId: "routine-nightly",
+      } as Partial<Issue>,
+    );
+    queryClient.setQueryData(
+      queryKeys.issues.summaryBatch(companyId, null, [summaryCachedId]),
+      [{
+        id: summaryCachedId,
+        companyId,
+        identifier: "TASK-30",
+        title: "Cached summary task",
+        status: "todo",
+      }] as Partial<IssueSummary>[],
+    );
+    // Cross-company detail cache entry must never leak into this company's run rows.
+    queryClient.setQueryData(
+      queryKeys.issues.detail(foreignCachedId),
+      {
+        id: foreignCachedId,
+        companyId: "other-company",
+        identifier: "OTHER-99",
+        title: "Foreign company task",
+        status: "todo",
+      } as Partial<Issue>,
+    );
+  });
+
+  // Before listCompact resolves, cached company tasks render immediately without "Loading task…".
+  const initialRows = [...container.querySelectorAll("li")];
+  expect(initialRows[0]?.querySelector("p")?.textContent).toBe("Cached participant task");
+  expect(initialRows[0]?.querySelector("a")?.getAttribute("href")).toBe("/issues/TASK-10");
+  expect(initialRows[1]?.querySelector("p")?.textContent).toBe("Cached routine execution");
+  expect([...initialRows[1]!.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toContainEqual([
+    "Automation",
+    "/routines/routine-nightly",
+  ]);
+  expect(initialRows[2]?.querySelector("p")?.textContent).toBe("Cached summary task");
+  // Uncached (or foreign-company) task still shows "Loading task…" while in-flight.
+  expect(initialRows[3]?.querySelector("p")?.textContent).toBe("Loading task…");
+  expect(capturedSignal).toBeInstanceOf(AbortSignal);
+  expect(capturedSignal?.aborted).toBe(false);
+
+  // Unmounting (e.g. switching away from the Runs tab) aborts the in-flight listCompact signal.
+  await unmount();
+  expect(capturedSignal?.aborted).toBe(true);
 });

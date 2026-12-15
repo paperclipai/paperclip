@@ -9,9 +9,16 @@ import express from "express";
 import type { Server } from "node:http";
 import pino from "pino";
 import sharp from "sharp";
+import supertest from "supertest";
+import type { Db } from "@paperclipai/db";
 import { AGENT_PALETTE_IDS, appearanceForPalette, PAPERCLIP_DARK_AVATAR_BACKGROUND } from "@paperclipai/shared";
+import { actorMiddleware } from "../middleware/auth.js";
+import { cloudRuntimeIdentityMiddleware } from "../middleware/cloud-runtime-identity.js";
+import { cloudWarmStandbyMiddleware } from "../middleware/cloud-warm-standby.js";
 import { idleAdmissionMiddleware } from "../middleware/idle-admission.js";
 import { createHttpLogger } from "../middleware/logger.js";
+import { privateHostnameGuard } from "../middleware/private-hostname-guard.js";
+import { apiServerTiming } from "../middleware/api-server-timing.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
 import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -37,19 +44,102 @@ async function serve(service: ReturnType<typeof createAgentAvatarService>) {
   return `http://127.0.0.1:${(server.address() as { port: number }).port}/api/agent-avatars/cap-v1/arctic-blue/rest.png`;
 }
 describe("on-demand agent avatars", () => {
-  it("coalesces cold requests, survives restarts and regenerates deleted cache entries", async () => {
+  it("coalesces cold requests, survives restarts, serves warm hits from memory, and regenerates deleted storage entries after restart", async () => {
     const provider = await storage();
+    const headSpy = vi.spyOn(provider, "headObject");
+    const getSpy = vi.spyOn(provider, "getObject");
     const render = vi.fn(async () => Buffer.from("png-bytes"));
     const service = createAgentAvatarService(provider, render);
     const results = await Promise.all(Array.from({ length: 10 }, () => service.get(request)));
+    // Cold miss probes getObject once (0 headObject, 0 post-render re-download getObject).
     expect(render).toHaveBeenCalledTimes(1);
+    expect(headSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(1);
     expect(new Set(results.map(result => result.etag)).size).toBe(1);
     await Promise.all(results.map(async result => { for await (const _ of result.stream) { /* consume */ } }));
-    await consume((await createAgentAvatarService(provider, render).get(request)).stream);
+
+    // Warm hit on the same service instance hits memory only (0 new storage calls).
+    getSpy.mockClear();
+    const warm = await service.get(request);
+    expect(warm.bytes).toEqual(Buffer.from("png-bytes"));
+    expect(headSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(0);
+
+    // Cold memory cache on a restarted service instance loads in 1 getObject call (0 headObject calls).
+    const restartedHit = await createAgentAvatarService(provider, render).get(request);
+    expect(restartedHit.bytes).toEqual(Buffer.from("png-bytes"));
     expect(render).toHaveBeenCalledTimes(1);
+    expect(headSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // Deleting underlying storage does not break the live in-memory entry,
+    // while a subsequent restarted instance regenerates the missing object.
     await provider.deleteObject({ objectKey: avatarCacheKey(request) });
-    await consume((await service.get(request)).stream);
+    expect((await service.get(request)).bytes).toEqual(Buffer.from("png-bytes"));
+    expect(render).toHaveBeenCalledTimes(1);
+    expect((await createAgentAvatarService(provider, render).get(request)).bytes).toEqual(Buffer.from("png-bytes"));
     expect(render).toHaveBeenCalledTimes(2);
+  });
+  it("serves warm 200, 304, and HEAD HTTP requests with zero storage calls and evicts oldest LRU entries beyond maxCacheBytes", async () => {
+    const provider = await storage();
+    const headSpy = vi.spyOn(provider, "headObject");
+    const getSpy = vi.spyOn(provider, "getObject");
+    const render = vi.fn(async (req: AgentAvatarRequest) => Buffer.from(`png-${req.appearance.paletteId}-${req.size}`));
+    const service = createAgentAvatarService(provider, render, { maxCacheBytes: 40 });
+    const url = await serve(service);
+
+    // Cold HTTP GET probes storage once on miss, renders once, and serves directly from rendered Buffer (no post-putObject re-download).
+    const first = await fetch(`${url}?size=24&scale=2`);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag")!;
+    const firstBody = Buffer.from(await first.arrayBuffer());
+    expect(firstBody).toEqual(Buffer.from("png-arctic-blue-24"));
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(headSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    getSpy.mockClear();
+
+    // Warm 200, 304 If-None-Match, and HEAD do 0 storage calls.
+    const second = await fetch(`${url}?size=24&scale=2`);
+    expect(second.status).toBe(200);
+    expect(Buffer.from(await second.arrayBuffer())).toEqual(firstBody);
+    const notModified = await fetch(`${url}?size=24&scale=2`, { headers: { "If-None-Match": etag } });
+    expect(notModified.status).toBe(304);
+    expect((await notModified.arrayBuffer()).byteLength).toBe(0);
+    const head = await fetch(`${url}?size=24&scale=2`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe(String(firstBody.byteLength));
+    expect((await head.arrayBuffer()).byteLength).toBe(0);
+    expect(headSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(0);
+
+    // Byte-bounded LRU: each entry is 18 bytes; maxCacheBytes=40 fits 2 entries (36 bytes).
+    const k1: AgentAvatarRequest = { ...request, size: 16 }; // "png-arctic-blue-16" (18B)
+    const k2: AgentAvatarRequest = { ...request, size: 20 }; // "png-arctic-blue-20" (18B)
+    const k3: AgentAvatarRequest = { ...request, size: 32 }; // "png-arctic-blue-32" (18B)
+    const lruService = createAgentAvatarService(provider, render, { maxCacheBytes: 40 });
+    await lruService.get(k1);
+    await lruService.get(k2);
+    getSpy.mockClear();
+
+    // Touch k1 so k2 becomes the least-recently-used entry (0 storage calls).
+    await lruService.get(k1);
+    expect(getSpy).toHaveBeenCalledTimes(0);
+
+    // Inserting k3 (total 54B > 40B) probes storage once on miss, renders k3, and evicts k2 while keeping k1 in memory.
+    await lruService.get(k3);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    getSpy.mockClear();
+    await lruService.get(k1);
+    expect(getSpy).toHaveBeenCalledTimes(0);
+
+    // k2 was evicted from memory, so reading k2 reloads from storage in 1 getObject call (0 headObject, 0 extra renders).
+    const renderCountBeforeReload = render.mock.calls.length;
+    const reloaded = await lruService.get(k2);
+    expect(reloaded.bytes).toEqual(Buffer.from("png-arctic-blue-20"));
+    expect(render).toHaveBeenCalledTimes(renderCountBeforeReload);
+    expect(headSpy).toHaveBeenCalledTimes(0);
+    expect(getSpy).toHaveBeenCalledTimes(1);
   });
   it("limits cold keys per client while admitting warm hits, joiners and other clients", async () => {
     let release!: () => void;
@@ -101,9 +191,24 @@ describe("on-demand agent avatars", () => {
     try {
       const provider = createS3StorageProvider({ bucket: "avatar-test", region: "us-east-1", prefix: "paperclip" });
       const render = vi.fn(async () => Buffer.from("s3-avatar"));
-      const first = await createAgentAvatarService(provider, render).get(request);
+      const firstService = createAgentAvatarService(provider, render);
+      const first = await firstService.get(request);
+      // Cold miss probes GetObject once (NoSuchKey), writes PutObject, and serves directly from Buffer (0 HeadObject, 0 post-PutObject GetObject).
+      expect(send.mock.calls.filter(([cmd]) => cmd instanceof HeadObjectCommand)).toHaveLength(0);
+      expect(send.mock.calls.filter(([cmd]) => cmd instanceof GetObjectCommand)).toHaveLength(1);
+      expect(send.mock.calls.filter(([cmd]) => cmd instanceof PutObjectCommand)).toHaveLength(2);
+
+      // Warm hit on the same service makes 0 S3 calls.
+      const callsAfterCold = send.mock.calls.length;
+      const warm = await firstService.get(request);
+      expect(warm.bytes).toEqual(Buffer.from("s3-avatar"));
+      expect(send.mock.calls).toHaveLength(callsAfterCold);
+
+      // Cold memory cache on a new service instance makes 1 S3 GetObject call and 0 HeadObject calls.
       const second = await createAgentAvatarService(provider, render).get(request);
       expect(second.etag).toEqual(first.etag);
+      expect(send.mock.calls.filter(([cmd]) => cmd instanceof HeadObjectCommand)).toHaveLength(0);
+      expect(send.mock.calls.filter(([cmd]) => cmd instanceof GetObjectCommand)).toHaveLength(2);
       const firstBytes: Buffer[] = [], secondBytes: Buffer[] = [];
       for await (const chunk of first.stream) firstBytes.push(Buffer.from(chunk));
       for await (const chunk of second.stream) secondBytes.push(Buffer.from(chunk));
@@ -189,7 +294,7 @@ describe("on-demand agent avatars", () => {
       read() {},
       destroy(_error, callback) { setImmediate(() => callback(new Error("cached file removed during open"))); },
     });
-    vi.spyOn(service, "get").mockResolvedValueOnce({ stream, byteSize: 3, etag: '"cached"' });
+    vi.spyOn(service, "get").mockResolvedValueOnce({ stream, byteSize: 3, etag: '"cached"' } as never);
     const url = await serve(service);
     const response = await fetch(url, { headers: { "If-None-Match": '"cached"' } });
     expect(response.status).toBe(304);
@@ -228,5 +333,80 @@ describe("on-demand agent avatars", () => {
     } finally {
       process.off("warning", onWarning);
     }
+  });
+  it("mounts /api/agent-avatars/* pre-auth after hostname and standby guards so session cookies skip actorMiddleware DB lookups", async () => {
+    const source = await readFile(new URL("../app.ts", import.meta.url), "utf8");
+    const avatarMount = source.indexOf('app.use("/api", agentAvatars.router)');
+    expect(avatarMount).toBeGreaterThan(source.indexOf("privateHostnameGuard({"));
+    expect(avatarMount).toBeGreaterThan(source.indexOf("app.use(cloudRuntimeIdentityMiddleware(db))"));
+    expect(avatarMount).toBeGreaterThan(source.indexOf("app.use(cloudWarmStandbyMiddleware("));
+    expect(avatarMount).toBeLessThan(source.indexOf("actorMiddleware(db,"));
+
+    let standby = true;
+    const resolveSession = vi.fn(async () => {
+      throw new Error("resolveSession must not run for public preset avatars");
+    });
+    const offlineDb = {
+      select: vi.fn(() => { throw new Error("SQL select must not run for public preset avatars"); }),
+      execute: vi.fn(async () => { throw new Error("SQL execute must not run for public preset avatars"); }),
+    } as unknown as Db;
+
+    const service = createAgentAvatarService(await storage(), async () => Buffer.from("png-bytes"));
+    const app = express();
+    app.use("/api", apiServerTiming());
+    app.use(idleAdmissionMiddleware);
+    app.use(privateHostnameGuard({ enabled: true, allowedHostnames: ["127.0.0.1"], bindHost: "127.0.0.1" }));
+    app.use(cloudRuntimeIdentityMiddleware(offlineDb));
+    app.use(cloudWarmStandbyMiddleware(() => standby, (_req, res) => { res.status(200).json({ ok: true }); }));
+    app.use("/api", agentAvatarRoutes(service).router);
+    app.use(actorMiddleware(offlineDb, { deploymentMode: "authenticated", resolveSession: resolveSession as never }));
+    app.get("/api/private", (req, res) => { res.json({ actor: req.actor }); });
+
+    const server = await new Promise<Server>(resolve => {
+      const running = app.listen(0, "127.0.0.1", () => resolve(running));
+    });
+    cleanups.push(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    // Untrusted Host is still rejected by privateHostnameGuard (use supertest since Fetch strips forbidden Host headers).
+    const badHost = await supertest(app)
+      .get("/api/agent-avatars/cap-v1/arctic-blue/rest.png?size=24&scale=1")
+      .set("host", "evil.example")
+      .set("cookie", "better-auth.session_token=test-cookie");
+    expect(badHost.status).toBe(403);
+
+    // Unclaimed warm standby still gates /api/agent-avatars/* with 503.
+    const unclaimed = await fetch(`${baseUrl}/api/agent-avatars/cap-v1/arctic-blue/rest.png?size=24&scale=1`, {
+      headers: { cookie: "better-auth.session_token=test-cookie" },
+    });
+    expect(unclaimed.status).toBe(503);
+    await unclaimed.text();
+
+    // Once claimed, avatar requests with session cookies and bearer tokens bypass actorMiddleware and SQL completely.
+    standby = false;
+    const cold = await fetch(`${baseUrl}/api/agent-avatars/cap-v1/arctic-blue/rest.png?size=24&scale=1`, {
+      headers: {
+        cookie: "better-auth.session_token=test-cookie",
+        authorization: "Bearer pcp_invalid_agent_key",
+      },
+    });
+    expect(cold.status).toBe(200);
+    expect(cold.headers.get("server-timing")).toBeTruthy();
+    const etag = cold.headers.get("etag")!;
+    expect(Buffer.from(await cold.arrayBuffer())).toEqual(Buffer.from("png-bytes"));
+
+    const warm304 = await fetch(`${baseUrl}/api/agent-avatars/cap-v1/arctic-blue/rest.png?size=24&scale=1`, {
+      headers: {
+        cookie: "better-auth.session_token=test-cookie",
+        "If-None-Match": etag,
+      },
+    });
+    expect(warm304.status).toBe(304);
+    expect(resolveSession).not.toHaveBeenCalled();
+    expect(offlineDb.select).not.toHaveBeenCalled();
+    expect(offlineDb.execute).not.toHaveBeenCalled();
   });
 });
