@@ -26,7 +26,7 @@ describe("ngrok REST connector", () => {
     };
     expect(isNgrokConnection(valid)).toBe(true);
     expect(restConnectorFor(valid)?.sourceTemplateKey).toBe("ngrok");
-    expect(isNgrokConnection({ transport: "rest_api", config: { serverUrl: "https://api.ngrok.com" } })).toBe(true);
+    expect(isNgrokConnection({ transport: "rest_api", config: { serverUrl: "https://api.ngrok.com" } })).toBe(false);
     expect(
       isNgrokConnection({ transport: "rest_api", config: { appSlug: "ngrok", connectionMethodKey: "other" } }),
     ).toBe(false);
@@ -269,5 +269,38 @@ describe("ngrok REST connector", () => {
     await expect(
       ngrokClient(AUTH_HEADERS, reqAbort, controller.signal, Date.now() + 5_000).invoke("ngrok_list_tunnels", {}),
     ).rejects.toThrow();
+  });
+
+  it("rejects spoofed host URLs in matcher and returns ngrok_outcome_unknown when create responses lack an id", async () => {
+    expect(
+      isNgrokConnection({ transport: "rest_api", config: { url: "https://api.ngrok.com.example.com" } }),
+    ).toBe(false);
+    expect(
+      isNgrokConnection({
+        transport: "rest_api",
+        config: { sourceTemplateKey: "ngrok", url: "https://api.ngrok.com.example.com" },
+      }),
+    ).toBe(false);
+    expect(
+      isNgrokConnection({ transport: "rest_api", config: { url: "https://api.ngrok.com" } }),
+    ).toBe(false);
+
+    const emptyClient = ngrokClient(AUTH_HEADERS, vi.fn(async () => new Response("", { status: 200 })));
+    await expect(emptyClient.invoke("ngrok_create_ip_policy", { description: "test" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "ngrok_outcome_unknown" },
+    });
+    await expect(
+      emptyClient.invoke("ngrok_create_ip_policy_rule", { ipPolicyId: "ipp_1", cidr: "1.2.3.4/32", action: "allow" }),
+    ).rejects.toMatchObject({ status: 504, details: { code: "ngrok_outcome_unknown" } });
+
+    const incompleteClient = ngrokClient(AUTH_HEADERS, vi.fn(async () => jsonResponse({})));
+    await expect(incompleteClient.invoke("ngrok_create_ip_policy", { description: "test" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "ngrok_outcome_unknown" },
+    });
+    await expect(
+      incompleteClient.invoke("ngrok_create_ip_policy_rule", { ipPolicyId: "ipp_1", cidr: "1.2.3.4/32", action: "allow" }),
+    ).rejects.toMatchObject({ status: 504, details: { code: "ngrok_outcome_unknown" } });
   });
 });

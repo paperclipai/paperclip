@@ -239,5 +239,25 @@ describe("Trigger.dev REST connector", () => {
       },
     }), { status: 200 }));
     await expect(interruptedWrite.invoke("trigger_dev_cancel_run", { runId: "run_1" })).rejects.toMatchObject({ status: 502 });
+
+    const emptyCreate = triggerDevClient(AUTH_HEADERS, async () => new Response("", { status: 200 }));
+    await expect(emptyCreate.invoke("trigger_dev_trigger_task", { taskIdentifier: "hello-world" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "trigger_dev_outcome_unknown" },
+    });
+    await expect(emptyCreate.invoke("trigger_dev_replay_run", { runId: "run_1" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "trigger_dev_outcome_unknown" },
+    });
+
+    const missingIdCreate = triggerDevClient(AUTH_HEADERS, async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    await expect(missingIdCreate.invoke("trigger_dev_trigger_task", { taskIdentifier: "hello-world" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "trigger_dev_outcome_unknown" },
+    });
+    await expect(missingIdCreate.invoke("trigger_dev_replay_run", { runId: "run_1" })).rejects.toMatchObject({
+      status: 504,
+      details: { code: "trigger_dev_outcome_unknown" },
+    });
   });
 });

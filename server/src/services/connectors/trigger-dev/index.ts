@@ -130,7 +130,11 @@ export function triggerDevClient(
       }
       case "trigger_dev_replay_run": {
         const runId = encodeURIComponent(args.runId as string);
-        result = (await transport.send({ path: `/runs/${runId}/replay`, method: "POST" })).body;
+        const replayed = record((await transport.send({ path: `/runs/${runId}/replay`, method: "POST" })).body);
+        if (typeof replayed.id !== "string" || replayed.id.trim().length === 0) {
+          throw failure(504, "trigger_dev_outcome_unknown", "Trigger.dev replay returned no run ID; outcome is unknown.");
+        }
+        result = replayed;
         break;
       }
       case "trigger_dev_trigger_task": {
@@ -147,11 +151,15 @@ export function triggerDevClient(
           payload: args.payload ?? {},
           ...(Object.keys(options).length > 0 ? { options } : {}),
         };
-        result = (await transport.send({
+        const triggered = record((await transport.send({
           path: `/tasks/${taskIdentifier}/trigger`,
           method: "POST",
           jsonBody,
-        })).body;
+        })).body);
+        if (typeof triggered.id !== "string" || triggered.id.trim().length === 0) {
+          throw failure(504, "trigger_dev_outcome_unknown", "Trigger.dev trigger returned no run ID; outcome is unknown.");
+        }
+        result = triggered;
         break;
       }
       case "trigger_dev_list_schedules": {

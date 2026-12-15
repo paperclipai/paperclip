@@ -64,6 +64,8 @@ export function isNgrokConnection(connection: {
 }): boolean {
   if (connection.transport !== "rest_api") return false;
   const cfg = asRecord(connection.config);
+  const slug = String(cfg.sourceTemplateKey ?? cfg.appSlug ?? cfg.galleryKey ?? "").toLowerCase();
+  if (slug !== "ngrok") return false;
   const methodKey =
     typeof cfg.connectionMethodKey === "string"
       ? cfg.connectionMethodKey
@@ -71,10 +73,12 @@ export function isNgrokConnection(connection: {
         ? cfg.methodKey
         : undefined;
   if (methodKey && methodKey !== NGROK_METHOD) return false;
-  const slug = String(cfg.appSlug ?? cfg.sourceTemplateKey ?? cfg.galleryKey ?? "").toLowerCase();
-  if (slug === "ngrok") return true;
-  const serverUrl = String(cfg.serverUrl ?? cfg.url ?? "").toLowerCase();
-  return serverUrl.startsWith(NGROK_API_URL);
+  const rawUrl = cfg.serverUrl ?? cfg.url;
+  if (typeof rawUrl === "string" && rawUrl.trim().length > 0) {
+    const normalized = rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+    if (normalized !== NGROK_API_URL) return false;
+  }
+  return true;
 }
 
 function queryParams(args: { limit?: number; beforeId?: string }): Record<string, string | number | undefined> {
@@ -301,12 +305,18 @@ export function ngrokClient(
           };
         }
         case "ngrok_create_ip_policy": {
-          return await call<RecordObject>("POST", "/ip_policies", {
+          const created = asRecord(await call<RecordObject>("POST", "/ip_policies", {
             body: {
               ...(args.description !== undefined ? { description: args.description } : {}),
               ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
             },
-          });
+          }));
+          if (typeof created.id !== "string" || created.id.trim().length === 0) {
+            throw new HttpError(504, "ngrok create IP policy returned no record ID; outcome is unknown.", {
+              code: "ngrok_outcome_unknown",
+            });
+          }
+          return created;
         }
         case "ngrok_update_ip_policy": {
           const id = encodeURIComponent(String(args.id));
@@ -318,7 +328,7 @@ export function ngrokClient(
           });
         }
         case "ngrok_create_ip_policy_rule": {
-          return await call<RecordObject>("POST", "/ip_policy_rules", {
+          const created = asRecord(await call<RecordObject>("POST", "/ip_policy_rules", {
             body: {
               ip_policy_id: args.ipPolicyId,
               cidr: args.cidr,
@@ -326,7 +336,13 @@ export function ngrokClient(
               ...(args.description !== undefined ? { description: args.description } : {}),
               ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
             },
-          });
+          }));
+          if (typeof created.id !== "string" || created.id.trim().length === 0) {
+            throw new HttpError(504, "ngrok create IP policy rule returned no record ID; outcome is unknown.", {
+              code: "ngrok_outcome_unknown",
+            });
+          }
+          return created;
         }
         case "ngrok_update_reserved_domain": {
           const id = encodeURIComponent(String(args.id));

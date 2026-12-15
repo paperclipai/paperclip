@@ -77,7 +77,8 @@
       "update_config",
       "update_deployment_settings",
       "write_page"
-    ]
+    ],
+    "quarantineNewEntries": true
   },
   "methods": [
     {
@@ -123,8 +124,7 @@
         "key": "write",
         "label": "Read and write",
         "description": "Read, edit, and manage Mintlify documentation sites, navigation, configuration, deployments, analytics, and members for the signed-in account."
-      },
-      "quarantineNewEntries": true
+      }
     }
   ]
 }

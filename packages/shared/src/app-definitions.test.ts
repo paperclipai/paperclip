@@ -3177,11 +3177,11 @@ it("exposes Mintlify in the app store with OAuth DCR, reviewed tools, and Allowe
     transport: "mcp_remote",
     auth: "oauth",
     oauthClientRegistration: "dcr",
-    quarantineNewEntries: true,
     defaults: {
       serverUrl: "https://mcp.mintlify.com/mcp",
     },
   });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.reviewedTools?.unlisted).toBe("write");
   expect(app!.reviewedTools?.read).toHaveLength(19);
   expect(app!.reviewedTools?.write).toHaveLength(11);
