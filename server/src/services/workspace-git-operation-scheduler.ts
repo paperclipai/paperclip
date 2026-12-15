@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { setExpensiveWorkspaceGitExecutor } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { runWorkspaceGitProcess } from "@paperclipai/adapter-utils/workspace-git-stream";
 import { HttpError } from "../errors.js";
@@ -82,6 +84,7 @@ export interface WorkspaceGitSchedulerSnapshot {
   cacheBytes: number;
   limits: {
     concurrency: number;
+    containerConcurrencyCap: number | null;
     queueCapacity: number;
     maxCacheEntries: number;
     maxCacheBytes: number;
@@ -122,6 +125,8 @@ export type WorkspaceGitRunner = (
 
 export interface WorkspaceGitOperationSchedulerOptions {
   concurrency?: number;
+  containerConcurrencyCap?: number;
+  containerPermitDir?: string;
   queueCapacity?: number;
   timeoutMs?: number;
   killGraceMs?: number;
@@ -198,6 +203,77 @@ const MAX_CACHE_BYTES = 1024 * 1024 * 1024;
 const MAX_WEB_GIT_CONCURRENCY = 2;
 const WEB_GIT_CONCURRENCY_SHARE = 0.25;
 const WEB_GIT_CACHE_SHARE = 0.2;
+const CONTAINER_PERMIT_RETRY_MS = 20;
+const CONTAINER_PERMIT_PARTIAL_WRITE_GRACE_MS = 2_000;
+const CONTAINER_PERMIT_RECLAIM_STALE_MS = 5_000;
+
+interface ContainerGitPermitLease {
+  slotPath: string;
+  token: string;
+}
+
+interface ContainerGitPermitRecord {
+  pid: number;
+  token: string;
+  expiresAt: number;
+}
+
+function isLocalProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function resolveDefaultContainerPermitDir(env: NodeJS.ProcessEnv): string {
+  const explicit = env.PAPERCLIP_CONTAINER_GIT_PERMIT_DIR?.trim();
+  if (explicit) return explicit;
+  const home = env.PAPERCLIP_HOME?.trim();
+  if (home) return path.join(home, "locks", "workspace-git-permits");
+  const instanceId = env.PAPERCLIP_INSTANCE_ID?.trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+  return path.join(
+    os.tmpdir(),
+    instanceId ? `paperclip-workspace-git-permits-${instanceId}` : "paperclip-workspace-git-permits",
+  );
+}
+
+function parseContainerPermitRecord(raw: string): ContainerGitPermitRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ContainerGitPermitRecord>;
+    if (
+      typeof parsed.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0 &&
+      typeof parsed.expiresAt === "number" &&
+      Number.isFinite(parsed.expiresAt)
+    ) {
+      return { pid: parsed.pid, token: parsed.token, expiresAt: parsed.expiresAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function clampInteger(value: number | undefined, fallback: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -292,7 +368,7 @@ export function workspaceGitSchedulerOptionsFromEnv(
 ): Required<Pick<
   WorkspaceGitOperationSchedulerOptions,
   "concurrency" | "queueCapacity" | "timeoutMs" | "defaultCacheTtlMs" | "maxCacheBytes"
->> {
+>> & Pick<WorkspaceGitOperationSchedulerOptions, "containerConcurrencyCap" | "containerPermitDir"> {
   const role = parseProcessRole(env);
   const workerCount = envOptionalPositiveInteger(env, "PAPERCLIP_WORKER_COUNT", 1_024) ?? 1;
   const webCount = envOptionalPositiveInteger(env, "PAPERCLIP_WEB_COUNT", 1_024) ?? 1;
@@ -313,10 +389,17 @@ export function workspaceGitSchedulerOptionsFromEnv(
     MAX_PROCESS_CONCURRENCY,
   );
 
+  const effectiveContainerMaxConcurrent = containerMaxConcurrent ?? DEFAULT_CONCURRENCY;
+  const totalProcesses = role === "all" ? workerCount : webCount + workerCount;
+  const needsSharedContainerCap =
+    explicitProcessConcurrency === undefined &&
+    isSplit &&
+    effectiveContainerMaxConcurrent < totalProcesses;
+
   const concurrency = explicitProcessConcurrency !== undefined
     ? explicitProcessConcurrency
     : isSplit
-      ? resolveContainerGitConcurrency(role, webCount, workerCount, containerMaxConcurrent ?? DEFAULT_CONCURRENCY)
+      ? resolveContainerGitConcurrency(role, webCount, workerCount, effectiveContainerMaxConcurrent)
       : clampInteger(containerMaxConcurrent, DEFAULT_CONCURRENCY, 1, MAX_PROCESS_CONCURRENCY);
 
   const maxCacheBytes = isSplit
@@ -329,6 +412,12 @@ export function workspaceGitSchedulerOptionsFromEnv(
     timeoutMs: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, 100, 120_000),
     defaultCacheTtlMs: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_CACHE_TTL_MS", DEFAULT_CACHE_TTL_MS, 0, 60_000),
     maxCacheBytes,
+    ...(needsSharedContainerCap
+      ? {
+          containerConcurrencyCap: effectiveContainerMaxConcurrent,
+          containerPermitDir: resolveDefaultContainerPermitDir(env),
+        }
+      : {}),
   };
 }
 
@@ -393,6 +482,8 @@ function createSpawnRunner(input: { gitBinary: string; gitArgsPrefix: readonly s
 
 export class WorkspaceGitOperationScheduler {
   private readonly concurrency: number;
+  private readonly containerConcurrencyCap: number | null;
+  private readonly containerPermitDir: string;
   private readonly queueCapacity: number;
   private readonly timeoutMs: number;
   private readonly killGraceMs: number;
@@ -424,7 +515,14 @@ export class WorkspaceGitOperationScheduler {
   };
 
   constructor(options: WorkspaceGitOperationSchedulerOptions = {}) {
-    this.concurrency = clampInteger(options.concurrency, DEFAULT_CONCURRENCY, 1, 16);
+    this.containerConcurrencyCap = options.containerConcurrencyCap === undefined
+      ? null
+      : clampInteger(options.containerConcurrencyCap, 1, 1, MAX_CONTAINER_CONCURRENCY);
+    const localConcurrency = clampInteger(options.concurrency, DEFAULT_CONCURRENCY, 1, 16);
+    this.concurrency = this.containerConcurrencyCap === null
+      ? localConcurrency
+      : Math.min(localConcurrency, this.containerConcurrencyCap);
+    this.containerPermitDir = options.containerPermitDir?.trim() || resolveDefaultContainerPermitDir(process.env);
     this.queueCapacity = clampInteger(options.queueCapacity, DEFAULT_QUEUE_CAPACITY, 0, 1_024);
     this.timeoutMs = clampInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 1, 120_000);
     this.killGraceMs = clampInteger(options.killGraceMs, DEFAULT_KILL_GRACE_MS, 1, 10_000);
@@ -451,6 +549,7 @@ export class WorkspaceGitOperationScheduler {
       cacheBytes: this.cacheBytes,
       limits: {
         concurrency: this.concurrency,
+        containerConcurrencyCap: this.containerConcurrencyCap,
         queueCapacity: this.queueCapacity,
         maxCacheEntries: this.maxCacheEntries,
         maxCacheBytes: this.maxCacheBytes,
@@ -680,20 +779,157 @@ export class WorkspaceGitOperationScheduler {
     const startedAt = this.now();
     const queueWaitMs = Math.max(0, startedAt - scan.enqueuedAt);
 
-    void this.runner({
+    void this.executeWithContainerPermit(scan, startedAt).then(
+      (result) => this.finishSuccess(scan, result, queueWaitMs, startedAt),
+      (error) => this.finishFailure(scan, error, queueWaitMs, startedAt),
+    );
+  }
+
+  private async executeWithContainerPermit(
+    scan: PendingScan,
+    startedAt: number,
+  ): Promise<WorkspaceGitRunnerResult> {
+    const runWithTimeout = (timeoutMs: number) => this.runner({
       canonicalWorkspacePath: scan.canonicalWorkspacePath,
       args: scan.args,
       env: scan.env,
       onStdout: scan.onStdout,
       signal: scan.controller.signal,
-      timeoutMs: scan.timeoutMs,
+      timeoutMs,
       killGraceMs: this.killGraceMs,
       maxStdoutBytes: scan.maxStdoutBytes,
       maxStderrBytes: scan.maxStderrBytes,
-    }).then(
-      (result) => this.finishSuccess(scan, result, queueWaitMs, startedAt),
-      (error) => this.finishFailure(scan, error, queueWaitMs, startedAt),
-    );
+    });
+    if (this.containerConcurrencyCap === null) {
+      return runWithTimeout(scan.timeoutMs);
+    }
+    const deadline = startedAt + scan.timeoutMs;
+    const permitTtlMs = Math.max(scan.timeoutMs + this.killGraceMs + 10_000, 30_000);
+    let lease: ContainerGitPermitLease | null = null;
+    while (!lease) {
+      if (scan.controller.signal.aborted) throw abortError(scan.workspaceHash);
+      lease = await this.tryAcquireContainerPermit(permitTtlMs);
+      if (lease) break;
+      const remainingMs = deadline - this.now();
+      if (remainingMs <= 0) {
+        throw new WorkspaceGitScanError(
+          WORKSPACE_GIT_SCAN_ERROR_CODES.timeout,
+          "Workspace Git scan timed out waiting for a container concurrency permit",
+          { workspaceHash: scan.workspaceHash, containerConcurrencyCap: this.containerConcurrencyCap },
+        );
+      }
+      await sleepAbortable(Math.min(CONTAINER_PERMIT_RETRY_MS, remainingMs), scan.controller.signal);
+    }
+    try {
+      if (scan.controller.signal.aborted) throw abortError(scan.workspaceHash);
+      const remainingTimeoutMs = deadline - this.now();
+      if (remainingTimeoutMs <= 0) {
+        throw new WorkspaceGitScanError(
+          WORKSPACE_GIT_SCAN_ERROR_CODES.timeout,
+          "Workspace Git scan timed out waiting for a container concurrency permit",
+          { workspaceHash: scan.workspaceHash, containerConcurrencyCap: this.containerConcurrencyCap },
+        );
+      }
+      return await runWithTimeout(remainingTimeoutMs);
+    } finally {
+      await this.releaseContainerPermit(lease);
+    }
+  }
+
+  private async tryAcquireContainerPermit(ttlMs: number): Promise<ContainerGitPermitLease | null> {
+    const cap = this.containerConcurrencyCap;
+    if (cap === null) return null;
+    await fs.mkdir(this.containerPermitDir, { recursive: true });
+    const token = randomUUID();
+    const payload = JSON.stringify({ pid: process.pid, token, expiresAt: this.now() + ttlMs });
+    const startOffset = Math.floor(Math.random() * cap);
+    for (let i = 0; i < cap; i += 1) {
+      const slotPath = path.join(this.containerPermitDir, `slot-${(startOffset + i) % cap}.lock`);
+      if (await this.tryCreatePermitFile(slotPath, payload)) {
+        return { slotPath, token };
+      }
+      const state = await this.inspectPermitSlot(slotPath);
+      if (state === "missing" || (state === "stale" && await this.reclaimStalePermitSlot(slotPath))) {
+        if (await this.tryCreatePermitFile(slotPath, payload)) {
+          return { slotPath, token };
+        }
+      }
+    }
+    return null;
+  }
+
+  private async tryCreatePermitFile(slotPath: string, payload: string): Promise<boolean> {
+    try {
+      await fs.writeFile(slotPath, payload, { flag: "wx", encoding: "utf8" });
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (code === "ENOENT") {
+        await fs.mkdir(this.containerPermitDir, { recursive: true });
+        try {
+          await fs.writeFile(slotPath, payload, { flag: "wx", encoding: "utf8" });
+          return true;
+        } catch (retryError) {
+          if ((retryError as NodeJS.ErrnoException).code === "EEXIST") return false;
+          throw retryError;
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async inspectPermitSlot(slotPath: string): Promise<"missing" | "stale" | "live"> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(slotPath, "utf8");
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "live";
+    }
+    const record = parseContainerPermitRecord(raw);
+    if (record) {
+      return !isLocalProcessAlive(record.pid) || this.now() > record.expiresAt ? "stale" : "live";
+    }
+    const stat = await fs.stat(slotPath).catch(() => null);
+    if (!stat) return "missing";
+    return Date.now() - stat.mtimeMs > CONTAINER_PERMIT_PARTIAL_WRITE_GRACE_MS ? "stale" : "live";
+  }
+
+  private async reclaimStalePermitSlot(slotPath: string): Promise<boolean> {
+    const reclaimPath = `${slotPath}.reclaim`;
+    try {
+      await fs.writeFile(reclaimPath, String(process.pid), { flag: "wx", encoding: "utf8" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        const stat = await fs.stat(reclaimPath).catch(() => null);
+        if (stat && Date.now() - stat.mtimeMs > CONTAINER_PERMIT_RECLAIM_STALE_MS) {
+          await fs.unlink(reclaimPath).catch(() => {});
+        }
+      }
+      return false;
+    }
+    try {
+      const state = await this.inspectPermitSlot(slotPath);
+      if (state === "missing") return true;
+      if (state !== "stale") return false;
+      await fs.unlink(slotPath);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    } finally {
+      await fs.unlink(reclaimPath).catch(() => {});
+    }
+  }
+
+  private async releaseContainerPermit(lease: ContainerGitPermitLease): Promise<void> {
+    try {
+      const raw = await fs.readFile(lease.slotPath, "utf8");
+      const record = parseContainerPermitRecord(raw);
+      if (record && record.token !== lease.token) return;
+      await fs.unlink(lease.slotPath);
+    } catch {
+      // Permit slot was already removed or reclaimed.
+    }
   }
 
   private finishSuccess(

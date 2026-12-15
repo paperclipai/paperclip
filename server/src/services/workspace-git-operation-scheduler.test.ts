@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -189,15 +191,26 @@ describe("WorkspaceGitOperationScheduler", () => {
   });
 
   it("handles tiny container caps, explicit per-process concurrency override, and invalid env values safely", () => {
-    // Tiny cap below process count keeps floor=1 for concurrency and never goes negative for cache
+    // Tiny cap below process count activates a shared cross-process container permit cap
     const tinyWorker = workspaceGitSchedulerOptionsFromEnv({
       PAPERCLIP_PROCESS_ROLE: "worker",
       PAPERCLIP_WORKER_COUNT: "6",
       PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "2",
       PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: "0",
+      PAPERCLIP_HOME: "/tmp/paperclip-home-test",
     });
     expect(tinyWorker.concurrency).toBe(1);
+    expect(tinyWorker.containerConcurrencyCap).toBe(2);
+    expect(tinyWorker.containerPermitDir).toBe(path.join("/tmp/paperclip-home-test", "locks", "workspace-git-permits"));
     expect(tinyWorker.maxCacheBytes).toBe(0);
+
+    // Default container cap (2) with 1 web + 6 workers also enforces containerConcurrencyCap=2
+    const defaultWorker1x6 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "6",
+    });
+    expect(defaultWorker1x6.concurrency).toBe(1);
+    expect(defaultWorker1x6.containerConcurrencyCap).toBe(2);
 
     // Explicit per-process PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY wins over container split
     const overridden = workspaceGitSchedulerOptionsFromEnv({
@@ -207,6 +220,7 @@ describe("WorkspaceGitOperationScheduler", () => {
       PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY: "5",
     });
     expect(overridden.concurrency).toBe(5);
+    expect(overridden.containerConcurrencyCap).toBeUndefined();
 
     // Invalid env values do not throw (safe at module import) and fall back cleanly
     const invalid = workspaceGitSchedulerOptionsFromEnv({
@@ -223,6 +237,125 @@ describe("WorkspaceGitOperationScheduler", () => {
       defaultCacheTtlMs: 10_000,
       maxCacheBytes: 8 * 1024 * 1024,
     });
+  });
+
+  it("enforces containerConcurrencyCap across 1 web + 6 workers so aggregate active scans never exceed the cap", async () => {
+    const workspace = await makeWorkspace();
+    const permitDir = path.join(path.dirname(workspace), "permits");
+    let activeAcrossContainer = 0;
+    let peakAcrossContainer = 0;
+    const releases: Array<() => void> = [];
+
+    const makeRoleScheduler = (role: "web" | "worker") => {
+      const options = workspaceGitSchedulerOptionsFromEnv({
+        PAPERCLIP_PROCESS_ROLE: role,
+        PAPERCLIP_WEB_COUNT: "1",
+        PAPERCLIP_WORKER_COUNT: "6",
+        PAPERCLIP_CONTAINER_GIT_PERMIT_DIR: permitDir,
+      });
+      expect(options.concurrency).toBe(1);
+      expect(options.containerConcurrencyCap).toBe(2);
+      return createWorkspaceGitOperationScheduler({
+        ...options,
+        runner: () => new Promise((resolve) => {
+          activeAcrossContainer += 1;
+          peakAcrossContainer = Math.max(peakAcrossContainer, activeAcrossContainer);
+          releases.push(() => {
+            activeAcrossContainer -= 1;
+            resolve({ stdout: "ok", stderr: "" });
+          });
+        }),
+      });
+    };
+
+    const schedulers = [
+      makeRoleScheduler("web"),
+      ...Array.from({ length: 6 }, () => makeRoleScheduler("worker")),
+    ];
+    expect(schedulers[0]!.snapshot().limits.containerConcurrencyCap).toBe(2);
+
+    const pending = schedulers.map((scheduler, index) => scheduler.run(scanInput(workspace, `proc-${index}`)));
+
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    // Give the remaining 5 contenders time to attempt acquisition; cap must still hold strictly at 2.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(peakAcrossContainer).toBe(2);
+    expect(activeAcrossContainer).toBe(2);
+
+    for (let completed = 0; completed < pending.length; completed += 1) {
+      await vi.waitFor(() => expect(releases.length).toBeGreaterThan(0));
+      releases.shift()?.();
+    }
+    await Promise.all(pending);
+
+    expect(peakAcrossContainer).toBe(2);
+    expect(activeAcrossContainer).toBe(0);
+    expect(await fs.readdir(permitDir)).toEqual([]);
+  });
+
+  it("reclaims stale container permits from crashed processes and handles abort/timeout cleanly", async () => {
+    const workspace = await makeWorkspace();
+    const permitDir = path.join(path.dirname(workspace), "permits-recovery");
+    await fs.mkdir(permitDir, { recursive: true });
+
+    // Spawn a short-lived child process so we have a guaranteed dead PID.
+    const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    await once(child, "exit");
+    const deadPid = child.pid!;
+
+    await fs.writeFile(
+      path.join(permitDir, "slot-0.lock"),
+      JSON.stringify({ pid: deadPid, token: "crashed-holder", expiresAt: Date.now() + 60_000 }),
+      "utf8",
+    );
+
+    const holderGate = deferred<void>();
+    const holderEntered = deferred<void>();
+    const schedulerA = createWorkspaceGitOperationScheduler({
+      concurrency: 1,
+      containerConcurrencyCap: 1,
+      containerPermitDir: permitDir,
+      runner: async () => {
+        holderEntered.resolve();
+        await holderGate.promise;
+        return { stdout: "a", stderr: "" };
+      },
+    });
+    const schedulerB = createWorkspaceGitOperationScheduler({
+      concurrency: 1,
+      containerConcurrencyCap: 1,
+      containerPermitDir: permitDir,
+      runner: async () => ({ stdout: "b", stderr: "" }),
+    });
+
+    // schedulerA immediately reclaims deadPid's stale slot and runs.
+    const activeA = schedulerA.run(scanInput(workspace, "a"));
+    await holderEntered.promise;
+
+    // While schedulerA holds the sole container permit, an aborted contender cancels cleanly.
+    const abortController = new AbortController();
+    const abortedB = schedulerB.run({
+      ...scanInput(workspace, "b-abort"),
+      signal: abortController.signal,
+    }).catch((error) => error);
+    await vi.waitFor(() => expect(schedulerB.snapshot().activeCount).toBe(1));
+    abortController.abort();
+    await expect(abortedB).resolves.toMatchObject({ code: WORKSPACE_GIT_SCAN_ERROR_CODES.cancelled });
+    await vi.waitFor(() => expect(schedulerB.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 }));
+
+    // A short-timeout contender times out with 504 instead of bypassing the cap.
+    await expect(schedulerB.run({
+      ...scanInput(workspace, "b-timeout"),
+      timeoutMs: 50,
+    })).rejects.toMatchObject({
+      status: 504,
+      code: WORKSPACE_GIT_SCAN_ERROR_CODES.timeout,
+    });
+    expect(schedulerB.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 });
+
+    holderGate.resolve();
+    await expect(activeA).resolves.toMatchObject({ stdout: "a" });
+    expect(await fs.readdir(permitDir)).toEqual([]);
   });
 
   it("exposes effective limits in snapshot() and enforces saturation and cache eviction under divided worker budgets", async () => {
@@ -255,6 +388,7 @@ describe("WorkspaceGitOperationScheduler", () => {
 
     expect(scheduler.snapshot().limits).toEqual({
       concurrency: 1,
+      containerConcurrencyCap: null,
       queueCapacity: 1,
       maxCacheEntries: 64,
       maxCacheBytes: 80,
