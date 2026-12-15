@@ -30,6 +30,9 @@ export function supportSessionGoogleDataRestricted() {
 
 export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_restricted";
 
+export const SUPPORT_SESSION_CREDENTIALS_MESSAGE =
+  "Paperclip support sessions can't create or approve keys, sign-ins, invites or other lasting access in this workspace. The workspace owner can.";
+
 /**
  * A support session must not create or approve access that outlives it or
  * drops its marker: keys, invites, assistant sign-ins, gateway tokens, webhook
@@ -37,9 +40,6 @@ export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_res
  * restrictions. `support-session-lasting-credentials.test.ts` lists every place
  * that creates one, and fails when a new place is missing from that list.
  */
-export const SUPPORT_SESSION_CREDENTIALS_MESSAGE =
-  "Paperclip support sessions can't create or approve keys, sign-ins, invites or other lasting access in this workspace. The workspace owner can.";
-
 export function assertSupportSessionMayMintCredentials(actor: ActorLike) {
   if (!isCloudSupportSession(actor)) return;
   throw forbidden(SUPPORT_SESSION_CREDENTIALS_MESSAGE, { code: SUPPORT_SESSION_CREDENTIALS_CODE });
