@@ -2433,15 +2433,34 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function readPageActiveRunWorkspaces(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>) {
     if (workspaces.length === 0) return new Set<string>();
     const pairs = workspaces.map(workspace => ({ id: workspace.id, companyId: workspace.companyId, sourceIssueId: workspace.sourceIssueId }));
+    const hasLiveRunSql = sql`(
+      (linked.checkout_run_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM ${heartbeatRuns} live_run
+        WHERE live_run.id = linked.checkout_run_id
+          AND live_run.company_id = linked.company_id
+          AND live_run.status IN ('queued', 'running')
+      ))
+      OR (linked.execution_run_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM ${heartbeatRuns} live_run
+        WHERE live_run.id = linked.execution_run_id
+          AND live_run.company_id = linked.company_id
+          AND live_run.status IN ('queued', 'running')
+      ))
+    )`;
     const rows = await db.execute<{ id: string }>(sql`SELECT workspace.id::text AS id
       FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS workspace(id uuid, "companyId" uuid, "sourceIssueId" uuid)
       WHERE EXISTS (
         SELECT 1 FROM ${issues} linked
-        JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id
-          AND live_run.id IN (linked.checkout_run_id, linked.execution_run_id)
-          AND live_run.status IN ('queued', 'running')
         WHERE linked.company_id = workspace."companyId"
-          AND (linked.execution_workspace_id = workspace.id OR linked.id = workspace."sourceIssueId")
+          AND linked.execution_workspace_id = workspace.id
+          AND ${hasLiveRunSql}
+      ) OR (
+        workspace."sourceIssueId" IS NOT NULL AND EXISTS (
+          SELECT 1 FROM ${issues} linked
+          WHERE linked.company_id = workspace."companyId"
+            AND linked.id = workspace."sourceIssueId"
+            AND ${hasLiveRunSql}
+        )
       )`);
     return new Set(rows.map(row => row.id));
   }

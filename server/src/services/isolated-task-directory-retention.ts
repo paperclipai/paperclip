@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, executionWorkspaceRestorePoints, executionWorkspaces, issueRecoveryActions, issues, nativeRunFinalizations,
   projectWorkspaces, withDedicatedDbConnection, workspaceRuntimeServices, type Db } from "@paperclipai/db";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -430,10 +430,17 @@ async function issueTreeState(db: Db, companyId: string, issueId: string): Promi
   return { exists: true, open: state.open > 0, closedAt: state.closed_at ? new Date(state.closed_at) : null };
 }
 
+function pathMatchesFolderSql(column: SQL, folder: string) {
+  const prefix = `${folder}/`;
+  const upperBound = `${folder}0`;
+  return sql`(${column} COLLATE "C" = ${folder} OR (${column} COLLATE "C" >= ${prefix} AND ${column} COLLATE "C" < ${upperBound}))`;
+}
+
 async function folderRows(db: Db, folder: string) {
-  return db.select().from(executionWorkspaces).where(or(eq(executionWorkspaces.cwd, folder), eq(executionWorkspaces.providerRef, folder),
-    sql`left(${executionWorkspaces.cwd}, length(${folder}) + 1) = ${folder} || '/'`,
-    sql`left(${executionWorkspaces.providerRef}, length(${folder}) + 1) = ${folder} || '/'`));
+  return db.select().from(executionWorkspaces).where(or(
+    pathMatchesFolderSql(sql`${executionWorkspaces.cwd}`, folder),
+    pathMatchesFolderSql(sql`${executionWorkspaces.providerRef}`, folder),
+  ));
 }
 
 async function orphanConsumer(db: Db, companyId: string, issueId: string, folder: string) {
@@ -450,8 +457,8 @@ async function orphanConsumer(db: Db, companyId: string, issueId: string, folder
         AND (f.lease_owner IS NOT NULL OR f.phase NOT IN ('committed', 'terminal_failure'))) THEN 'unsettled_finalization'
       WHEN EXISTS (SELECT 1 FROM ${environmentLeases} l WHERE l.company_id = ${companyId}
         AND (l.heartbeat_run_id IN (SELECT id FROM relevant_runs) OR l.issue_id IN (SELECT id FROM tree)
-          OR l.execution_workspace_id IN (SELECT w.id FROM ${executionWorkspaces} w WHERE w.cwd = ${folder} OR w.provider_ref = ${folder}
-            OR left(w.cwd, length(${folder}) + 1) = ${folder} || '/' OR left(w.provider_ref, length(${folder}) + 1) = ${folder} || '/'))
+          OR l.execution_workspace_id IN (SELECT w.id FROM ${executionWorkspaces} w WHERE ${pathMatchesFolderSql(sql`w.cwd`, folder)}
+            OR ${pathMatchesFolderSql(sql`w.provider_ref`, folder)}))
         AND (l.status = 'pending_cleanup' OR l.cleanup_status = 'failed' OR l.metadata ? 'nativeWorkspaceExportResume'
           OR (l.released_at IS NULL AND NOT coalesce(l.status = 'retained' AND l.lease_policy = 'reuse_by_environment' AND l.cleanup_status = 'success', false)))) THEN 'live_lease'
       WHEN EXISTS (SELECT 1 FROM ${issueRecoveryActions} WHERE company_id = ${companyId}
