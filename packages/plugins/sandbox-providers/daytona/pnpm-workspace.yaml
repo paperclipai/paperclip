@@ -7,9 +7,9 @@ allowBuilds:
 
 # @daytonaio/sdk accepts tar ^7.5.23 || ^8.0.0. Published installs resolve the
 # newest tar 8. The source lockfile pins one tar 8 release that has passed the
-# lockfile release-age gate (3 days); otherwise the refresh would keep an older
+# lockfile release-age gate (3 days) for the SDK; otherwise the refresh would keep an older
 # 7.x entry or pick a release too new to merge. pnpm 9 reads
 # package.json#pnpm.overrides; scripts/__tests__/pnpm-overrides-sync.test.mjs
 # keeps the two equal.
 overrides:
-  "tar": "8.1.7"
+  "@daytonaio/sdk>tar": "8.1.7"
