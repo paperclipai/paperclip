@@ -21984,7 +21984,6 @@ export function issueRoutes(
               ),
             )
         : Promise.resolve();
-      const watchdogPromise = queueTaskWatchdogEvaluation(currentIssue, actor.runId);
       const swarmMarkersPromise = swarmRequested
         ? withAntigravitySwarmMarkers(db, currentIssue.companyId, currentIssue.id, [comment])
         : Promise.resolve([comment]);
@@ -21992,7 +21991,6 @@ export function issueRoutes(
         referenceAndActivityPromise,
         externalSyncPromise,
         runActivityPromise,
-        watchdogPromise,
         swarmMarkersPromise,
       ];
       for (const promise of postCommitFanoutPromises) {
@@ -22033,6 +22031,18 @@ export function issueRoutes(
               currentIssue.status === "todo",
           }),
         ]);
+        // Always record activity for committed interaction expirations before checking
+        // sibling rejections so a sibling failure cannot drop mutation audit entries.
+        if (expiredInteractionsResult.status === "fulfilled") {
+          const expiredLogPromise = logExpiredRequestConfirmations({
+            issue: currentIssue,
+            interactions: expiredInteractionsResult.value,
+            actor,
+            source: "issue.comment",
+          });
+          void expiredLogPromise.catch(() => {});
+          postCommitFanoutPromises.push(expiredLogPromise);
+        }
         if (goalSteeredResult.status === "rejected") throw goalSteeredResult.reason;
         if (expiredInteractionsResult.status === "rejected") throw expiredInteractionsResult.reason;
         if (assigneeRunResult.status === "rejected") throw assigneeRunResult.reason;
@@ -22040,14 +22050,6 @@ export function issueRoutes(
         goalCommentSteered = goalSteeredResult.value;
         expiredInteractions = expiredInteractionsResult.value;
         commentIsFromAssigneeRun = assigneeRunResult.value;
-        const expiredLogPromise = logExpiredRequestConfirmations({
-          issue: currentIssue,
-          interactions: expiredInteractions,
-          actor,
-          source: "issue.comment",
-        });
-        void expiredLogPromise.catch(() => {});
-        postCommitFanoutPromises.push(expiredLogPromise);
         if (
           currentIssue.status === "in_review" &&
           expiredInteractions.length > 0
@@ -22394,6 +22396,9 @@ export function issueRoutes(
       })();
 
 
+      const watchdogPromise = queueTaskWatchdogEvaluation(currentIssue, actor.runId);
+      void watchdogPromise.catch(() => {});
+      postCommitFanoutPromises.push(watchdogPromise);
       const postCommitFanoutResults = await Promise.allSettled(postCommitFanoutPromises);
       for (const result of postCommitFanoutResults) {
         if (result.status === "rejected") {

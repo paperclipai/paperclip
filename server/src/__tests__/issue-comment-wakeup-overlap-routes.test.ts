@@ -383,6 +383,49 @@ describe("POST /issues/:id/comments post-commit wake overlap and durability", ()
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
+  it("still logs activity for committed interaction expirations when a sibling wake-critical check fails", async () => {
+    const issue = makeIssue();
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-expire-sibling-fail-1",
+      companyId: "company-1",
+      issueId: issue.id,
+      body: "Supersede confirmation",
+      authorUserId: "local-board",
+      authorAgentId: null,
+      createdByRunId: "44444444-4444-4444-8444-444444444444",
+      createdAt: new Date("2026-08-18T18:00:00.000Z"),
+    });
+    mockIssueThreadInteractionService.expireRequestConfirmationsSupersededByComment.mockResolvedValueOnce([
+      {
+        id: "interaction-expired-1",
+        companyId: "company-1",
+        issueId: issue.id,
+        kind: "request_confirmation",
+        status: "expired",
+      } as never,
+    ]);
+    mockHeartbeatService.getRun.mockRejectedValueOnce(new Error("source_run_lookup_failed"));
+
+    const app = await createApp();
+    const res = await request(app)
+      .post(`/api/issues/${issue.id}/comments`)
+      .send({ body: "Supersede confirmation" });
+
+    expect(res.status).toBe(500);
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "issue.thread_interaction_expired",
+        entityId: issue.id,
+        details: expect.objectContaining({
+          interactionId: "interaction-expired-1",
+        }),
+      }),
+    );
+  });
+
   it("preserves company-scope authorization and never writes comments or wakes agents for unauthorized callers", async () => {
     const issue = makeIssue({ companyId: "company-other" });
     mockIssueService.getById.mockResolvedValue(issue);
