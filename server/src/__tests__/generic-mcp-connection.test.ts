@@ -867,7 +867,6 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       const policy = toolAccessPolicyService(db);
       const entry = refreshed.catalog.find((item) => item.toolName === "fireflies_share_meeting")!;
       // Re-authentication must retain both Off and Ask first selections.
-      // Newly discovered tools still receive the normal connection defaults.
       availableTools.push({ name: "fixture_new_read", annotations: { readOnlyHint: true } });
       if (methodKey === "mcp-oauth") {
         const actor = { actorType: "user" as const, actorId: "board-user" };
@@ -879,12 +878,30 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         });
         expect(reconnected.connection.id).toBe(connected.connectionId);
       }
-      await service.refreshCatalog(connected.connectionId, { actorType: "user", actorId: "board-user" });
+      const afterRefresh = await service.refreshCatalog(connected.connectionId, { actorType: "user", actorId: "board-user" });
+      const newEntry = afterRefresh.catalog.find((item) => item.toolName === "fixture_new_read");
+      expect(newEntry).toMatchObject({
+        status: "quarantined",
+        quarantineReason: "pending_review",
+        riskLevel: "write",
+      });
+      await expect(gateway.executeTestCall({ companyId: company.id, connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: "fixture_new_read", parameters: {} }))
+        .rejects.toMatchObject({ status: 404, reasonCode: "tool_not_found" });
+      await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: entry.id, toolName: entry.toolName } }))
+        .resolves.toMatchObject({ allowed: false, decision: "require_approval" });
+      const offEntry = refreshed.catalog.find((item) => item.toolName === "fireflies_move_meeting")!;
+      await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: offEntry.id, toolName: offEntry.toolName } }))
+        .resolves.toMatchObject({ allowed: false, decision: "deny" });
+      await service.finishGalleryAppConnection(company.id, connected.connectionId, {
+        enabledCatalogEntryIds: afterRefresh.catalog.filter((item) => item.toolName !== "fireflies_move_meeting").map((item) => item.id),
+        askFirstCatalogEntryIds: afterRefresh.catalog.filter((item) => item.toolName === "fireflies_share_meeting").map((item) => item.id),
+        reviewedCatalogEntryIds: [newEntry!.id],
+        access: { agentIds: [agent!.id] },
+      }, { actorType: "user", actorId: "board-user" });
       await expect(gateway.executeTestCall({ companyId: company.id, connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: "fixture_new_read", parameters: {} }))
         .resolves.toMatchObject({ decision: "allowed" });
       await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: entry.id, toolName: entry.toolName } }))
         .resolves.toMatchObject({ allowed: false, decision: "require_approval" });
-      const offEntry = refreshed.catalog.find((item) => item.toolName === "fireflies_move_meeting")!;
       await expect(policy.decide({ companyId: company.id, actor: { actorType: "agent", actorId: agent!.id, agentId: agent!.id }, request: { connectionId: connected.connectionId, catalogEntryId: offEntry.id, toolName: offEntry.toolName } }))
         .resolves.toMatchObject({ allowed: false, decision: "deny" });
       await expect(gateway.executeTestCall({ companyId: randomUUID(), connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: names[0]!, parameters: {} })).rejects.toThrow();
