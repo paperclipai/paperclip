@@ -831,16 +831,24 @@ export async function reconcileDependentsForEntityInTx(params: {
       if (params.onNonConvergentCycle === "mark_unmet") {
         let anyKeptDeadline = false;
         for (const id of scc) {
+          const pair = pairById.get(id)!;
+          if (pair.rr.overrideOutcome) continue;
           finalOutcomeById.set(id, "unmet");
+          const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
+          if (initialOutcomeById.get(id) !== "unmet" || pair.rr.cachedOutcome !== "unmet" || prevMs !== null) {
+            changedSet.add(id);
+          }
           const keptNextEvalAt = observedFutureEvalAtById.get(id) ?? null;
           if (keptNextEvalAt !== null) anyKeptDeadline = true;
-          await tx
+          const [updatedFallback] = await tx
             .update(recordRequirements)
             .set({
               cachedOutcome: "unmet", cachedReason: "Requirement dependency cycle failed to converge.",
               cachedProgressLabel: null, resolvedAt: null, nextEvalAt: keptNextEvalAt, updatedAt: now,
             })
-            .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, id), isNull(recordRequirements.overrideOutcome)));
+            .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, id), isNull(recordRequirements.overrideOutcome)))
+            .returning();
+          if (updatedFallback) pairById.set(id, { rr: updatedFallback, req: pair.req });
         }
         if (anyKeptDeadline) await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
       } else {

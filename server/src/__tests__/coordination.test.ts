@@ -3803,5 +3803,145 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const [oscAtT] = await db.select().from(rrTable).where(eq(rrTable.id, tempOscRr!.id));
     expect(oscAtT!.cachedOutcome).toBe("met");
     expect(oscAtT!.nextEvalAt).toBeNull();
+
+    // 14. Routine event trigger watchRequirementId enforces requirement-owner read scope on upsert & list; mark_unmet propagates unmet to downstream dependents & tasks
+    const [memberOwnRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Member Routine",
+        description: "Owned by member",
+        assigneeAgentId: writerAgentId,
+        status: "active",
+        priority: "medium",
+        createdByUserId: memberUserId,
+        responsibleUserId: memberUserId,
+      })
+      .returning();
+    await request(app)
+      .post(`/api/routines/${memberOwnRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", memberUserId)
+      .send({
+        kind: "review_event",
+        watchDatabaseId: openDbId,
+        watchRequirementId: secretReqId,
+        eventTypes: ["approved"],
+        batchWindowSeconds: 0,
+      })
+      .expect(403);
+    await request(app)
+      .post(`/api/routines/${reviewRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "review_event",
+        watchDatabaseId: openDbId,
+        watchRequirementId: secretReqId,
+        eventTypes: ["approved"],
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+    const memberTriggerList = await request(app)
+      .get(`/api/routines/${reviewRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    expect(JSON.stringify(memberTriggerList.body)).not.toContain(secretReqId);
+    expect(JSON.stringify(memberTriggerList.body)).not.toContain("Executive Sign-off");
+
+    // A = any(true, B), B = all(time(T), not(B), A), C = A: when B alternates at T, mark_unmet forces A & B unmet AND propagates unmet to C + blocks C's waiting task!
+    const oscTimeT = new Date(Date.now() + 30_000);
+    const [reqPropA] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "prop_unmet_a",
+        title: "Prop Unmet A",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "record", recordId: "self", cel: "true" },
+      })
+      .returning();
+    const [rrPropA] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: reqPropA!.id, cachedOutcome: "met", resolvedAt: new Date(), position: 991 })
+      .returning();
+    const [reqPropB] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "prop_unmet_b",
+        title: "Prop Unmet B",
+        kind: "temporal",
+        strength: "required",
+        predicate: { kind: "record", recordId: "self", cel: "false" },
+      })
+      .returning();
+    const [rrPropB] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: reqPropB!.id, cachedOutcome: "unmet", nextEvalAt: oscTimeT, position: 992 })
+      .returning();
+    const [reqPropC] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "prop_unmet_c",
+        title: "Prop Unmet C",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "requirement", recordRequirementId: rrPropA!.id },
+      })
+      .returning();
+    const [rrPropC] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: reqPropC!.id, cachedOutcome: "met", resolvedAt: new Date(), position: 993 })
+      .returning();
+    await db
+      .update(requirements)
+      .set({
+        predicate: {
+          kind: "any",
+          predicates: [
+            { kind: "record", recordId: "self", cel: "true" },
+            { kind: "requirement", recordRequirementId: rrPropB!.id },
+          ],
+        },
+      })
+      .where(eq(requirements.id, reqPropA!.id));
+    await db
+      .update(requirements)
+      .set({
+        predicate: {
+          kind: "all",
+          predicates: [
+            { kind: "time", notBefore: oscTimeT.toISOString() },
+            { kind: "not", predicate: { kind: "requirement", recordRequirementId: rrPropB!.id } },
+            { kind: "requirement", recordRequirementId: rrPropA!.id },
+          ],
+        },
+      })
+      .where(eq(requirements.id, reqPropB!.id));
+    await db.insert(edgesTable).values([
+      { companyId, dependentRecordRequirementId: rrPropA!.id, watchKind: "record_requirement", watchRecordRequirementId: rrPropB!.id },
+      { companyId, dependentRecordRequirementId: rrPropB!.id, watchKind: "record_requirement", watchRecordRequirementId: rrPropB!.id },
+      { companyId, dependentRecordRequirementId: rrPropB!.id, watchKind: "record_requirement", watchRecordRequirementId: rrPropA!.id },
+      { companyId, dependentRecordRequirementId: rrPropC!.id, watchKind: "record_requirement", watchRecordRequirementId: rrPropA!.id },
+    ]);
+    const taskBlockedByPropC = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ tasks: [{ title: "Task Blocked By Prop C", blockedByRecordRequirementIds: [rrPropC!.id] }] })
+      .expect(201);
+    const taskPropCId = taskBlockedByPropC.body.tasks[0].issueId as string;
+    expect((await issueService(db).getDependencyReadiness(taskPropCId)).isDependencyReady).toBe(true);
+
+    await opaqueDeadlines.tickDeadlines(new Date(oscTimeT.getTime() + 1_000));
+    const [propCAfter] = await db.select().from(rrTable).where(eq(rrTable.id, rrPropC!.id));
+    expect(propCAfter!.cachedOutcome).toBe("unmet");
+    expect((await issueService(db).getDependencyReadiness(taskPropCId)).isDependencyReady).toBe(false);
   }, 60_000);
 });

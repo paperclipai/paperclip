@@ -5,6 +5,7 @@ import {
   coordinationDependencyEdges,
   recordDatabases,
   recordRequirements,
+  records,
   requirements,
   routineEventTriggers,
   routineRuns,
@@ -39,7 +40,11 @@ import {
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 import { validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
-import { filterReadableDatabaseIdsInTx } from "./responsibility-access.js";
+import { assertActorCanReadRequirementOwnerInTx } from "./record-requirements.js";
+import {
+  filterReadableDatabaseIdsInTx,
+  filterReadableResponsibilityIdsInTx,
+} from "./responsibility-access.js";
 import {
   createEvaluationBatchContext,
   PENDING_RECONCILE_REASON,
@@ -88,19 +93,48 @@ export async function listRoutineEventTriggersForRoutinesInTx(
   if (routineIds.length === 0) return out;
 
   const rows = await tx
-    .select({ trigger: routineEventTriggers, dbName: recordDatabases.name, dbPath: recordDatabases.path, reqTitle: requirements.title })
+    .select({
+      trigger: routineEventTriggers, dbName: recordDatabases.name, dbPath: recordDatabases.path,
+      reqTitle: requirements.title, reqOwnerDbId: requirements.ownerDatabaseId,
+      reqOwnerRespId: requirements.ownerResponsibilityId, reqLocalRecId: requirements.localRecordId,
+    })
     .from(routineEventTriggers)
     .innerJoin(recordDatabases, eq(recordDatabases.id, routineEventTriggers.watchDatabaseId))
     .leftJoin(requirements, eq(requirements.id, routineEventTriggers.watchRequirementId))
     .where(and(eq(routineEventTriggers.companyId, companyId), inArray(routineEventTriggers.routineId, [...routineIds])))
     .orderBy(asc(routineEventTriggers.createdAt));
 
-  const readableDbIds = actor
-    ? await filterReadableDatabaseIdsInTx(tx, companyId, rows.map((r) => r.trigger.watchDatabaseId), actor)
-    : null;
+  const localRecIds = [...new Set(rows.map((r) => r.reqLocalRecId).filter((v): v is string => Boolean(v)))];
+  const localRecRows = actor && localRecIds.length > 0
+    ? await tx.select({ id: records.id, databaseId: records.databaseId }).from(records).where(and(eq(records.companyId, companyId), inArray(records.id, localRecIds)))
+    : [];
+  const localRecDbById = new Map(localRecRows.map((r) => [r.id, r.databaseId]));
+  const reqRespIds = [...new Set(rows.map((r) => r.reqOwnerRespId).filter((v): v is string => Boolean(v)))];
+  const [readableDbIds, readableRespIds] = actor
+    ? await Promise.all([
+        filterReadableDatabaseIdsInTx(
+          tx,
+          companyId,
+          [
+            ...rows.map((r) => r.trigger.watchDatabaseId),
+            ...rows.map((r) => r.reqOwnerDbId).filter((v): v is string => Boolean(v)),
+            ...localRecRows.map((r) => r.databaseId),
+          ],
+          actor,
+        ),
+        filterReadableResponsibilityIdsInTx(tx, companyId, reqRespIds, actor),
+      ])
+    : [null, null];
 
   for (const r of rows) {
     if (readableDbIds && !readableDbIds.has(r.trigger.watchDatabaseId)) continue;
+    if (actor && r.trigger.watchRequirementId) {
+      const ownerDbUnreadable = Boolean(r.reqOwnerDbId && readableDbIds && !readableDbIds.has(r.reqOwnerDbId));
+      const ownerRespUnreadable = Boolean(r.reqOwnerRespId && readableRespIds && !readableRespIds.has(r.reqOwnerRespId));
+      const localDbId = r.reqLocalRecId ? localRecDbById.get(r.reqLocalRecId) : undefined;
+      const localRecUnreadable = Boolean(r.reqLocalRecId && readableDbIds && (!localDbId || !readableDbIds.has(localDbId)));
+      if (ownerDbUnreadable || ownerRespUnreadable || localRecUnreadable) continue;
+    }
     const list = out.get(r.trigger.routineId) ?? [];
     list.push(
       mapRoutineEventTriggerRow({
@@ -139,15 +173,15 @@ export async function upsertRoutineEventTrigger(
     let reqTitle: string | null = null;
     if (input.watchRequirementId) {
       const [reqRow] = await tx
-        .select({ id: requirements.id, title: requirements.title, ownerDatabaseId: requirements.ownerDatabaseId })
+        .select({
+          id: requirements.id, title: requirements.title, ownerDatabaseId: requirements.ownerDatabaseId,
+          ownerResponsibilityId: requirements.ownerResponsibilityId, localRecordId: requirements.localRecordId,
+        })
         .from(requirements)
         .where(and(eq(requirements.companyId, routine.companyId), eq(requirements.id, input.watchRequirementId)))
         .limit(1);
       if (!reqRow) throw notFound("Watched requirement not found");
-      if (reqRow.ownerDatabaseId && reqRow.ownerDatabaseId !== watchDb.id) {
-        const reqDb = await resolveDatabaseOrThrow(tx, routine.companyId, reqRow.ownerDatabaseId, { includeArchived: true });
-        await assertDatabasePermission(tx, reqDb, actor, "read");
-      }
+      await assertActorCanReadRequirementOwnerInTx(tx, routine.companyId, reqRow, actor);
       reqTitle = reqRow.title;
     }
 
