@@ -25,20 +25,27 @@ test("captures the authenticated task after its layout takes more than two secon
   expect(screenshot.readUInt32BE(16)).toBe(500);
 });
 
-test("captures the pending answer after the first capture window expires", async ({ page }, testInfo) => {
+test("captures the pending answer when its font loads after the first capture window", async ({ page }, testInfo) => {
   const origin = "https://fixture.invalid";
+  const font = await readFile(new URL("../../ui/public/fonts/InterVariable.woff2", import.meta.url));
   await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: `
-    <main id="main-content"><textarea aria-label="Write an answer"></textarea></main>
+    <main id="main-content"><p>Reference</p><textarea aria-label="Write an answer"></textarea></main>
     <style>
-      main { animation: expand 6s linear both; }
-      @keyframes expand { from { width: 100px; } to { width: 500px; } }
+      @font-face { font-family: Delayed; src: url('/delayed.woff2'); }
+      main { font-family: Delayed, sans-serif; }
     </style>
   ` }));
+  await page.route(`${origin}/delayed.woff2`, async route => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    await route.fulfill({ contentType: "font/woff2", body: font });
+  });
   await page.goto(`${origin}/RUN/issues/RUN-1`, { waitUntil: "domcontentloaded" });
+  expect(await page.evaluate(() => document.fonts.check("16px Delayed"))).toBe(false);
   const screenshotPath = testInfo.outputPath("pending-answer.png");
   await captureProductScreenshot(page, origin, screenshotPath);
   const screenshot = await readFile(screenshotPath);
-  expect(screenshot.readUInt32BE(16)).toBe(500);
+  expect(screenshot.subarray(1, 4).toString()).toBe("PNG");
+  expect(await page.evaluate(() => document.fonts.check("16px Delayed"))).toBe(true);
   await page.getByRole("textbox", { name: "Write an answer" }).fill("A saved reference");
   await expect(page.getByRole("textbox")).toHaveValue("A saved reference");
 });
