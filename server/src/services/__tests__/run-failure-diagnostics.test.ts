@@ -2,7 +2,7 @@ import { conflict } from "../../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "../environment-acquisition-diagnostics.js";
 import { describe, expect, it } from "vitest";
 import type { heartbeatRuns } from "@paperclipai/db";
-import { UNCONNECTED_AUTHORITY_REFUSALS } from "../native-runtime/native-bootstrap-proof.js";
+import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "../native-runtime/native-bootstrap-proof.js";
 import { attachRemoteRunnerRecoveryDiagnostic, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
 import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
 
@@ -286,10 +286,24 @@ describe("run failure diagnostics", () => {
         freshRelaunchRefusedBy: ["private_token", "identity_mismatch:SecretAlias", "ticket_used"] },
     } }), {}).execution.remoteRunnerFreshRelaunchRefusedBy).toBe("ticket_used");
     const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("runner_remote_state_unavailable: exit=1 timedOut=false"),
-      { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [...UNCONNECTED_AUTHORITY_REFUSALS] });
+      { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [...UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS] });
     const sanitized = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: transport }));
-    expect(sanitized.execution.remoteRunnerFreshRelaunchRefusedBy).toBe(UNCONNECTED_AUTHORITY_REFUSALS.join(","));
+    expect(sanitized.execution.remoteRunnerFreshRelaunchRefusedBy).toBe(UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS.join(","));
     expect(sanitized.truncatedFields).toEqual([]);
+  });
+
+  it("exports target and control-plane relaunch refusals", () => {
+    const targetRefusals = ["plugin_task", "target_not_remote_sandbox", "replacement_lease", "provider_lease_mismatch",
+      "remote_cwd_mismatch", "control_plane_root_missing", "control_plane_unreadable"];
+    for (const refusal of targetRefusals) {
+      const transport = attachRemoteRunnerRecoveryDiagnostic(new Error("runner_remote_state_unavailable: exit=1 timedOut=false"),
+        { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [refusal] });
+      expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: transport }))
+        .execution.remoteRunnerFreshRelaunchRefusedBy).toBe(refusal);
+      expect(collectRunFailureDiagnostics(run({ errorCode: "runner_remote_process_identity_unavailable", resultJson: {
+        remoteRunnerRecovery: { stage: "runner_state", reason: "state_read_failed", freshRelaunchRefusedBy: [refusal] },
+      } }), {}).execution.remoteRunnerFreshRelaunchRefusedBy).toBe(refusal);
+    }
   });
 
   it("exports the remote recovery stage and reason from an error thrown before the result was saved", () => {

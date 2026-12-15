@@ -149,6 +149,7 @@ import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js"
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
   runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap, unconnectedAuthorityRefusals,
+  type UnconnectedAuthorityRelaunchRefusal,
   type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
@@ -16964,10 +16965,10 @@ export function unconnectedAuthorityRelaunchRefusals(input: {
   claim: Parameters<typeof verifyRemoteRunnerReattachment>[0]["claim"];
   controlPlaneRoot: string | undefined;
   expected: UnconnectedAuthorityIdentity;
-}): string[] {
+}): UnconnectedAuthorityRelaunchRefusal[] {
   const { target } = input;
   const remote = input.claim.remote;
-  const refusals: string[] = [];
+  const refusals: UnconnectedAuthorityRelaunchRefusal[] = [];
   if (remote.kind === "plugin_task") refusals.push("plugin_task");
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
     refusals.push("target_not_remote_sandbox");

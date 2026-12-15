@@ -1,4 +1,4 @@
-import { UNCONNECTED_AUTHORITY_REFUSALS } from "./native-bootstrap-proof.js";
+import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "./native-bootstrap-proof.js";
 
 export const REMOTE_RUNNER_RECOVERY_ERROR_CODE = "runner_remote_process_identity_unavailable";
 
@@ -39,7 +39,7 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS = 4_096;
 const RUNNER_DIAGNOSTIC_MAX_CHARS = 500;
 const RUNNER_DIAGNOSTIC_COUNT = 4;
 const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
-const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_REFUSALS);
+const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS);
 
 /**
  * Prints a bounded tail of the exited Runner's sandbox-local exit evidence: the

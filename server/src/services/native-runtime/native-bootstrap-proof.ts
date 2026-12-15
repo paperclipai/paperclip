@@ -243,6 +243,20 @@ export const UNCONNECTED_AUTHORITY_REFUSALS: readonly UnconnectedAuthorityRefusa
   ...UNCONNECTED_AUTHORITY_IDENTITY_FIELDS.map(field => `identity_mismatch:${field}` as const),
 ];
 
+const UNCONNECTED_AUTHORITY_TARGET_REFUSALS = [
+  "plugin_task", "target_not_remote_sandbox", "replacement_lease", "provider_lease_mismatch", "remote_cwd_mismatch",
+  "control_plane_root_missing", "control_plane_unreadable",
+] as const;
+
+export type UnconnectedAuthorityRelaunchRefusal =
+  | UnconnectedAuthorityRefusal
+  | typeof UNCONNECTED_AUTHORITY_TARGET_REFUSALS[number];
+
+export const UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS: readonly UnconnectedAuthorityRelaunchRefusal[] = [
+  ...UNCONNECTED_AUTHORITY_TARGET_REFUSALS,
+  ...UNCONNECTED_AUTHORITY_REFUSALS,
+];
+
 export type UnconnectedAuthorityIdentity = {
   runId: string;
   normalizedSessionId: string;
