@@ -20691,6 +20691,8 @@ async function createRunnerdBackendWithinSessionClaim(
         const { remote: _remote, stagedAttachment: _staged, ...claim } = reattachClaim;
         const fresh = await createRunnerdBackendWithinSessionClaim({
           ...input,
+          runnerEnvironment,
+          prepareRunnerEnvironment: undefined,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
         }, sessionScopeId);
