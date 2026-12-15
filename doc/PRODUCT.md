@@ -157,6 +157,13 @@ and device shows the same list in the same order, and a change on one client
 reaches the others through live updates. The first visit after this change
 imports the list that the browser kept locally.
 
+When you open a parent task in Standard Recents, **Open subtasks** shows its
+unfinished direct children above your history. Reviews come first, then blocked
+tasks, then other open work. Use **Show more** to see additional open tasks
+after the first ten. This group uses the data from the open task. Seeing a
+child here does not add it to your history or mark it as read. When you leave
+the parent, the sidebar shows your usual history again.
+
 Standard Recents also shows recent chats and projects.
 The Coordinator sidebar pins **Plugins** above **More** by default. Users can
 unpin it there and pin it again from **More**. The browser remembers their choice.
