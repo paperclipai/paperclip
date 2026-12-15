@@ -584,7 +584,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     expect(bleedScroller?.className).toContain("overflow-x-auto");
     expect(bleedScroller?.querySelector(".record-relation-bleed-inner > table")).not.toBeNull();
 
-    // Drawer mode keeps relation tables constrained inside the drawer without full-bleed breakout
     await render(
       <RecordDetailContent
         mode="drawer"

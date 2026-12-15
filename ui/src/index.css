@@ -1248,11 +1248,6 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: var(--scrollbar-thumb-hover);
 }
 
-/* Full-bleed horizontal scroll for referenced record tables on centered record
-   detail pages. The scroll viewport spans edge-to-edge of #main-content
-   (cancelling its p-4 / md:p-6 padding) while the inner track pads the table's
-   start and end so it aligns with the max-w-3xl page column at rest and scrolls
-   past the column margins without scrolling the whole page. */
 .record-relation-bleed-scroll {
   --record-bleed-gutter: var(--sz-record-page-gutter);
   margin-inline: calc(var(--record-bleed-gutter) * -1);
