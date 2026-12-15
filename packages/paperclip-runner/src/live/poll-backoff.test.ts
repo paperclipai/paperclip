@@ -1,4 +1,3 @@
-import { performance } from "node:perf_hooks";
 import { describe, expect, it, vi } from "vitest";
 import { createPollBackoff, waitPollDelay } from "./poll-backoff.js";
 
@@ -64,21 +63,36 @@ describe("waitPollDelay", () => {
     }
   });
 
-  it("wakes up quickly when readiness arrives shortly after the first poll", async () => {
-    let ready = false;
-    const readyTimer = setTimeout(() => {
-      ready = true;
-    }, 2);
-    const backoff = createPollBackoff({ stepsMs: [5, 10, 25, 50, 100, 250] });
-    const start = performance.now();
+  it("notices readiness on the first 5ms backoff step instead of waiting 250ms", async () => {
+    vi.useFakeTimers();
     try {
-      while (!ready) {
-        await waitPollDelay(backoff.nextDelayMs(1_000));
-      }
-    } finally {
+      let ready = false;
+      let polls = 0;
+      const readyTimer = setTimeout(() => {
+        ready = true;
+      }, 2);
+      const backoff = createPollBackoff({ stepsMs: [5, 10, 25, 50, 100, 250] });
+      let completed = false;
+      const loop = (async () => {
+        while (!ready) {
+          polls += 1;
+          await waitPollDelay(backoff.nextDelayMs(1_000));
+        }
+        completed = true;
+      })();
+
+      await vi.advanceTimersByTimeAsync(4);
+      expect(ready).toBe(true);
+      expect(completed).toBe(false);
+      expect(polls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await loop;
+      expect(completed).toBe(true);
+      expect(polls).toBe(1);
       clearTimeout(readyTimer);
+    } finally {
+      vi.useRealTimers();
     }
-    const elapsedMs = performance.now() - start;
-    expect(elapsedMs).toBeLessThan(40);
   });
 });
