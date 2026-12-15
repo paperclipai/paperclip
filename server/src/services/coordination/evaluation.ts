@@ -29,6 +29,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { type DbOrTx } from "../records/common.js";
 import {
+  CollectionBudgetDeferredError,
   computeTopologicalSccs,
   createCollectionSnapshotCache,
   createSubjectDatabaseScopeGuard,
@@ -43,10 +44,18 @@ import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
 import { evaluateResponsibilityEffectivePermissions } from "./responsibility-access.js";
 
 const MAX_SYNC_RECONCILE_EVALS = 2_000;
+export const PENDING_RECONCILE_REASON = "Pending background requirement re-evaluation.";
 
-interface EvaluationBatchContext {
+export interface EvaluationBatchContext {
   snapshotCache: CollectionSnapshotCache;
   scopeGuardsByDbId: Map<string, ReturnType<typeof createSubjectDatabaseScopeGuard>>;
+}
+
+export function createEvaluationBatchContext(snapshotCache?: CollectionSnapshotCache): EvaluationBatchContext {
+  return {
+    snapshotCache: snapshotCache ?? createCollectionSnapshotCache(),
+    scopeGuardsByDbId: new Map(),
+  };
 }
 
 export interface RecordRequirementBlockerSummary {
@@ -80,6 +89,7 @@ export interface LiveEvaluatedRequirementState {
   reason: string;
   progressLabel: string | null;
   nextEvalAt: Date | null;
+  deferred?: boolean;
 }
 
 export async function syncRecordRequirementDependencyEdgesInTx(params: {
@@ -228,21 +238,12 @@ export async function evaluateRecordRequirementLiveInTx(params: {
         const columnsToLoad = [];
         for (const col of loaded.activeColumns) {
           if (col.kind !== "relation" || !relKeySet.has(col.key)) continue;
-          if (
-            col.relationTargetDatabaseId &&
-            !(await canSubjectReadDatabase(col.relationTargetDatabaseId))
-          ) {
+          if (col.relationTargetDatabaseId && !(await canSubjectReadDatabase(col.relationTargetDatabaseId))) {
             throw new Error("Referenced relation is outside this database's read scope.");
           }
           columnsToLoad.push(col);
         }
-        const relations = await loadOneHopRelationsInTx(
-          tx,
-          companyId,
-          loaded.row.id,
-          columnsToLoad,
-        );
-        return { record: loaded.view, relations };
+        return { record: loaded.view, relations: await loadOneHopRelationsInTx(tx, companyId, loaded.row.id, columnsToLoad) };
       },
       resolveCollection: async (source) => {
         if (source.kind === "database") {
@@ -256,24 +257,13 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             if (!(await canSubjectReadDatabase(loadedFrom.row.databaseId))) {
               throw new Error("Referenced collection is outside this database's read scope.");
             }
-            const relCol = loadedFrom.activeColumns.find(
-              (c) => c.kind === "relation" && c.key === source.columnKey,
-            );
-            if (
-              relCol?.relationTargetDatabaseId &&
-              !(await canSubjectReadDatabase(relCol.relationTargetDatabaseId))
-            ) {
+            const relCol = loadedFrom.activeColumns.find((c) => c.kind === "relation" && c.key === source.columnKey);
+            if (relCol?.relationTargetDatabaseId && !(await canSubjectReadDatabase(relCol.relationTargetDatabaseId))) {
               throw new Error("Referenced collection is outside this database's read scope.");
             }
           }
         }
-        const views = await loadCollectionCanonicalViewsInTx(
-          tx,
-          companyId,
-          subjectView!.id,
-          source,
-          params.batchCtx?.snapshotCache,
-        );
+        const views = await loadCollectionCanonicalViewsInTx(tx, companyId, subjectView!.id, source, params.batchCtx?.snapshotCache);
         for (const v of views) {
           if (!(await canSubjectReadDatabase(v.databaseId))) {
             throw new Error("Referenced collection is outside this database's read scope.");
@@ -294,13 +284,9 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       resolveRecordRequirement: async (targetRrId) => {
         const [found] = await tx
           .select({
-            rr: recordRequirements,
-            reqTitle: requirements.title,
-            reqArchivedAt: requirements.archivedAt,
-            recordDatabaseId: records.databaseId,
-            ownerDatabaseId: requirements.ownerDatabaseId,
-            ownerResponsibilityId: requirements.ownerResponsibilityId,
-            localRecordId: requirements.localRecordId,
+            rr: recordRequirements, reqTitle: requirements.title, reqArchivedAt: requirements.archivedAt,
+            recordDatabaseId: records.databaseId, ownerDatabaseId: requirements.ownerDatabaseId,
+            ownerResponsibilityId: requirements.ownerResponsibilityId, localRecordId: requirements.localRecordId,
           })
           .from(recordRequirements)
           .innerJoin(records, eq(records.id, recordRequirements.recordId))
@@ -308,10 +294,10 @@ export async function evaluateRecordRequirementLiveInTx(params: {
           .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, targetRrId)))
           .limit(1);
         if (!found) return null;
-        if (!(await canSubjectReadDatabase(found.recordDatabaseId))) {
-          throw new Error("Referenced requirement is outside this database's read scope.");
-        }
-        if (found.ownerDatabaseId && !(await canSubjectReadDatabase(found.ownerDatabaseId))) {
+        if (
+          !(await canSubjectReadDatabase(found.recordDatabaseId)) ||
+          (found.ownerDatabaseId && !(await canSubjectReadDatabase(found.ownerDatabaseId)))
+        ) {
           throw new Error("Referenced requirement is outside this database's read scope.");
         }
         if (found.localRecordId) {
@@ -325,35 +311,28 @@ export async function evaluateRecordRequirementLiveInTx(params: {
           }
         }
         if (found.ownerResponsibilityId) {
-          const [[respRow], respPerms, audienceActors] = await Promise.all([
-            tx
-              .select({ ownerUserId: responsibilities.ownerUserId, accessMode: responsibilities.accessMode })
-              .from(responsibilities)
-              .where(and(eq(responsibilities.companyId, companyId), eq(responsibilities.id, found.ownerResponsibilityId)))
-              .limit(1),
-            tx
-              .select()
-              .from(responsibilityPermissions)
-              .where(and(eq(responsibilityPermissions.companyId, companyId), eq(responsibilityPermissions.responsibilityId, found.ownerResponsibilityId))),
-            scopeGuard.getSubjectAudienceActors(),
+          const [[respRow], respPerms] = await Promise.all([
+            tx.select({ ownerUserId: responsibilities.ownerUserId, accessMode: responsibilities.accessMode }).from(responsibilities).where(and(eq(responsibilities.companyId, companyId), eq(responsibilities.id, found.ownerResponsibilityId))).limit(1),
+            tx.select().from(responsibilityPermissions).where(and(eq(responsibilityPermissions.companyId, companyId), eq(responsibilityPermissions.responsibilityId, found.ownerResponsibilityId))),
           ]);
-          if (
-            !respRow ||
-            audienceActors.length === 0 ||
-            !audienceActors.every(
-              (actor) =>
-                evaluateResponsibilityEffectivePermissions({
-                  actor,
-                  responsibility: {
-                    ownerUserId: respRow.ownerUserId,
-                    accessMode: (respRow.accessMode ?? "company_open") as ResponsibilityAccessMode,
-                  },
-                  permissionRows: respPerms,
-                }).read,
-            )
-          ) {
-            throw new Error("Referenced requirement is outside this database's read scope.");
-          }
+          const accessMode = (respRow?.accessMode ?? "company_open") as ResponsibilityAccessMode;
+          const allowed = respRow
+            ? await scopeGuard.canReadTargetAudience({
+                cacheKey: `resp:${found.ownerResponsibilityId}`,
+                isOpenWithoutDenials: accessMode === "company_open" && respPerms.every((p) => p.canRead),
+                canReadTarget: (actor) =>
+                  evaluateResponsibilityEffectivePermissions({
+                    actor, responsibility: { ownerUserId: respRow.ownerUserId, accessMode }, permissionRows: respPerms,
+                  }).read,
+                targetConcreteUserIds: [respRow.ownerUserId, ...respPerms.filter((p) => p.principalType === "user" && p.principalId).map((p) => p.principalId)],
+                targetConcreteAgentIds: respPerms.filter((p) => p.principalType === "agent" && p.principalId).map((p) => p.principalId),
+                targetRoleTokens: respPerms.filter((p) => p.principalType === "member_role" && p.principalId).map((p) => p.principalId),
+              })
+            : false;
+          if (!allowed) throw new Error("Referenced requirement is outside this database's read scope.");
+        }
+        if (found.rr.cachedReason === PENDING_RECONCILE_REASON && found.rr.nextEvalAt !== null) {
+          throw new CollectionBudgetDeferredError();
         }
         if (found.reqArchivedAt !== null) {
           return { outcome: "not_applicable", resolvedAt: found.reqArchivedAt, title: found.reqTitle };
@@ -366,23 +345,20 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       },
     });
   } catch (err) {
+    if (err instanceof CollectionBudgetDeferredError) {
+      return {
+        outcome: "unmet", effectiveReviewPhase, isStaleReview, reason: PENDING_RECONCILE_REASON,
+        progressLabel: null, nextEvalAt: new Date(now.getTime() + 1_000), deferred: true,
+      };
+    }
     return {
-      outcome: "unmet",
-      effectiveReviewPhase,
-      isStaleReview,
-      reason: err instanceof Error ? err.message : "Predicate evaluation failed.",
-      progressLabel: null,
-      nextEvalAt: null,
+      outcome: "unmet", effectiveReviewPhase, isStaleReview,
+      reason: err instanceof Error ? err.message : "Predicate evaluation failed.", progressLabel: null, nextEvalAt: null,
     };
   }
-
   return {
-    outcome: predResult.satisfied ? "met" : "unmet",
-    effectiveReviewPhase,
-    isStaleReview,
-    reason: predResult.reason,
-    progressLabel: predResult.progressLabel,
-    nextEvalAt: predResult.nextEvalAt,
+    outcome: predResult.satisfied ? "met" : "unmet", effectiveReviewPhase, isStaleReview,
+    reason: predResult.reason, progressLabel: predResult.progressLabel, nextEvalAt: predResult.nextEvalAt,
   };
 }
 
@@ -574,9 +550,12 @@ export async function reconcileDependentsForEntityInTx(params: {
   recordRequirementIds?: readonly string[];
   directDependentIds?: readonly string[];
   now?: Date;
+  maxSyncEvaluations?: number;
+  snapshotCache?: CollectionSnapshotCache;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const { tx, companyId } = params;
   const now = params.now ?? new Date();
+  const maxSyncEvals = params.maxSyncEvaluations ?? MAX_SYNC_RECONCILE_EVALS;
 
   const targetRecordIds = new Set<string>();
   if (params.recordId) targetRecordIds.add(params.recordId);
@@ -729,10 +708,8 @@ export async function reconcileDependentsForEntityInTx(params: {
   const initialOutcomeById = new Map<string, RequirementOutcome>();
   const finalOutcomeById = new Map<string, RequirementOutcome>();
   const changedSet = new Set<string>();
-  const batchCtx: EvaluationBatchContext = {
-    snapshotCache: createCollectionSnapshotCache(),
-    scopeGuardsByDbId: new Map(),
-  };
+  const deferredSet = new Set<string>();
+  const batchCtx = createEvaluationBatchContext(params.snapshotCache);
   const subjectRecordIds = [...new Set([...pairById.values()].map((p) => p.rr.recordId))];
   const preloadedSubjectViews = new Map<string, CanonicalRecordView>();
   for (let i = 0; i < subjectRecordIds.length; i += 500) {
@@ -742,16 +719,22 @@ export async function reconcileDependentsForEntityInTx(params: {
     for (const [recId, item] of loaded) preloadedSubjectViews.set(recId, item.view);
   }
   let syncEvaluations = 0;
-  const deferredIds: string[] = [];
 
   for (const scc of sccsTopo) {
-    const needsEval = scc.some(
-      (id) => seedSet.has(id) || [...(upstreamById.get(id) ?? [])].some((upId) => changedSet.has(upId)),
+    const hasDeferredUpstream = scc.some((id) =>
+      [...(upstreamById.get(id) ?? [])].some((upId) => deferredSet.has(upId)),
     );
+    const needsEval =
+      hasDeferredUpstream ||
+      scc.some((id) => seedSet.has(id) || [...(upstreamById.get(id) ?? [])].some((upId) => changedSet.has(upId)));
     if (!needsEval) continue;
 
-    if (syncEvaluations >= MAX_SYNC_RECONCILE_EVALS || (syncEvaluations > 0 && syncEvaluations + scc.length > MAX_SYNC_RECONCILE_EVALS)) {
-      deferredIds.push(...scc);
+    if (
+      hasDeferredUpstream ||
+      syncEvaluations >= maxSyncEvals ||
+      (syncEvaluations > 0 && syncEvaluations + scc.length > maxSyncEvals)
+    ) {
+      for (const id of scc) deferredSet.add(id);
       continue;
     }
 
@@ -767,6 +750,10 @@ export async function reconcileDependentsForEntityInTx(params: {
         subjectView: preloadedSubjectViews.get(pair.rr.recordId), now, batchCtx,
       });
       pairById.set(id, { rr: updatedRow, req: pair.req });
+      if (evaluated.deferred) {
+        deferredSet.add(id);
+        continue;
+      }
       finalOutcomeById.set(id, evaluated.outcome);
       const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
       const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
@@ -774,9 +761,22 @@ export async function reconcileDependentsForEntityInTx(params: {
       continue;
     }
 
+    const maxPasses = Math.max(8, scc.length + 2);
+    const snapshotSccState = () =>
+      scc.map((id) => {
+        const r = pairById.get(id)!.rr;
+        return `${r.cachedOutcome}:${(r.resolvedAt ?? r.lastReviewedAt)?.getTime() ?? ""}`;
+      }).join("|");
+    const seenSccStates = new Set<string>([snapshotSccState()]);
     let settled = false;
-    for (let pass = 0; pass < 8; pass += 1) {
+    for (let pass = 0; pass < maxPasses; pass += 1) {
+      if (pass > 0 && syncEvaluations + scc.length > maxSyncEvals) {
+        for (const id of scc) deferredSet.add(id);
+        settled = true;
+        break;
+      }
       let anyPassChange = false;
+      let deferredInPass = false;
       for (const id of [...scc].reverse()) {
         const pair = pairById.get(id)!;
         if (!initialOutcomeById.has(id)) initialOutcomeById.set(id, pair.rr.cachedOutcome);
@@ -786,6 +786,10 @@ export async function reconcileDependentsForEntityInTx(params: {
           subjectView: preloadedSubjectViews.get(pair.rr.recordId), now, batchCtx,
         });
         pairById.set(id, { rr: updatedRow, req: pair.req });
+        if (evaluated.deferred) {
+          deferredInPass = true;
+          break;
+        }
         finalOutcomeById.set(id, evaluated.outcome);
         const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
         const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
@@ -794,10 +798,18 @@ export async function reconcileDependentsForEntityInTx(params: {
           changedSet.add(id);
         }
       }
+      if (deferredInPass) {
+        for (const id of scc) deferredSet.add(id);
+        settled = true;
+        break;
+      }
       if (!anyPassChange) {
         settled = true;
         break;
       }
+      const nextState = snapshotSccState();
+      if (seenSccStates.has(nextState)) break;
+      seenSccStates.add(nextState);
     }
     if (!settled) {
       throw new HttpError(409, "Requirement dependency cycle failed to converge during reconciliation", {
@@ -806,13 +818,29 @@ export async function reconcileDependentsForEntityInTx(params: {
     }
   }
 
-  if (deferredIds.length > 0) {
+  if (deferredSet.size > 0) {
+    const deferredIds = [...deferredSet];
+    for (const id of deferredIds) finalOutcomeById.delete(id);
     const deferredEvalAt = new Date(now.getTime() + 1_000);
     for (let i = 0; i < deferredIds.length; i += 500) {
+      const chunk = deferredIds.slice(i, i + 500);
       await tx
         .update(recordRequirements)
-        .set({ nextEvalAt: deferredEvalAt, updatedAt: now })
-        .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, deferredIds.slice(i, i + 500))));
+        .set({
+          cachedOutcome: "unmet",
+          cachedReason: PENDING_RECONCILE_REASON,
+          cachedProgressLabel: null,
+          resolvedAt: null,
+          nextEvalAt: deferredEvalAt,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(recordRequirements.companyId, companyId),
+            inArray(recordRequirements.id, chunk),
+            isNull(recordRequirements.overrideOutcome),
+          ),
+        );
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
   }

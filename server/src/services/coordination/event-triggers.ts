@@ -40,6 +40,8 @@ import { resolveDatabaseOrThrow } from "../records/databases.js";
 import { validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
 import { filterReadableDatabaseIdsInTx } from "./responsibility-access.js";
 import {
+  createEvaluationBatchContext,
+  PENDING_RECONCILE_REASON,
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
   wakeTasksUnblockedByRequirements,
@@ -62,27 +64,16 @@ export function mapRoutineEventTriggerRow(params: {
     requirementTitle: requirementTitle ?? null,
   });
   return {
-    id: row.id,
-    companyId: row.companyId,
-    routineId: row.routineId,
-    kind: row.kind,
-    label: row.label ?? null,
-    enabled: row.enabled,
-    watchDatabaseId: row.watchDatabaseId,
-    watchDatabaseName: databaseName,
-    watchDatabasePath: databasePath,
-    watchRequirementId: row.watchRequirementId ?? null,
-    eventTypes: row.eventTypes ?? [],
-    enteredCel: row.enteredCel ?? null,
-    filterCel: row.filterCel ?? null,
-    batchWindowSeconds: row.batchWindowSeconds,
-    maxBatchSize: row.maxBatchSize,
+    id: row.id, companyId: row.companyId, routineId: row.routineId, kind: row.kind,
+    label: row.label ?? null, enabled: row.enabled,
+    watchDatabaseId: row.watchDatabaseId, watchDatabaseName: databaseName, watchDatabasePath: databasePath,
+    watchRequirementId: row.watchRequirementId ?? null, eventTypes: row.eventTypes ?? [],
+    enteredCel: row.enteredCel ?? null, filterCel: row.filterCel ?? null,
+    batchWindowSeconds: row.batchWindowSeconds, maxBatchSize: row.maxBatchSize,
     nextFlushAt: row.nextFlushAt ? row.nextFlushAt.toISOString() : null,
     lastFiredAt: row.lastFiredAt ? row.lastFiredAt.toISOString() : null,
-    humanSummary: humanized.humanSummary,
-    whenThisRunsSegments: humanized.whenThisRunsSegments,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
+    humanSummary: humanized.humanSummary, whenThisRunsSegments: humanized.whenThisRunsSegments,
+    createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
   };
 }
 
@@ -96,30 +87,15 @@ export async function listRoutineEventTriggersForRoutinesInTx(
   if (routineIds.length === 0) return out;
 
   const rows = await tx
-    .select({
-      trigger: routineEventTriggers,
-      dbName: recordDatabases.name,
-      dbPath: recordDatabases.path,
-      reqTitle: requirements.title,
-    })
+    .select({ trigger: routineEventTriggers, dbName: recordDatabases.name, dbPath: recordDatabases.path, reqTitle: requirements.title })
     .from(routineEventTriggers)
     .innerJoin(recordDatabases, eq(recordDatabases.id, routineEventTriggers.watchDatabaseId))
     .leftJoin(requirements, eq(requirements.id, routineEventTriggers.watchRequirementId))
-    .where(
-      and(
-        eq(routineEventTriggers.companyId, companyId),
-        inArray(routineEventTriggers.routineId, [...routineIds]),
-      ),
-    )
+    .where(and(eq(routineEventTriggers.companyId, companyId), inArray(routineEventTriggers.routineId, [...routineIds])))
     .orderBy(asc(routineEventTriggers.createdAt));
 
   const readableDbIds = actor
-    ? await filterReadableDatabaseIdsInTx(
-        tx,
-        companyId,
-        rows.map((r) => r.trigger.watchDatabaseId),
-        actor,
-      )
+    ? await filterReadableDatabaseIdsInTx(tx, companyId, rows.map((r) => r.trigger.watchDatabaseId), actor)
     : null;
 
   for (const r of rows) {
@@ -708,23 +684,26 @@ export function coordinationDeadlinesService(
         const newlySatisfiedByCompany: string[] = [];
         await db.transaction(async (rawTx) => {
           const tx = rawTx as unknown as DbOrTx;
-          const { previousOutcome, evaluated } = await refreshRecordRequirementCacheInTx({
-            tx,
-            companyId: rr.companyId,
-            recordRequirement: rr,
-            requirement: req,
-            now,
+          const [freshRr] = await tx
+            .select()
+            .from(recordRequirements)
+            .where(and(eq(recordRequirements.id, rr.id), isNotNull(recordRequirements.nextEvalAt), lte(recordRequirements.nextEvalAt, now)))
+            .limit(1);
+          if (!freshRr) return;
+          const wasPending = freshRr.cachedReason === PENDING_RECONCILE_REASON;
+          const batchCtx = createEvaluationBatchContext();
+          const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
+            tx, companyId: freshRr.companyId, recordRequirement: freshRr, requirement: req, now, batchCtx,
           });
           evaluatedRequirements += 1;
-          if (previousOutcome !== evaluated.outcome) {
+          const prevMs = (freshRr.resolvedAt ?? freshRr.lastReviewedAt)?.getTime() ?? null;
+          const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
+          if (!evaluated.deferred && (wasPending || previousOutcome !== evaluated.outcome || prevMs !== nextMs)) {
             if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
-              newlySatisfiedByCompany.push(rr.id);
+              newlySatisfiedByCompany.push(freshRr.id);
             }
             const depRes = await reconcileDependentsForEntityInTx({
-              tx,
-              companyId: rr.companyId,
-              recordRequirementId: rr.id,
-              now,
+              tx, companyId: freshRr.companyId, recordRequirementId: freshRr.id, now,
             });
             newlySatisfiedByCompany.push(...depRes.newlySatisfiedRecordRequirementIds);
           }
@@ -732,11 +711,8 @@ export function coordinationDeadlinesService(
 
         if (newlySatisfiedByCompany.length > 0) {
           await wakeTasksUnblockedByRequirements({
-            db,
-            companyId: rr.companyId,
-            satisfiedRecordRequirementIds: newlySatisfiedByCompany,
-            heartbeat: deps.heartbeat,
-            checkIssueReady: deps.checkIssueReady,
+            db, companyId: rr.companyId, satisfiedRecordRequirementIds: newlySatisfiedByCompany,
+            heartbeat: deps.heartbeat, checkIssueReady: deps.checkIssueReady,
           });
         }
       }

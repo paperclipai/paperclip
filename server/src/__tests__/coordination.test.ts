@@ -27,6 +27,7 @@ import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { approvalService } from "../services/approvals.js";
 import {
   coordinationDeadlinesService,
+  detachDatabaseFromResponsibility,
   loadResponsibilityStandardsForIssueInTx,
   putResponsibilityStandards,
   readIdleCoordinationSchedule,
@@ -34,9 +35,11 @@ import {
   RoutineBatchRunFailedError,
 } from "../services/coordination/index.js";
 import {
+  CollectionBudgetDeferredError,
   createCollectionSnapshotCache,
   loadCollectionCanonicalViewsInTx,
 } from "../services/coordination/canonical-record.js";
+import { PENDING_RECONCILE_REASON } from "../services/coordination/evaluation.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { bindIdleDeadlineOwner } from "../services/idle-deadline-owner.js";
@@ -3027,6 +3030,11 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .set("Authorization", `Bearer ${reviewerAgentToken}`)
       .send({ markdown: "# Revoked Agent Overwrite" })
       .expect(403);
+    await request(app)
+      .patch(`/api/responsibilities/${ownerProposed!.id}`)
+      .set("Authorization", `Bearer ${reviewerAgentToken}`)
+      .send({ description: "Revoked proposing-agent patch after restriction" })
+      .expect(403);
 
     const openTaskLink = await request(app)
       .post(`/api/responsibilities/${openRespId}/links`)
@@ -3096,6 +3104,374 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         { kind: "database", databaseId: openDbId },
         snapCache,
       ),
-    ).rejects.toThrow(/Collection evaluation budget exceeded/);
+    ).rejects.toBeInstanceOf(CollectionBudgetDeferredError);
+
+    // 10. Private fulfilling task is never deduplicated/wired by non-reading member; directed agent detach checks person DB read; >8-node monotonic cycle converges
+    const { issueRequirementLinks: irlTable } = await import("@paperclipai/db");
+    const privateFulfiller = await issueService(db).create(companyId, {
+      title: "Secret Owner Fulfiller",
+      visibility: "private",
+      responsibleUserId: ownerUserId,
+      trustExplicitResponsibleUserId: true,
+      status: "todo",
+      priority: "high",
+      createdByUserId: ownerUserId,
+    });
+    await db.insert(irlTable).values({
+      companyId,
+      issueId: privateFulfiller.id,
+      recordRequirementId: rrBId,
+      role: "fulfills",
+      createdByUserId: ownerUserId,
+    });
+    const memberFulfillBatch = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", memberUserId)
+      .send({
+        tasks: [
+          {
+            key: "member-fulfill",
+            title: "Member Public Fulfiller",
+            fulfillsRecordRequirementIds: [rrBId],
+          },
+          {
+            title: "Member Downstream Consumer",
+            blockedByKeys: ["member-fulfill"],
+          },
+        ],
+      })
+      .expect(201);
+    expect(memberFulfillBatch.body.tasks[0].deduplicated).toBe(false);
+    expect(memberFulfillBatch.body.tasks[0].issueId).not.toBe(privateFulfiller.id);
+
+    const restrictedDetachDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/secret-detach",
+        name: "Secret Detach DB",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    await request(app)
+      .put(`/api/responsibilities/${openRespId}/databases/${restrictedDetachDb.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({})
+      .expect(201);
+    await expect(
+      detachDatabaseFromResponsibility(
+        db,
+        openRespId,
+        restrictedDetachDb.body.id,
+        {
+          actorType: "agent",
+          actorId: writerAgentId,
+          userId: null,
+          agentId: writerAgentId,
+          isInstanceAdmin: false,
+          isLocalImplicit: false,
+        },
+        { directedByUserId: memberUserId },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // 10-node monotonic cyclic SCC converges in >8 passes without false 409 cycle error
+    const cycleRrIds: string[] = [];
+    const cycleReqIds: string[] = [];
+    for (let idx = 0; idx < 10; idx += 1) {
+      const [cReq] = await db
+        .insert(requirements)
+        .values({
+          companyId,
+          scope: "record_local",
+          localRecordId: recId,
+          key: `mono_cycle_${idx}`,
+          title: `Mono Cycle ${idx}`,
+          kind: "state",
+          strength: "required",
+          predicate: { kind: "record", recordId: "self", cel: "false" },
+        })
+        .returning();
+      cycleReqIds.push(cReq!.id);
+      const [cRr] = await db
+        .insert(rrTable)
+        .values({
+          companyId,
+          recordId: recId,
+          requirementId: cReq!.id,
+          cachedOutcome: "unmet",
+          position: 900 + idx,
+        })
+        .returning();
+      cycleRrIds.push(cRr!.id);
+    }
+    // Order edges so reverse(scc) advances only 1 hop per pass across 10 nodes!
+    for (let idx = 0; idx < 10; idx += 1) {
+      const nextRrId = cycleRrIds[(idx + 1) % 10]!;
+      const pred =
+        idx === 0
+          ? {
+              kind: "any" as const,
+              predicates: [
+                { kind: "record" as const, recordId: "self" as const, cel: "true" },
+                { kind: "requirement" as const, recordRequirementId: nextRrId },
+              ],
+            }
+          : { kind: "requirement" as const, recordRequirementId: nextRrId };
+      await db
+        .update(requirements)
+        .set({ predicate: pred })
+        .where(eq(requirements.id, cycleReqIds[idx]!));
+      await db.insert(edgesTable).values({
+        companyId,
+        dependentRecordRequirementId: cycleRrIds[idx]!,
+        watchKind: "requirement",
+        watchRecordRequirementId: nextRrId,
+      });
+    }
+    const cycleRecon = await reconcileDependentsForEntityInTx({
+      tx: db as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+      companyId,
+      directDependentIds: [cycleRrIds[0]!],
+    });
+    expect(cycleRecon.newlySatisfiedRecordRequirementIds).toHaveLength(10);
+
+    // 11. Collection budget deferral schedules durable nextEvalAt retry; deferred downstream chains block tasks until verified; matching role grants & direct denials work accurately
+    const [budgetReq] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "budget_defer_collection",
+        title: "Budget Defer Collection",
+        kind: "quantity",
+        strength: "required",
+        predicate: {
+          kind: "collection",
+          source: { kind: "database", databaseId: openDbId },
+          quantifier: "at_least",
+          count: 1,
+          whereCel: "r.id != ''",
+        },
+      })
+      .returning();
+    const [budgetRr] = await db
+      .insert(rrTable)
+      .values({
+        companyId,
+        recordId: recId,
+        requirementId: budgetReq!.id,
+        cachedOutcome: "unmet",
+        position: 950,
+      })
+      .returning();
+    await reconcileDependentsForEntityInTx({
+      tx: db as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+      companyId,
+      directDependentIds: [budgetRr!.id],
+      snapshotCache: createCollectionSnapshotCache(10),
+    });
+    const [afterBudgetDefer] = await db.select().from(rrTable).where(eq(rrTable.id, budgetRr!.id));
+    expect(afterBudgetDefer!.cachedOutcome).toBe("unmet");
+    expect(afterBudgetDefer!.cachedReason).toBe(PENDING_RECONCILE_REASON);
+    expect(afterBudgetDefer!.nextEvalAt).not.toBeNull();
+    await retryDeadlines.tickDeadlines(new Date(Date.now() + 5_000));
+    const [afterBudgetRetry] = await db.select().from(rrTable).where(eq(rrTable.id, budgetRr!.id));
+    expect(afterBudgetRetry!.cachedOutcome).toBe("met");
+    expect(afterBudgetRetry!.nextEvalAt).toBeNull();
+
+    // Deferred requirements past maxSyncEvaluations keep tasks blocked down the dependency chain until worker verifies
+    const chainGateTask = await issueService(db).create(companyId, {
+      title: "Chain Gate Task",
+      status: "done",
+      createdByUserId: ownerUserId,
+    });
+    const chainA = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: recId,
+        key: "defer_chain_a",
+        title: "Defer Chain A",
+        kind: "state",
+        predicate: { kind: "task", issueId: chainGateTask.id },
+      })
+      .expect(201);
+    const rrChainA = (
+      await request(app)
+        .get(`/api/companies/${companyId}/records/${recId}/requirements`)
+        .set("x-test-user-id", ownerUserId)
+    ).body.requirements.find((r: { requirementId: string }) => r.requirementId === chainA.body.requirement.id);
+    expect(rrChainA.outcome).toBe("met");
+    const chainB = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: recId,
+        key: "defer_chain_b",
+        title: "Defer Chain B",
+        kind: "state",
+        predicate: { kind: "requirement", recordRequirementId: rrChainA.id },
+      })
+      .expect(201);
+    const rrChainB = (
+      await request(app)
+        .get(`/api/companies/${companyId}/records/${recId}/requirements`)
+        .set("x-test-user-id", ownerUserId)
+    ).body.requirements.find((r: { requirementId: string }) => r.requirementId === chainB.body.requirement.id);
+    const chainC = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: recId,
+        key: "defer_chain_c",
+        title: "Defer Chain C",
+        kind: "state",
+        predicate: { kind: "requirement", recordRequirementId: rrChainB.id },
+      })
+      .expect(201);
+    const rrChainC = (
+      await request(app)
+        .get(`/api/companies/${companyId}/records/${recId}/requirements`)
+        .set("x-test-user-id", ownerUserId)
+    ).body.requirements.find((r: { requirementId: string }) => r.requirementId === chainC.body.requirement.id);
+    expect(rrChainC.outcome).toBe("met");
+    const gatedByC = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ tasks: [{ title: "Gated By Chain C", blockedByRecordRequirementIds: [rrChainC.id] }] })
+      .expect(201);
+    const gatedByCId = gatedByC.body.tasks[0].issueId as string;
+    expect((await issueService(db).getDependencyReadiness(gatedByCId)).isDependencyReady).toBe(true);
+
+    // Reopen chainGateTask in DB and reconcile with maxSyncEvaluations=1 so Chain B and Chain C are deferred!
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, chainGateTask.id));
+    await reconcileDependentsForEntityInTx({
+      tx: db as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+      companyId,
+      issueId: chainGateTask.id,
+      maxSyncEvaluations: 1,
+    });
+    const [deferredB] = await db.select().from(rrTable).where(eq(rrTable.id, rrChainB.id));
+    const [deferredC] = await db.select().from(rrTable).where(eq(rrTable.id, rrChainC.id));
+    expect(deferredB!.cachedOutcome).toBe("unmet");
+    expect(deferredC!.cachedOutcome).toBe("unmet");
+    expect((await issueService(db).getDependencyReadiness(gatedByCId)).isDependencyReady).toBe(false);
+
+    // Matching marketer role grants on restricted DB and restricted Responsibility succeed; direct denial for concrete agent blocks
+    const marketerDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "mkt/role-scoped", name: "Marketer Role DB", accessMode: "restricted", columns: [] })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${marketerDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "role",
+            principalId: "marketer",
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const marketerRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${marketerDb.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Marketer Brief" })
+      .expect(201);
+    const marketerResp = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Marketer Role Playbook", status: "active" })
+      .expect(201);
+    await request(app)
+      .put(`/api/responsibilities/${marketerResp.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          { principalType: "member_role", principalId: "marketer", canRead: true, canEdit: false, canManage: false },
+        ],
+      })
+      .expect(200);
+    const mktOwnedReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerResponsibilityId: marketerResp.body.id,
+        key: "mkt_role_bar",
+        title: "Confidential Marketer Rubric",
+        kind: "state",
+        predicate: { kind: "record", recordId: "self", cel: "true" },
+        autoAttach: { databaseId: marketerDb.body.id },
+      })
+      .expect(201);
+    const mktAttachedList1 = await request(app)
+      .get(`/api/companies/${companyId}/records/${marketerRec.body.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const mktTargetRr = mktAttachedList1.body.requirements.find(
+      (r: { requirementId: string }) => r.requirementId === mktOwnedReq.body.requirement.id,
+    );
+    expect(mktTargetRr.outcome).toBe("met");
+
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "mkt_dep_on_role_bar",
+        title: "Depends on Marketer Rubric",
+        kind: "state",
+        ownerDatabaseId: marketerDb.body.id,
+        predicate: { kind: "requirement", recordRequirementId: mktTargetRr.id },
+        autoAttach: { databaseId: marketerDb.body.id },
+      })
+      .expect(201);
+    const mktAfterMatch = await request(app)
+      .get(`/api/companies/${companyId}/records/${marketerRec.body.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(
+      mktAfterMatch.body.requirements.find(
+        (r: { requirement: { key: string } }) => r.requirement.key === "mkt_dep_on_role_bar",
+      )?.outcome,
+    ).toBe("met");
+
+    // Broad agent grant + direct denial for writerAgentId (who has role 'marketer' and can read marketerDb) must fail closed!
+    await request(app)
+      .put(`/api/responsibilities/${marketerResp.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          { principalType: "member_role", principalId: "agent", canRead: true, canEdit: false, canManage: false },
+          { principalType: "agent", principalId: writerAgentId, canRead: false, canEdit: false, canManage: false },
+        ],
+      })
+      .expect(200);
+    const mktAfterDenial = await request(app)
+      .get(`/api/companies/${companyId}/records/${marketerRec.body.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const deniedDep = mktAfterDenial.body.requirements.find(
+      (r: { requirement: { key: string } }) => r.requirement.key === "mkt_dep_on_role_bar",
+    );
+    expect(deniedDep?.outcome).toBe("unmet");
+    expect(deniedDep?.reason).toContain("outside this database's read scope");
+    expect(deniedDep?.reason).not.toContain("Confidential Marketer Rubric");
   });
 });

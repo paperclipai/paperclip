@@ -283,24 +283,38 @@ function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClau
 }
 
 export const MAX_COLLECTION_EVAL_RECORDS = 5_000;
-export const MAX_RECONCILE_COLLECTION_ROWS_EVALUATED = 250_000;
+export const MAX_RECONCILE_DB_COLLECTION_ROWS_LOADED = 50_000;
+export const MAX_RECONCILE_COLLECTION_ROWS_EVALUATED = 2_500_000;
 
 export interface CollectionSnapshotCache {
   baseViewsByDatabaseId: Map<string, Promise<CanonicalRecordView[]>>;
   filteredViewsByKey: Map<string, CanonicalRecordView[]>;
+  dbRowsLoaded: number;
+  maxDbRowsLoaded: number;
   collectionRowsEvaluated: number;
   maxCollectionRowsEvaluated: number;
 }
 
 export function createCollectionSnapshotCache(
   maxCollectionRowsEvaluated = MAX_RECONCILE_COLLECTION_ROWS_EVALUATED,
+  maxDbRowsLoaded = MAX_RECONCILE_DB_COLLECTION_ROWS_LOADED,
 ): CollectionSnapshotCache {
   return {
     baseViewsByDatabaseId: new Map(),
     filteredViewsByKey: new Map(),
+    dbRowsLoaded: 0,
+    maxDbRowsLoaded,
     collectionRowsEvaluated: 0,
     maxCollectionRowsEvaluated,
   };
+}
+
+export class CollectionBudgetDeferredError extends Error {
+  readonly isCollectionBudgetDeferred = true as const;
+  constructor() {
+    super("Collection evaluation deferred to background worker.");
+    this.name = "CollectionBudgetDeferredError";
+  }
 }
 
 export class CollectionLimitExceededError extends Error {
@@ -337,7 +351,7 @@ export async function loadCollectionCanonicalViewsInTx(
     } else {
       let basePromise = snapshotCache?.baseViewsByDatabaseId.get(source.databaseId);
       if (!basePromise) {
-        basePromise = (async () => {
+        const p = (async () => {
           const dbRecordIds = await tx
             .select({ id: records.id })
             .from(records)
@@ -347,9 +361,21 @@ export async function loadCollectionCanonicalViewsInTx(
           if (dbRecordIds.length > MAX_COLLECTION_EVAL_RECORDS) {
             throw new CollectionLimitExceededError(MAX_COLLECTION_EVAL_RECORDS);
           }
+          if (snapshotCache) {
+            if (snapshotCache.dbRowsLoaded + dbRecordIds.length > snapshotCache.maxDbRowsLoaded) {
+              throw new CollectionBudgetDeferredError();
+            }
+            snapshotCache.dbRowsLoaded += dbRecordIds.length;
+          }
           const batch = await loadCanonicalRecordViewsBatchInTx(tx, companyId, dbRecordIds.map((r) => r.id));
           return dbRecordIds.map((r) => batch.get(r.id)?.view).filter((v): v is CanonicalRecordView => Boolean(v));
         })();
+        basePromise = p.catch((err) => {
+          if (err instanceof CollectionBudgetDeferredError) {
+            snapshotCache?.baseViewsByDatabaseId.delete(source.databaseId);
+          }
+          throw err;
+        });
         snapshotCache?.baseViewsByDatabaseId.set(source.databaseId, basePromise);
       }
       const views = await basePromise;
@@ -361,10 +387,10 @@ export async function loadCollectionCanonicalViewsInTx(
   }
 
   if (snapshotCache) {
-    snapshotCache.collectionRowsEvaluated += result.length;
-    if (snapshotCache.collectionRowsEvaluated > snapshotCache.maxCollectionRowsEvaluated) {
-      throw new Error("Collection evaluation budget exceeded for single request.");
+    if (snapshotCache.collectionRowsEvaluated + result.length > snapshotCache.maxCollectionRowsEvaluated) {
+      throw new CollectionBudgetDeferredError();
     }
+    snapshotCache.collectionRowsEvaluated += result.length;
   }
   return result;
 }
@@ -551,11 +577,7 @@ export function createSubjectDatabaseScopeGuard(params: {
   const loadDbMeta = async (dbId: string): Promise<DbMeta | null> => {
     if (dbMetaCache.has(dbId)) return dbMetaCache.get(dbId) ?? null;
     const [row] = await tx
-      .select({
-        id: recordDatabases.id,
-        accessMode: recordDatabases.accessMode,
-        createdByUserId: recordDatabases.createdByUserId,
-      })
+      .select({ id: recordDatabases.id, accessMode: recordDatabases.accessMode, createdByUserId: recordDatabases.createdByUserId })
       .from(recordDatabases)
       .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.id, dbId)))
       .limit(1);
@@ -568,24 +590,11 @@ export function createSubjectDatabaseScopeGuard(params: {
     const cached = permCache.get(dbId);
     if (cached) return cached;
     const rows = await tx
-      .select({
-        principalType: recordDatabasePermissions.principalType,
-        principalId: recordDatabasePermissions.principalId,
-        canRead: recordDatabasePermissions.canRead,
-      })
+      .select({ principalType: recordDatabasePermissions.principalType, principalId: recordDatabasePermissions.principalId, canRead: recordDatabasePermissions.canRead })
       .from(recordDatabasePermissions)
-      .where(
-        and(
-          eq(recordDatabasePermissions.companyId, companyId),
-          eq(recordDatabasePermissions.databaseId, dbId),
-        ),
-      );
+      .where(and(eq(recordDatabasePermissions.companyId, companyId), eq(recordDatabasePermissions.databaseId, dbId)));
     const evaluable: EvaluableRecordDatabasePermission[] = rows.map((r) => ({
-      ...r,
-      canCreate: false,
-      canUpdate: false,
-      canDelete: false,
-      canManageSchema: false,
+      ...r, canCreate: false, canUpdate: false, canDelete: false, canManageSchema: false,
     }));
     permCache.set(dbId, evaluable);
     return evaluable;
@@ -595,71 +604,55 @@ export function createSubjectDatabaseScopeGuard(params: {
   const AGENT_ROLE_TOKENS = new Set<string>(["agent", ...AGENT_ROLES]);
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const NIL_AGENT_ID = "00000000-0000-0000-0000-000000000000";
-  const makeUserActor = (
-    uid: string,
-    membershipRole?: string,
-    isInstanceAdmin = false,
-    isLocalImplicit = false,
-  ): RecordServiceActor => ({
-    actorType: "user",
-    actorId: uid,
-    userId: uid,
-    agentId: null,
-    membershipRole,
-    isInstanceAdmin,
-    isLocalImplicit,
+  const makeUserActor = (uid: string, membershipRole?: string, isInstanceAdmin = false, isLocalImplicit = false): RecordServiceActor => ({
+    actorType: "user", actorId: uid, userId: uid, agentId: null, membershipRole, isInstanceAdmin, isLocalImplicit,
   });
   const makeAgentActor = (aid: string, agentRole?: string): RecordServiceActor => ({
-    actorType: "agent",
-    actorId: aid,
-    userId: null,
-    agentId: aid,
-    agentRole,
-    isInstanceAdmin: false,
-    isLocalImplicit: false,
+    actorType: "agent", actorId: aid, userId: null, agentId: aid, agentRole, isInstanceAdmin: false, isLocalImplicit: false,
   });
 
-  const canReadDatabase = async (targetDbId: string): Promise<boolean> => {
-    if (targetDbId === subjectDatabaseId) return true;
-    const cached = scopeDecisionCache.get(targetDbId);
+  const canReadTargetAudience = async (params: {
+    cacheKey: string;
+    isOpenWithoutDenials?: boolean;
+    canReadTarget: (actor: RecordServiceActor) => boolean;
+    targetConcreteUserIds?: readonly string[];
+    targetConcreteAgentIds?: readonly string[];
+    targetRoleTokens?: readonly string[];
+  }): Promise<boolean> => {
+    const cached = scopeDecisionCache.get(params.cacheKey);
     if (cached !== undefined) return cached;
-    const [targetDb, subjectDb] = await Promise.all([
-      loadDbMeta(targetDbId),
-      loadDbMeta(subjectDatabaseId),
-    ]);
-    if (!targetDb || !subjectDb) {
-      scopeDecisionCache.set(targetDbId, false);
+    const subjectDb = await loadDbMeta(subjectDatabaseId);
+    if (!subjectDb) {
+      scopeDecisionCache.set(params.cacheKey, false);
       return false;
     }
-    const [subjectPerms, targetPerms] = await Promise.all([
-      loadPermissionRows(subjectDb.id),
-      loadPermissionRows(targetDb.id),
-    ]);
-    if (targetDb.accessMode === "company_open" && targetPerms.every((p) => p.canRead)) {
-      scopeDecisionCache.set(targetDbId, true);
+    const subjectPerms = await loadPermissionRows(subjectDb.id);
+    if (params.isOpenWithoutDenials) {
+      scopeDecisionCache.set(params.cacheKey, true);
       return true;
     }
 
     const impliesRead = (actor: RecordServiceActor): boolean =>
-      !evaluateEffectivePermissions(actor, subjectDb, subjectPerms).read ||
-      evaluateEffectivePermissions(actor, targetDb, targetPerms).read;
+      !evaluateEffectivePermissions(actor, subjectDb, subjectPerms).read || params.canReadTarget(actor);
 
-    const concreteUserSet = new Set<string>();
-    const concreteAgentSet = new Set<string>();
+    if (!impliesRead(makeUserActor("__coordination_local_implicit__", undefined, false, true))) {
+      scopeDecisionCache.set(params.cacheKey, false);
+      return false;
+    }
+
+    const concreteUserSet = new Set<string>(params.targetConcreteUserIds ?? []);
+    const concreteAgentSet = new Set<string>(params.targetConcreteAgentIds ?? []);
     if (subjectDb.createdByUserId) concreteUserSet.add(subjectDb.createdByUserId);
-    if (targetDb.createdByUserId) concreteUserSet.add(targetDb.createdByUserId);
     const customRoleTokens = new Set<string>();
-    for (const p of [...subjectPerms, ...targetPerms]) {
-      if (p.principalType === "user" && p.principalId) {
-        concreteUserSet.add(p.principalId);
-      } else if (p.principalType === "agent" && p.principalId) {
-        concreteAgentSet.add(p.principalId);
-      } else if (p.principalType === "role" && p.principalId) {
-        const tok = p.principalId.toLowerCase();
-        if (tok !== "*" && tok !== "user" && tok !== "agent") {
-          customRoleTokens.add(tok);
-        }
-      }
+    const addRoleToken = (raw: string | null | undefined) => {
+      const tok = raw?.toLowerCase();
+      if (tok && tok !== "*" && tok !== "user" && tok !== "agent") customRoleTokens.add(tok);
+    };
+    for (const tok of params.targetRoleTokens ?? []) addRoleToken(tok);
+    for (const p of subjectPerms) {
+      if (p.principalType === "user" && p.principalId) concreteUserSet.add(p.principalId);
+      else if (p.principalType === "agent" && p.principalId) concreteAgentSet.add(p.principalId);
+      else if (p.principalType === "role" && p.principalId) addRoleToken(p.principalId);
     }
 
     const concreteUserIds = [...concreteUserSet];
@@ -668,91 +661,85 @@ export function createSubjectDatabaseScopeGuard(params: {
     const [membershipRows, adminRows, agentRows] = await Promise.all([
       concreteUserIds.length > 0
         ? tx
-            .select({
-              principalId: companyMemberships.principalId,
-              membershipRole: companyMemberships.membershipRole,
-            })
+            .select({ principalId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
             .from(companyMemberships)
-            .where(
-              and(
-                eq(companyMemberships.companyId, companyId),
-                eq(companyMemberships.principalType, "user"),
-                inArray(companyMemberships.principalId, concreteUserIds),
-                eq(companyMemberships.status, "active"),
-              ),
-            )
+            .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"), inArray(companyMemberships.principalId, concreteUserIds), eq(companyMemberships.status, "active")))
         : Promise.resolve([]),
       concreteUserIds.length > 0
-        ? tx
-            .select({ userId: instanceUserRoles.userId })
-            .from(instanceUserRoles)
-            .where(
-              and(
-                inArray(instanceUserRoles.userId, concreteUserIds),
-                eq(instanceUserRoles.role, "instance_admin"),
-              ),
-            )
+        ? tx.select({ userId: instanceUserRoles.userId }).from(instanceUserRoles).where(and(inArray(instanceUserRoles.userId, concreteUserIds), eq(instanceUserRoles.role, "instance_admin")))
         : Promise.resolve([]),
       uuidAgentIds.length > 0
-        ? tx
-            .select({ id: agents.id, role: agents.role })
-            .from(agents)
-            .where(and(eq(agents.companyId, companyId), inArray(agents.id, uuidAgentIds)))
+        ? tx.select({ id: agents.id, role: agents.role }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, uuidAgentIds)))
         : Promise.resolve([]),
     ]);
 
-    const membershipByUser = new Map(
-      membershipRows.map((r) => [r.principalId, r.membershipRole?.toLowerCase() ?? undefined]),
-    );
+    const membershipByUser = new Map(membershipRows.map((r) => [r.principalId, r.membershipRole?.toLowerCase() ?? undefined]));
     const adminUserIds = new Set(adminRows.map((r) => r.userId));
-    const roleByAgent = new Map(
-      agentRows.map((r) => [r.id, r.role?.toLowerCase() ?? undefined]),
-    );
+    const roleByAgent = new Map(agentRows.map((r) => [r.id, r.role?.toLowerCase() ?? undefined]));
 
     for (const uid of concreteUserIds) {
       if (!impliesRead(makeUserActor(uid, membershipByUser.get(uid), adminUserIds.has(uid)))) {
-        scopeDecisionCache.set(targetDbId, false);
+        scopeDecisionCache.set(params.cacheKey, false);
         return false;
       }
     }
-
     for (const aid of concreteAgentIds) {
       if (!impliesRead(makeAgentActor(aid, roleByAgent.get(aid)))) {
-        scopeDecisionCache.set(targetDbId, false);
+        scopeDecisionCache.set(params.cacheKey, false);
         return false;
       }
     }
 
     const userRoleCandidates: Array<string | undefined> = [
-      undefined,
-      ...COMPANY_MEMBERSHIP_ROLES,
-      "__unlisted_user_role__",
+      undefined, ...COMPANY_MEMBERSHIP_ROLES, "__unlisted_user_role__",
       ...[...customRoleTokens].filter((t) => !AGENT_ROLE_TOKENS.has(t)),
     ];
     for (const isAdmin of [false, true]) {
       for (const membershipRole of userRoleCandidates) {
         if (!impliesRead(makeUserActor("__unlisted_user__", membershipRole, isAdmin))) {
-          scopeDecisionCache.set(targetDbId, false);
+          scopeDecisionCache.set(params.cacheKey, false);
           return false;
         }
       }
     }
 
     const agentRoleCandidates: Array<string | undefined> = [
-      undefined,
-      "__unlisted_agent_role__",
-      ...AGENT_ROLES,
+      undefined, "__unlisted_agent_role__", ...AGENT_ROLES,
       ...[...customRoleTokens].filter((t) => !USER_ROLE_TOKENS.has(t)),
     ];
     for (const agentRole of agentRoleCandidates) {
       if (!impliesRead(makeAgentActor(NIL_AGENT_ID, agentRole))) {
-        scopeDecisionCache.set(targetDbId, false);
+        scopeDecisionCache.set(params.cacheKey, false);
         return false;
       }
     }
 
-    scopeDecisionCache.set(targetDbId, true);
+    scopeDecisionCache.set(params.cacheKey, true);
     return true;
+  };
+
+  const canReadDatabase = async (targetDbId: string): Promise<boolean> => {
+    if (targetDbId === subjectDatabaseId) return true;
+    const cacheKey = `db:${targetDbId}`;
+    const cached = scopeDecisionCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const targetDb = await loadDbMeta(targetDbId);
+    if (!targetDb) {
+      scopeDecisionCache.set(cacheKey, false);
+      return false;
+    }
+    const targetPerms = await loadPermissionRows(targetDb.id);
+    return canReadTargetAudience({
+      cacheKey,
+      isOpenWithoutDenials: targetDb.accessMode === "company_open" && targetPerms.every((p) => p.canRead),
+      canReadTarget: (actor) => evaluateEffectivePermissions(actor, targetDb, targetPerms).read,
+      targetConcreteUserIds: [
+        ...(targetDb.createdByUserId ? [targetDb.createdByUserId] : []),
+        ...targetPerms.filter((p) => p.principalType === "user" && p.principalId).map((p) => p.principalId),
+      ],
+      targetConcreteAgentIds: targetPerms.filter((p) => p.principalType === "agent" && p.principalId).map((p) => p.principalId),
+      targetRoleTokens: targetPerms.filter((p) => p.principalType === "role" && p.principalId).map((p) => p.principalId),
+    });
   };
 
   let audienceActorsPromise: Promise<RecordServiceActor[]> | null = null;
@@ -852,7 +839,7 @@ export function createSubjectDatabaseScopeGuard(params: {
     }
   };
 
-  return { canReadDatabase, getSubjectAudienceActors, assertIssueReadableFromSubjectScope };
+  return { canReadDatabase, canReadTargetAudience, assertIssueReadableFromSubjectScope };
 }
 
 export function computeTopologicalSccs(

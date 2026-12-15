@@ -53,12 +53,14 @@ import {
   filterReadableResponsibilityIdsInTx,
 } from "./responsibility-access.js";
 import {
+  createEvaluationBatchContext,
   flushCoordinationUnblocksAfterRecordTx,
   reconcileDependentsForEntityInTx,
   refreshActiveAttachedRecordRequirementsInTx,
   refreshRecordRequirementCacheInTx,
   syncRecordRequirementDependencyEdgesInTx,
   wakeTasksUnblockedByRequirements,
+  type EvaluationBatchContext,
 } from "./evaluation.js";
 
 export { assertAgentCannotWeakenProtectedRequirement, defaultRequirementScopeFinalized };
@@ -253,12 +255,10 @@ export async function hydrateRecordRequirementDtosInTx(params: {
 
   const refreshedPairs: Array<{ rr: RecordRequirementRow; req: RequirementRow }> = [];
   if (params.liveRefresh !== false) {
+    const batchCtx = createEvaluationBatchContext();
     for (const pair of pairs) {
       const refreshed = await refreshRecordRequirementCacheInTx({
-        tx,
-        companyId,
-        recordRequirement: pair.rr,
-        requirement: pair.req,
+        tx, companyId, recordRequirement: pair.rr, requirement: pair.req, batchCtx,
       });
       refreshedPairs.push({ rr: refreshed.updatedRow, req: pair.req });
     }
@@ -377,20 +377,13 @@ export async function attachAutoRulesToExistingDatabaseRecordsInTx(params: {
       .limit(PAGE_SIZE);
     if (batch.length === 0) break;
 
-    const views = await loadCanonicalRecordViewsBatchInTx(
-      tx,
-      companyId,
-      batch.map((r) => r.id),
-    );
+    const views = await loadCanonicalRecordViewsBatchInTx(tx, companyId, batch.map((r) => r.id));
+    const batchCtx = createEvaluationBatchContext();
     for (const rec of batch) {
       const loaded = views.get(rec.id);
       if (!loaded) continue;
       await applyDatabaseAutoAttachRulesInTx({
-        tx,
-        companyId,
-        databaseId,
-        recordId: rec.id,
-        canonicalView: loaded.view,
+        tx, companyId, databaseId, recordId: rec.id, canonicalView: loaded.view, batchCtx,
       });
     }
     if (batch.length < PAGE_SIZE) break;
@@ -405,6 +398,7 @@ export async function applyDatabaseAutoAttachRulesInTx(params: {
   recordId: string;
   canonicalView?: CanonicalRecordView;
   now?: Date;
+  batchCtx?: EvaluationBatchContext;
 }): Promise<void> {
   const { tx, companyId, databaseId, recordId } = params;
   const now = params.now ?? new Date();
@@ -481,12 +475,7 @@ export async function applyDatabaseAutoAttachRulesInTx(params: {
         requirement: req,
       });
       await refreshRecordRequirementCacheInTx({
-        tx,
-        companyId,
-        recordRequirement: inserted,
-        requirement: req,
-        subjectView,
-        now,
+        tx, companyId, recordRequirement: inserted, requirement: req, subjectView, now, batchCtx: params.batchCtx,
       });
     }
   }

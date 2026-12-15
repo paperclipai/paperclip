@@ -679,6 +679,9 @@ export async function createCoordinatedTasks(
         : [],
     );
     await lockRecordRequirementsForDedupInTx(tx as unknown as DbOrTx, companyId, allDedupRequirementIds);
+    const actorIssueReadCond = actor
+      ? await issueReadSqlCondition(tx, toAuthorizationActorForRecords(actor, companyId))
+      : undefined;
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
@@ -716,6 +719,7 @@ export async function createCoordinatedTasks(
               eq(issueRequirementLinks.role, "fulfills"),
               inArray(issueRequirementLinks.recordRequirementId, targetFulfills),
               notInArray(issues.status, [...TERMINAL_ISSUE_STATUSES]),
+              actorIssueReadCond,
             ),
           );
 
@@ -752,32 +756,15 @@ export async function createCoordinatedTasks(
         );
         if (matchedOpen) {
           if (item.key) keyToIssueId.set(item.key, matchedOpen.issue.id);
-          const canReadMatched = actor
-            ? Boolean(
-                (
-                  await tx
-                    .select({ id: issues.id })
-                    .from(issues)
-                    .where(
-                      and(
-                        eq(issues.companyId, companyId),
-                        eq(issues.id, matchedOpen.issue.id),
-                        await issueReadSqlCondition(tx, toAuthorizationActorForRecords(actor, companyId)),
-                      ),
-                    )
-                    .limit(1)
-                )[0],
-              )
-            : true;
           const readiness = await issuesSvc.getDependencyReadiness(matchedOpen.issue.id, tx);
           results.push({
             result: {
               key: item.key ?? null,
               issueId: matchedOpen.issue.id,
-              identifier: canReadMatched ? matchedOpen.issue.identifier : null,
-              title: canReadMatched ? matchedOpen.issue.title : "Existing task",
+              identifier: matchedOpen.issue.identifier,
+              title: matchedOpen.issue.title,
               status: matchedOpen.issue.status as IssueStatus,
-              assigneeAgentId: canReadMatched ? matchedOpen.issue.assigneeAgentId : null,
+              assigneeAgentId: matchedOpen.issue.assigneeAgentId,
               deduplicated: true,
               isWaitingOnPrerequisites: !readiness.isDependencyReady,
             },
