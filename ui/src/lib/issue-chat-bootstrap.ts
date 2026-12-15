@@ -306,15 +306,23 @@ function filterWantedTargets(
   });
 }
 
+const CHAT_BOOTSTRAP_BACKGROUND_FIRST_CHUNK = 3;
+const CHAT_BOOTSTRAP_BACKGROUND_NEXT_CHUNK = 4;
+
 async function executeWantedChunks(
   queryClient: QueryClient,
   companyId: string,
   ordered: readonly Wanted[],
   options: { signal?: AbortSignal; background?: boolean },
 ) {
-  for (let start = 0; start < ordered.length; start += ISSUE_CHAT_BOOTSTRAP_MAX_IDS) {
+  let start = 0;
+  while (start < ordered.length) {
     if (options.signal?.aborted) return;
-    const chunk = ordered.slice(start, start + ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
+    const chunkSize = options.background
+      ? (start === 0 ? CHAT_BOOTSTRAP_BACKGROUND_FIRST_CHUNK : CHAT_BOOTSTRAP_BACKGROUND_NEXT_CHUNK)
+      : ISSUE_CHAT_BOOTSTRAP_MAX_IDS;
+    const chunk = ordered.slice(start, start + chunkSize);
+    start += chunk.length;
     if (options.background) rememberBackgroundPreload(queryClient, chunk.flatMap((target) => target.refs), Date.now());
     await startChunk(queryClient, companyId, chunk, { background: options.background });
     // A failed or partial answer leaves those tasks cold: the next preload may retry them.

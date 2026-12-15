@@ -141,17 +141,13 @@ export function seedIssueDetailProjections(
     }
   }
   const planKey = [...queryKeys.issues.documents(issue.id), "plan"];
-  if (issue.planDocument !== undefined && queryClient.getQueryData(planKey) === undefined) {
+  if (issue.planDocument !== undefined) {
     queryClient.setQueryData(planKey, issue.planDocument);
   }
   if (issue.workProducts !== undefined) {
     for (const ref of collectIssueRefs(issueRef, issue)) {
       const key = queryKeys.issues.workProducts(ref);
-      // The stored request can already be pending when core arrives. Its
-      // background refresh should not hold the first saved cards behind a gate.
-      if (queryClient.getQueryData(key) === undefined) {
-        queryClient.setQueryData(key, issue.workProducts);
-      }
+      queryClient.setQueryData(key, issue.workProducts);
     }
   }
 }
