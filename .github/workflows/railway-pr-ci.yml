@@ -38,7 +38,7 @@ jobs:
 
       - name: Run server & adapter Vitest suites
         run: >-
-          pnpm vitest run --hook-timeout=120000
+          pnpm vitest run
           server/src/services/heartbeat/queue.test.ts
           server/src/__tests__/ai-connection-base-url.test.ts
           server/src/__tests__/codex-auth-reconciliation.test.ts

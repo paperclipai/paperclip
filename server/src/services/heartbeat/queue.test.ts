@@ -134,9 +134,9 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     db = createDb(external ?? database!.connectionString, { maxConnections: 4 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
-    await db?.$client.end();
+    await db?.$client.end({ timeout: 5 });
     await database?.cleanup();
-  });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
