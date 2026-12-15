@@ -126,11 +126,15 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
   }
 
   /** The reader's visibility in `companyId`, including which of its skills they may see. */
-  async function readScope(req: Request, companyId: string): Promise<ResponsibilityReadScope> {
+  async function readScope(
+    req: Request,
+    companyId: string,
+    opts: { includeSkills?: boolean } = {},
+  ): Promise<ResponsibilityReadScope> {
     const [issueReadCondition, projectReadCondition, skillReadCondition] = await Promise.all([
       issueReadSqlCondition(db, req.actor),
       projectReadSqlCondition(db, req.actor),
-      skillAccessService(db, req.actor).condition(companyId),
+      opts.includeSkills === false ? Promise.resolve(undefined) : skillAccessService(db, req.actor).condition(companyId),
     ]);
     return { issueReadCondition, projectReadCondition, skillReadCondition };
   }
@@ -277,10 +281,13 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const companyId = req.params.companyId as string;
     await assertCompanyRead(req, companyId);
     const query = listResponsibilitiesQuerySchema.parse(req.query);
-    const ownerUserId = await dashboardOwner(db, req, companyId, query.ownerUserId);
+    const [ownerUserId, scope] = await Promise.all([
+      dashboardOwner(db, req, companyId, query.ownerUserId),
+      readScope(req, companyId, { includeSkills: false }),
+    ]);
     res.json(await svc.overview(companyId, ownerUserId, {
       includeLetGo: query.includeLetGo,
-      scope: await readScope(req, companyId),
+      scope,
     }));
   });
 

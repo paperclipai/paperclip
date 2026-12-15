@@ -1,7 +1,7 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
 import { and, eq, exists, isNull, sql, type Placeholder } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -31,6 +31,7 @@ import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@pap
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
 import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
+import { localOperatorCredential, type LocalOperatorCredential } from "./local-operator-credential.js";
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
@@ -60,7 +61,12 @@ import {
 import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
-import { cloudTenantPrimaryCompanyId, isCloudManagedInstance } from "../services/cloud-instance.js";
+import {
+  cloudTenantPrimaryCompanyId,
+  cloudTenantStackIdAccepted,
+  isCloudManagedInstance,
+  presentedCloudTenantCredential,
+} from "../services/cloud-instance.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -278,6 +284,7 @@ interface ActorMiddlewareOptions {
   deploymentMode: DeploymentMode;
   resolveSession?: (req: Request) => Promise<BetterAuthSessionResult | null>;
   localAgentProcessBoundary?: LocalAgentProcessBoundary | null;
+  localOperatorCredential?: LocalOperatorCredential | null;
 }
 
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
@@ -288,6 +295,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
   const boardAuth = boardAuthService(db);
   const localBoundary = opts.deploymentMode === "local_trusted"
     ? opts.localAgentProcessBoundary === undefined ? localAgentProcessBoundary() : opts.localAgentProcessBoundary
+    : null;
+  const operatorCredential = opts.deploymentMode === "local_trusted"
+    ? opts.localOperatorCredential === undefined ? localOperatorCredential() : opts.localOperatorCredential
     : null;
   const authenticate: RequestHandler = async (req, _res, next) => {
     req.actor =
@@ -374,9 +384,13 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           return;
         }
       }
-      if (req.actor.source === "local_implicit"
-        && !(await localBoundary?.grantsImplicitBoard(req.socket))) {
-        req.actor = { type: "none", source: "none" };
+      if (req.actor.source === "local_implicit") {
+        const operatorPresent = !operatorCredential?.required
+          || operatorCredential.hasOperatorHeader(req.headers)
+          || operatorCredential.hasSocketToken(req.method, req.headers, req.query as Record<string, unknown>)
+          || operatorCredential.hasDirectReadCookie(req.method, req.path, req.headers);
+        const granted = operatorPresent && (await localBoundary?.grantsImplicitBoard(req.socket)) === true;
+        if (!granted) req.actor = { type: "none", source: "none" };
       }
       if (runIdHeader) req.actor.runId = runIdHeader;
       next();
@@ -675,15 +689,16 @@ async function resolveCloudTenantActorOnce(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  const expectedToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!expectedToken) return null;
-
-  const token = req.header("x-paperclip-cloud-tenant-token")?.trim();
-  if (!token || !constantTimeStringEqual(token, expectedToken)) return null;
+  const credential = presentedCloudTenantCredential((name) => req.header(name));
+  if (!credential) return null;
 
   const userId = requiredCloudHeader(req, "x-paperclip-cloud-user-id");
   const userEmail = requiredCloudHeader(req, "x-paperclip-cloud-user-email").toLowerCase();
   const stackId = requiredCloudHeader(req, "x-paperclip-cloud-stack-id");
+  if (!cloudTenantStackIdAccepted(credential, stackId)) {
+    logger.warn("Rejected Cloud trusted headers that do not name this workspace");
+    return null;
+  }
   const stackRole = stackMembershipRole(req.header("x-paperclip-cloud-stack-role"));
   const userName = req.header("x-paperclip-cloud-user-name")?.trim() || userEmail;
   const paperclipCompanyId = req.header("x-paperclip-cloud-paperclip-company-id")?.trim();
@@ -892,6 +907,10 @@ async function resolveCloudTenantActorOnce(
     isInstanceAdmin,
     canManageExperimentalSettings: stackRole === "admin",
     source: "cloud_tenant",
+    // Paperclip staff entering through Cloud's audited admin stack login.
+    // Trusted only on this path: the marker rides with the verified tenant
+    // token, and Cloud drops browser-supplied `x-paperclip-cloud-*` headers.
+    ...(req.header("x-paperclip-cloud-support-session")?.trim() === "1" ? { supportSession: true } : {}),
   };
 }
 
@@ -922,12 +941,6 @@ function stackMembershipRole(value: string | undefined): "owner" | "admin" | "me
     return value;
   }
   throw new Error("Invalid trusted Cloud tenant stack role");
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
 function cloudTenantCompanyId(stackId: string): string {

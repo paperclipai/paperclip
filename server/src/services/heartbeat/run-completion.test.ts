@@ -59,6 +59,8 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { heartbeatService } from "../heartbeat.js";
 import { reportRunFailure } from "../run-failure-report.js";
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
+import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
+import { failedPreparationOwnsBoundedRetry } from "../failed-preparation-retry.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../run-failure-report.js", async importOriginal => {
@@ -1536,6 +1538,30 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  // Staging run fc7ccb71: the SSH host's workspace probe ended with ssh exit
+  // 255 and no output. The SSH driver marks that transport failure.
+  it.each(["fresh", "started", "unmarked"] as const)("routes a %s SSH host connection failure through bounded bootstrap recovery", async scenario => {
+    const f = await fixture();
+    const sshExit = Object.assign(new Error("Process exited with code 255"), { code: 255, stdout: "", stderr: "", killed: false });
+    const refusal = scenario === "unmarked" ? sshExit
+      : Object.assign(new Error(`SSH connection to the environment host failed: ${sshExit.message}`, { cause: sshExit }), { code: "CONNECTION_FAILED" });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: { acquireRunLease: async () => { throw refusal; } } as never });
+    const error = await orchestrator.acquireLease({ companyId: randomUUID(), environment: { id: randomUUID(), name: "Operator SSH host", driver: "ssh" } as never,
+      issueId: null, agentId: randomUUID(), heartbeatRunId: randomUUID(), persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null, adapterType: null }).then(() => { throw new Error("expected a refusal"); }, (err: unknown) => err);
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    await f.completion.failRunSetup(f.setup(error, scenario === "started"));
+    const failed = await read(f.run.id);
+    const retried = scenario === "fresh";
+    expect(failed).toMatchObject({ status: "failed", errorCode: retried ? "environment_provider_unavailable" : "setup_failed" });
+    expect(failed.error).toContain("Process exited with code 255");
+    if (retried) {
+      expect(failed.resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        providerFailure: { provider: "ssh", phase: "startup", providerCode: "CONNECTION_FAILED", retryability: "transient" } });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
   // Staging run f41857b6: the Daytona create was still pending at the
   // acquisition deadline, so the worker returned the cleanup envelope with a
   // create-phase diagnostic and no provider status.
@@ -2157,6 +2183,28 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "repository_catalog_unavailable" }),
         expect.objectContaining({ phase: "setup", error,
           repositoryCatalogRetry: scenario === "scheduled" || scenario === "interaction_scheduled" ? "scheduled" : "not_scheduled" }));
+    });
+
+  it.each(["scheduled", "not_scheduled", "scheduler_failed"] as const)(
+    "retries an unfinished remote project authentication check and reports it only after its retry decision: %s", async scenario => {
+      const f = await fixture();
+      vi.mocked(reportRunFailure).mockClear();
+      if (scenario === "scheduler_failed") f.deps.scheduleBoundedRetryForRun.mockRejectedValueOnce(new Error("fixture scheduler failure"));
+      else f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(scenario === "not_scheduled"
+        ? { outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null } : { outcome: "scheduled" } as never);
+      const error = new ManagedProjectAuthCheckUnavailableError("timed out");
+      await f.completion.failRunSetup(f.setup(classifyManagedProjectAuthFailure(error, f.agent.id)));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "managed_project_auth_check_unavailable", error: error.message,
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(failedPreparationOwnsBoundedRetry(failed)).toBe(true);
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+      expect(write?.[3]).toMatchObject({ phase: "setup", projectAuthCheckRetry: "pending" });
+      expect(reportRunFailure).toHaveBeenCalledOnce();
+      expect(reportRunFailure).toHaveBeenCalledWith(db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "managed_project_auth_check_unavailable" }),
+        expect.objectContaining({ phase: "setup", error, projectAuthCheckRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
     });
 
   it.each(["context_changed", "deadline_exceeded"] as const)("keeps a retryable %s provider answer a generic setup failure", async reason => {

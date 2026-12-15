@@ -325,6 +325,14 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, sql`(coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId'))`)
       .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
       .concurrently(),
+    companyContextIssueCreatedIdx: index("heartbeat_runs_company_context_issue_created_idx")
+      .on(
+        table.companyId,
+        sql`(coalesce(${table.contextSnapshot}->>'issueId', ${table.contextSnapshot}->>'taskId'))`,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
     legacyInterruptQueueIdx: index("heartbeat_runs_legacy_interrupt_queue_idx")
       .on(
         table.companyId,
@@ -334,6 +342,30 @@ export const heartbeatRuns = pgTable(
       .where(
         sql`${table.runtimeMode} = 'legacy' AND ${table.status} = 'cancelled' AND (${table.resultJson} ->> 'queuedCommentInterruptQueueId') IS NOT NULL`,
       )
+      .concurrently(),
+    nativeQuestionCancellationIdx: index("heartbeat_runs_native_question_cancellation_idx")
+      .on(table.id, table.companyId)
+      .where(sql`${table.contextSnapshot} -> 'nativeQuestionCancellation' IS NOT NULL AND ${table.status} IN ('queued', 'running', 'scheduled_retry', 'failed')`)
+      .concurrently(),
+    nativeWorkspaceSyncPreparedIdx: index("heartbeat_runs_native_workspace_sync_prepared_idx")
+      .on(table.id)
+      .where(sql`${table.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'`)
+      .concurrently(),
+    remoteWorkspacePreparedIdx: index("heartbeat_runs_remote_workspace_prepared_idx")
+      .on(table.id)
+      .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
+      .concurrently(),
+    wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
+      .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
+      .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
+      .concurrently(),
+    scheduledRetryDueIdx: index("heartbeat_runs_scheduled_retry_due_idx")
+      .on(table.scheduledRetryAt, table.createdAt, table.id)
+      .where(sql`${table.status} = 'scheduled_retry' and jsonb_typeof(${table.resultJson}->'startupCancellation') is distinct from 'object'`)
+      .concurrently(),
+    agentActiveStatusIdx: index("heartbeat_runs_agent_active_status_idx")
+      .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
+      .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
   }),
 );

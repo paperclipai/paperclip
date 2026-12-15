@@ -2101,7 +2101,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .from(agentWakeupRequests).innerJoin(companies, eq(companies.id, agentWakeupRequests.companyId))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(companies.status, "active"),
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
@@ -5250,10 +5250,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .from(heartbeatRuns)
       .where(
         and(
+          eq(heartbeatRuns.companyId, agent.companyId),
           eq(heartbeatRuns.agentId, agentId),
-          inArray(heartbeatRuns.status, [
-            ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
-          ]),
+          sql`${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')`,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt));
@@ -5521,7 +5520,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           input.requestId ? eq(agentWakeupRequests.id, input.requestId) : undefined,
           eq(agentWakeupRequests.requestedByActorType, "system"),
           eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
-          inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
           isNull(agentWakeupRequests.runId),
         ),
       )
@@ -5547,7 +5546,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .where(
           and(
             eq(agentWakeupRequests.companyId, candidate.companyId),
-            eq(agentWakeupRequests.requestedByActorType, "system"),
+            sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
+            sql`${agentWakeupRequests.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
             eq(agentWakeupRequests.requestedByActorId, dispatchActorId),
           ),
         )
@@ -5730,7 +5730,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           .where(
             and(
               eq(agentWakeupRequests.companyId, candidate.companyId),
-              eq(agentWakeupRequests.requestedByActorType, "system"),
+              sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
+              sql`${agentWakeupRequests.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
               eq(agentWakeupRequests.requestedByActorId, dispatchActorId),
             ),
           )

@@ -418,6 +418,7 @@ export {
   updateProjectWorkspaceSchema,
   projectExecutionWorkspacePolicySchema,
   projectWorkspaceRuntimeConfigSchema,
+  isProjectWorkspaceSourceConfigured,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,

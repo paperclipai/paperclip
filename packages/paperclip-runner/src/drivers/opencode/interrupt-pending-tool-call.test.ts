@@ -1,9 +1,12 @@
+import assert from "node:assert/strict";
 import { chmod, copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { OpenCodeServerDriver } from "./opencode-server-driver.js";
+import { OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
 
 // Operator Stop while the provider waits inside a Paperclip MCP tool call.
 // runnerd settles the pending call before it asks the driver to interrupt, and
@@ -26,21 +29,37 @@ it.each(["idle-after-settle", "idle-before-settle", "aborted-error"] as const)(
     let ownedSessionId = "";
     const emit = (value: unknown) =>
       stream!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`));
-    let releaseTool!: (outcome: Error) => void;
-    const toolReleased = new Promise<Error>((done) => { releaseTool = done; });
+    let releaseTool!: (outcome: Error | OpenCodeStoppedToolResult) => void;
+    const toolReleased = new Promise<Error | OpenCodeStoppedToolResult>((done) => { releaseTool = done; });
     let toolStarted!: () => void;
     const toolCalled = new Promise<void>((done) => { toolStarted = done; });
+    const traces: any[] = [];
+    const receiver = createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      traces.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.end("{}");
+    });
+    await new Promise<void>((done) => receiver.listen(0, "127.0.0.1", done));
+    const address = receiver.address();
+    if (!address || typeof address === "string") throw new Error("collector did not bind");
     const driver = new OpenCodeServerDriver({
       model: "openrouter/controlled-model",
       runtimeDirectory: root,
       command,
-      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "controlled-fixture-key" },
+      environment: {
+        PATH: process.env.PATH, OPENROUTER_API_KEY: "controlled-fixture-key",
+        PAPERCLIP_OBSERVABILITY_OPENCODE: "1", OTEL_LOG_TOOL_DETAILS: "1", OTEL_LOG_TOOL_CONTENT: "1",
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
+      },
       dynamicTools: [{ name: "paperclip_call_assigned_tool", inputSchema: { type: "object" } }],
       dynamicToolHandler: async () => {
         toolStarted();
         // The controller's gated assigned tool never answers this call: runnerd
         // fails it with its stop courtesy result once the operator stops the run.
-        throw await toolReleased;
+        const result = await toolReleased;
+        if (result instanceof Error) throw result;
+        return result;
       },
       fetch: async (input, init) => {
         const url = new URL(String(input));
@@ -66,14 +85,16 @@ it.each(["idle-after-settle", "idle-before-settle", "aborted-error"] as const)(
         return fetch(input, init);
       },
     });
-    const session = await driver.openSession({
-      runId: "owned-run", normalizedSessionId: "owned-session", workingDirectory: root,
-    });
+    let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
     let collecting: Promise<void> | undefined;
     const settle = () => new Promise((done) => setTimeout(done, 50));
     try {
+      session = await driver.openSession({
+        runId: "owned-run", normalizedSessionId: "owned-session", workingDirectory: root,
+      });
       await opened;
-      collecting = (async () => { for await (const event of session.events()) observed.push(event); })();
+      const events = session.events();
+      collecting = (async () => { for await (const event of events) observed.push(event); })();
       const turn = await session.startTurn({ message: { role: "user", text: "Read the website brief." } });
       expect(prompts).toHaveLength(1);
 
@@ -93,8 +114,26 @@ it.each(["idle-after-settle", "idle-before-settle", "aborted-error"] as const)(
         ["turn.completed", "turn.cancelled", "turn.failed"].includes(event.eventType));
       if (abortReport === "idle-after-settle") {
         // runnerd answers the pending call before it interrupts the turn.
-        releaseTool(new Error("Paperclip stopped the active provider turn"));
-        await toolResponse;
+        const content = { type: "inputText", text: "Paperclip stopped the active provider turn" };
+        const stopped = new OpenCodeStoppedToolResult(content);
+        releaseTool(stopped);
+        const reply: unknown = await (await toolResponse).json();
+        assert.ok(reply && typeof reply === "object" && "result" in reply, "MCP reply has no result");
+        const { result } = reply;
+        assert.ok(result && typeof result === "object" && "content" in result && "metadata" in result,
+          "MCP result must contain content and metadata");
+        expect(result.content).toEqual([{ type: "text", text: JSON.stringify(content) }]);
+        expect(result.metadata).toEqual({ "paperclip.stopReceipt": stopped.receipt });
+        assert.ok(Array.isArray(result.content));
+        const [output]: unknown[] = result.content;
+        assert.ok(output && typeof output === "object" && "text" in output && typeof output.text === "string");
+        emit({ type: "message.part.updated", properties: { part: {
+          id: "stopped-provider-tool", messageID: "tool-message", sessionID: ownedSessionId,
+          type: "tool", tool: "paperclip_call_assigned_tool", callID: "provider-call",
+          state: { status: "completed", input: {}, output: output.text, metadata: result.metadata },
+        } } });
+        await expect.poll(() => observed.some(event => event.eventType === "tool.execution.completed"))
+          .toBe(true);
       }
       await session.interrupt?.({ turnId: turn.turnId, reason: "Cancelled by a user" });
       expect(aborts).toEqual([ownedSessionId]);
@@ -119,10 +158,22 @@ it.each(["idle-after-settle", "idle-before-settle", "aborted-error"] as const)(
       ]);
       expect(observed.some((event) => event.eventType === "harness.diagnostic"
         && event.payload.code === "opencode_empty_response_correction")).toBe(false);
+      if (abortReport === "idle-after-settle") {
+        await expect.poll(() => traces.length).toBe(1);
+        const spans = traces[0].resourceSpans[0].scopeSpans[0].spans.slice(1);
+        expect(spans.map((span: any) => [span.name, span.status.code]).sort()).toEqual([
+          ["opencode tool paperclip_call_assigned_tool", 0], ["tool paperclip_call_assigned_tool", 0],
+        ]);
+        for (const span of spans)
+          expect(span.attributes).toContainEqual({ key: "paperclip.tool.outcome", value: { stringValue: "cancelled" } });
+        expect(JSON.stringify(traces)).not.toContain("paperclip.stopReceipt");
+      }
     } finally {
       releaseTool(new Error("test cleanup"));
-      await session.close({ reason: "controlled test complete" });
+      await session?.close({ reason: "controlled test complete" });
       await collecting;
+      receiver.closeAllConnections();
+      await new Promise<void>((done) => receiver.close(() => done()));
       await rm(root, { recursive: true, force: true });
     }
   },

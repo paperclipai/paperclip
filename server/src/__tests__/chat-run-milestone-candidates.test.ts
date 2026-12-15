@@ -76,12 +76,14 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "slack", publicId: endpointId, assignedAgentId: agentId });
     await db.insert(chatConversations).values([
       { companyId, endpointId, issueId, externalConversationId: "active", externalLabel: "Active", state: "waiting" },
+      { companyId, endpointId, issueId, externalConversationId: "active-dup", externalLabel: "Active dup", state: "active" },
       { companyId, endpointId, issueId: closedIssueId, externalConversationId: "closed", externalLabel: "Closed", state: "completed" },
     ]);
     const cases = [
       { context: { issueId }, matches: true },
       { context: { issueId: `  ${issueId}  ` }, matches: true },
       { context: { issueId: " ", taskId: issueId }, matches: true },
+      { context: { issueId: " ", taskId: `  ${issueId}  ` }, matches: true },
       { context: { issueId: 12, taskId: issueId }, matches: true },
       { context: { issueId: { id: issueId }, taskId: issueId }, matches: true },
       { context: { issueId: [issueId], taskId: issueId }, matches: true },
@@ -131,5 +133,98 @@ const support = await getEmbeddedPostgresTestSupport();
     const filtered = await db.select(fields).from(chatRunMilestoneSource(since)).orderBy(asc(heartbeatRuns.id));
     expect(filtered).toEqual(original);
     expect(filtered.map(row => row.id)).toEqual(expectedIds.sort());
+
+    const scopedCompany = await db
+      .select(fields)
+      .from(chatRunMilestoneSource(since, { companyId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(scopedCompany).toEqual(original);
+
+    const scopedIssue = await db
+      .select(fields)
+      .from(chatRunMilestoneSource(since, { companyId, issueId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(scopedIssue).toEqual(original);
+
+    const scopedClosed = await db
+      .select(fields)
+      .from(chatRunMilestoneSource(since, { companyId, issueId: closedIssueId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(scopedClosed).toEqual([]);
+
+    const scopedForeign = await db
+      .select(fields)
+      .from(chatRunMilestoneSource(since, { companyId: foreignCompanyId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(scopedForeign).toEqual([]);
+  });
+
+  it("avoids sequential scans on heartbeat_runs under force_generic_plan", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    const appId = randomUUID(), connId = randomUUID(), endpointId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Plan check", issuePrefix: "PLAN" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Plan agent" });
+    await db.insert(toolApplications).values({ id: appId, companyId, name: "Slack", type: "chat" });
+    await db.insert(toolConnections).values({
+      id: connId, companyId, applicationId: appId, name: "Slack", uid: connId,
+      transport: "chat_sdk", connectionPurpose: "channel",
+    });
+    await db.insert(chatEndpoints).values({
+      id: endpointId, companyId, connectionId: connId, provider: "slack",
+      publicId: endpointId, assignedAgentId: agentId,
+    });
+
+    const issueIds = Array.from({ length: 100 }, () => randomUUID());
+    await db.insert(issues).values(issueIds.map((id, i) => ({ id, companyId, title: `Plan issue ${i}` })));
+    await db.insert(chatConversations).values(issueIds.map((issueId, i) => ({
+      companyId,
+      endpointId,
+      issueId,
+      externalConversationId: `plan-${i}`,
+      externalLabel: `Plan ${i}`,
+      state: i < 2 ? "active" : "completed",
+    })));
+
+    const now = Date.now();
+    const runRows = Array.from({ length: 2000 }, (_, i) => {
+      const targetIssueId = issueIds[i % issueIds.length];
+      return {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        status: "succeeded",
+        scopeKind: "issue" as const,
+        issueId: targetIssueId,
+        nativeIssueId: i % 2 === 0 ? targetIssueId : null,
+        contextSnapshot: { issueId: targetIssueId, source: "chat:slack" },
+        updatedAt: new Date(now - (i % 200) * 60_000),
+      };
+    });
+    await db.insert(heartbeatRuns).values(runRows);
+    await db.$client.unsafe("VACUUM ANALYZE");
+
+    const since = new Date(now - 60 * 60 * 1000);
+    const explainGenericPlan = async (query: { sql: string; params: unknown[] }) => {
+      const stmt = `plan_${randomUUID().replaceAll("-", "")}`;
+      const args = query.params.map((p) => `'${String(p).replaceAll("'", "''")}'`).join(", ");
+      const rows = await db.$client.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+        await tx.unsafe(`PREPARE ${stmt} AS ${query.sql}`);
+        const plan = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmt}(${args})`);
+        await tx.unsafe(`DEALLOCATE ${stmt}`);
+        return plan;
+      });
+      return rows.map((r: Record<string, unknown>) => String(r["QUERY PLAN"])).join("\n");
+    };
+
+    const unscopedPlan = await explainGenericPlan(
+      db.select({ id: heartbeatRuns.id }).from(chatRunMilestoneSource(since)).toSQL(),
+    );
+    expect(unscopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+
+    const scopedPlan = await explainGenericPlan(
+      db.select({ id: heartbeatRuns.id }).from(chatRunMilestoneSource(since, { companyId, issueId: issueIds[0] })).toSQL(),
+    );
+    expect(scopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
   });
 });

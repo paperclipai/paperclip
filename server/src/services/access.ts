@@ -8,6 +8,7 @@ import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notificat
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -281,9 +282,7 @@ export function accessService(db: Db) {
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
         .orderBy(companySecrets.id).for("update", { noWait: true });
     }
-    await tx.select({ id: agents.id }).from(agents)
-      .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
-      .orderBy(agents.id).for("no key update");
+    await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const removedDelegations = grantIds.length === 0 ? [] : await tx
       .delete(connectionGrantDelegations)
       .where(and(

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 import {
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
   GOOGLE_WORKSPACE_SERVICE_GROUPS,
   googleWorkspaceApisForSelection,
   googleWorkspaceSelectedScopes,
@@ -34,7 +35,7 @@ export const GOOGLE_OAUTH_AGENT_SETUP_STEPS: AgentSetupStep[] = [
 ];
 
 export interface GoogleOAuthAgentSetupPromptInput {
-  entry: Pick<AppDefinition, "name" | "docsUrl" | "setupPrerequisite">;
+  entry: Pick<AppDefinition, "name" | "docsUrl" | "setupPrerequisite"> & { slug?: AppDefinition["slug"] };
   method: Pick<ConnectionMethodDef, "capabilityProfile" | "guidanceMd" | "consoleLinks" | "defaults">;
   callbackUrl: string | null;
   /** Optional Google Workspace service toggles; narrows APIs and scopes to selected services. */
@@ -55,6 +56,8 @@ export function buildGoogleOAuthAgentSetupPrompt({
   workspaceServices,
   handoff = null,
 }: GoogleOAuthAgentSetupPromptInput): string {
+  const isClosedBeta = entry.slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
+  const defaultAppName = isClosedBeta ? "Paperclip Beta" : "Paperclip";
   const capabilityLabel = method.capabilityProfile?.label;
   const registerUrl = method.consoleLinks?.register ?? "https://console.cloud.google.com/auth/clients";
   const docsUrl = method.consoleLinks?.docs ?? entry.docsUrl ?? null;
@@ -79,6 +82,17 @@ export function buildGoogleOAuthAgentSetupPrompt({
 
   const lines: string[] = [
     `Set up a Google Cloud OAuth 2.0 Web application client so my Paperclip server can connect to ${entry.name}${!hasWorkspaceSelection && capabilityLabel ? ` (${capabilityLabel})` : ""}.`,
+    "",
+    "How to work with me:",
+    "- Assume I am a non-technical user — I do not know about OAuth, credentials, or Google Cloud. Guide me gently in plain, jargon-free language.",
+    "- It is very important that you USE YOUR BROWSER (your built-in browser, Playwright, Chrome/CDP, etc.) to do the entire setup in Google Cloud Console for me. Do not install `gcloud` CLI or other command-line tools — just use your browser directly. (If `gcloud` is already installed and signed in, you may optionally use it for API enablement, but never ask to install it.)",
+    "- I should not have to touch my keyboard, paste scopes, or drive Google Cloud Console myself. It is your responsibility as the agent to drive this entire process yourself — aim to have me only sign in to Google (or approve 2FA) in your browser if needed, and nothing else.",
+    `- Pick all good defaults and settings yourself (project, app name, OAuth client name, scopes, consent screen settings, etc.) so I do not have to think about or decide on anything optional. Name the project, app, and OAuth client "${defaultAppName}".`,
+    "- Always end every turn by telling me the exact one next step I need to do to help you (for example, signing in to Google in the browser window you opened). Never dump raw technical status or a long checklist of manual Google Cloud Console instructions for me to follow.",
+    "- Only ask me to click through Google Cloud Console myself if you genuinely have no browser tool available — and even then, explain it carefully and plainly, one small step at a time.",
+    ...(isClosedBeta
+      ? ["- When setup is finished, remind me that this manual setup is just for the Paperclip Beta and that the live version will be much easier."]
+      : []),
     ...(progressInstructions ? ["", progressInstructions] : []),
     "",
     "Details:",
@@ -122,10 +136,10 @@ export function buildGoogleOAuthAgentSetupPrompt({
   lines.push(
     "",
     "Steps:",
-    "1. Check if `gcloud` is installed and signed in (`gcloud auth list` and `gcloud config get-value project`). Tell me which Google Cloud project is active and confirm whether to use it or choose/create another.",
-    `2. Enable the required Google APIs in that project${enableApisInstruction}. Use \`gcloud services enable\` where supported, or walk me through enabling any preview or MCP APIs in Google Cloud Console.`,
-    "3. Ensure the Google Auth Platform / OAuth consent screen is configured for that project, includes the OAuth scopes listed above, and lists my Google account as a test user if the app is in Testing mode.",
-    `4. Create (or reuse) a Web application OAuth 2.0 client at ${registerUrl} with this exact Authorized redirect URI: ${redirectDisplay}. If the CLI cannot create Web OAuth clients directly, guide me step by step in Google Cloud Console.`,
+    `1. Open Google Cloud Console (https://console.cloud.google.com/) in your browser. If I need to sign in to Google, ask me gently to sign in there and wait for me. Once signed in, create a dedicated Google Cloud project named "${defaultAppName}" (or reuse an existing Paperclip project) — never modify an unrelated existing project without my explicit confirmation first.`,
+    `2. In your browser in Google Cloud Console, enable the required Google APIs in that project${enableApisInstruction}.`,
+    `3. In your browser in Google Cloud Console, configure the Google Auth Platform / OAuth consent screen for that project (named "${defaultAppName}"), add all OAuth scopes listed above, and add my Google account as a test user if the app is in Testing mode. Do not ask me to paste scopes myself.`,
+    `4. In your browser, open ${registerUrl} and create (or reuse) a Web application OAuth 2.0 client named "${defaultAppName}" with this exact Authorized redirect URI: ${redirectDisplay} (enable "Use this client for an AI-powered agent" if shown). Retrieve the Client ID and Client secret yourself.`,
     deliveryStep,
   );
 
