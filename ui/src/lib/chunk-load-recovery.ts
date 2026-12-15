@@ -5,7 +5,13 @@ const RELOAD_AT_KEY = DEVICE_STORAGE_KEYS.chunkLoadReloadAt;
 // Holds "<window start>:<attempts>"; it only counts for the matching window.
 const RELOAD_ATTEMPTS_KEY = DEVICE_STORAGE_KEYS.chunkLoadReloadAttempts;
 const RELOAD_GUARD_MS = 5 * 60 * 1000;
+// A reload whose navigation never visibly started is treated as failed after
+// this long.
 export const RELOAD_ABANDONED_MS = 10_000;
+// A reload whose navigation did start keeps this document alive until the new
+// page responds. Right after a deploy that can take longer than
+// RELOAD_ABANDONED_MS, so wait up to this long (from the reload) before giving up.
+export const RELOAD_NAVIGATION_MAX_MS = 60_000;
 // During a deploy, old and new servers can both answer for a few seconds, so a
 // freshly reloaded page can still miss a chunk. Each retry in the guard window
 // waits longer for the rollout to settle; after the last one the error shows.
@@ -24,6 +30,7 @@ export function isChunkLoadError(error: unknown): boolean {
 }
 
 type ReloadStorage = Pick<Storage, "getItem" | "setItem">;
+type ReloadEventSource = Pick<EventTarget, "addEventListener" | "removeEventListener">;
 
 /**
  * Why a chunk-load error did or did not lead to a page reload. Error reports
@@ -31,7 +38,12 @@ type ReloadStorage = Pick<Storage, "getItem" | "setItem">;
  */
 export type ChunkLoadRecoveryOutcome =
   | "reload_pending"
+  // No sign that the reload started leaving this document.
   | "reload_abandoned"
+  // A `navigate` or `beforeunload` handler on the page cancelled the reload.
+  | "reload_blocked"
+  // The reload started but did not replace this document in time.
+  | "reload_stalled"
   | "reload_cancelled"
   | "retries_exhausted"
   | "storage_unavailable"
@@ -52,7 +64,23 @@ type ChunkLoadRecoveryOptions = {
   storage?: () => ReloadStorage | null;
   reload?: () => void;
   now?: () => number;
+  // Where the Navigation API fires `navigate` when the reload starts.
+  navigationEvents?: ReloadEventSource | null;
+  // Where `beforeunload` fires when the reload starts leaving this document.
+  // Browsers without the Navigation API may only report the reload here.
+  unloadEvents?: ReloadEventSource | null;
 };
+
+type ReloadNavigation = "unknown" | "started" | "blocked";
+
+function browserNavigation(): ReloadEventSource | null {
+  try {
+    const navigation = (globalThis as { navigation?: unknown }).navigation;
+    return navigation instanceof EventTarget ? navigation : null;
+  } catch {
+    return null;
+  }
+}
 
 function browserSessionStorage(): ReloadStorage | null {
   try {
@@ -66,12 +94,18 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   const readStorage = options.storage ?? browserSessionStorage;
   const reload = options.reload ?? (() => window.location.reload());
   const now = options.now ?? Date.now;
+  const navigationEvents = options.navigationEvents !== undefined ? options.navigationEvents : browserNavigation();
+  const unloadEvents = options.unloadEvents !== undefined
+    ? options.unloadEvents
+    : typeof window === "undefined" ? null : window;
   let reloading = false;
   // A reload that never left this document (cancelled, blocked or stalled)
   // is not retried from the same document.
   let reloadAbandoned = false;
   let pendingReloadTimer: ReturnType<typeof setTimeout> | null = null;
   let abandonTimer: ReturnType<typeof setTimeout> | null = null;
+  let navigation: ReloadNavigation = "unknown";
+  let stopWatchingNavigation: (() => void) | null = null;
   const abandonedListeners = new Set<() => void>();
   const outcomes = new WeakMap<Error, ChunkLoadRecoveryOutcome>();
   const waitingErrors = new Set<Error>();
@@ -92,11 +126,64 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     return true;
   }
 
-  function abandonReload() {
+  // Chromium reports a script reload through `navigate` and may skip
+  // `beforeunload`; other browsers can report only `beforeunload`. Both
+  // listeners are added after the page's own, so a handler that cancels the
+  // reload (an unsaved-changes prompt) is visible here.
+  function watchNavigation() {
+    stopWatchingNavigation?.();
+    navigation = "unknown";
+    const onNavigate = (event: Event) => {
+      if ((event as Event & { navigationType?: unknown }).navigationType !== "reload") return;
+      if (event.defaultPrevented) navigation = "blocked";
+      else if (navigation === "unknown") navigation = "started";
+    };
+    const onBeforeUnload = (event: Event) => {
+      const returnValue: unknown = (event as BeforeUnloadEvent).returnValue;
+      const blocked = event.defaultPrevented || (typeof returnValue === "string" && returnValue !== "");
+      navigation = blocked ? "blocked" : "started";
+    };
+    const stops: Array<() => void> = [];
+    const listen = (source: ReloadEventSource | null, type: string, listener: (event: Event) => void) => {
+      if (!source) return;
+      try {
+        source.addEventListener(type, listener);
+        stops.push(() => source.removeEventListener(type, listener));
+      } catch { /* without this signal, the reload is judged by time alone */ }
+    };
+    listen(navigationEvents, "navigate", onNavigate);
+    listen(unloadEvents, "beforeunload", onBeforeUnload);
+    stopWatchingNavigation = () => {
+      stopWatchingNavigation = null;
+      for (const stop of stops) stop();
+    };
+  }
+
+  function startReload() {
+    watchNavigation();
+    reload();
+  }
+
+  function checkReload() {
+    // A started navigation only leaves when the new page responds. Waiting
+    // keeps the loading state instead of showing an error the reload is about
+    // to replace.
+    if (navigation === "started") {
+      abandonTimer = globalThis.setTimeout(
+        () => abandonReload("reload_stalled"),
+        RELOAD_NAVIGATION_MAX_MS - RELOAD_ABANDONED_MS,
+      );
+      return;
+    }
+    abandonReload(navigation === "blocked" ? "reload_blocked" : "reload_abandoned");
+  }
+
+  function abandonReload(outcome: ChunkLoadRecoveryOutcome) {
     abandonTimer = null;
+    stopWatchingNavigation?.();
     reloading = false;
     reloadAbandoned = true;
-    settleWaitingErrors("reload_abandoned");
+    settleWaitingErrors(outcome);
     const listeners = [...abandonedListeners];
     abandonedListeners.clear();
     for (const listener of listeners) listener();
@@ -129,12 +216,12 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     if (delayMs > 0) {
       pendingReloadTimer = globalThis.setTimeout(() => {
         pendingReloadTimer = null;
-        reload();
+        startReload();
       }, delayMs);
     } else {
-      reload();
+      startReload();
     }
-    abandonTimer = globalThis.setTimeout(abandonReload, delayMs + RELOAD_ABANDONED_MS);
+    abandonTimer = globalThis.setTimeout(checkReload, delayMs + RELOAD_ABANDONED_MS);
     return true;
   }
 
