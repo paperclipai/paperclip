@@ -8442,36 +8442,60 @@ function hasRetiredSessionContinuityBreak(
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
-async function restoreWarmRunnerdController(input: {
+export async function restoreWarmRunnerdController(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
+}, deps?: {
+  restoreDurableHarness?: typeof restoreDurableHarnessForExecution;
+  idleWarmOwnerRunId?: typeof idleWarmNativeSessionOwnerRunId;
+  readDurableIdentity?: typeof readRunnerdDurableIdentity;
+  restoreControllerProjections?: typeof restoreNativeControllerProjections;
+  restoreRunnerCheckpoint?: typeof restoreNativeRunnerCheckpoint;
+  restoreRemoteSuspendedCheckpoint?: typeof restoreRemoteSuspendedRunnerCheckpoint;
 }): Promise<void> {
   if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
+  const readIdentity = deps?.readDurableIdentity ?? readRunnerdDurableIdentity;
+  const resolveIdleOwner = deps?.idleWarmOwnerRunId ?? idleWarmNativeSessionOwnerRunId;
+  const restoreDurableHarness = deps?.restoreDurableHarness ?? restoreDurableHarnessForExecution;
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
-  if (!retiredContinuityBreak) {
-    await restoreDurableHarnessForExecution(input.db, input.execution, root);
+  const retainedRunId = resolveIdleOwner(input);
+  const acquisitionOutcome = input.runnerExecutionTarget.transport === "sandbox"
+    ? input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome ?? null
+    : null;
+  // Fast-path an active in-memory warm owner reusing its live sandbox when the
+  // durable runnerd identity on disk already matches that owner: failover
+  // backups are only consumed for created/replacement sandboxes, and the
+  // checkpoint restore steps below are no-ops once identity.runId === retainedRunId.
+  if (!retiredContinuityBreak && retainedRunId && acquisitionOutcome !== "created" && acquisitionOutcome !== "replacement") {
+    const existingIdentity = readIdentity(root);
+    if (durableIdentityMatchesSession(existingIdentity, input.execution) && existingIdentity.runId === retainedRunId) {
+      return;
+    }
   }
-  const identity = readRunnerdDurableIdentity(root);
-  const reference = identity ?? readRunnerdDurableIdentity(root, true);
-  if (!idleWarmNativeSessionOwnerRunId(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
-    if (await restoreNativeControllerProjections(input.db, input.execution, root, {
+  if (!retiredContinuityBreak) {
+    await restoreDurableHarness(input.db, input.execution, root);
+  }
+  const identity = readIdentity(root);
+  const reference = identity ?? readIdentity(root, true);
+  if (!retainedRunId && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
+    if (await (deps?.restoreControllerProjections ?? restoreNativeControllerProjections)(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: reference !== null || retiredContinuityBreak,
     })) {
       if (retiredContinuityBreak) {
-        await restoreDurableHarnessForExecution(input.db, input.execution, root);
+        await restoreDurableHarness(input.db, input.execution, root);
       }
-      await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+      await (deps?.restoreRemoteSuspendedCheckpoint ?? restoreRemoteSuspendedRunnerCheckpoint)(input, root);
       return;
     }
   }
   if (!durableIdentityMatchesSession(reference, input.execution)) return;
-  const retainedRunId = idleWarmNativeSessionOwnerRunId(input);
   let runId = retainedRunId ?? reference.runId;
-  let issueId = retainedRunId ? warmNativeSessions.get(nativeSessionScopeKey(input.execution))!.issueId
+  let issueId = retainedRunId
+    ? warmNativeSessions.get(nativeSessionScopeKey(input.execution))?.issueId ?? input.execution.binding.issueId
     : input.execution.binding.issueId;
   if (!retainedRunId) {
     const saved = nativeSessionCheckpointPath(input.execution);
@@ -8491,12 +8515,12 @@ async function restoreWarmRunnerdController(input: {
   // the same run ID. Without a retained owner, refresh it from its canonical
   // checkpoint; current-run state still belongs to the active controller.
   if (identity?.runId !== runId || (!retainedRunId && runId !== input.execution.binding.runId)) {
-    const restored = await restoreNativeRunnerCheckpoint(input.db,
+    const restored = await (deps?.restoreRunnerCheckpoint ?? restoreNativeRunnerCheckpoint)(input.db,
       { companyId: input.execution.binding.companyId, issueId, runId }, root, nativeSessionKey(input.execution));
     // A legacy file-backed root still follows its existing prior-owner checks.
     if (!restored && !identity) throw new Error("native_runner_checkpoint_missing");
   }
-  if (!retainedRunId) await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+  if (!retainedRunId) await (deps?.restoreRemoteSuspendedCheckpoint ?? restoreRemoteSuspendedRunnerCheckpoint)(input, root);
 }
 
 async function restoreNativeControllerProjections(
