@@ -63,9 +63,9 @@ export async function updateHeartbeatRunOutputProgress(
   },
 ): Promise<void> {
   const raw = tx as unknown as {
-    $client?: { unsafe?: (query: string, params?: unknown[], options?: { prepare?: boolean }) => Promise<unknown> };
+    $client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
     session?: {
-      client?: { unsafe?: (query: string, params?: unknown[], options?: { prepare?: boolean }) => Promise<unknown> };
+      client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
     };
   };
   const client = raw.$client ?? raw.session?.client;
@@ -80,7 +80,6 @@ export async function updateHeartbeatRunOutputProgress(
         input.updatedAt.toISOString(),
         input.runId,
       ],
-      { prepare: true },
     );
     return;
   }

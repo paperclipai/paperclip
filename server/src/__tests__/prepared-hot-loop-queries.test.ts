@@ -13,7 +13,6 @@ import {
 } from "@paperclipai/db";
 import { nextChatActionAt } from "../services/chat-action-work.js";
 import { chatChannelService } from "../services/chat-channels.js";
-import { chatCredentialMutationLease } from "../services/chat-credential-mutation-lease.js";
 import { withGitHubPublicationLease } from "../services/chat-github-publication-lease.js";
 import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "../services/chat-work-notifications.js";
 import { updateHeartbeatRunOutputProgress } from "../services/heartbeat/run-output.js";
@@ -71,11 +70,6 @@ describe.skipIf(!supported)("prepared hot-loop Drizzle queries", () => {
     const listed = await channelSvc.list(companyId);
     expect(listed.map((row) => row.id)).toContain(endpointId);
 
-    const [endpointRow] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpointId));
-    const withCredLease = chatCredentialMutationLease(db);
-    const credResult = await withCredLease(endpointRow!, async () => "ok");
-    expect(credResult).toBe("ok");
-
     const ghLeaseResult = await withGitHubPublicationLease(
       db,
       { companyId, endpointId, repositoryId: "repo-1", number: 42 },
@@ -122,7 +116,42 @@ describe.skipIf(!supported)("prepared hot-loop Drizzle queries", () => {
     });
     expect(txQueries).toHaveLength(1);
     expect(txQueries[0]!.query).toContain('"last_output_at"');
-    expect(txQueries[0]!.options).toEqual({ prepare: true });
+    expect(txQueries[0]!.options).toBeUndefined();
+
+    const unpreparedDb = createDb(temporary!.connectionString, { maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0, prepare: false });
+    try {
+      const unpreparedAt = new Date("2026-12-15T12:05:00.000Z");
+      await unpreparedDb.transaction(async (tx) => {
+        await updateHeartbeatRunOutputProgress(tx, {
+          runId,
+          lastOutputAt: unpreparedAt,
+          lastOutputSeq: 21,
+          lastOutputStream: "stderr",
+          lastOutputBytes: 128,
+          updatedAt: unpreparedAt,
+        });
+      });
+      const [unpreparedRun] = await unpreparedDb
+        .select({ lastOutputAt: heartbeatRuns.lastOutputAt, lastOutputSeq: heartbeatRuns.lastOutputSeq })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId));
+      expect(unpreparedRun).toEqual({ lastOutputAt: unpreparedAt, lastOutputSeq: 21 });
+      const [named] = await unpreparedDb.execute<{ count: number }>(sql`select count(*)::int as count from pg_prepared_statements where statement ilike '%last_output_at%'`);
+      expect(named!.count).toBe(0);
+    } finally {
+      await unpreparedDb.$client.end({ timeout: 1 });
+    }
+
+    await db.transaction(async (tx) => {
+      await updateHeartbeatRunOutputProgress(tx, {
+        runId,
+        lastOutputAt: outputAt,
+        lastOutputSeq: 17,
+        lastOutputStream: "stdout",
+        lastOutputBytes: 4096,
+        updatedAt,
+      });
+    });
 
     const [updatedRun] = await db
       .select({

@@ -1,45 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, lte, sql } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { chatEndpointLeases, chatEndpoints, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import type { ChatChannelServiceOptions } from "./chat-channels.js";
-import { columnPlaceholder, preparedStatement } from "./prepared-statements.js";
-
-const insertCredentialLeaseStatement = preparedStatement((db) =>
-  db
-    .insert(chatEndpointLeases)
-    .values({
-      companyId: sql.placeholder("companyId"),
-      endpointId: sql.placeholder("endpointId"),
-      leaseKey: sql.placeholder("leaseKey"),
-      token: sql.placeholder("token"),
-      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
-    })
-    .onConflictDoNothing()
-    .returning({ id: chatEndpointLeases.id })
-    .prepare("chat_credential_lease_insert"),
-);
-
-const reclaimCredentialLeaseStatement = preparedStatement((db) =>
-  db
-    .update(chatEndpointLeases)
-    .set({
-      token: sql`${sql.placeholder("token")}`,
-      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
-      updatedAt: sql`${columnPlaceholder("now", chatEndpointLeases.updatedAt)}`,
-    })
-    .where(
-      and(
-        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
-        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
-        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
-        lte(chatEndpointLeases.expiresAt, columnPlaceholder("now", chatEndpointLeases.expiresAt)),
-      ),
-    )
-    .returning({ id: chatEndpointLeases.id })
-    .prepare("chat_credential_lease_reclaim"),
-);
 
 type EndpointRow = typeof chatEndpoints.$inferSelect;
 type DbOrTransaction = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -71,22 +35,30 @@ export function chatCredentialMutationLease(db: Db, options: Pick<ChatChannelSer
       const expiresAt = new Date(
         now.getTime() + CREDENTIAL_MUTATION_LEASE_TTL_MS,
       );
-      const inserted = await insertCredentialLeaseStatement(db).execute({
-        companyId: endpoint.companyId,
-        endpointId: endpoint.id,
-        leaseKey,
-        token,
-        expiresAt,
-      });
+      const inserted = await db
+        .insert(chatEndpointLeases)
+        .values({
+          companyId: endpoint.companyId,
+          endpointId: endpoint.id,
+          leaseKey,
+          token,
+          expiresAt,
+        })
+        .onConflictDoNothing()
+        .returning({ id: chatEndpointLeases.id });
       if (inserted.length > 0) return { leaseKey, token };
-      const reclaimed = await reclaimCredentialLeaseStatement(db).execute({
-        companyId: endpoint.companyId,
-        endpointId: endpoint.id,
-        leaseKey,
-        token,
-        expiresAt,
-        now,
-      });
+      const reclaimed = await db
+        .update(chatEndpointLeases)
+        .set({ token, expiresAt, updatedAt: now })
+        .where(
+          and(
+            eq(chatEndpointLeases.companyId, endpoint.companyId),
+            eq(chatEndpointLeases.endpointId, endpoint.id),
+            eq(chatEndpointLeases.leaseKey, leaseKey),
+            lte(chatEndpointLeases.expiresAt, now),
+          ),
+        )
+        .returning({ id: chatEndpointLeases.id });
       if (reclaimed.length > 0) return { leaseKey, token };
       if (Date.now() >= deadline) {
         throw conflict(
