@@ -4164,6 +4164,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: parentProjectId,
         name: "paperclip",
+        cwd: "/workspaces/paperclip",
         isPrimary: true,
       },
       {
@@ -4171,6 +4172,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: targetProjectId,
         name: "paperclip-id",
+        cwd: "/workspaces/paperclip-id",
         isPrimary: true,
       },
     ]);
@@ -5328,6 +5330,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: parentProjectId,
         name: "paperclip",
+        cwd: "/workspaces/paperclip",
         isPrimary: true,
       },
       {
@@ -5335,6 +5338,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: targetProjectId,
         name: "paperclip-id",
+        cwd: "/workspaces/paperclip-id",
         isPrimary: true,
       },
     ]);
