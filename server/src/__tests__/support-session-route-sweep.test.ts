@@ -8,9 +8,10 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentRuntimeState, agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, executionWorkspaces,
+  activityLog, agentCommentary, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardEvents, companies, companyMemberships,
+  companySkills, companySkillTestRuns, companySkillVersions, createDb, environmentLeases, environments, executionWorkspaces,
   feedbackExports, feedbackVotes,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueRelations, issues, projects, toolApplications, toolConnections, toolInvocations, toolMcpAppViews,
+  heartbeatRunEvents, heartbeatRuns, issueAttachments, issueRecoveryActions, issueRelations, issues, projects, toolApplications, toolConnections, toolInvocations, toolMcpAppViews,
   workspaceOperations,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
@@ -56,16 +57,25 @@ const EXERCISED = [
   "/api/agents/:id",
   "/api/agents/:id/runtime-state",
   "/api/agents/:id/task-sessions",
+  "/api/assets/:assetId/content",
+  "/api/attachments/:attachmentId/content",
   "/api/companies/:companyId/activity",
+  "/api/companies/:companyId/agent-commentary",
+  "/api/companies/:companyId/agent-commentary/:id",
   "/api/companies/:companyId/agents",
   "/api/companies/:companyId/attention",
   "/api/companies/:companyId/audit/agent-actions",
+  "/api/companies/:companyId/events/stream",
+  "/api/companies/:companyId/events/wait",
   "/api/companies/:companyId/feedback-traces",
   "/api/companies/:companyId/heartbeat-runs",
   "/api/companies/:companyId/inbox/mine",
   "/api/companies/:companyId/issues",
   "/api/companies/:companyId/issues/chat-bootstrap",
   "/api/companies/:companyId/live-runs",
+  "/api/companies/:companyId/skills/:skillId/test-runs",
+  "/api/companies/:companyId/skills/:skillId/test-runs/:runId",
+  "/api/companies/by-prefix/:companyPrefix/inbox/mine",
   "/api/environment-leases/:leaseId",
   "/api/environments/:id/leases",
   "/api/execution-workspaces/:id/workspace-operations",
@@ -88,9 +98,6 @@ const EXERCISED = [
   "/api/issues/:ref/chat-bootstrap",
 ];
 
-/** A wait for the next event answers only when one arrives. The event stream returns the same rows. */
-const LONG_POLLS = new Set(["/api/companies/:companyId/events/wait"]);
-
 type Answer = { status: number; text: string };
 type Layer = { route?: { path: string | string[]; methods: Record<string, boolean> }; handle: unknown };
 
@@ -106,6 +113,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let directory: string;
+  let storage: ReturnType<typeof createStorageService>;
   let app: express.Express;
   let server: Server;
   let origin = "";
@@ -121,6 +129,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
     vi.stubEnv("PAPERCLIP_HOME", directory);
     // A route under test never reaches another host.
     vi.stubGlobal("fetch", async () => { throw new Error("offline"); });
+    storage = createStorageService(createLocalDiskStorageProvider(join(directory, "storage")));
     const routers = (express.Router as unknown as { prototype: { use: (...args: unknown[]) => unknown } }).prototype;
     const use = routers.use;
     const recording = vi.spyOn(routers, "use").mockImplementation(function (this: unknown, ...args: unknown[]) {
@@ -132,7 +141,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
       uiMode: "none", serverPort: 0, bindHost: "127.0.0.1", allowedHostnames: [],
       deploymentMode: "authenticated", deploymentExposure: "private", authReady: true,
       companyDeletionEnabled: false, managedPluginAutoInstall: [],
-      storageService: createStorageService(createLocalDiskStorageProvider(join(directory, "storage"))),
+      storageService: storage,
       decisionServiceOptions: { wakeOriginAgent: async () => null },
       resolveSession: async () => ({ session: { id: "session", userId }, user: { id: userId, name: "Operator", email: `${userId}@example.test` } }) as never,
     }) as unknown as express.Express;
@@ -221,13 +230,29 @@ describePostgres("every GET route and a Paperclip support session", () => {
     const [vote] = await db.insert(feedbackVotes).values(feedback).returning();
     const [trace] = await db.insert(feedbackExports).values({ ...feedback, feedbackVoteId: vote!.id, targetSummary: {},
       payloadSnapshot: { note: QUOTE } }).returning();
+    // A skill test keeps the output and the files of its run. Its task is a separate, hidden one.
+    const [skill] = await db.insert(companySkills).values({ companyId, key: "sort-mail", slug: "sort-mail", name: "Sort mail", markdown: "Sort it.",
+      sourceType: "github", sourceLocator: "https://github.com/example/skills" }).returning();
+    const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1 }).returning();
+    const [testTask] = await db.insert(issues).values({ companyId, title: "Skill test", identifier: "SWP-3", issueNumber: 3, status: "done",
+      assigneeAgentId: agentId, responsibleUserId: userId, harnessKind: "skill_test", workMode: "skill_test" }).returning();
+    const [testRun] = await db.insert(companySkillTestRuns).values({ companyId, skillId: skill!.id, inputSnapshot: "Sort", skillVersionId: version!.id, agentId,
+      issueId: testTask!.id, status: "succeeded", outputSnapshot: QUOTE, harnessIssueDescription: "Sort", agentConfigSnapshot: {} }).returning();
+    const file = await storage.putFile({ companyId, namespace: "sweep", originalFilename: "answer.txt", contentType: "text/plain", body: Buffer.from(QUOTE) });
+    const [asset] = await db.insert(assets).values({ companyId, provider: file.provider, objectKey: file.objectKey, contentType: file.contentType,
+      byteSize: file.byteSize, sha256: file.sha256, originalFilename: "answer.txt", createdByAgentId: agentId }).returning();
+    const [attachment] = await db.insert(issueAttachments).values({ companyId, issueId: testTask!.id, assetId: asset!.id }).returning();
+    const [commentary] = await db.insert(agentCommentary).values({ companyId, agentId, runId: failed!.id, issueId, kind: "suggestion", body: QUOTE,
+      idempotencyKey: "sweep", payloadHash: "sweep" }).returning();
+    await db.insert(boardEvents).values({ companyId, eventType: "task.failed", issueId, identifier: "SWP-1", payload: { reason: QUOTE } });
     const [environment] = await db.insert(environments).values({ name: "Sandbox", driver: "ssh" }).returning();
     const [lease] = await db.insert(environmentLeases).values({ companyId, environmentId: environment!.id, issueId, heartbeatRunId: failed!.id, status: "failed",
       failureReason: QUOTE }).returning();
     await db.update(issues).set({ executionRunId: running!.id }).where(eq(issues.id, issueId));
     Object.assign(ids, { companies: companyId, agents: agentId, issues: issueId, projects: project!.id, users: userId,
       "heartbeat-runs": failed!.id, runs: failed!.id, "execution-workspaces": workspace!.id, "workspace-operations": operation!.id,
-      "mcp-app-views": view!.id, environments: environment!.id, "environment-leases": lease!.id, "feedback-traces": trace!.id });
+      "mcp-app-views": view!.id, environments: environment!.id, "environment-leases": lease!.id, "feedback-traces": trace!.id,
+      skills: skill!.id, "test-runs": testRun!.id, attachments: attachment!.id, assets: asset!.id, "agent-commentary": commentary!.id, "by-prefix": "SWP" });
   }
 
   /** The path with each parameter filled from the segment before it, or null when the fixture has no such record. */
@@ -244,7 +269,8 @@ describePostgres("every GET route and a Paperclip support session", () => {
   async function read(path: string, support: boolean): Promise<Answer[]> {
     const filters = !path.startsWith("/api/companies/") ? (path.endsWith("/feedback-traces") ? ["includePayload=true"] : []) : [`companyId=${ids.companies}`, `ids=${ids.issues}`, "all=true", "actorScope=all", "includePayload=true"];
     const answers: Answer[] = [];
-    for (const query of ["", ...filters]) answers.push(await readOnce(`${path}?${query}`, support));
+    // An event route answers at once only when it starts from an earlier event.
+    for (const query of /\/events\/(wait|stream)$/.test(path) ? ["after=evt_0"] : ["", ...filters]) answers.push(await readOnce(`${path}?${query}`, support));
     return answers;
   }
 
@@ -283,7 +309,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
     // Reading the routes from the app is what makes a new route join this test.
     expect(paths.length).toBeGreaterThan(500);
     const targets = paths.flatMap((path) => {
-      const target = LONG_POLLS.has(path) ? null : filled(path);
+      const target = filled(path);
       return target ? [{ path, target }] : [];
     });
     const exercised: string[] = [];
@@ -321,5 +347,34 @@ describePostgres("every GET route and a Paperclip support session", () => {
       expect(text).not.toContain(QUOTE);
     }
     expect(JSON.parse((await readOnce(`${detail}/execution`, true)).text).runId).toBe(ids.waitingRun);
+  });
+
+  it("hides a recovery note in the answer to a write", async () => {
+    const write = async (support: boolean, method: string, path: string, body: object) => {
+      const response = await networkFetch(`${origin}/api${path}`, { method, body: JSON.stringify(body),
+        headers: { "content-type": "application/json", origin, ...(support ? { "x-test-support": "1" } : {}) } });
+      return { status: response.status, text: await response.text() };
+    };
+    const resolve = { outcome: "restored", sourceIssueStatus: "done" };
+    const note = (answer: Answer) => JSON.parse(answer.text).recoveryAction;
+    // Each note can be settled once, so each session settles its own.
+    const owner = await write(false, "POST", `/issues/${ids.waitingTask}/recovery-actions/resolve`, resolve);
+    const support = await write(true, "POST", `/issues/${ids.issues}/recovery-actions/resolve`, resolve);
+    expect([owner.status, support.status]).toEqual([200, 200]);
+    expect(note(owner).nextAction).toBe(QUOTE);
+    expect(note(support)).toMatchObject({ status: "resolved", nextAction: "Not shown in a Paperclip support session." });
+    expect(support.text).not.toContain(QUOTE);
+
+    const agent = `/agents/${ids.agents}`;
+    expect((await write(false, "PATCH", agent, { title: "Clerk" })).text).toContain(QUOTE);
+    const renamed = await write(true, "PATCH", agent, { title: "Assistant" });
+    expect(JSON.parse(renamed.text).title).toBe("Assistant");
+    expect(renamed.text).not.toContain(QUOTE);
+  });
+
+  it("does not open a plugin event stream for a support session", async () => {
+    const path = `/api/plugins/${randomUUID()}/bridge/stream/answers?companyId=${ids.companies}`;
+    expect((await readOnce(path, false)).status).not.toBe(403);
+    expect((await readOnce(path, true)).status).toBe(403);
   });
 });

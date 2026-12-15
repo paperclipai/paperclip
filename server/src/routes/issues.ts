@@ -6,6 +6,7 @@ import {
 } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import {
+  assertNotSupportSession,
   isCloudSupportSession,
   runsHiddenFromSupportSession,
   supportSessionGoogleDataRestricted,
@@ -22730,6 +22731,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    if (issue.harnessKind === "skill_test") assertNotSupportSession(req.actor);
 
     const contentLength = attachment.byteSize;
     const range = parseAttachmentRangeHeader(

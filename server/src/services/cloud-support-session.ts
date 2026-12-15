@@ -28,6 +28,14 @@ export function supportSessionGoogleDataRestricted() {
   );
 }
 
+/**
+ * Refuses a support session an output that carries what agents wrote but does
+ * not say which run wrote it: live streams and skill test results.
+ */
+export function assertNotSupportSession(actor: ActorLike) {
+  if (isCloudSupportSession(actor)) throw supportSessionGoogleDataRestricted();
+}
+
 export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_restricted";
 
 /**
@@ -228,6 +236,19 @@ export function withoutLeaseErrorForSupportSession<T extends { failureReason?: s
   return isCloudSupportSession(actor) && lease.failureReason ? { ...lease, failureReason: null } : lease;
 }
 
+/** The words of a commentary entry that a run which used Google Workspace wrote. The entry stays. */
+export async function withoutGoogleCommentaryForSupportSession<T extends { runId: string; preview: string; body?: string }>(
+  db: Pick<Db, "select">,
+  actor: ActorLike,
+  companyId: string,
+  entries: T[],
+): Promise<T[]> {
+  const hidden = await runsHiddenFromSupportSession(db, actor, companyId, entries.map((entry) => entry.runId));
+  if (hidden.size === 0) return entries;
+  return entries.map((entry) => hidden.has(entry.runId)
+    ? { ...entry, preview: HIDDEN_TEXT, ...(entry.body === undefined ? {} : { body: HIDDEN_TEXT }) } : entry);
+}
+
 /** Removes the app views and call progress of Google Workspace connections, and of the runs that used them. */
 export async function withoutGoogleToolRowsForSupportSession<T extends { runId: string | null; connectionId?: string | null }>(
   db: Pick<Db, "select">,
@@ -362,6 +383,7 @@ export async function withoutNestedRunText(
     if ("sessionParamsJson" in row || "stateJson" in row || "goalJson" in row) clear(row, ["sessionParamsJson", "stateJson", "goalJson", "lastError"]);
     if ("errorReason" in row && "adapterType" in row) clear(row, ["errorReason"]);
     clear(row, ["detectedProgressSummary"]);
+    if ("outputSnapshot" in row) clear(row, ["outputSnapshot", "outputBody", "error"]);
     if (RUN_CONTENT_FIELDS.some((field) => row[field] != null)) {
       const runId = "heartbeatRunId" in row ? row.heartbeatRunId : row.runId ?? row.id;
       runs.push({ row, runId: typeof runId === "string" ? runId : null });

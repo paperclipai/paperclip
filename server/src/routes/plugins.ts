@@ -19,7 +19,7 @@
  * @see doc/plugins/PLUGIN_SPEC.md for the full plugin specification
  */
 
-import { assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { assertNotSupportSession, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
 import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-constants";
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -1833,6 +1833,7 @@ export function pluginRoutes(
    */
   router.get("/plugins/:pluginId/bridge/stream/:channel", async (req, res) => {
     assertBoardOrgAccess(req);
+    assertNotSupportSession(req.actor);
 
     if (!bridgeDeps?.streamBus) {
       res.status(501).json({ error: "Plugin stream bridge is not enabled" });
