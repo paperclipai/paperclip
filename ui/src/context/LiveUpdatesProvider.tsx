@@ -1,4 +1,5 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
+import { withLocalOperatorSocketToken } from "../lib/local-operator";
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
@@ -199,12 +200,29 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
   }, [queryClient, scope.issueQueryRef]);
+  const wasConnectedRef = useRef(connected);
   useEffect(() => {
     const owner = { active: true };
     refreshOwner.current = owner;
-    if (connected && scope.issueId && scope.assigneeAgentId) refreshRuns();
+    const transitionedToConnected = !wasConnectedRef.current && connected;
+    wasConnectedRef.current = connected;
+    if (connected && scope.issueId && scope.assigneeAgentId) {
+      if (transitionedToConnected) {
+        refreshRuns();
+      } else {
+        // When navigating within an already-connected SPA session, live events
+        // are already streaming. Avoid queuing a redundant second HTTP refetch
+        // while a read is already in flight, while still catching up idle caches
+        // in case a run started while this task was not visible.
+        for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
+          const query = queryClient.getQueryCache().find({ queryKey });
+          if (query?.state.fetchStatus === "fetching") continue;
+          void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+        }
+      }
+    }
     return () => { owner.active = false; };
-  }, [connected, refreshRuns, scope.companyId, scope.issueId, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
@@ -1375,6 +1393,12 @@ function buildRunStatusToast(
 
   const error = readString(payload.error);
   const errorCode = readString(payload.errorCode);
+  if (
+    payload.autoRetryScheduled === true &&
+    (status === "failed" || status === "timed_out")
+  ) {
+    return null;
+  }
   // Interrupt is an intentional conversation control. Its caller gives
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
@@ -2687,9 +2711,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
     const connect = () => {
       if (closed) return;
-      const url = buildSameOriginWebSocketUrl(
+      const url = withLocalOperatorSocketToken(buildSameOriginWebSocketUrl(
         `/api/companies/${encodeURIComponent(liveCompanyId)}/events/ws`,
-      );
+      ));
       const nextSocket = tryCreateWebSocket(url);
       if (!nextSocket) {
         startPolling();

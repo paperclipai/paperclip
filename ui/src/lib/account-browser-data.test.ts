@@ -120,6 +120,19 @@ describe("account browser data", () => {
     expect(localStorage.getItem("paperclip:query-cache-revision:alice")).not.toBeNull();
   });
 
+  it("keeps a local board's operator sign-in when a fresh browser's first session check runs", async () => {
+    // The sign-in redirect stores the operator token before any owner is recorded.
+    window.history.replaceState(null, "", "/#paperclip-local-operator=v1.token");
+    const { captureLocalOperatorToken, localOperatorToken } = await import("./local-operator");
+    captureLocalOperatorToken();
+    expect(localOperatorToken()).toBe("v1.token");
+
+    await reconcileBrowserDataOwner(null);
+
+    expect(localOperatorToken()).toBe("v1.token");
+    window.history.replaceState(null, "", "/");
+  });
+
   it("clears the data when the server reports that no account is signed in", async () => {
     setOwners("alice", "alice");
     seedAccountData("alice");

@@ -519,14 +519,13 @@ export async function openQualifiedAcpxRuntime(
       if (!extensionNotifications.has(method) || !active?.onNotification || !ownsExtensionTurn(active, params)) return;
       active.onNotification(method, params.sessionId === undefined ? { ...params, sessionId: active.sessionId } : params);
     },
-    nonInteractivePermissions: preconfigured ? "deny" : "fail",
+    nonInteractivePermissions: "fail",
     permissionPolicy: {
       ...options.permissionPolicy,
-      ...(preconfigured ? { defaultAction: "deny" as const } : {}),
-      autoApprove: !preconfigured && options.permissionPolicy.autoApprove
+      autoApprove: options.permissionPolicy.autoApprove
         ? [...options.permissionPolicy.autoApprove]
         : undefined,
-      escalate: !preconfigured && options.permissionPolicy.escalate
+      escalate: options.permissionPolicy.escalate
         ? [...options.permissionPolicy.escalate]
         : undefined,
     },
@@ -542,7 +541,6 @@ export async function openQualifiedAcpxRuntime(
       ],
     })),
     onPermissionRequest: async (request, context) => {
-      if (preconfigured) return { outcome: "reject_once" };
       if (copilotPolicy?.violation) return { outcome: "cancel" };
       const rawSessionId = objectRecord(request.raw).sessionId;
       if (!extensionBoundary.sessionIds.has(request.sessionId)

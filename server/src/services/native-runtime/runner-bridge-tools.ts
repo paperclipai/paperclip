@@ -102,6 +102,22 @@ export async function readWorkspaceUploadFile(root: string, name: string): Promi
     return bytes.subarray(0, length);
   } finally { await handle.close(); }
 }
+export async function openWorkspaceUploadFile(root: string, name: string, maxBytes: number) {
+  const handle = await openRunnerApiWorkspaceFile(await confined(root, name));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error("runner_bridge_file_path_denied");
+    }
+    if (stat.size > maxBytes) {
+      throw new Error("runner_bridge_file_size_limit");
+    }
+    return { handle, byteSize: stat.size };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
 async function readFilePage(file: string, offset: number) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {

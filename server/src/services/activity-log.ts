@@ -9,6 +9,9 @@ import { randomUUID } from "node:crypto";
 import { and, eq, is } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+
+/** Activity persistence needs query/transaction capability, not a pool client. */
+type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
 import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
@@ -90,7 +93,7 @@ export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
 }
 
-export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDetailsRedactor> {
+export async function createActivityDetailsRedactor(db: ActivityDb): Promise<ActivityDetailsRedactor> {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
@@ -99,7 +102,7 @@ export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDet
   );
 }
 
-export async function redactActivityDetails(db: Db, details: Record<string, unknown> | null) {
+export async function redactActivityDetails(db: ActivityDb, details: Record<string, unknown> | null) {
   if (!details) return null;
   return (await createActivityDetailsRedactor(db))(details);
 }
@@ -108,7 +111,7 @@ function readNonEmptyString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActivityInput) {
+export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input: LogActivityInput) {
   if (input.responsibleUserIdOverride !== undefined) {
     return readNonEmptyString(input.responsibleUserIdOverride);
   }
@@ -188,7 +191,7 @@ export function publishActivity(publication: ActivityPublication) {
 }
 
 async function prepareActivityRow(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   redactor?: ActivityDetailsRedactor,
 ) {
@@ -291,20 +294,20 @@ function buildActivityLogRow(
 // rollback leaves nothing behind, so the write can safely run again. A
 // caller-owned transaction is aborted as a whole, so only its owner can retry.
 async function writeOwnedActivity<T>(
-  db: Db,
+  db: ActivityDb,
   needsTransaction: boolean,
   write: (runner: Db) => Promise<T>,
 ): Promise<T> {
-  if (is(db, PgTransaction)) return write(db);
+  if (is(db, PgTransaction)) return write(db as unknown as Db);
   return retryTransientLockContention(() =>
     needsTransaction
       ? db.transaction(async (tx) => write(tx as unknown as Db))
-      : write(db),
+      : write(db as unknown as Db),
   );
 }
 
 export async function persistActivity(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   receipt?: { id: string },
   options?: PersistActivityOptions,
@@ -314,7 +317,7 @@ export async function persistActivity(
     input,
     options?.redactor,
   );
-  const insert = (runner: Db) =>
+  const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
       .values(buildActivityLogRow(prepared, receipt))
@@ -339,7 +342,7 @@ export async function persistActivity(
 }
 
 export async function logActivity(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   postCommitPublications?: ActivityPublication[],
   options?: PersistActivityOptions,

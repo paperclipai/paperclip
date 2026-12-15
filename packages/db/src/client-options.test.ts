@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
+  closeLivenessDb,
+  createDb,
   DEFAULT_DATABASE_APPLICATION_NAME,
   DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
   databaseClientOptionsFromEnv,
+  livenessDb,
+  PRIVATE_POOL_MAX_CONNECTIONS,
   postgresJsOptions,
   resolveDatabaseClientOptions,
 } from "./client.js";
@@ -102,6 +106,42 @@ describe("databaseClientOptionsFromEnv", () => {
     });
   });
 
+  it("divides container DATABASE_POOL_MAX across multi-process roles and honors per-process override", () => {
+    expect(
+      databaseClientOptionsFromEnv({
+        DATABASE_POOL_MAX: "500",
+        PAPERCLIP_PROCESS_ROLE: "web",
+        PAPERCLIP_WORKER_COUNT: "6",
+      }),
+    ).toEqual({ maxConnections: 100 });
+
+    expect(
+      databaseClientOptionsFromEnv({
+        DATABASE_POOL_MAX: "500",
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        PAPERCLIP_WORKER_COUNT: "6",
+      }),
+    ).toEqual({ maxConnections: 66 });
+
+    expect(
+      databaseClientOptionsFromEnv({
+        DATABASE_POOL_MAX: "500",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: "120",
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        PAPERCLIP_WORKER_COUNT: "4",
+      }),
+    ).toEqual({ maxConnections: 24 });
+
+    expect(
+      databaseClientOptionsFromEnv({
+        DATABASE_POOL_MAX: "500",
+        PAPERCLIP_PROCESS_DB_POOL_MAX: "19",
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        PAPERCLIP_WORKER_COUNT: "6",
+      }),
+    ).toEqual({ maxConnections: 19 });
+  });
+
   it("sends a dedicated pool's statement timeout as a startup parameter", () => {
     expect(postgresJsOptions({ applicationName: "paperclip-controller-instance-lease", statementTimeoutMs: 8_000 })).toEqual({
       connection: { application_name: "paperclip-controller-instance-lease", statement_timeout: "8000" },
@@ -135,5 +175,45 @@ describe("resolveDatabaseClientOptions", () => {
     expect(postgresJsOptions(resolveDatabaseClientOptions({ idleTimeoutSeconds: 0 }))).toMatchObject({
       idle_timeout: 0,
     });
+  });
+});
+
+describe("createDb container pool wiring", () => {
+  const envKeys = [
+    "DATABASE_POOL_MAX",
+    "PAPERCLIP_PROCESS_ROLE",
+    "PAPERCLIP_WORKER_COUNT",
+    "PAPERCLIP_WEB_COUNT",
+    "PAPERCLIP_CONTAINER_DB_POOL_MAX",
+    "PAPERCLIP_PROCESS_DB_POOL_MAX",
+  ] as const;
+  const saved = new Map<string, string | undefined>();
+
+  afterEach(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    saved.clear();
+  });
+
+  it("applies divided container pool budget to the main pool while keeping private pools explicitly bounded", async () => {
+    for (const key of envKeys) saved.set(key, process.env[key]);
+    process.env.DATABASE_POOL_MAX = "500";
+    process.env.PAPERCLIP_PROCESS_ROLE = "worker";
+    process.env.PAPERCLIP_WORKER_COUNT = "6";
+    delete process.env.PAPERCLIP_WEB_COUNT;
+    delete process.env.PAPERCLIP_CONTAINER_DB_POOL_MAX;
+    delete process.env.PAPERCLIP_PROCESS_DB_POOL_MAX;
+
+    const db = createDb("postgresql://runtime@localhost:5433/example");
+    try {
+      expect(db.$client.options.max).toBe(66);
+      const liveness = livenessDb(db);
+      expect(liveness.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.liveness);
+    } finally {
+      await closeLivenessDb(db, 1);
+      await db.$client.end();
+    }
   });
 });

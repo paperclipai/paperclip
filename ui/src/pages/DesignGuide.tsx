@@ -72,6 +72,7 @@ import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Badge } from "@/components/ui/badge";
 import { InlineBanner } from "@/components/InlineBanner";
+import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "@/components/RecoveredRetryDisclosure";
 import { BuiltInLifecycleChip } from "@/components/BuiltInAgentBadges";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -2491,6 +2492,8 @@ export function DesignGuide() {
           <InlineBanner tone="info" compact>
             Compact variant for embedding inside dialogs and modals.
           </InlineBanner>
+          <RecoveredRetryDisclosure count={1} expanded={false} onToggle={() => {}} />
+          <RecoveredAttemptNotice winnerRunId="8f4a21c9-0000-0000-0000-000000000000" agentRouteId="codie" />
         </div>
       </Section>
 

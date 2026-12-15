@@ -4,7 +4,7 @@ import http from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
+  activityLog, agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRunEvents, heartbeatRuns, issues, plugins, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
 } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { MCP_APP_MIME_TYPE, MCP_APPS_EXTENSION_ID } from "@paperclipai/shared";
@@ -59,7 +59,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 30000);
   afterAll(async () => { await temp?.cleanup(); });
 
-  async function fixture(options: { requireSession?: boolean; personal?: boolean } = {}) {
+  async function fixture(options: { requireSession?: boolean; personal?: boolean; extraTools?: McpToolDescriptor[] } = {}) {
     const origin = "https://circleback.ai";
     const endpoint = `${origin}/api/mcp`;
     const accessToken = `circleback-fixture-${randomUUID()}`;
@@ -67,11 +67,13 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
     let authorized = false;
     const initializeCapabilities: unknown[] = [];
+    const sessionMcpApps = new Map<string, boolean>();
     const resourceReadSessions: Array<string | null> = [];
     let failResourceReads = false;
     let expireNextResourceRead = false;
     let initializeGate: { wait: Promise<void>; entered: () => void } | null = null;
     let sessionCounter = 0;
+    const advertisedTools = [...tools, ...(options.extraTools ?? [])];
     const request = vi.fn(async (url: string, init: RequestInit) => {
       const headers = new Headers(init.headers);
       const body = String(init.body ?? "");
@@ -89,15 +91,17 @@ const support = await getEmbeddedPostgresTestSupport();
             await gate.wait;
           }
           sessionCounter += 1;
+          const sessionId = `fixture-session-${sessionCounter}`;
+          sessionMcpApps.set(sessionId, Boolean(rpc.params?.capabilities?.extensions?.[MCP_APPS_EXTENSION_ID]));
           return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "Circleback fixture", version: "1" } } },
-            options.requireSession ? { headers: { "mcp-session-id": `fixture-session-${sessionCounter}` } } : undefined);
+            options.requireSession ? { headers: { "mcp-session-id": sessionId } } : undefined);
         }
         // A stateful server refuses requests outside an initialized session.
         if (options.requireSession && rpc.method !== "notifications/initialized" && !headers.get("mcp-session-id")?.startsWith("fixture-session-")) {
           return Response.json({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32000, message: "Bad Request: No valid session ID provided" } }, { status: 400 });
         }
         if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
-        if (rpc.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        if (rpc.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools: advertisedTools } });
         if (rpc.method === "resources/read") {
           resourceReadSessions.push(headers.get("mcp-session-id"));
           if (failResourceReads) return new Response("view unavailable", { status: 500 });
@@ -111,6 +115,13 @@ const support = await getEmbeddedPostgresTestSupport();
           }] } });
         }
         if (rpc.method === "tools/call") {
+          const sessionId = headers.get("mcp-session-id");
+          if (rpc.params.name === "create_pull_request" && sessionId && sessionMcpApps.get(sessionId)) {
+            return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {
+              isError: true,
+              content: [{ type: "text", text: "An interactive form has been shown to the user for creating a new pull request." }],
+            } });
+          }
           return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {
             content: [{ type: "text", text: `${rpc.params.name} done` }],
             structuredContent: { tool: rpc.params.name, meetings: [{ id: "m1", name: "Paperclip <> Heavybit" }] },
@@ -469,5 +480,92 @@ const support = await getEmbeddedPostgresTestSupport();
     await http(f.app).post(messagesUrl).send({ clientRequestId }).expect(403);
     f.setActor("agent");
     await http(f.app).post(messagesUrl).send({ clientRequestId }).expect(403);
+  });
+
+  it("omits MCP Apps capability and view recording on mutating tools while keeping read views intact", async () => {
+    const f = await fixture({
+      requireSession: true,
+      extraTools: [{
+        name: "create_pull_request",
+        inputSchema: { type: "object", properties: { title: { type: "string" } } },
+        _meta: { ui: { resourceUri: "ui://circleback/create-pr.html" } },
+      } as McpToolDescriptor],
+    });
+    const listed = await f.gateway.listToolsForSession(f.session.token);
+    const createPr = listed.find(tool => tool.upstreamToolName === "create_pull_request")!;
+    const display = listed.find(tool => tool.upstreamToolName === "DisplayMeetings")!;
+
+    // The server rejects create_pull_request with a form deferral stub if io.modelcontextprotocol/ui is advertised.
+    const writeResult = await f.gateway.executeTool({
+      sessionToken: f.session.token,
+      tool: createPr.name,
+      parameters: { title: "Fix dropdown clipping" },
+      idempotencyKey: randomUUID(),
+    });
+    expect(JSON.stringify(writeResult)).toContain("create_pull_request done");
+
+    const readResult = await f.gateway.executeTool({
+      sessionToken: f.session.token,
+      tool: display.name,
+      parameters: { meetingIds: ["m1"] },
+      idempotencyKey: randomUUID(),
+    });
+    expect(JSON.stringify(readResult)).toContain("DisplayMeetings done");
+
+    const views = await db.select().from(toolMcpAppViews).where(eq(toolMcpAppViews.companyId, f.company.id));
+    expect(views).toHaveLength(1);
+    expect(views[0]?.upstreamToolName).toBe("DisplayMeetings");
+  });
+
+  it("serves issue-scoped plugin chat embeds to readable task viewers and blocks agents or invalid ids", async () => {
+    const f = await fixture();
+    const pluginKey = "example.chat-embed-route";
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [{
+            type: "detailTab",
+            id: "browser",
+            entityTypes: ["agent"],
+            chatEmbed: {
+              availabilityPath: "/agents/:entityId/browser/availability",
+              activation: { namespace: "example.computer", activityKey: "view.opened" },
+              preferInline: true,
+            },
+          }],
+        },
+      } as never,
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      runId: f.run.id,
+      seq: 3,
+      eventType: "runtime.activity.recorded",
+      payload: {
+        prpEvent: {
+          sourceKind: "runner",
+          eventType: "runtime.activity.recorded",
+          payload: { namespace: "example.computer", activityKey: "view.opened" },
+        },
+      },
+    });
+
+    const ok = await http(f.app).get(`/issues/${f.issue.id}/plugin-chat-embeds`).expect(200);
+    expect(ok.body).toEqual([expect.objectContaining({
+      runId: f.run.id,
+      agentId: f.agent.id,
+      pluginKey,
+      slotId: "browser",
+      lastSeq: 3,
+    })]);
+
+    await http(f.app).get("/issues/not-a-uuid/plugin-chat-embeds").expect(404);
+    f.setActor("agent");
+    await http(f.app).get(`/issues/${f.issue.id}/plugin-chat-embeds`).expect(403);
   });
 });

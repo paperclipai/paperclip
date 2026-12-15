@@ -79,6 +79,7 @@
       "description": "Create or reassign delegated work and maintain dependency edges.",
       "operationIds": [
         "create_task",
+        "create_coordinated_tasks",
         "reassign_task",
         "set_dependencies",
         "hire_agent"
@@ -111,6 +112,24 @@
         "delete_responsibility",
         "file_under_responsibility",
         "remove_from_responsibility"
+      ]
+    },
+    {
+      "id": "records",
+      "description": "Discover, create, evolve, query, idempotently upsert, link, and attach media to company Record Databases through the live company/run authority, enforcing per-database access modes and attributing activity to the run.",
+      "operationIds": [
+        "list_record_databases",
+        "get_record_database",
+        "create_record_database",
+        "update_record_database",
+        "query_records",
+        "get_record",
+        "upsert_record",
+        "update_record",
+        "attach_record_file",
+        "upsert_requirement",
+        "set_record_requirements",
+        "inspect_work_frontier"
       ]
     },
     {
@@ -296,7 +315,12 @@
         "list_project_repositories",
         "list_responsibilities",
         "get_responsibility",
-        "find_responsibilities_for"
+        "find_responsibilities_for",
+        "list_record_databases",
+        "get_record_database",
+        "query_records",
+        "get_record",
+        "inspect_work_frontier"
       ],
       "controlPlaneOperationIds": [],
       "realSurface": "company issue search, agent/project/goal list/get routes, and responsibility list/detail/lookup routes",
@@ -318,6 +342,7 @@
       "owner": "optional delegation tools",
       "operationIds": [
         "create_task",
+        "create_coordinated_tasks",
         "reassign_task",
         "hire_agent"
       ],
@@ -533,7 +558,14 @@
         "update_responsibility",
         "delete_responsibility",
         "file_under_responsibility",
-        "remove_from_responsibility"
+        "remove_from_responsibility",
+        "create_record_database",
+        "update_record_database",
+        "upsert_record",
+        "update_record",
+        "attach_record_file",
+        "upsert_requirement",
+        "set_record_requirements"
       ],
       "controlPlaneOperationIds": [
         "append_audit_record"

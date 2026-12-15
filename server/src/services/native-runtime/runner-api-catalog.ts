@@ -45,6 +45,27 @@ function words(text: string): string[] {
 }
 
 function dedicatedTools(method: string, path: string): string[] {
+  if (/\/companies\/\{[^}]+\}\/record-databases$/.test(path)) return method === "GET" ? ["list_record_databases"] : method === "POST" ? ["create_record_database"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/folders\/rename$/.test(path) && method === "POST") return ["update_record_database"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_record_database"] : method === "PATCH" ? ["update_record_database"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/(columns|views|permissions)(\/\{[^}]+\})?$/.test(path)) {
+    return method === "GET" ? ["get_record_database"] : ["update_record_database"];
+  }
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records$/.test(path)) return method === "GET" ? ["query_records"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/query$/.test(path)) return ["query_records"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/upsert$/.test(path)) return ["upsert_record"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path) && method === "GET") return ["get_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_record"] : ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/(document|relations|issues)(\/\{[^}]+\})?$/.test(path)) return ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/attachments(\/\{[^}]+\})?$/.test(path)) return method === "POST" ? ["attach_record_file"] : ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/requirements(\/\{[^}]+\})?$/.test(path)) return method === "GET" ? ["inspect_work_frontier"] : ["upsert_requirement"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/requirement-rules$/.test(path)) return method === "GET" ? ["inspect_work_frontier"] : ["upsert_requirement"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/requirements$/.test(path)) return method === "GET" ? ["inspect_work_frontier"] : ["set_record_requirements"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/reviews\/request$/.test(path)) return ["set_record_requirements"];
+  if (/\/companies\/\{[^}]+\}\/record-requirements\/\{[^}]+\}\/review-decision$/.test(path)) return ["set_record_requirements"];
+  if (/\/companies\/\{[^}]+\}\/coordination\/frontier$/.test(path)) return ["inspect_work_frontier"];
+  if (/\/companies\/\{[^}]+\}\/coordination\/tasks$/.test(path)) return ["create_coordinated_tasks"];
+  if (/\/issues\/\{[^}]+\}\/records$/.test(path) && method === "GET") return ["query_records"];
   if (method === "POST" && path === "/api/agents/me/chat/messages") return ["send_chat_message"];
   if (/\/issues\/\{[^}]+\}\/title$/.test(path) && method === "PUT") return ["set_task_title"];
   if (/\/agents\/\{[^}]+\}\/instructions-bundle\/file$/.test(path)) return method === "GET" ? ["read_agent_instructions"] : method === "PUT" ? ["update_agent_instructions"] : [];
@@ -60,6 +81,7 @@ function dedicatedTools(method: string, path: string): string[] {
   if (/\/companies\/\{[^}]+\}\/routines$/.test(path) && method === "GET") return ["list_routines"];
   if (/\/routines\/\{[^}]+\}$/.test(path) && method === "PATCH") return ["update_routine"];
   if (/\/routines\/\{[^}]+\}\/triggers$/.test(path) && method === "POST") return ["update_routine"];
+  if (/\/routines\/\{[^}]+\}\/event-triggers(\/\{[^}]+\})?$/.test(path)) return method === "GET" ? ["list_routines"] : ["update_routine"];
   if (/\/routine-triggers\/\{[^}]+\}$/.test(path) && method === "PATCH") return ["update_routine"];
   if (/\/companies\/\{[^}]+\}\/responsibilities$/.test(path)) return method === "GET" ? ["list_responsibilities"] : method === "POST" ? ["create_responsibility"] : [];
   if (/\/companies\/\{[^}]+\}\/responsibility-areas$/.test(path)) return method === "GET" ? ["list_responsibilities"] : method === "POST" ? ["create_area"] : [];
@@ -67,6 +89,9 @@ function dedicatedTools(method: string, path: string): string[] {
   if (/\/responsibilities\/\{[^}]+\}$/.test(path)) {
     return method === "GET" ? ["get_responsibility"] : method === "PATCH" ? ["update_responsibility"] : method === "DELETE" ? ["delete_responsibility"] : [];
   }
+  if (/\/responsibilities\/\{[^}]+\}\/coordination$/.test(path) && method === "GET") return ["get_responsibility", "inspect_work_frontier"];
+  if (/\/responsibilities\/\{[^}]+\}\/(standards|permissions)$/.test(path)) return method === "GET" ? ["get_responsibility"] : ["update_responsibility"];
+  if (/\/responsibilities\/\{[^}]+\}\/databases\/\{[^}]+\}$/.test(path)) return method === "PUT" || method === "POST" ? ["file_under_responsibility"] : method === "DELETE" ? ["remove_from_responsibility"] : [];
   if (/\/responsibilities\/\{[^}]+\}\/(file|links)$/.test(path) && method === "POST") return ["file_under_responsibility"];
   if (/\/responsibilities\/\{[^}]+\}\/(unfile|links\/\{[^}]+\})$/.test(path)) return method === "POST" || method === "DELETE" ? ["remove_from_responsibility"] : [];
   if (/\/responsibility-links\/lookup$/.test(path) && method === "GET") return ["find_responsibilities_for"];

@@ -17,7 +17,7 @@ function channelMethodEnabled(
   method: ConnectionMethodDef,
   settings: Partial<InstanceExperimentalSettings> | null | undefined,
 ): boolean {
-  if (method.provider === "agentmail" || method.provider === "github") return true;
+  if (method.provider === "agentmail" || method.provider === "github" || method.provider === "speko") return true;
   return settings?.enableChatConnectors === true;
 }
 

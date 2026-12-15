@@ -17,10 +17,13 @@ export const DEVICE_STORAGE_KEYS = {
   sharedPollPrefix: "paperclip:shared-poll:",
   theme: "paperclip.theme",
   analyticsConsent: "paperclip.analyticsConsent",
+  // This browser's sign-in to a local board as the operator of this computer.
+  localOperatorToken: "paperclip.localOperatorToken",
   sidebarWidth: "paperclip.sidebar.width",
   coordinatorSidebarWidth: "paperclip.coordinator.sidebar-width",
   panelVisible: "paperclip:panel-visible",
   skillFolderRailWidth: "paperclip.skills.folderRail.width",
+  recordDetailDrawerWidth: "paperclip.records.detailDrawer.width",
   artifactsLayout: "paperclip.artifacts.layout",
   skillStudioPaneSizes: "skillStudio.paneSizes",
   taskDetailPropertiesPaneWidth: "taskChatRedesign.taskDetailPropertiesPaneWidth",

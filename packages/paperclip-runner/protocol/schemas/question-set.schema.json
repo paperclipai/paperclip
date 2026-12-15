@@ -32,7 +32,7 @@
       "type": "object",
       "required": ["enabled"],
       "properties": {
-        "enabled": { "const": true },
+        "enabled": { "type": "boolean" },
         "label": { "type": "string", "maxLength": 1000 },
         "placeholder": { "type": "string", "maxLength": 1000 }
       },

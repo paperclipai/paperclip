@@ -44,6 +44,19 @@ describe("healthFailureHttpStatus", () => {
     }
   });
 
+  it("answers a REST provider's refusal of the customer's token with 422, so it is not reported as a server crash", () => {
+    const message = "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect.";
+    const failure = sanitizeHttpFailure(new HttpError(403, message, { code: "vercel_request_failed", upstreamCredentialRejected: true }));
+    expect(failure).toEqual({ status: "error", message, code: "connector_credential_rejected" });
+    expect(healthFailureHttpStatus(failure)).toBe(422);
+  });
+
+  it("keeps other REST provider failures as gateway failures", () => {
+    const failure = sanitizeHttpFailure(new HttpError(429, "Vercel rate limited this request. Wait before retrying.", { code: "vercel_request_failed" }));
+    expect(failure.code).toBe("paperclip_error");
+    expect(healthFailureHttpStatus(failure)).toBe(502);
+  });
+
   it("answers a missing or refused OAuth client setup with 422, so it is not reported as a server crash", () => {
     for (const code of [
       "oauth_client_not_configured",

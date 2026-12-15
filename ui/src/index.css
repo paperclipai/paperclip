@@ -396,6 +396,11 @@
   --gtc-folder-row-actions: 1rem minmax(0, 1fr) auto auto;
   --sz-folder-rail: 13.25rem;
   --sz-folder-sheet-max: 80dvh;
+  --sz-record-drawer-default: 672px;
+  --sz-record-drawer-min: 400px;
+  --sz-record-drawer-viewport-margin: 48px;
+  --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
+  --sz-record-popover-max-h: 80dvh;
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -1223,7 +1228,10 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: transparent;
 }
 .scrollbar-while-scrolling::-webkit-scrollbar-track,
-.scrollbar-while-scrolling::-webkit-scrollbar-thumb {
+.scrollbar-while-scrolling::-webkit-scrollbar-thumb,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-track,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb,
+.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb:hover {
   background: transparent;
 }
 .scrollbar-while-scrolling[data-scroll-active="true"] {
@@ -1235,6 +1243,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .scrollbar-while-scrolling[data-scroll-active="true"]::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
+}
+
+#main-content {
+  --main-content-gutter: calc(var(--spacing) * 4);
+  @variant md {
+    --main-content-gutter: calc(var(--spacing) * 6);
+  }
+}
+
+.record-page-layout {
+  --record-page-max-w: var(--container-3xl);
+}
+
+.record-page-layout .record-page-column {
+  width: 100%;
+  max-width: var(--record-page-max-w);
+  margin-inline: auto;
+}
+
+.record-page-layout .record-page-bleed {
+  margin-inline: calc(var(--main-content-gutter, calc(var(--spacing) * 4)) * -1);
+}
+
+.record-page-layout .record-page-bleed-track {
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: max(
+    var(--main-content-gutter, calc(var(--spacing) * 4)),
+    calc((100% - var(--record-page-max-w)) / 2)
+  );
 }
 
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
@@ -2965,6 +3004,60 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   border-radius: calc(var(--radius) - 3px);
   background-color: color-mix(in oklab, var(--accent) 35%, transparent);
   overflow-x: auto;
+}
+
+.paperclip-mermaid-interactive {
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.paperclip-mermaid-interactive:hover,
+.paperclip-mermaid-interactive:focus-visible {
+  border-color: color-mix(in oklab, var(--foreground) 25%, var(--border));
+}
+
+.paperclip-mermaid-expand-hint {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.4rem;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 4px);
+  background-color: color-mix(in oklab, var(--background) 85%, transparent);
+  color: var(--muted-foreground);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, color 150ms ease;
+}
+
+.paperclip-mermaid-interactive:hover .paperclip-mermaid-expand-hint,
+.paperclip-mermaid-interactive:focus-visible .paperclip-mermaid-expand-hint {
+  opacity: 1;
+  color: var(--foreground);
+}
+
+.paperclip-mermaid-gallery {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--card);
+  color: var(--card-foreground);
+  max-width: 90vw;
+  max-height: 82vh;
+}
+
+.paperclip-mermaid-gallery svg {
+  display: block;
+  width: min(82vw, 68rem);
+  max-width: 82vw !important;
+  max-height: 76vh;
+  height: auto;
 }
 
 .paperclip-mermaid svg {
@@ -5097,6 +5190,7 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .task-filter-option [data-slot="checkbox"][data-state="checked"] { background: var(--flyout-highlight); }
 .task-filter-icon { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
 .task-filter-icon > svg { width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
+.task-filter-icon:has([data-slot="avatar"]) { width: calc(var(--spacing) * 5); height: calc(var(--spacing) * 5); }
 .task-filter-label-dot { flex-shrink: 0; width: var(--task-filter-label-dot-size); height: var(--task-filter-label-dot-size); border-radius: calc(var(--task-filter-label-dot-size) / 2); background: var(--task-filter-label-color); }
 .task-filter-search { position: relative; }
 .task-filter-search > svg { position: absolute; left: var(--task-filter-row-padding-inline); top: 50%; transform: translateY(-50%); width: var(--task-filter-search-icon-size); height: var(--task-filter-search-icon-size); color: var(--flyout-item-foreground); pointer-events: none; }
@@ -5414,6 +5508,24 @@ html:not(.dark) .coordinator-sidebar {
 @media (min-width: 768px) {
   .coordinator-workspace [data-testid="task-chat-thread"] { position: relative; }
   .coordinator-workspace .task-chat-composer-dock { position: absolute; inset-inline: 0; bottom: 0; }
+  /* The thread scrolls behind the overlaid dock. A square backing would cut it
+     off around the composer's rounded top corners, so while the dock holds only
+     surfaces of their own it backs just its bottom band: the composer's bottom
+     corners and the dock's bottom padding (none when streamlined, spacing 2
+     otherwise). The thread then shows past the top corners and is clipped round
+     at the bottom ones. Bare text (errors, footers, accessories) keeps the full
+     backing so it stays legible over the thread. */
+  .coordinator-workspace .task-chat-composer-dock:not(:has(> :not(
+    [data-testid="task-chat-composer-stack"],
+    [data-testid="task-chat-turn-status-island"],
+    [data-testid="runner-goal-widget"]
+  ))) {
+    background: linear-gradient(
+      to top,
+      var(--background) calc(var(--radius-task-composer) + var(--spacing) * 2),
+      transparent 0
+    );
+  }
   .coordinator-workspace [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
     padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 4);
   }

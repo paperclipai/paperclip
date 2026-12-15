@@ -5,6 +5,7 @@ import {
   safeNativeChatProgressForEvent,
   publicNativeChatProgressText,
 } from "./safe-native-chat-progress.js";
+import { slackNativeProgressPolicy } from "./chat-channels/slack/native-progress.js";
 
 describe("safe native chat progress", () => {
   it.each([
@@ -65,6 +66,127 @@ describe("safe native chat progress", () => {
       secret,
     );
   });
+
+  it.each([
+    [{ schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "read" }, "reading_files", "Maya is reading files…"],
+    [{ schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "list" }, "reading_files", "Maya is reading files…"],
+    [{ schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "search" }, "searching_codebase", "Maya is searching the codebase…"],
+    [{ schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "edit" }, "editing_files", "Maya is editing files…"],
+    [{ schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "execute" }, "running_commands", "Maya is running commands…"],
+    [{ schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "unknown", namespace: "github" }, "checking_github", "Maya is checking GitHub…"],
+    [{ schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "execute", namespace: "paperclip" }, "updating_paperclip", "Maya is updating Paperclip…"],
+    [{ prpEvent: { schema: "paperclip.prp.event.v1", eventType: "tool.execution.started", runId: "run-1", payload: { schema: "paperclip.tool.execution.v1", transport: "mcp", operation: "read", namespace: "slack" } } }, "checking_slack", "Maya is checking Slack…"],
+  ])("maps closed tool.execution.v1 operation and allowlisted MCP namespace to safe phases", (payload, phase, text) => {
+    expect(safeNativeChatProgressForEvent("tool.execution.started", "Maya", payload, "run-1")).toEqual({ phase, text });
+  });
+
+  it("ignores mismatched prpEvent envelopes and falls back to generic tool phase", () => {
+    const wrapped = {
+      prpEvent: {
+        schema: "paperclip.prp.event.v1",
+        eventType: "tool.execution.completed",
+        runId: "run-1",
+        payload: { schema: "paperclip.tool.execution.v1", transport: "builtin", operation: "edit" },
+      },
+    };
+    expect(safeNativeChatProgressForEvent("tool.execution.started", "Maya", wrapped, "run-1")).toEqual({
+      phase: "using_tools",
+      text: "Maya is using tools…",
+    });
+    expect(safeNativeChatProgressForEvent("tool.execution.completed", "Maya", wrapped, "other-run")).toEqual({
+      phase: "using_tools",
+      text: "Maya is using tools…",
+    });
+  });
+
+  it("never projects arbitrary tool names, paths, outputs, or unknown MCP namespaces", () => {
+    const secret = "PRIVATE-CUSTOMER-PATH";
+    expect(
+      safeNativeChatProgressForEvent("tool.execution.started", "Maya", {
+        schema: "paperclip.tool.execution.v1",
+        transport: "mcp",
+        operation: "unknown",
+        namespace: secret,
+        name: secret,
+        target: `/etc/${secret}`,
+        progress: secret,
+        output: secret,
+      }),
+    ).toEqual({ phase: "using_tools", text: "Maya is using tools…" });
+  });
+});
+
+describe("slack native progress cadence", () => {
+  const baseCreatedAt = new Date("2026-12-11T12:00:00.000Z");
+  const base = { createdAt: baseCreatedAt, state: "published", redactedError: null };
+
+  it("publishes the first public progress note immediately without waiting 10 seconds", () => {
+    expect(
+      slackNativeProgressPolicy.nextDelivery({
+        base,
+        previous: [],
+        eventCreatedAt: baseCreatedAt,
+        now: baseCreatedAt.getTime() + 500,
+        hasPublicNote: true,
+      }),
+    ).toEqual({ ready: true });
+  });
+
+  it("publishes the first public progress note immediately even after an earlier tool status", () => {
+    const toolAt = new Date(baseCreatedAt.getTime() + 6_000);
+    expect(
+      slackNativeProgressPolicy.nextDelivery({
+        base,
+        previous: [{ createdAt: toolAt, publishedAt: toolAt, state: "published", idempotencyKey: "run:1:working:ep:native:reading_files:2" }],
+        eventCreatedAt: new Date(baseCreatedAt.getTime() + 7_000),
+        now: baseCreatedAt.getTime() + 7_000,
+        hasPublicNote: true,
+      }),
+    ).toEqual({ ready: true });
+  });
+
+  it("uses a 5s initial grace period for generic tool statuses and 15s cadence for subsequent updates", () => {
+    expect(
+      slackNativeProgressPolicy.nextDelivery({
+        base,
+        previous: [],
+        eventCreatedAt: baseCreatedAt,
+        now: baseCreatedAt.getTime() + 4_999,
+        hasPublicNote: false,
+      }),
+    ).toEqual({ ready: false, dueAt: baseCreatedAt.getTime() + 5_000 });
+
+    expect(
+      slackNativeProgressPolicy.nextDelivery({
+        base,
+        previous: [],
+        eventCreatedAt: baseCreatedAt,
+        now: baseCreatedAt.getTime() + 5_000,
+        hasPublicNote: false,
+      }),
+    ).toEqual({ ready: true });
+
+    const firstPublicAt = new Date(baseCreatedAt.getTime() + 2_000);
+    expect(
+      slackNativeProgressPolicy.nextDelivery({
+        base,
+        previous: [{ createdAt: firstPublicAt, publishedAt: firstPublicAt, state: "published", idempotencyKey: "run:1:working:ep:native:public:1" }],
+        eventCreatedAt: new Date(firstPublicAt.getTime() + 10_000),
+        now: firstPublicAt.getTime() + 14_999,
+        hasPublicNote: true,
+      }),
+    ).toEqual({ ready: false, dueAt: firstPublicAt.getTime() + 15_000 });
+
+    expect(
+      slackNativeProgressPolicy.nextDelivery({
+        base,
+        previous: [{ createdAt: firstPublicAt, publishedAt: firstPublicAt, state: "published", idempotencyKey: "run:1:working:ep:native:public:1" }],
+        eventCreatedAt: new Date(firstPublicAt.getTime() + 15_000),
+        now: firstPublicAt.getTime() + 15_000,
+        hasPublicNote: true,
+      }),
+    ).toEqual({ ready: true });
+  });
 });
 
 const publicEvent = (channel = "progress", kind = "agentMessage", text = "Found the retry bug. Checking recovery next.") => ({
@@ -96,5 +218,12 @@ describe("public native progress", () => {
     const text = "<thinking>PRIVATE</thinking>Checking  retries. " + "A".repeat(450);
     expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", text), "run-1")).toBe("Checking retries.");
     expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", "x".repeat(450)), "run-1")).toBeNull();
+  });
+  it("enforces the 16,000-char public progress input boundary fail-closed", () => {
+    const lead = "Checking retries. ";
+    const atLimit = lead + "a".repeat(16_000 - lead.length);
+    const overLimit = `${atLimit}b`;
+    expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", atLimit), "run-1")).toBe("Checking retries.");
+    expect(publicNativeChatProgressText("item.completed", publicEvent("progress", "agentMessage", overLimit), "run-1")).toBeNull();
   });
 });
