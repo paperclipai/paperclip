@@ -267,8 +267,25 @@ describe("PC Place sandbox provider plugin", () => {
       cancelActiveWork: true,
       config: { ...baseConfig, reuseLease: true },
     } as never);
-    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toContain("pkill -TERM -u pc -f '^timeout -k 5 [0-9]+ '");
+    const script = (spawnMock.mock.calls[0][1] as string[]).at(-1) as string;
+    expect(script.startsWith("sh -c ")).toBe(true); // not wrapped in timeout, so it cannot match its own pattern
+    expect(script).toContain("pkill -TERM -u pc");
+    expect(script).toContain("pkill -KILL -u pc");
     expect(receipt).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+  });
+
+  it("does not pause when it cannot confirm that cancelled commands stopped", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")));
+    queueSpawn({ code: 3, stderr: "commands still running" });
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).rejects.toThrow("commands still running");
+    expect(fetchCalls().some((call) => call.url.endsWith("/pause"))).toBe(false);
   });
 
   it("stops, destroys and inspects with receipts, including a PC that is already gone", async () => {

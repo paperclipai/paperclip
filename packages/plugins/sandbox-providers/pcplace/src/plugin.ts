@@ -64,6 +64,7 @@ const POLL_INTERVAL_MS = 3_000;
 const SSH_READY_TIMEOUT_MS = 180_000;
 const SSH_SIGKILL_GRACE_MS = 250;
 const DELETE_ATTEMPTS = 3;
+const CANCEL_GRACE_S = 10;
 const DELETE_RETRY_DELAY_MS = 1_000;
 // GNU timeout exits 124 when the deadline stops the command, and 137 when the -k grace period kills it.
 const REMOTE_TIMEOUT_EXIT_CODE = 124;
@@ -413,14 +414,15 @@ async function runSshCommand(
   config: PcPlaceDriverConfig,
   pc: Pick<PcRecord, "name" | "sshHost" | "sshPort">,
   remoteCommand: string,
-  options: { stdin?: string; timeoutMs?: number } = {},
+  options: { stdin?: string; timeoutMs?: number; remoteTimeout?: boolean } = {},
 ): Promise<SshExecutionResult> {
   const timeoutMs = options.timeoutMs ?? config.timeoutMs;
   const identity = await prepareSshIdentity(config);
   try {
-    if (!(timeoutMs > 0)) {
+    if (!(timeoutMs > 0) || options.remoteTimeout === false) {
       return await runProcess("ssh", buildSshArgs(config, pc, remoteCommand, identity.sshIdentityFile), {
         stdin: options.stdin,
+        timeoutMs: timeoutMs > 0 ? timeoutMs : undefined,
       });
     }
     // Closing the SSH connection does not stop a remote command that runs without a TTY. GNU timeout on
@@ -588,18 +590,50 @@ export async function destroyPcConfirmed(
   return { providerLeaseId: name, state: "destroyed" };
 }
 
-// Before a cancelled run pauses a reused PC, stop the commands this plugin started. Each runs under
-// "timeout -k 5 <seconds>" (remoteTimeoutCommand), and GNU timeout passes SIGTERM to its process group.
+// Before a cancelled run pauses a PC, stop the commands this plugin started, and confirm they exited. Each
+// runs under "timeout -k 5 <seconds>" (remoteTimeoutCommand), and GNU timeout passes SIGTERM to its process
+// group. After a grace period the rest get SIGKILL. A command that is still there makes this throw, so the
+// PC is not paused with the command frozen in it. This script runs without the timeout wrapper, so it does
+// not match its own pattern.
+export function stopActiveCommandsScript(): string {
+  const pattern = shellQuote(`^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `);
+  const graceTicks = CANCEL_GRACE_S * 2;
+  return [
+    `p=${pattern}`,
+    `pkill -TERM -u ${SSH_USER} -f "$p" || exit 0`,
+    `i=0; while pgrep -u ${SSH_USER} -f "$p" >/dev/null && [ "$i" -lt ${graceTicks} ]; do sleep 0.5; i=$((i+1)); done`,
+    `pgrep -u ${SSH_USER} -f "$p" >/dev/null || exit 0`,
+    `pkill -KILL -u ${SSH_USER} -f "$p"`,
+    `sleep 1`,
+    `pgrep -u ${SSH_USER} -f "$p" >/dev/null && { echo "commands still running" >&2; exit 3; }`,
+    `exit 0`,
+  ].join("\n");
+}
+
 async function stopActiveCommands(config: PcPlaceDriverConfig, name: string): Promise<void> {
   const pc = await lookupPc(config, name);
   if (!pc || pc.state !== "running" || !pc.sshHost || !pc.sshPort) return;
-  const pattern = `^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `;
-  const result = await runSshCommand(config, pc, `pkill -TERM -u ${SSH_USER} -f ${shellQuote(pattern)}; true`, {
-    timeoutMs: 30_000,
+  const result = await runSshCommand(config, pc, `sh -c ${shellQuote(stopActiveCommandsScript())}`, {
+    timeoutMs: (CANCEL_GRACE_S + 30) * 1000,
+    remoteTimeout: false,
   });
-  if (result.exitCode !== 0 && !result.timedOut) {
-    throw new Error(formatSshFailure("stop active commands on", name, result));
+  if (result.timedOut || result.exitCode !== 0) {
+    throw new Error(
+      result.timedOut
+        ? `Could not confirm that the commands on PC Place PC ${name} stopped: SSH timed out.`
+        : formatSshFailure("stop active commands on", name, result),
+    );
   }
+}
+
+// Stops a PC for a cancelled or retained lease: when asked, the plugin's commands first, then a confirmed pause.
+async function stopLease(
+  config: PcPlaceDriverConfig,
+  name: string,
+  cancelActiveWork: boolean | undefined,
+): Promise<PluginEnvironmentTerminationReceipt> {
+  if (cancelActiveWork) await stopActiveCommands(config, name);
+  return await stopPcConfirmed(config, name);
 }
 
 function leasePc(params: {
@@ -729,12 +763,8 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = parseDriverConfig(params.config);
-    if (params.resourceDisposition === "stop_and_retain") {
-      return await stopPcConfirmed(config, params.providerLeaseId);
-    }
-    if (config.reuseLease) {
-      if (params.cancelActiveWork) await stopActiveCommands(config, params.providerLeaseId);
-      return await stopPcConfirmed(config, params.providerLeaseId);
+    if (params.resourceDisposition === "stop_and_retain" || config.reuseLease) {
+      return await stopLease(config, params.providerLeaseId, params.cancelActiveWork);
     }
     return await destroyPcConfirmed(config, params.providerLeaseId);
   },
@@ -744,7 +774,7 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentTerminationReceipt> {
     if (!params.providerLeaseId) throw new Error("No provider lease ID available to stop.");
     const config = parseDriverConfig(params.config);
-    return await stopPcConfirmed(config, params.providerLeaseId);
+    return await stopLease(config, params.providerLeaseId, params.cancelActiveWork);
   },
 
   async onEnvironmentDestroyLease(
