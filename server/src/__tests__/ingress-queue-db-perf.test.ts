@@ -138,6 +138,18 @@ describe("GET /health parallel query execution and auth redaction", () => {
 describe.skipIf(!support.supported)("native_run_finalizations partial indexes and conversation projectId propagation", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  const createdCompanyIds: string[] = [];
+
+  async function cleanupCompanyData(companyId: string) {
+    await db.execute(sql`DELETE FROM native_run_finalizations WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM issue_comments WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM heartbeat_runs WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM agent_wakeup_requests WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM issues WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM projects WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM agents WHERE company_id = ${companyId}::uuid`);
+    await db.execute(sql`DELETE FROM companies WHERE id = ${companyId}::uuid`);
+  }
 
   beforeAll(async () => {
     if (externalDatabaseUrl) await applyPendingMigrations(externalDatabaseUrl);
@@ -148,16 +160,24 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await database?.cleanup();
+    try {
+      for (const companyId of createdCompanyIds) {
+        await cleanupCompanyData(companyId).catch(() => {});
+      }
+    } finally {
+      await db?.$client.end();
+      await database?.cleanup();
+    }
   });
 
   it("uses partial indexes for nativeRestartRecoverySummary and controller-instance-lease probes", async () => {
     const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
     const agentId = randomUUID();
     const issueId = randomUUID();
     const activeBootId = randomUUID();
     const activeLeaseOwner = `native-executor:${randomUUID()}`;
+    const baselineSummary = await nativeRestartRecoverySummary(db);
 
     await db.insert(companies).values({
       id: companyId,
@@ -222,7 +242,8 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     const { result: summary, queries: summaryQueries } = await captureClientQueries(db, () =>
       nativeRestartRecoverySummary(db),
     );
-    expect(summary).toEqual({ blocked: 3, awaiting_evidence: 1 });
+    expect(summary.blocked).toBe((baselineSummary.blocked ?? 0) + 3);
+    expect(summary.awaiting_evidence).toBe((baselineSummary.awaiting_evidence ?? 0) + 1);
     const summaryQuery = summaryQueries.find((q) => q.query.includes("native_run_finalizations"));
     expect(summaryQuery).toBeDefined();
     const summaryPlan = await explainGenericPlan(db, summaryQuery!);
@@ -248,6 +269,7 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
 
   it("propagates projectId in deliverConversationComments contextSnapshot", async () => {
     const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
     const projectId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -323,8 +345,9 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     expect(wake?.idempotencyKey).toMatch(/^conversation-comment:/);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("deduplicates agent, invokability, dependency readiness, and issue lock updates during queued run claim", async () => {
+  it("deduplicates agent, invokability, and issue lock updates while keeping dependency checks fresh at claim time", async () => {
     const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
     const agentId = randomUUID();
     const issueId = randomUUID();
     const wakeId = randomUUID();
@@ -414,8 +437,8 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     expect(deps.getAgent).toHaveBeenCalledTimes(1);
     // 2. Invokability evaluated from the single listCompanyAgentOrgRows call, not a redundant getAgentInvokability call.
     expect(deps.getAgentInvokability).toHaveBeenCalledTimes(0);
-    // 3. Dependency readiness fetched once for the batch and reused inside claimQueuedRun.
-    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);
+    // 3. Dependency readiness is checked fresh at claim time (once for batch ordering, once in claimQueuedRun).
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
     // 4. Issue execution lock stamped once inside the claim transaction (no redundant post-claim UPDATE issues).
     const issueUpdates = queries.filter((q) => /^\s*update\s+"issues"\s+set/i.test(q.query));
     expect(issueUpdates.length).toBeLessThanOrEqual(1);

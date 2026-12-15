@@ -2017,11 +2017,7 @@ export function heartbeatService(
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
-    const [schedulingSuppression, initialRun] = await Promise.all([
-      getSchedulingSuppression(),
-      getRun(runId),
-    ]);
-    if (schedulingSuppression.suppressed) {
+    if ((await getSchedulingSuppression()).suppressed) {
       try {
         await releaseRunClaimedJustBeforeSuppression(runId);
       } catch (err) {
@@ -2037,7 +2033,7 @@ export function heartbeatService(
     let legacyLocalAdapterEntered = false;
     let legacyPreparationFailedBeforeDispatch = false;
     let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
-    let run = initialRun;
+    let run = await getRun(runId);
     if (!run) return;
     if (run.status !== "queued" && run.status !== "running") return;
 

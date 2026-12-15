@@ -1026,10 +1026,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     slots?: { full: boolean },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
-      dependencyReadiness?: Map<
-        string,
-        Awaited<ReturnType<typeof issuesSvc.getDependencyReadiness>>
-      >;
     },
   ) {
     if (run.status !== "queued") return run;
@@ -1113,19 +1109,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? Promise.resolve(evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents))
         : getAgentInvokability(agent);
 
-    // Prefetch all independent read-only admission checks in parallel, then
-    // evaluate gates and side-effecting cancellations in their exact order.
+    // Batch 1: prefetch independent read-only agent & budget checks in parallel,
+    // then evaluate gates and cancellations in their exact order before running
+    // issue-level gates.
     const [
       slackMentionAllowed,
       invokability,
       externalBotAllowed,
       budgetBlock,
       dailyCapBlock,
-      settlingOwner,
-      cleanupBlock,
-      activePauseHold,
-      dependencyReadiness,
-      issueContext,
     ] = await Promise.all([
       !run.startedAt ? slackMentionAllowsRunStart(db, run) : Promise.resolve(true),
       invokabilityPromise,
@@ -1140,37 +1132,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             checkCostCap: true,
           })
         : Promise.resolve(null),
-      issueId && activeRunExecutions.size > 0
-        ? db
-            .select({ id: heartbeatRuns.id })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.companyId, run.companyId),
-                or(
-                  eq(heartbeatRuns.agentId, run.agentId),
-                  inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
-                ),
-                eq(heartbeatRuns.runtimeMode, "native"),
-                inArray(heartbeatRuns.id, [...activeRunExecutions]),
-                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null)
-        : Promise.resolve(null),
-      issueId && !run.startedAt && agent?.adapterType === "paperclip_runner"
-        ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId })
-        : Promise.resolve(null),
-      issueId
-        ? treeControlSvc.getActivePauseHoldGate(run.companyId, issueId)
-        : Promise.resolve(null),
-      issueId
-        ? prefetched?.dependencyReadiness?.has(issueId)
-          ? Promise.resolve(prefetched.dependencyReadiness)
-          : issuesSvc.listDependencyReadiness(run.companyId, [issueId])
-        : Promise.resolve(null),
-      issueId ? getIssueExecutionContext(run.companyId, issueId) : Promise.resolve(null),
     ]);
 
     // Claim is the first execution boundary. startedAt survives same-run
@@ -1291,6 +1252,44 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
     }
+
+    // Batch 2: prefetch independent issue-level checks fresh at claim time so
+    // blockers added during an earlier candidate's claim are always observed.
+    const [
+      settlingOwner,
+      cleanupBlock,
+      activePauseHold,
+      dependencyReadiness,
+      issueContext,
+    ] = issueId
+      ? await Promise.all([
+          activeRunExecutions.size > 0
+            ? db
+                .select({ id: heartbeatRuns.id })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.companyId, run.companyId),
+                    or(
+                      eq(heartbeatRuns.agentId, run.agentId),
+                      inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+                    ),
+                    eq(heartbeatRuns.runtimeMode, "native"),
+                    inArray(heartbeatRuns.id, [...activeRunExecutions]),
+                    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+                  ),
+                )
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          !run.startedAt && agent.adapterType === "paperclip_runner"
+            ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId })
+            : Promise.resolve(null),
+          treeControlSvc.getActivePauseHoldGate(run.companyId, issueId),
+          issuesSvc.listDependencyReadiness(run.companyId, [issueId]),
+          getIssueExecutionContext(run.companyId, issueId),
+        ])
+      : [null, null, null, null, null];
 
     if (settlingOwner) {
       logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
@@ -2629,13 +2628,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Null unless this server has not read the run-start hand-over recently.
       const refreshing = refreshRunAdmission();
       if (refreshing) await refreshing;
-      if (isRunAdmissionClosed()) return [];
-      const [schedulingSuppression, cutoff, agent] = await Promise.all([
-        getSchedulingSuppression(),
+      if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
+      const [cutoff, agent] = await Promise.all([
         getWorktreeExecutionCutoff(),
         getAgent(agentId),
       ]);
-      if (schedulingSuppression.suppressed || !agent) return [];
+      if (!agent) return [];
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
       const invokability = evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents);
       if (!invokability.invokable) {
@@ -2703,7 +2701,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             deferredPostCommitEffects,
             deferredCancellations,
             slots,
-            { agent, dependencyReadiness },
+            { agent },
           );
         } catch (err) {
           await start.release();
@@ -3263,7 +3261,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       prefetchedIssueIdForPauseHold
         ? treeControlSvc.getActivePauseHoldGate(agent.companyId, prefetchedIssueIdForPauseHold)
         : Promise.resolve(null),
-      initialProjectId || !initialIssueId
+      initialIssueId && initialProjectId
         ? budgets.getInvocationBlock(agent.companyId, agentId, {
             issueId: initialIssueId,
             projectId: initialProjectId,
