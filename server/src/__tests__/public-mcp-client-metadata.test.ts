@@ -89,14 +89,16 @@ describe("assistant invitation content", () => {
     const codexSteps = mcpSetupSteps(resource, "codex").map((step) => step.text).join("\n");
     const opencodeSteps = mcpSetupSteps(resource, "opencode").map((step) => step.text).join("\n");
 
-    expect(markdown).toMatch(/pool-\*\.paperclip\.app/i);
+    expect(markdown).toContain("`https://pool-*.paperclip.app/...`");
+    expect(markdown).toContain("`https://pool-*.staging.paperclip.app/...`");
     expect(markdown).toMatch(/remove and replace/i);
     expect(claudeSteps).toContain("claude mcp remove paperclip");
     expect(claudeSteps).toMatch(/pool-\*/i);
     expect(codexSteps).toContain("codex mcp remove paperclip");
     expect(codexSteps).toMatch(/pool-\*/i);
     expect(opencodeSteps).toMatch(/pool-\*/i);
-    expect(html).toMatch(/pool-\*/i);
+    expect(html).toContain("<code>https://pool-*.paperclip.app/...</code>");
+    expect(html).toContain("<code>https://pool-*.staging.paperclip.app/...</code>");
     expect(html).toMatch(/remove and replace/i);
   });
 });
