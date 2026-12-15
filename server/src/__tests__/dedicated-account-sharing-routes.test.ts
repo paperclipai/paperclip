@@ -128,14 +128,15 @@ const support = await getEmbeddedPostgresTestSupport();
     const input = await seed();
     await share(input, "connector", [input.shared]);
     const store = createAgentGrantStore(db);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, input.connectionId));
     await store.upsertConnectAgentGrant({
-      companyId: input.companyId, connectionId: input.connectionId, subjectAgentId: input.subject,
+      companyId: input.companyId, connection: connection!, subjectAgentId: input.subject,
       credentialSecretRefs: [], actor: { actorType: "user", actorId: `${input.companyId}-connector` },
     });
     expect(await sharedWith(input.grantId)).toEqual([input.shared]);
 
     await store.upsertConnectAgentGrant({
-      companyId: input.companyId, connectionId: input.connectionId, subjectAgentId: input.subject,
+      companyId: input.companyId, connection: connection!, subjectAgentId: input.subject,
       credentialSecretRefs: [], actor: { actorType: "user", actorId: `${input.companyId}-operator` },
     });
     expect(await sharedWith(input.grantId)).toEqual([]);
