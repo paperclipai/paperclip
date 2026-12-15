@@ -37,8 +37,8 @@ const logFile = process.argv[3];
 const write = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
 const log = msg => fs.appendFileSync(logFile, JSON.stringify(msg) + '\\n');
 let currentModel = 'gemini-4-argon';
-let currentLevel = 'medium';
-let currentMode = 'default';
+let currentLevel = scenario === 'disagreeing-config' ? 'low' : 'medium';
+let currentMode = scenario === 'resume-already-plan' ? 'plan' : 'default';
 let pendingPerm = null;
 let cancelPrompt = null;
 const configOptions = () => [
@@ -128,6 +128,10 @@ rl.on('line', line => {
     return;
   }
   if (method === 'session/set_model') {
+    if (scenario === 'set-model-unsupported-same-family') {
+      write({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
     if (scenario === 'model-unconfirmed') {
       write({ jsonrpc: '2.0', id, result: {} });
       return;
@@ -146,6 +150,16 @@ rl.on('line', line => {
   if (method === 'session/set_config_option') {
     if (scenario === 'model-unconfirmed') {
       write({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+    if (scenario === 'set-model-unsupported-same-family') {
+      if (params.configId === 'model' && params.value.includes('-low')) {
+        write({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Set family and thought_level separately' } });
+        return;
+      }
+      if (params.configId === 'model') currentModel = params.value;
+      if (params.configId === 'thought_level') currentLevel = params.value;
+      write({ jsonrpc: '2.0', id, result: { configOptions: configOptions() } });
       return;
     }
     write({ jsonrpc: '2.0', id, result: { configOptions: configOptions() } });
@@ -276,7 +290,6 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       expect(rpc.map(m => m.method)).toEqual([
         "initialize",
         "session/new",
-        "session/set_model",
         "session/prompt",
         "session/set_model",
         "session/prompt",
@@ -752,5 +765,63 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     await expect(
       openAntigravityAcpRuntime(openOptions({ mode: "swarm" }), { awaitProviderOwnership: async () => undefined }),
     ).rejects.toThrow(/provider mode|ordinary/i);
+  });
+
+  it("still sends session/set_model when configOptions disagrees with models.currentModelId", async () => {
+    const { logFile, openOptions } = await makeFixture("disagreeing-config");
+    const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+    try {
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(rpc.map(m => m.method)).toEqual(["initialize", "session/new", "session/set_model"]);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("skips session/set_mode when resumed readOnly session already confirms plan mode", async () => {
+    const { cwd, logFile, stateDirectory, openOptions } = await makeFixture("resume-already-plan");
+    await writeFile(
+      join(stateDirectory, "antigravity-session.json"),
+      JSON.stringify({ sessionId: "sess-plan-1", cwd, model: "gemini-4-argon-medium", readOnly: true }),
+      "utf8",
+    );
+    const runtime = await openAntigravityAcpRuntime(
+      openOptions({
+        readOnly: true,
+        resumeIdentity: {
+          acpxRecordId: "sess-plan-1",
+          backendSessionId: "sess-plan-1",
+          agentSessionId: "sess-plan-1",
+        },
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(rpc.map(m => m.method)).toEqual(["initialize", "session/resume"]);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("skips redundant model config_option in family+level fallback when model family already matches", async () => {
+    const { logFile, openOptions } = await makeFixture("set-model-unsupported-same-family");
+    const baseOptions = openOptions();
+    const runtime = await openAntigravityAcpRuntime(
+      openOptions({
+        profile: { ...baseOptions.profile, reportedModelId: "gemini-4-argon-low" },
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      const configCalls = rpc.filter(m => m.method === "session/set_config_option");
+      expect(configCalls.map(m => [m.params.configId, m.params.value])).toEqual([
+        ["model", "gemini-4-argon-low"],
+        ["thought_level", "low"],
+      ]);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
   });
 });
