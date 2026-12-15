@@ -82,6 +82,72 @@ describePostgres("execution identity query contracts", () => {
     expect(await deliverExecutionStatuses(db, { publish: () => { throw new Error("duplicate delivery"); } })).toEqual({ scanned: 0, delivered: 0 });
   });
 
+  it("marks outbox status deliveries autoRetryScheduled only for actively recovering failed runs", async () => {
+    const f = await fixture();
+    const sameRunRetry = await run(f, { issueId: f.issueId }, f.issueId);
+    const boundedRetry = await run(f, { issueId: f.issueId });
+    const terminalFailure = await run(f, { issueId: f.issueId }, f.issueId);
+
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      nativePhase: "retryable_failure",
+      executionStatusDeliveryId: randomUUID(),
+    }).where(eq(heartbeatRuns.id, sameRunRetry.id));
+
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      resultJson: { autoRetryScheduled: true },
+      executionStatusDeliveryId: randomUUID(),
+    }).where(eq(heartbeatRuns.id, boundedRetry.id));
+
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      nativePhase: "terminal_failure",
+      executionStatusDeliveryId: randomUUID(),
+    }).where(eq(heartbeatRuns.id, terminalFailure.id));
+
+    const payloads = new Map<string, Record<string, unknown>>();
+    await deliverExecutionStatuses(db, {
+      publish: (event) => {
+        payloads.set(event.payload!.runId as string, event.payload ?? {});
+        return { ...event, id: 0, payload: event.payload ?? {}, createdAt: new Date().toISOString() };
+      },
+    });
+
+    expect(payloads.get(sameRunRetry.id)).toMatchObject({ status: "failed", autoRetryScheduled: true });
+    expect(payloads.get(boundedRetry.id)).toMatchObject({ status: "failed", autoRetryScheduled: true });
+    expect(payloads.get(terminalFailure.id)).toMatchObject({ status: "failed" });
+    expect(payloads.get(terminalFailure.id)).not.toHaveProperty("autoRetryScheduled");
+
+    // Holds delivery while autoRetryDecisionPending is fresh, then delivers after crash grace window
+    const pendingDecision = await run(f, { issueId: f.issueId });
+    const crashedDecision = await run(f, { issueId: f.issueId });
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      resultJson: { autoRetryDecisionPending: true },
+      executionStatusDeliveryId: randomUUID(),
+      updatedAt: new Date(),
+    }).where(eq(heartbeatRuns.id, pendingDecision.id));
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      resultJson: { autoRetryDecisionPending: true },
+      executionStatusDeliveryId: randomUUID(),
+      updatedAt: new Date(Date.now() - 65_000),
+    }).where(eq(heartbeatRuns.id, crashedDecision.id));
+
+    const pendingPayloads = new Map<string, Record<string, unknown>>();
+    await deliverExecutionStatuses(db, {
+      publish: (event) => {
+        pendingPayloads.set(event.payload!.runId as string, event.payload ?? {});
+        return { ...event, id: 0, payload: event.payload ?? {}, createdAt: new Date().toISOString() };
+      },
+    });
+    expect(pendingPayloads.has(pendingDecision.id)).toBe(false);
+    expect(pendingPayloads.get(crashedDecision.id)).toMatchObject({ status: "failed" });
+    const [stillPending] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, pendingDecision.id));
+    expect(stillPending?.executionStatusDeliveryId).toBeTruthy();
+  });
+
   it("treats hermes_gateway as a conversation adapter and lets Retry and board comments clear timed-out or cancelled holds", async () => {
     expect(isConversationAdapter("hermes_gateway")).toBe(true);
 

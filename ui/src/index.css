@@ -5159,6 +5159,7 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .task-filter-option [data-slot="checkbox"][data-state="checked"] { background: var(--flyout-highlight); }
 .task-filter-icon { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
 .task-filter-icon > svg { width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
+.task-filter-icon:has([data-slot="avatar"]) { width: calc(var(--spacing) * 5); height: calc(var(--spacing) * 5); }
 .task-filter-label-dot { flex-shrink: 0; width: var(--task-filter-label-dot-size); height: var(--task-filter-label-dot-size); border-radius: calc(var(--task-filter-label-dot-size) / 2); background: var(--task-filter-label-color); }
 .task-filter-search { position: relative; }
 .task-filter-search > svg { position: absolute; left: var(--task-filter-row-padding-inline); top: 50%; transform: translateY(-50%); width: var(--task-filter-search-icon-size); height: var(--task-filter-search-icon-size); color: var(--flyout-item-foreground); pointer-events: none; }

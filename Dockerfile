@@ -117,7 +117,7 @@ RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm
 # install in place, so the full install's node_modules trees go first.
 FROM deps AS prod-deps
 RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
-  && pnpm install --frozen-lockfile --prod --offline
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
 # Each workspace package's own node_modules (its links into the root store and
 # its .bin shims) comes from this install too, so no link in the production
 # image points at a dev-only package that is not there.
@@ -451,6 +451,29 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # pushes or pulls them again. The build stage writes nothing under the root
 # node_modules, so the rest of /app is copied without it.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+
+# Provider-pack binaries, transport archives, and readability check sit BEFORE
+# the per-commit /app copy so every layer below /app stays small (~373 MB
+# instead of ~2.46 GB). Docker's overlay2 graphdriver keys pulled layers by
+# chainID (parent chain + diffID), so placing ~2.08 GB of unchanged
+# provider-pack layers after /app forced every `docker pull` (both the CI PID 1
+# probe and staging/production deploys) to re-download and re-extract them and
+# forced BuildKit to materialize the 2.18 GB runner-provider-pack stage on
+# every commit.
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
+COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
+COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
+# Managed deployments can remap node's UID at startup. This immutable pack
+# contains public code and integrity metadata, never credentials; it must remain
+# readable afterward. The Runner build grants a+rX, and every copy up to this
+# COPY preserves modes.
+# Keep it root-owned and verify access as an unrelated unprivileged UID.
+RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
+    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/opt/paperclip-runner/provider-pack"; const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK);'; \
+  fi
+ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
+
 COPY --chown=node:node --exclude=node_modules --exclude=**/node_modules --from=build /app /app
 COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
 COPY --chown=node:node --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
@@ -466,13 +489,6 @@ RUN cd /app && sh -c "$(node -p 'require("/app/package.json").scripts.paperclipa
 RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
   if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
 
-# Large provider binaries and their stable transport archives first, linked so
-# neither layer depends on the per-commit /app layer above; then the small
-# per-commit remainder of the pack and its transport overlay/receipt.
-COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
-COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
 RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
@@ -480,15 +496,6 @@ RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote
   && node scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
   && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
   && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
-# Managed deployments can remap node's UID at startup. This immutable pack
-# contains public code and integrity metadata, never credentials; it must remain
-# readable afterward. The Runner build grants a+rX, and every copy up to this
-# COPY preserves modes.
-# Keep it root-owned and verify access as an unrelated unprivileged UID.
-RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
-    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/opt/paperclip-runner/provider-pack"; const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK);'; \
-  fi
-ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
 # Declare per-build metadata after the stable RUN layers. Docker includes
 # in-scope ARG values in a RUN's environment even when its command does not

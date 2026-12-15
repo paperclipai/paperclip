@@ -8167,7 +8167,9 @@ export function agentRoutes(
       const issue = await timing.time("issue_lookup", () => getAccessibleResource(
         req,
         res,
-        identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
+        typeof issueSvc.getRunPresenceContextByRef === "function"
+          ? issueSvc.getRunPresenceContextByRef(rawId)
+          : identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
         "Issue not found",
       ));
       if (!issue) return;
@@ -8197,7 +8199,9 @@ export function agentRoutes(
     const issue = await getAccessibleResource(
       req,
       res,
-      identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
+      typeof issueSvc.getRunPresenceContextByRef === "function"
+        ? issueSvc.getRunPresenceContextByRef(rawId)
+        : identifier ? issueSvc.getByIdentifier(identifier) : issueSvc.getById(rawId),
       "Issue not found",
     );
     if (!issue) return;
