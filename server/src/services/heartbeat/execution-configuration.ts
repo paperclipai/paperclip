@@ -393,15 +393,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         return null;
       })
     : Promise.resolve(null);
-  let mcpSkillsPreparation!: Promise<Awaited<ReturnType<typeof resolveMcpConnectionSkillsForRun>>>;
-  const [preparedAiRuntime, preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity] = await withToolDiscoveryScope(
+  const [preparedAiRuntime, preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity, preparedMcpSkills, preparedMcpAppContext] = await withToolDiscoveryScope(
     db,
     { companyId: agent.companyId, agentId: agent.id, runId: run.id },
     () => withSlackPreparationScope(
       db,
       { companyId: agent.companyId, agentId: agent.id, runId: run.id },
       () => {
-        mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
+        const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
           : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
             .catch((error) => {
               logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
@@ -420,6 +419,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           assignmentsPreparation,
           assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
           agentIdentityPreparation,
+          mcpSkillsPreparation,
+          mcpAppContextPreparation,
         ]);
       },
     ),
@@ -427,7 +428,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
   if (preparedAiRuntime.status === "rejected") {
     const error = preparedAiRuntime.reason;
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
     if (aiBinding) {
       if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
         const authorizedNonAssigneeWake =
@@ -463,7 +463,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       managedAiRuntime.sessionIdentity,
       managedAiRuntime.identity,
     )) {
-      await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
       throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
     }
     Object.assign(resolvedConfig, managedAiRuntime.config);
@@ -485,12 +484,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     resolvedConfig.model = cloudTrialRuntime.defaultModel;
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     identityRedactor.addSecretValues(cloudTrialRuntime.secretValues);
-  }
-  if (storedVersionsInvalid) {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
-    throw new ConfigurationIncompleteFailure("The saved skill selection is incomplete. Recover its exact versions before retrying.", {
-      configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
-    });
   }
   if (pendingSkillSnapshotPatch) {
     Object.assign(context, pendingSkillSnapshotPatch);
@@ -524,8 +517,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   if (postWaveUpdates.length > 0) {
     await Promise.all(postWaveUpdates);
   }
+  if (storedVersionsInvalid) {
+    throw new ConfigurationIncompleteFailure("The saved skill selection is incomplete. Recover its exact versions before retrying.", {
+      configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
+    });
+  }
   if (preparedSkills.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
     const err = preparedSkills.reason;
     if (err instanceof ConfigurationIncompleteFailure && typeof err.resultJson?.configurationIncomplete === "object" && err.resultJson.configurationIncomplete !== null) {
       const info = err.resultJson.configurationIncomplete as Record<string, unknown>;
@@ -537,15 +534,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     throw err;
   }
   if (preparedAssignments.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
     throw preparedAssignments.reason;
   }
   if (preparedInstructions.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
     throw preparedInstructions.reason;
   }
   if (preparedAgentIdentity.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
     throw preparedAgentIdentity.reason;
   }
   if (aiRuntimeOutcome?.kind === "managed") {
@@ -572,7 +566,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   });
   const connectorAssignments = preparedAssignments.value;
   const appliedConnectorSkills = await time("configuration_connector_skills", () => applyConnectorSkills(skillDeliveryConfig, runtimeSkillEntries, connectorAssignments));
-  const mcpSkills = await mcpSkillsPreparation;
+  const mcpSkills = preparedMcpSkills.status === "fulfilled" ? preparedMcpSkills.value : null;
   if (mcpSkills?.skipped.length) {
     await appendRunEvent(run, { eventType: "skills.mcp_unavailable", stream: "system", level: "warn",
       message: mcpSkills.skipped.map(({ skillName, appName, reason }) => skillName ? `Skill "${skillName}" from ${appName} was not loaded: ${reason}` : reason).join("\n"),
@@ -589,7 +583,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   context.paperclipWake = {
     ...parseObject(context.paperclipWake),
     connectorSkillInstructions: connectorDelivery.instructions,
-    mcpAppContext: await mcpAppContextPreparation,
+    mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value,
