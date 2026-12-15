@@ -213,6 +213,15 @@ export async function openAntigravityAcpRuntime(
   }
 
   options.assertWorkspaceHeld?.();
+  const bootStartedAtMs = performance.now();
+  const emitBootSpan = (name: string, startedAtMs: number) => {
+    options.onBootstrapSpan?.({
+      name,
+      startOffsetMs: Math.max(0, startedAtMs - bootStartedAtMs),
+      durationMs: Math.max(0, performance.now() - startedAtMs),
+    });
+  };
+  const spawnStartedAtMs = performance.now();
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
@@ -297,7 +306,9 @@ export async function openAntigravityAcpRuntime(
   const hasApiKey = typeof options.launchEnvironment.GEMINI_API_KEY === "string" && options.launchEnvironment.GEMINI_API_KEY.trim().length > 0;
   try {
     await (dependencies.awaitProviderOwnership ?? awaitVerifiedAcpxProviderOwnership)(child);
+    emitBootSpan("acpx.spawn", spawnStartedAtMs);
     options.signal?.throwIfAborted();
+    const initializeStartedAtMs = performance.now();
     const initialized = await connection.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
@@ -316,7 +327,9 @@ export async function openAntigravityAcpRuntime(
       await connection.request("authenticate", { methodId: "gemini-api-key" }, requestTimeoutMs);
       options.signal?.throwIfAborted();
     }
+    emitBootSpan("acpx.initialize", initializeStartedAtMs);
 
+    const sessionOpenStartedAtMs = performance.now();
     const sessionMeta = options.systemInstructions
       ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
       : undefined;
@@ -394,6 +407,7 @@ export async function openAntigravityAcpRuntime(
       model: currentModel,
       readOnly: options.readOnly === true,
     }).catch(() => undefined);
+    emitBootSpan("acpx.session_open", sessionOpenStartedAtMs);
   } catch (error) {
     options.signal?.removeEventListener("abort", abortAdmission);
     const cleanup = retire();
