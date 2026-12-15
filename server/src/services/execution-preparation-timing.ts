@@ -127,6 +127,7 @@ export type ExecutionPhase =
   | "execution.usage" | "execution.native_finalize"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
   | "environment.acquire.resolve_environment" | "environment.acquire.reusable_lease_probe" | "environment.acquire.lease" | "environment.acquire.activity_log" | "environment.acquire.resolve_transport"
+  | "environment.acquire.config" | "environment.acquire.resume_rpc" | "environment.acquire.create_rpc" | "environment.acquire.db_record"
   | "environment.realize.remote_target" | "environment.realize.remote_prepare" | "environment.realize.remote_persist"
   | "environment.realize.supports_tasks" | "environment.realize.lease_metadata_pre" | "environment.realize.driver_realize" | "environment.realize.provision" | "environment.realize.persist_metadata" | "environment.realize.resolve_target"
   | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"

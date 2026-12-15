@@ -114,6 +114,7 @@ describe("the filter over every answer to a support session", () => {
   const answer = { tasks: [{ waitsOn: [{ recovery: { cause: "stranded", nextAction: text, resolutionNote: text, evidence: { summary: text } } }] }],
     blocker: { cause: "failed", nextAction: text, runError: text }, execution: { phase: "failed", nextAction: text },
     goal: { objective: text, lastReason: text, status: "active" }, session: { id: "s", goalJson: { objective: text }, lastError: text },
+    test: { outputSnapshot: text, outputBody: text, error: text, status: "succeeded" },
     agent: { adapterType: "process", errorReason: text }, handoff: { detectedProgressSummary: text },
     run: { id: "run", status: "failed", resultJson: { summary: text }, stdoutExcerpt: text, error: text } };
   const noLookup = { select: () => { throw new Error("looked up"); } } as never;
