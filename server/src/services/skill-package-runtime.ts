@@ -107,7 +107,7 @@ export function skillPackageRuntime(db: Db) {
           await fs.chmod(target, file.executable ? 0o555 : 0o444);
         }
         if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
-        if (await publishSkillDirectoryAtomically(staging, directory, () => verifySkillPackageDirectory(directory, files))) {
+        if (await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, files))) {
           relocateSkillPackageVerification(staging, directory, files);
         }
         return directory;

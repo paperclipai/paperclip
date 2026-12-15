@@ -1080,4 +1080,30 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       }
     } finally { release(); await Promise.allSettled([...occupied, ...herd]); }
   });
+
+  it("trims obsolete package cache directories after releasing the outer shared lock on runtime fills", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    await fs.mkdir(paths.parent, { recursive: true });
+    // Seed 65 obsolete orphan package directories (> MAX_PACKAGES = 64) with old mtimes.
+    const orphans = Array.from({ length: 65 }, () => randomUUID());
+    const oldTime = new Date(Date.now() - 60 * 60_000);
+    for (const orphanId of orphans) {
+      const dir = path.join(paths.parent, orphanId);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.utimes(dir, oldTime, oldTime);
+    }
+
+    // Runtime fill acquires the shared lock via withPackage, materializes f.id,
+    // and defers trimSkillPackageCache until the outer shared lock releases.
+    const entries = await f.resolve();
+    expect(entries.map(entry => entry.sourceStatus)).toEqual(["available", "available"]);
+
+    // Verify that deferred trimming actually acquired the exclusive lock and removed
+    // obsolete directories (trim removes up to 2 per cold fill).
+    const remaining = (await fs.readdir(paths.parent)).filter(name => /^[a-f0-9-]{36}$/i.test(name));
+    expect(remaining).toContain(f.id);
+    expect(remaining.length).toBeLessThan(66);
+  });
 });

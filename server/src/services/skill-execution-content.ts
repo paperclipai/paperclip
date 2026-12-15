@@ -42,7 +42,7 @@ export function skillExecutionContent(db: Db, options: { actor?: AuthorizationAc
             await fs.writeFile(target, skillFileBytes(file), { mode: file.executable ? 0o555 : 0o444 });
           }
           if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Skill delivery verification failed");
-          await publishSkillDirectoryAtomically(staging, directory, () => verifySkillPackageDirectory(directory, manifest.files));
+          await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, manifest.files));
           return directory;
         } finally { await fs.rm(staging, { recursive: true, force: true }); }
       });

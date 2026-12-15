@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
-import { SkillCacheBusy, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { publishSkillDirectoryAtomically, SkillCacheBusy, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 
 import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -646,5 +646,43 @@ describePostgres("immutable skill version cache", () => {
     await exclusiveHolder;
     await sharedWaiter;
     expect(sharedAcquired).toBe(true);
+  });
+
+  it("serializes concurrent corrupt-directory repair and never moves a freshly repaired valid directory", async () => {
+    const parent = await fs.mkdtemp(path.join(home, "repair-race-"));
+    const target = path.join(parent, "target");
+    const stagingA = path.join(parent, ".staging-a");
+    const stagingB = path.join(parent, ".staging-b");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "corrupt");
+    await fs.mkdir(stagingA);
+    await fs.writeFile(path.join(stagingA, "SKILL.md"), "valid-repaired-content");
+    await fs.mkdir(stagingB);
+    await fs.writeFile(path.join(stagingB, "SKILL.md"), "valid-repaired-content");
+
+    // Force both publishers to observe the initial corrupt target before either
+    // enters the serialized repair lock.
+    let initialChecks = 0;
+    const bothSawCorrupt = Promise.withResolvers<void>();
+    const verify = async () => {
+      const content = await fs.readFile(path.join(target, "SKILL.md"), "utf8").catch(() => "");
+      if (content !== "valid-repaired-content") {
+        initialChecks += 1;
+        if (initialChecks === 2) bothSawCorrupt.resolve();
+        if (initialChecks <= 2) await bothSawCorrupt.promise;
+        return false;
+      }
+      return true;
+    };
+
+    const [publishedA, publishedB] = await Promise.all([
+      publishSkillDirectoryAtomically(db, stagingA, target, verify),
+      publishSkillDirectoryAtomically(db, stagingB, target, verify),
+    ]);
+    // Exactly one publisher repairs the target; the delayed publisher rechecks
+    // inside the per-directory advisory lock and leaves the valid target intact.
+    expect([publishedA, publishedB].filter(Boolean)).toHaveLength(1);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
+    await fs.rm(parent, { recursive: true, force: true });
   });
 });

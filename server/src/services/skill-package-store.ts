@@ -14,7 +14,7 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
-import { ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, packageSha256,
   skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, writeSkillPackageArchive,
   type SkillPackageManifest } from "./skill-package-files.js";
@@ -388,6 +388,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
             await withSkillVersionCacheLock(cacheOwner, companyId, async () => {
               if (isSkillPackageActive(paths.directory) || flights.get(db)?.has(`files:${paths.directory}`)) return;
               const didPublish = await publishSkillDirectoryAtomically(
+                cacheOwner,
                 staging,
                 paths.directory,
                 () => verifySkillPackageDirectory(paths.directory, manifest.files),
@@ -430,7 +431,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           await restoreInto(row, manifest, staging, archivePath, signal);
           // Atomic publication under shared locks: never unlink a valid peer copy
           // out from under concurrent readers.
-          const published = await publishSkillDirectoryAtomically(staging, paths.directory, () => verifySkillPackageDirectory(paths.directory, manifest.files));
+          const published = await publishSkillDirectoryAtomically(cacheOwner, staging, paths.directory, () => verifySkillPackageDirectory(paths.directory, manifest.files));
           if (published) relocateSkillPackageVerification(staging, paths.directory, manifest.files);
           return { directory: paths.directory, created: published };
         } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archivePath, { force: true }); }
@@ -444,16 +445,27 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       const restored = await materialize(row, manifest);
       return withActiveSkillPackage(restored.directory, async () => {
         touchSkillPackage(restored.directory);
-        if (restored.created) await trimSkillPackageCache(
-          db,
-          companyId,
-          restored.directory,
-          (id, signal) => verifyDurable(companyId, id, signal).catch(() => false),
-          async remove => {
-            try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
-            catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-          },
-        );
+        if (restored.created) {
+          // Run package-cache trimming after the outermost shared lock releases
+          // so the try-only exclusive removal can actually acquire the lock
+          // when no other readers are active.
+          const runTrim = () => withDedicatedDbConnection(cacheOwner, async database => {
+            const reader = skillPackageStore(database, storage(), cacheOwner);
+            await trimSkillPackageCache(
+              database,
+              companyId,
+              restored.directory,
+              (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
+              async remove => {
+                try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
+                catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
+              },
+            );
+          }, { admitWithoutWaiting: true });
+          if (!deferAfterSkillVersionCacheLock(db, companyId, runTrim)) {
+            await runTrim();
+          }
+        }
         return consume(restored.directory, manifest);
       });
     }, false, "shared");
