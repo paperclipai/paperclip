@@ -700,11 +700,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
       and(
         not(conversationRecoveryActionPredicate()!),
         sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
-        or(sql`${issueRecoveryActions.status} in ('active', 'escalated')`, and(
-          eq(issueRecoveryActions.status, "resolved"),
-          sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-          queuedReassignmentHoldPredicate(),
-        )),
+        sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
         freshContinuationCheckDue(new Date()),
@@ -734,6 +730,24 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
       ),
     )
     .limit(limit);
+}
+
+// Give historical reassignment holds their own indexed lookup. Combining
+// resolved and active statuses prevents use of the active partial index.
+export function resolvedQueuedReassignmentDispositions(db: Db, limit: number) {
+  return db.select({ action: issueRecoveryActions }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text`,
+    )).where(and(
+      not(conversationRecoveryActionPredicate()!),
+      sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+      sql`${issueRecoveryActions.status} = 'resolved'`,
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+      freshContinuationCheckDue(new Date()),
+      queuedReassignmentHoldPredicate(),
+    )).orderBy(asc(issueRecoveryActions.id)).limit(limit);
 }
 
 export function obsoleteExecutionConversationHold() {
@@ -794,7 +808,12 @@ export async function settleUnrecoverableExecutions(
   });
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
-  const candidates = await unresolvedExecutionDispositions(db, 25);
+  const limit = 25;
+  const [active, reassigned] = await Promise.all([
+    unresolvedExecutionDispositions(db, limit),
+    resolvedQueuedReassignmentDispositions(db, Math.floor(limit / 2)),
+  ]);
+  const candidates = [...active.slice(0, limit - reassigned.length), ...reassigned];
   for (const { action: candidate } of candidates) {
     const runId = candidate.evidence.runId;
     if (typeof runId !== "string") continue;
@@ -861,6 +880,9 @@ export async function settleUnrecoverableExecutions(
             .where(and(eq(issueRecoveryActions.id, action.id), queuedReassignmentHoldPredicate()));
           if (verified && (["active", "escalated"].includes(action.status)
             || (action.status === "resolved" && parseObject(action.evidence.automaticRecovery).replay === "blocked"))) {
+            await notifyDeferredWakesForIssue(tx, { companyId: task.companyId, issueId: task.id });
+            await notifyIssueRecovery(tx, { companyId: task.companyId, issueId: task.id });
+            await notifyNativeStatusReassessment(tx, { companyId: task.companyId, issueId: task.id });
             await tx.update(issueRecoveryActions).set({
               status: "resolved", outcome: "false_positive", resolvedAt: now, updatedAt: now,
               resolutionNote: "The queued run was cancelled before it started. No action was performed.",
@@ -875,9 +897,6 @@ export async function settleUnrecoverableExecutions(
               actorId: "execution-recovery", entityType: "issue", entityId: task.id, runId: run.id,
               action: "issue.execution_recovery_settled",
               details: { recoveryActionId: action.id, outcome: "not_performed", replayAuthorized: false } });
-            await notifyDeferredWakesForIssue(tx, { companyId: task.companyId, issueId: task.id });
-            await notifyIssueRecovery(tx, { companyId: task.companyId, issueId: task.id });
-            await notifyNativeStatusReassessment(tx, { companyId: task.companyId, issueId: task.id });
             return;
           }
         }
