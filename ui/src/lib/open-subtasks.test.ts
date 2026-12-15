@@ -39,3 +39,13 @@ it("classifies each of 5,000 direct children once", () => {
   expect(openSubtasks(parent, rows)).toHaveLength(size / 2);
   expect(reads).toBe(size);
 });
+
+it("puts agent reviews and blockers ahead of a full page of ordinary work", () => {
+  const work = { ...child, status: "in_progress" as const };
+  const review = { ...work, displayStatus: "in_review" as const };
+  const blocker = { ...work, displayStatus: "blocked" as const };
+  const completed = { ...review, status: "done" as const };
+  const ordinary = Array.from({ length: 10 }, () => ({ ...work }));
+  expect(openSubtasks(parent, [...ordinary, blocker, completed, review]))
+    .toEqual([review, blocker, ...ordinary]);
+});
