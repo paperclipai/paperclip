@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { AcpxPrivateSnapshot } from "./private-snapshot.js";
@@ -525,80 +525,10 @@ async function writeAll(output: FileHandle, chunk: Buffer, offset: number): Prom
   }
 }
 
-const REFLINK_FALLBACK_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL", "ENOSYS", "EPERM"]);
-const NATIVE_REFLINK_MIN_BYTES = 256 * 1024;
-
-async function tryReflinkVerifiedEntry(
-  sourcePath: string,
-  sourceHandle: FileHandle,
-  before: FileIdentity,
-  entry: NativeAcpxDistributionEntry,
-  targetPath: string,
-  reflinkState: { supported: boolean },
-  signal?: AbortSignal,
-): Promise<{ source: FileIdentity; target: FileIdentity } | null> {
-  if (!reflinkState.supported || entry.size < NATIVE_REFLINK_MIN_BYTES) return null;
-  try {
-    await copyFile(sourcePath, targetPath, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code && REFLINK_FALLBACK_CODES.has(code)) {
-      reflinkState.supported = false;
-      return null;
-    }
-    throw error;
-  }
-  const targetHandle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    await targetHandle.chmod(entry.executable ? 0o500 : 0o400);
-    const targetBefore = await targetHandle.stat({ bigint: true });
-    if (!targetBefore.isFile() || targetBefore.nlink !== 1n || targetBefore.size !== BigInt(entry.size)) {
-      throw new Error("Native ACPX closure file identity is invalid");
-    }
-    const digest = createHash("sha256");
-    if (entry.size > 0) {
-      const chunkCapacity = Math.min(entry.size, NATIVE_COPY_CHUNK_BYTES);
-      let currentBuffer = Buffer.allocUnsafe(chunkCapacity);
-      let nextBuffer = entry.size > NATIVE_COPY_CHUNK_BYTES ? Buffer.allocUnsafe(chunkCapacity) : undefined;
-      let offset = 0;
-      let readResult = await targetHandle.read(currentBuffer, 0, Math.min(chunkCapacity, entry.size), 0);
-      while (offset < entry.size) {
-        signal?.throwIfAborted();
-        if (readResult.bytesRead === 0) throw new Error("Native ACPX closure file ended during snapshot");
-        const chunk = currentBuffer.subarray(0, readResult.bytesRead);
-        const nextOffset = offset + readResult.bytesRead;
-        const hasMore = nextOffset < entry.size;
-        const nextReadPromise = hasMore && nextBuffer !== undefined
-          ? targetHandle.read(nextBuffer, 0, Math.min(chunkCapacity, entry.size - nextOffset), nextOffset)
-          : undefined;
-        digest.update(chunk);
-        if (nextReadPromise !== undefined) {
-          readResult = await nextReadPromise;
-          const swapped = currentBuffer;
-          currentBuffer = nextBuffer!;
-          nextBuffer = swapped;
-        } else if (hasMore) {
-          readResult = await targetHandle.read(currentBuffer, 0, Math.min(chunkCapacity, entry.size - nextOffset), nextOffset);
-        }
-        offset = nextOffset;
-      }
-    }
-    const targetAfter = await targetHandle.stat({ bigint: true });
-    if (
-      !same(targetBefore, targetAfter)
-      || !same(before, await sourceHandle.stat({ bigint: true }))
-      || !same(before, await lstat(sourcePath, { bigint: true }))
-      || await realpath(sourcePath) !== sourcePath
-    ) {
-      throw new Error("Native ACPX closure file changed while read");
-    }
-    if (digest.digest("hex") !== entry.sha256) {
-      throw new Error(`Native ACPX closure file digest mismatch: ${entry.path}`);
-    }
-    return { source: before, target: targetAfter };
-  } finally {
-    await targetHandle.close();
-  }
+async function awaitAllSettledOrThrow(operations: ReadonlyArray<Promise<unknown>>): Promise<void> {
+  const results = await Promise.allSettled(operations);
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (rejected !== undefined) throw rejected.reason;
 }
 
 async function streamNativeEntry(
@@ -606,7 +536,6 @@ async function streamNativeEntry(
   entry: NativeAcpxDistributionEntry,
   target: string | null,
   signal?: AbortSignal,
-  reflinkState: { supported: boolean } = { supported: true },
 ): Promise<{ source: FileIdentity; target: FileIdentity | null }> {
   signal?.throwIfAborted();
   if (await realpath(path) !== path) throw new Error("Native ACPX closure contains a symbolic link");
@@ -615,10 +544,6 @@ async function streamNativeEntry(
   try {
     const before = await file.stat({ bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(entry.size) || Boolean(before.mode & 0o111n) !== entry.executable) throw new Error("Native ACPX closure file identity is invalid");
-    if (target !== null) {
-      const reflinked = await tryReflinkVerifiedEntry(path, file, before, entry, target, reflinkState, signal);
-      if (reflinked !== null) return reflinked;
-    }
     const digest = createHash("sha256");
     const chunkCapacity = Math.min(entry.size, NATIVE_COPY_CHUNK_BYTES);
     let currentBuffer = Buffer.allocUnsafe(chunkCapacity);
@@ -770,8 +695,7 @@ async function materializeVerifiedStore(source: string, storeRoot: string, store
         signal?.throwIfAborted();
         await boundedEach([...parentLevels.get(depth)!].sort(), NATIVE_DIRECTORY_CONCURRENCY, path => mkdir(path, { mode: 0o700 }).then(() => undefined));
       }
-      const reflinkState = { supported: true };
-      return await streamNativeEntries(entries, entry => streamNativeEntry(entryPath(source, entry), entry, entryPath(packageRoot, entry), signal, reflinkState), signal);
+      return await streamNativeEntries(entries, entry => streamNativeEntry(entryPath(source, entry), entry, entryPath(packageRoot, entry), signal), signal);
     });
     signal?.throwIfAborted();
     // Pinned entrypoints that start their own Node child (Pi's pi-entry.cjs)
@@ -841,7 +765,7 @@ async function createNativeLaunch(input: NativeAcpxDistributionInput, entries: N
   };
   let commandDirectory: FileHandle | undefined;
   try {
-    await Promise.all([
+    await awaitAllSettledOrThrow([
       mkdir(launchRoot, { mode: 0o700 }),
       ...(input.isolatedCacheEnvironmentName ? [mkdir(cacheRoot, { mode: 0o700 })] : []),
     ]);
@@ -878,7 +802,7 @@ async function createNativeLaunch(input: NativeAcpxDistributionInput, entries: N
     const manifest = Buffer.from(JSON.stringify({ roots: [launchRoot], executable: null, digests }));
     const manifestPath = join(privateRoot, "manifest.json");
     pendingWrites.push({ path: manifestPath, data: manifest });
-    await Promise.all(pendingWrites.map(({ path, data }) => writeFile(path, data, { mode: 0o400, flag: "wx" })));
+    await awaitAllSettledOrThrow(pendingWrites.map(({ path, data }) => writeFile(path, data, { mode: 0o400, flag: "wx" })));
     await boundedEach(directories, NATIVE_DIRECTORY_CONCURRENCY, path => chmod(path, 0o500));
     commandDirectory = await open(launchRoot, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
     return { commandDirectory, bootstrap, distributionRoot, snapshot: { roots: [launchRoot], executable: null, digests, handoff: { path: manifestPath, digest: sha256(manifest) }, close } };
