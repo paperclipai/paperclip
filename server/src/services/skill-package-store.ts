@@ -1,6 +1,6 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recoverSkillPackage, skillPackageRecoveryReader } from "./skill-package-recovery.js";
-import { touchSkillPackage, trimSkillPackageCache } from "./skill-package-cache.js";
+import { isSkillPackageActive, touchSkillPackage, trimSkillPackageCache, withActiveSkillPackage } from "./skill-package-cache.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -384,11 +384,19 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           const previous = await fs.mkdtemp(path.join(parent, ".verify-"));
           try {
             await withSkillVersionCacheLock(cacheOwner, companyId, async () => {
+              if (isSkillPackageActive(paths.directory) || flights.get(db)?.has(`files:${paths.directory}`)) return;
               let moved = false;
               try { await fs.rename(paths.directory, previous); moved = true; }
               catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
               try { await fs.rename(staging, paths.directory); }
-              catch (error) { if (moved) await fs.rename(previous, paths.directory); throw error; }
+              catch (error) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (moved) {
+                  await fs.rename(previous, paths.directory).catch(() => undefined);
+                }
+                if (code === "ENOTEMPTY" || code === "EEXIST" || code === "EACCES") return;
+                throw error;
+              }
               relocateSkillPackageVerification(staging, paths.directory, manifest.files);
               touchSkillPackage(paths.directory);
               published = true;
@@ -437,10 +445,12 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const manifest = await manifestFor(row);
     return withSkillVersionCacheLock(db, companyId, async () => {
       const restored = await materialize(row, manifest);
-      touchSkillPackage(restored.directory);
-      if (restored.created) await trimSkillPackageCache(db, companyId, restored.directory,
-        (id, signal) => verifyDurable(companyId, id, signal).catch(() => false));
-      return consume(restored.directory, manifest);
+      return withActiveSkillPackage(restored.directory, async () => {
+        touchSkillPackage(restored.directory);
+        if (restored.created) await trimSkillPackageCache(db, companyId, restored.directory,
+          (id, signal) => verifyDurable(companyId, id, signal).catch(() => false));
+        return consume(restored.directory, manifest);
+      });
     });
   }
   async function files(companyId: string, id: string, isolated = false): Promise<CompanySkillVersionFileInventoryEntry[]> {

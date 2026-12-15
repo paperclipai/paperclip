@@ -3829,36 +3829,56 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     candidateConnectionIds?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
-    const guestBotConnection = await measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session));
-    let connectedTools = (await measureRunPhase("connectors.discovery.connections", () => connectedMcpToolsForCompany(
-      session.companyId,
-      candidateConnectionIds && { connectionIds: candidateConnectionIds, preserveToolNames: true },
-    )))
-      .filter(isModelVisibleTool)
-      .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
-    const connectionIds = [...new Set(connectedTools.flatMap((tool) => tool.connectionId ? [tool.connectionId] : []))];
-    if (connectionIds.length) {
-      const signInRequired = new Set((await db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants)
-        .where(and(eq(connectionGrants.companyId, session.companyId), inArray(connectionGrants.connectionId, connectionIds)))
-        .groupBy(connectionGrants.connectionId)
-        .having(sql`bool_or(${connectionGrants.status} = 'needs_reauthorization') and not bool_or(${connectionGrants.status} = 'active')`))
-        .map((row) => row.connectionId));
-      connectedTools = connectedTools.filter((tool) => !tool.connectionId || !signInRequired.has(tool.connectionId));
-      const connections = await db.select().from(toolConnections).where(and(
-        eq(toolConnections.companyId, session.companyId), inArray(toolConnections.id, connectionIds),
-      ));
-      for (const connection of connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey))) {
-        let scopes: string[] = [];
-        try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrant(session, connection, false)); }
-        catch { /* Missing identity or consent never contributes tools. */ }
-        connectedTools = connectedTools.filter((tool) => tool.connectionId !== connection.id
-          || isGoogleWorkspaceToolGranted(tool.upstreamToolName ?? "", scopes));
+    const loadConnectedTools = async (): Promise<ToolGatewayDescriptor[]> => {
+      const [guestBotConnection, rawConnectedTools] = await Promise.all([
+        measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session)),
+        measureRunPhase("connectors.discovery.connections", () => connectedMcpToolsForCompany(
+          session.companyId,
+          candidateConnectionIds && { connectionIds: candidateConnectionIds, preserveToolNames: true },
+        )),
+      ]);
+      let connectedTools = rawConnectedTools
+        .filter(isModelVisibleTool)
+        .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
+      const connectionIds = [...new Set(connectedTools.flatMap((tool) => tool.connectionId ? [tool.connectionId] : []))];
+      if (connectionIds.length) {
+        const [signInRows, connections] = await Promise.all([
+          db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants)
+            .where(and(eq(connectionGrants.companyId, session.companyId), inArray(connectionGrants.connectionId, connectionIds)))
+            .groupBy(connectionGrants.connectionId)
+            .having(sql`bool_or(${connectionGrants.status} = 'needs_reauthorization') and not bool_or(${connectionGrants.status} = 'active')`),
+          db.select().from(toolConnections).where(and(
+            eq(toolConnections.companyId, session.companyId), inArray(toolConnections.id, connectionIds),
+          )),
+        ]);
+        const signInRequired = new Set(signInRows.map((row) => row.connectionId));
+        connectedTools = connectedTools.filter((tool) => !tool.connectionId || !signInRequired.has(tool.connectionId));
+        const googleWorkspaceConnections = connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey));
+        if (googleWorkspaceConnections.length) {
+          const scopesByConnectionId = new Map(await Promise.all(googleWorkspaceConnections.map(async (connection) => {
+            let scopes: string[] = [];
+            try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrant(session, connection, false)); }
+            catch { /* Missing identity or consent never contributes tools. */ }
+            return [connection.id, scopes] as const;
+          })));
+          connectedTools = connectedTools.filter((tool) => {
+            const scopes = tool.connectionId ? scopesByConnectionId.get(tool.connectionId) : undefined;
+            return !scopes || isGoogleWorkspaceToolGranted(tool.upstreamToolName ?? "", scopes);
+          });
+        }
       }
-    }
+      return connectedTools;
+    };
+    const [githubBotTools, slackTools, spekoTools, connectedTools] = await Promise.all([
+      measureRunPhase("connectors.discovery.github", () => githubBotToolsForSession(db, session)),
+      measureRunPhase("connectors.discovery.slack", () => slackToolsForSession(db, session, candidateConnectionIds)),
+      measureRunPhase("connectors.discovery.speko", () => spekoToolsForSession(db, session)),
+      loadConnectedTools(),
+    ]);
     return [
-      ...await measureRunPhase("connectors.discovery.github", () => githubBotToolsForSession(db, session)),
-      ...await measureRunPhase("connectors.discovery.slack", () => slackToolsForSession(db, session)),
-      ...await measureRunPhase("connectors.discovery.speko", () => spekoToolsForSession(db, session)),
+      ...githubBotTools,
+      ...slackTools,
+      ...spekoTools,
       ...connectedTools,
     ];
   }
@@ -12416,11 +12436,16 @@ export function createToolGatewayService(
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
       ));
       if (!candidates.length) return null;
-      const runContext = await resolveRunContext(binding);
+      const [runContextResult, agentCheckResult] = await Promise.allSettled([
+        resolveRunContext(binding),
+        assertAgentInCompany(binding.companyId, binding.agentId),
+      ]);
+      if (runContextResult.status === "rejected") throw runContextResult.reason;
+      if (agentCheckResult.status === "rejected") throw agentCheckResult.reason;
+      const runContext = runContextResult.value;
       const session = await captureSessionIdentity({
         ...binding, ...runContext, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
       });
-      await assertAgentInCompany(binding.companyId, binding.agentId);
       const candidateIds = new Set(candidates.map((connection) => connection.id));
       // Prompt assembly needs authorization, not a full discovery listing. Share
       // descriptors and policy decisions, but only authorize candidate sources;
@@ -12431,19 +12456,25 @@ export function createToolGatewayService(
       const visible = new Set(decisions.flatMap(({ tool, decision }) =>
         (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
       ));
-      const sources: Parameters<typeof composeConnectionInstructions>[0] = [];
-      for (const connection of candidates) {
-        if (!visible.has(connection.id)) continue;
-        try {
-          const grant = await resolveConnectionGrant(session, connection, false);
-          sources.push({ connection, grantId: grant.id });
-        } catch (error) {
-          // A missing/revoked identity makes this connection unavailable, without
-          // opening an interaction or blocking unrelated work at prompt assembly.
-          if (!(error instanceof ToolGatewayHttpError) && !(error instanceof HttpError)) throw error;
-          if (error.status >= 500) throw error;
-        }
-      }
+      const grantResults = await Promise.all(
+        candidates
+          .filter((connection) => visible.has(connection.id))
+          .map(async (connection) => {
+            try {
+              const grant = await resolveConnectionGrant(session, connection, false);
+              return { connection, grantId: grant.id };
+            } catch (error) {
+              // A missing/revoked identity makes this connection unavailable, without
+              // opening an interaction or blocking unrelated work at prompt assembly.
+              if (!(error instanceof ToolGatewayHttpError) && !(error instanceof HttpError)) throw error;
+              if (error.status >= 500) throw error;
+              return null;
+            }
+          }),
+      );
+      const sources: Parameters<typeof composeConnectionInstructions>[0] = grantResults.filter(
+        (entry): entry is NonNullable<typeof entry> => entry !== null,
+      );
       return composeConnectionInstructions(sources);
     },
 
