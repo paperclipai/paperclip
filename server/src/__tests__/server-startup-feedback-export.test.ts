@@ -424,6 +424,8 @@ vi.mock("../services/skill-source-sync.js", () => ({
 
 vi.mock("../services/native-runtime/native-session-executor.js", () => ({
   verifyStoppedNativeSessionForReplacement: vi.fn(async () => null),
+  getNativeSessionSteeringState: vi.fn(),
+  steerNativeSession: vi.fn(),
 }));
 
 // This suite verifies server startup scheduling; replacement correctness is
