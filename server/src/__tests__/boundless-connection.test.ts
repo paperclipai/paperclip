@@ -95,6 +95,11 @@ describe("Boundless fast responses", () => {
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer bl-key");
     expect(init?.redirect).toBe("error");
   });
+
+  it("fails closed for a routed account without an endpoint", () => {
+    const routeless = { provider: "openai", method: "api_key", routing: { kind: "gateway", protocol: "chat", auth: "bearer", models: [] } } as const;
+    expect(() => fastResponseModel({ metadata: routeless, credential: "k", model: "m" }, vi.fn<typeof fetch>())).toThrow(/no endpoint/);
+  });
 });
 
 describe("Boundless usage and key checks", () => {

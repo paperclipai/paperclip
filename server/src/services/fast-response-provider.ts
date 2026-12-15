@@ -121,6 +121,10 @@ export function fastResponseModel(
       : route?.kind === "boundless"
         ? aiRoutingBaseUrl(route, "opencode_local")
         : route?.baseUrl?.replace(/\/+$/, "");
+  // Fail closed: a routed account without a resolved endpoint must never reach
+  // a provider SDK's default destination with its key.
+  if (route && route.kind !== "bedrock" && !baseURL)
+    throw new Error("This AI connection has no endpoint for fast responses.");
   const common = { fetch: guardedFetch, ...(baseURL ? { baseURL } : {}) };
   if (route?.kind === "bedrock")
     return createAmazonBedrock({
