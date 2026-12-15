@@ -171,18 +171,42 @@ export function logShowsInternalError(log) {
 }
 
 /**
- * Returns true if `publish_nightly` already started its `Publish nightly` (or
- * subsequent) step, or if step metadata is missing so we cannot prove it did
- * not start.
+ * Returns a refusal reason if we cannot prove `publish_nightly` has not
+ * started its `Publish nightly` (or subsequent) step. Fails closed when step
+ * metadata is missing, when a non-empty step list omits `Publish nightly`, or
+ * when an empty step list belongs to a job that started and produced logs.
  */
-export function publishNightlyStepStarted(job) {
-  if (!Array.isArray(job?.steps)) return true;
+export async function publishNightlyUnsafeReason(job, { readLog } = {}) {
+  if (!Array.isArray(job?.steps)) {
+    return "Publish nightly step metadata is unavailable; refusing automatic re-run";
+  }
+  if (job.steps.length === 0) {
+    if (!job.started_at) return undefined;
+    if (!readLog) {
+      return "Publish nightly step list is empty and job logs were not checked; refusing automatic re-run";
+    }
+    let log;
+    try {
+      log = await readLog(job);
+    } catch (error) {
+      if (error?.status === 404 || error?.status === 410) return undefined;
+      throw error;
+    }
+    if (log.trim() === "") return undefined;
+    return "Publish nightly produced logs with an empty steps list; cannot prove Publish nightly did not start";
+  }
+  const hasPublishStep = job.steps.some((step) => step?.name === PUBLISH_NIGHTLY_STEP_NAME);
+  if (!hasPublishStep) {
+    return "Publish nightly step is missing from job steps; refusing automatic re-run";
+  }
   for (const step of job.steps) {
     if (!POST_PUBLISH_STEP_NAMES.has(step?.name)) continue;
     const notStarted = step.conclusion === "skipped" || (step.status === "queued" && step.conclusion == null);
-    if (!notStarted) return true;
+    if (!notStarted) {
+      return "Publish nightly step already started; refusing automatic re-run";
+    }
   }
-  return false;
+  return undefined;
 }
 
 function isInternalErrorAnnotation(annotation) {
@@ -442,19 +466,22 @@ export async function decide(client, run, options = {}) {
   }
 
   for (const job of failed) {
+    let cachedLogPromise;
+    const readLog = (entry) => {
+      cachedLogPromise ??= client.text(`/repos/${REPOSITORY}/actions/jobs/${entry.id}/logs`);
+      return cachedLogPromise;
+    };
     if (mode === "rerun_nightly") {
       if (job.conclusion === "timed_out") {
         decision.jobs.push({ id: job.id, name: job.name, lost: false, evidence: "job timed out" });
         continue;
       }
-      if (job.name === PUBLISH_NIGHTLY_JOB_NAME && publishNightlyStepStarted(job)) {
-        decision.jobs.push({
-          id: job.id,
-          name: job.name,
-          lost: false,
-          evidence: "Publish nightly step already started or step state is unavailable; refusing automatic re-run",
-        });
-        continue;
+      if (job.name === PUBLISH_NIGHTLY_JOB_NAME) {
+        const unsafeReason = await publishNightlyUnsafeReason(job, { readLog });
+        if (unsafeReason) {
+          decision.jobs.push({ id: job.id, name: job.name, lost: false, evidence: unsafeReason });
+          continue;
+        }
       }
     }
     if (job.name.startsWith(GATE_JOB_PREFIX)) {
@@ -462,7 +489,6 @@ export async function decide(client, run, options = {}) {
       continue;
     }
     const annotations = await client.paginate(`/repos/${REPOSITORY}/check-runs/${job.id}/annotations?per_page=100`);
-    const readLog = (entry) => client.text(`/repos/${REPOSITORY}/actions/jobs/${entry.id}/logs`);
     decision.jobs.push({
       id: job.id,
       name: job.name,
