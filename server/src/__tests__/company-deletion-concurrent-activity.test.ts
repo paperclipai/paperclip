@@ -117,6 +117,30 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
     return deleted;
   }
 
+  it("preserves another company's linked project and goal when deleting a company", async () => {
+    const deleted = await seedCompany();
+    const retained = await seedCompany();
+    for (const company of [deleted, retained]) {
+      const [goal] = await db.insert(goals).values({ companyId: company.companyId, title: "Goal" }).returning();
+      await db.insert(projects).values({ companyId: company.companyId, name: "Project", goalId: goal!.id });
+    }
+
+    try {
+      expect(await deleteCompany(db, deleted.companyId)).toMatchObject({ id: deleted.companyId });
+      await expectGone(deleted);
+      expect(await db.select().from(projects).where(eq(projects.companyId, deleted.companyId))).toEqual([]);
+      expect(await db.select().from(goals).where(eq(goals.companyId, deleted.companyId))).toEqual([]);
+      expect(await db.select().from(companies).where(eq(companies.id, retained.companyId))).toHaveLength(1);
+      expect(await db.select().from(projects).where(eq(projects.companyId, retained.companyId))).toHaveLength(1);
+      expect(await db.select().from(goals).where(eq(goals.companyId, retained.companyId))).toHaveLength(1);
+    } finally {
+      for (const company of [deleted, retained]) {
+        await db.delete(projects).where(eq(projects.companyId, company.companyId));
+        await db.delete(goals).where(eq(goals.companyId, company.companyId));
+      }
+    }
+  });
+
   it("deletes a company with a project linked to a goal and an execution workspace", async () => {
     const seeded = await seedCompany();
     const [goal] = await db.insert(goals).values({ companyId: seeded.companyId, title: "Company goal" }).returning();
