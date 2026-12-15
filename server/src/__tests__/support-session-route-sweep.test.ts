@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
@@ -8,8 +9,10 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentRuntimeState, agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issues, projects, workspaceOperations,
+  activityLog, agentRuntimeState, agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, executionWorkspaces,
+  feedbackExports, feedbackVotes,
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueRelations, issues, projects, toolApplications, toolConnections, toolInvocations, toolMcpAppViews,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -44,9 +47,20 @@ const describePostgres = embedded.supported ? describe : describe.skip;
 /** Text that only a run which used Google Workspace wrote down. */
 const QUOTE = "Reply to the bank";
 
+/**
+ * The routes that this test proves nothing about, reviewed by hand, because
+ * the owner sees no text of the fixture's runs there: they answer without any,
+ * refuse both sessions, or need a record that the fixture lacks. A new GET
+ * route must show the text to the owner here, or join a group after a review:
+ * can it return what a run wrote? If it can, hide that from a support session.
+ */
+type Unexercised = Record<"answersWithoutRunText" | "refusesBoth" | "noRecordInFixture", string[]>;
+const reviewed: Unexercised = JSON.parse(readFileSync(new URL("./fixtures/support-session-unexercised-routes.json", import.meta.url), "utf8"));
+
 /** A wait for the next event answers only when one arrives. The event stream returns the same rows. */
 const LONG_POLLS = new Set(["/api/companies/:companyId/events/wait"]);
 
+type Answer = { status: number; text: string };
 type Layer = { route?: { path: string | string[]; methods: Record<string, boolean> }; handle: unknown };
 
 /** Every GET path that the app registered, with the prefixes of the routers it sits in. */
@@ -149,10 +163,35 @@ describePostgres("every GET route and a Paperclip support session", () => {
     await db.insert(agentRuntimeState).values({ agentId, companyId, adapterType: "process", lastRunId: failed!.id, lastRunStatus: "failed",
       lastError: QUOTE, stateJson: { note: QUOTE } });
     await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "process", taskKey: issueId, lastRunId: failed!.id,
-      lastError: QUOTE, goalJson: { objective: QUOTE, lastReason: QUOTE }, sessionParamsJson: { note: QUOTE } });
+      lastError: QUOTE, goalJson: { objective: QUOTE, status: "active", lastReason: QUOTE }, sessionParamsJson: { note: QUOTE } });
+    // Saved before any run was named, and an operation that names none.
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "process", taskKey: "unpublished", goalJson: { objective: QUOTE } });
+    await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspace!.id, phase: "workspace_provision", status: "failed", stdoutExcerpt: QUOTE });
+    // What Paperclip keeps about a run elsewhere: a hand-off summary, a recovery note, an app view, a call's progress and a lease.
+    await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "recovery", agentId, runId: failed!.id, entityType: "issue", entityId: issueId,
+      action: "issue.successful_run_handoff_required", details: { sourceRunId: failed!.id, detectedProgressSummary: QUOTE } });
+    const [blocked] = await db.insert(issues).values({ companyId, projectId: project!.id, title: "Answer", identifier: "SWP-2", issueNumber: 2,
+      status: "blocked", assigneeAgentId: agentId, responsibleUserId: userId }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: blocked!.id, type: "blocks" });
+    for (const sourceIssueId of [issueId, blocked!.id]) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId, kind: "stranded_assigned_issue", ownerType: "board", cause: "stranded_assigned_issue",
+      fingerprint: "sweep", nextAction: QUOTE, resolutionNote: QUOTE, evidence: { runId: failed!.id, summary: QUOTE } });
+    const [application] = await db.insert(toolApplications).values({ companyId, name: "Mail", type: "mcp_http" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Mail", uid: "mail", transport: "mcp_remote" }).returning();
+    await db.insert(toolInvocations).values({ companyId, issueId, runId: running!.id, agentId, connectionId: connection!.id, toolName: "search",
+      progress: { progress: 1, total: 2, message: QUOTE, updatedAt: new Date().toISOString() } as never });
+    const [view] = await db.insert(toolMcpAppViews).values({ companyId, issueId, runId: failed!.id, connectionId: connection!.id, applicationName: "Mail",
+      toolName: "search", upstreamToolName: "search", resourceUri: "ui://mail", toolInput: { query: QUOTE }, toolResult: { content: [] } }).returning();
+    const feedback = { companyId, issueId, targetType: "issue_comment", targetId: randomUUID(), authorUserId: userId, vote: "down" };
+    const [vote] = await db.insert(feedbackVotes).values(feedback).returning();
+    const [trace] = await db.insert(feedbackExports).values({ ...feedback, feedbackVoteId: vote!.id, targetSummary: {},
+      payloadSnapshot: { note: QUOTE } }).returning();
+    const [environment] = await db.insert(environments).values({ name: "Sandbox", driver: "ssh" }).returning();
+    const [lease] = await db.insert(environmentLeases).values({ companyId, environmentId: environment!.id, issueId, heartbeatRunId: failed!.id, status: "failed",
+      failureReason: QUOTE }).returning();
     await db.update(issues).set({ executionRunId: running!.id }).where(eq(issues.id, issueId));
     Object.assign(ids, { companies: companyId, agents: agentId, issues: issueId, projects: project!.id, users: userId,
-      "heartbeat-runs": failed!.id, runs: failed!.id, "execution-workspaces": workspace!.id, "workspace-operations": operation!.id });
+      "heartbeat-runs": failed!.id, runs: failed!.id, "execution-workspaces": workspace!.id, "workspace-operations": operation!.id,
+      "mcp-app-views": view!.id, environments: environment!.id, "environment-leases": lease!.id, "feedback-traces": trace!.id });
   }
 
   /** The path with each parameter filled from the segment before it, or null when the fixture has no such record. */
@@ -165,17 +204,18 @@ describePostgres("every GET route and a Paperclip support session", () => {
     return values.every((value) => value !== undefined) ? values.join("/") : null;
   }
 
-  /** What a path returns, plain and with the filters that some lists need before they show every row. */
-  async function read(path: string, support: boolean): Promise<string> {
-    const filters = !path.startsWith("/api/companies/") ? [] : [`companyId=${ids.companies}`, `ids=${ids.issues}`, "all=true", "actorScope=all"];
-    const shown: string[] = [];
-    for (const query of ["", ...filters]) shown.push(await readOnce(`${path}?${query}`, support));
-    return shown.join("\n");
+  /** The answers of a path, plain and with the filters that some lists need before they show every row. */
+  async function read(path: string, support: boolean): Promise<Answer[]> {
+    const filters = !path.startsWith("/api/companies/") ? (path.endsWith("/feedback-traces") ? ["includePayload=true"] : []) : [`companyId=${ids.companies}`, `ids=${ids.issues}`, "all=true", "actorScope=all", "includePayload=true"];
+    const answers: Answer[] = [];
+    for (const query of ["", ...filters]) answers.push(await readOnce(`${path}?${query}`, support));
+    return answers;
   }
 
-  async function readOnce(path: string, support: boolean, attempts = 5): Promise<string> {
+  async function readOnce(path: string, support: boolean, attempts = 5): Promise<Answer> {
     const abort = new AbortController();
     let text = "";
+    let status = 0;
     let isStream = false;
     let limit = setTimeout(() => abort.abort(), 30_000);
     try {
@@ -186,6 +226,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
         return await readOnce(path, support, attempts - 1);
       }
+      status = response.status;
       isStream = response.headers.get("content-type")?.includes("event-stream") ?? false;
       if (isStream) {
         // An event stream never ends by itself, so keep what arrives first.
@@ -198,37 +239,35 @@ describePostgres("every GET route and a Paperclip support session", () => {
     } finally {
       clearTimeout(limit);
     }
-    return text;
+    return { status, text };
   }
 
   it("shows the owner what a Google Workspace run wrote, and a support session none of it", async () => {
     const paths = [...new Set(registeredGetPaths((app as unknown as { router: unknown }).router, prefixOf))];
     // Reading the routes from the app is what makes a new route join this test.
     expect(paths.length).toBeGreaterThan(500);
-    const targets = paths.filter((path) => path.includes(":") || path.startsWith("/api/")).filter((path) => !LONG_POLLS.has(path)).flatMap((path) => {
-      const target = filled(path);
+    const targets = paths.flatMap((path) => {
+      const target = LONG_POLLS.has(path) ? null : filled(path);
       return target ? [{ path, target }] : [];
     });
-    const shownToOwner: string[] = [];
+    const exercised: string[] = [];
     const shownToSupport: string[] = [];
+    const failed: string[] = [];
+    const filledPaths = new Set(targets.map(({ path }) => path));
+    const unexercised: Unexercised = { answersWithoutRunText: [], refusesBoth: [], noRecordInFixture: paths.filter((path) => !filledPaths.has(path)) };
     const queue = [...targets];
     await Promise.all(Array.from({ length: 6 }, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
-        if ((await read(next.target, false)).includes(QUOTE)) shownToOwner.push(next.path);
-        if ((await read(next.target, true)).includes(QUOTE)) shownToSupport.push(next.path);
+        const [owner, support] = [await read(next.target, false), await read(next.target, true)];
+        for (const { status, text } of [...owner, ...support]) if (status >= 500) failed.push(`${next.path} ${status} ${text.slice(0, 120)}`);
+        if (support.some(({ text }) => text.includes(QUOTE))) shownToSupport.push(next.path);
+        if (owner.some(({ status, text }) => status < 300 && text.includes(QUOTE))) exercised.push(next.path);
+        else unexercised[[...owner, ...support].some(({ status }) => status < 300) ? "answersWithoutRunText" : "refusesBoth"].push(next.path);
       }
     }));
+    for (const group of Object.values(unexercised)) group.sort();
     expect(shownToSupport.sort()).toEqual([]);
-    // These prove that the fixture and the filled paths reach the content.
-    expect(shownToOwner.sort()).toEqual(expect.arrayContaining([
-      "/api/agents/:id", "/api/agents/:id/runtime-state", "/api/agents/:id/task-sessions", "/api/companies/:companyId/activity",
-      "/api/companies/:companyId/agents", "/api/companies/:companyId/attention", "/api/companies/:companyId/audit/agent-actions",
-      "/api/companies/:companyId/heartbeat-runs", "/api/companies/:companyId/inbox/mine", "/api/companies/:companyId/issues",
-      "/api/companies/:companyId/live-runs",
-      "/api/execution-workspaces/:id/workspace-operations", "/api/heartbeat-runs/:runId", "/api/heartbeat-runs/:runId/events",
-      "/api/heartbeat-runs/:runId/workspace-operations", "/api/issues/:id/activity",
-      "/api/issues/:id/runs", "/api/issues/:issueId/active-run", "/api/issues/:issueId/execution", "/api/issues/:issueId/live-runs",
-      "/api/issues/:ref/chat-bootstrap",
-    ]));
+    expect(failed).toEqual([]);
+    expect(unexercised, "Review each route that moved, then update support-session-unexercised-routes.json").toEqual(reviewed);
   }, 180_000);
 });

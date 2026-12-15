@@ -54,7 +54,7 @@ import { userProfileRoutes } from "../routes/user-profiles.js";
 import { attentionService } from "../services/attention.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { authorizationService } from "../services/authorization.js";
-import { SHOWN_ACTIVITY_FIELDS, SHOWN_EXECUTION_FIELDS, SHOWN_RUN_FIELDS } from "../services/cloud-support-session.js";
+import { SHOWN_ACTIVITY_FIELDS, SHOWN_EXECUTION_FIELDS, SHOWN_OPERATION_FIELDS, SHOWN_RUN_FIELDS } from "../services/cloud-support-session.js";
 import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { claimCancellationRequest } from "../services/native-runtime/native-cancellation-request.js";
@@ -509,7 +509,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         expect(text(shown.body), name).toEqual([]);
         expect(text(full.body), name).not.toEqual([]);
         // The run itself stays visible, so support can see that it happened.
-        if (!name.toLowerCase().includes("operations") && !withoutRunIds.has(name)) expect(JSON.stringify(shown.body), name).toContain(f.privateRunId);
+        if (!withoutRunIds.has(name)) expect(JSON.stringify(shown.body), name).toContain(f.privateRunId);
       }
       // The audit download has no details column, so both sessions get the same rows without any content.
       const csv = `/api/companies/${f.companyId}/audit/agent-actions.csv?actorScope=all`;
@@ -541,6 +541,33 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     }
   });
 
+  it("hides saved text that no pointer ties to the run it came from", async () => {
+    const f = await seedFixture();
+    // Nothing is marked as a Google run: these rows name another run, or none.
+    await db.insert(agentTaskSessions).values([
+      { companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: "before-publication", goalJson: { objective: "Reply to the bank" } },
+      { companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: "later-run", lastRunId: f.maintenanceRunId,
+        goalJson: { lastReason: "Reply to the bank" }, goalStatus: "active" },
+    ]);
+    await db.insert(agentRuntimeState).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", lastRunId: f.maintenanceRunId,
+      stateJson: { note: "Reply to the bank" } }).onConflictDoUpdate({ target: agentRuntimeState.agentId, set: { stateJson: { note: "Reply to the bank" } } });
+    await db.update(agents).set({ status: "error", errorReason: "Reply to the bank" }).where(eq(agents.id, f.ownerAgentId));
+    const project = (await db.insert(projects).values({ companyId: f.companyId, name: "Inbox" }).returning())[0]!;
+    const workspace = (await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project.id, name: "Inbox",
+      mode: "isolated_workspace", strategyType: "git_worktree" }).returning())[0]!;
+    const runless = (await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: workspace.id, phase: "provision",
+      status: "failed", stdoutExcerpt: "Reply to the bank" }).returning())[0]!;
+    const admin = { source: "cloud_tenant" as const, isInstanceAdmin: true };
+    const support = createBoardApp(f.companyId, f.ownerUserId, { ...admin, supportSession: true });
+    const owner = createBoardApp(f.companyId, f.ownerUserId, admin);
+    for (const path of [`/api/agents/${f.ownerAgentId}/task-sessions`, `/api/agents/${f.ownerAgentId}/runtime-state`, `/api/agents/${f.ownerAgentId}`,
+      `/api/companies/${f.companyId}/agents`, `/api/execution-workspaces/${workspace.id}/workspace-operations`]) {
+      expect(JSON.stringify((await request(owner).get(path).expect(200)).body), path).toContain("Reply to the bank");
+      expect(JSON.stringify((await request(support).get(path).expect(200)).body), path).not.toContain("Reply to the bank");
+    }
+    expect((await request(support).get(`/api/workspace-operations/${runless.id}/log`)).status).toBe(403);
+  });
+
   it("has a decision for every field of a run, session, state or activity row", async () => {
     const f = await seedFixture();
     await db.update(issues).set({ executionRunId: f.privateRunId }).where(eq(issues.id, f.issueId));
@@ -557,6 +584,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         "goalSourceId", "goalSourceCursor", "goalRevision", "goalObservedAt"],
       execution: ["nextAction"],
       activity: ["details", "entity"],
+      operation: ["command", "cwd", "logStore", "logRef", "logSha256", "stdoutExcerpt", "stderrExcerpt", "metadata"],
     };
     const owner = createBoardApp(f.companyId, f.ownerUserId, { source: "cloud_tenant", isInstanceAdmin: true });
     const row = async (path: string, pick: (body: any) => object = (body) => body[0]) => Object.keys(pick((await request(owner).get(path).expect(200)).body));
@@ -574,7 +602,9 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(undecided(await row(`/api/issues/${f.issueId}/runs`, (body) => body[0].execution), SHOWN_EXECUTION_FIELDS, hidden.execution)).toEqual([]);
     expect(undecided([...Object.keys(getTableColumns(activityLog)), ...await row(`/api/companies/${f.companyId}/activity`),
       ...await row(`/api/companies/${f.companyId}/audit/agent-actions?actorScope=all`, (body) => body.items[0])], SHOWN_ACTIVITY_FIELDS, hidden.activity)).toEqual([]);
-    expect([...hidden.run.filter((field) => SHOWN_RUN_FIELDS.has(field)), ...hidden.activity.filter((field) => SHOWN_ACTIVITY_FIELDS.has(field))]).toEqual([]);
+    expect(undecided([...Object.keys(getTableColumns(workspaceOperations)), ...await row(`/api/heartbeat-runs/${f.privateRunId}/workspace-operations`)],
+      SHOWN_OPERATION_FIELDS, hidden.operation)).toEqual([]);
+    expect([...hidden.operation.filter((field) => SHOWN_OPERATION_FIELDS.has(field)), ...hidden.run.filter((field) => SHOWN_RUN_FIELDS.has(field)), ...hidden.activity.filter((field) => SHOWN_ACTIVITY_FIELDS.has(field))]).toEqual([]);
   });
 
   it("returns full private-run content to the owner and an explicitly granted agent", async () => {

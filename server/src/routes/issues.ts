@@ -11,7 +11,10 @@ import {
   supportSessionGoogleDataRestricted,
   withoutGoogleActiveRunsForSupportSession,
   withoutGoogleActivityDetailsForSupportSession,
+  withoutGoalTextForSupportSession,
   withoutGoogleRunContentForSupportSession,
+  withoutHandoffTextForSupportSession,
+  withoutRecoveryTextForSupportSession,
 } from "../services/cloud-support-session.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -1283,6 +1286,7 @@ type RecoveryActionsLister = {
 };
 
 async function relationRecoveryActionMap(
+  actor: Request["actor"],
   recoveryActionsSvc: RecoveryActionsLister,
   companyId: string,
   relations: {
@@ -1303,7 +1307,8 @@ async function relationRecoveryActionMap(
   for (const blocking of relations.blocks) visit(blocking);
   if (candidates.length === 0) return new Map();
   const ids = [...new Set(candidates.map((summary) => summary.id))];
-  return recoveryActionsSvc.listActiveForIssues(companyId, ids);
+  const actions = await recoveryActionsSvc.listActiveForIssues(companyId, ids);
+  return new Map([...actions].map(([id, action]) => [id, withoutRecoveryTextForSupportSession(actor, action)]));
 }
 
 function withRecoveryActionsOnRelationSummaries(
@@ -9178,9 +9183,9 @@ export function issueRoutes(
         compactView
           ? Promise.resolve(null)
           : time("channels", () => resolveVisibleChannelPathsForIssues(req, companyId, targetRows)),
-      ]).then(([interruptions, handoffStates, recoveryActionByIssue, channelPaths]) => ({
+      ]).then(([interruptions, allHandoffStates, recoveryActionByIssue, channelPaths]) => ({
         interruptions,
-        handoffStates,
+        handoffStates: withoutHandoffTextForSupportSession(req.actor, allHandoffStates),
         recoveryActionByIssue,
         channelPaths,
       }));
@@ -9297,7 +9302,7 @@ export function issueRoutes(
     if (compactView) {
       const compactResult = result.map((issue) =>
         toCompactIssue(issue, {
-          activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
+          activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
           ...(view === "rows" ? { listProjection: "rows" as const } : {}),
@@ -9319,7 +9324,7 @@ export function issueRoutes(
         ...stripIssueClaimTokenHash(issue),
         channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
+        activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
         interruption: interruptions.get(issue.id) ?? null,
       })),
       pagination,
@@ -10130,7 +10135,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    res.json(goal);
+    res.json(withoutGoalTextForSupportSession(req.actor, goal));
   });
 
   router.post(
@@ -10301,6 +10306,7 @@ export function issueRoutes(
     ]);
     const visibleProject = await visibleIssueProject(req, project);
     const recoveryActionsByRelationIssue = await relationRecoveryActionMap(
+      req.actor,
       recoveryActionsSvc,
       issue.companyId,
       relations,
@@ -10356,7 +10362,7 @@ export function issueRoutes(
         ...(blockerAttention ? { blockerAttention } : {}),
         ...(reviewAttention ? { reviewAttention } : {}),
         scheduledRetry,
-        activeRecoveryAction: revalidatedActiveRecoveryAction,
+        activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, revalidatedActiveRecoveryAction),
         priority: issue.priority,
         projectId: issue.projectId,
         channelId: issue.channelId ?? null,
@@ -10683,7 +10689,7 @@ export function issueRoutes(
         .listReviewAttention(issue.companyId, [issue])
         .then((map) => map.get(issue.id) ?? null)),
       timing.time("references", () => issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, { companyId: issue.companyId })),
-      timing.time("handoff", () => listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id])),
+      timing.time("handoff", async () => withoutHandoffTextForSupportSession(req.actor, await listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id]))),
       timing.time("retry", () => svc.getCurrentScheduledRetry(issue.id, { companyId: issue.companyId })),
       timing.time("recovery", () => recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)),
       inboxArchiveFieldsPromise,
@@ -10815,7 +10821,7 @@ export function issueRoutes(
       executionBlocker,
       interruption,
     ] = await Promise.all([
-      timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
+      timing.time("relation_recovery", () => relationRecoveryActionMap(req.actor, recoveryActionsSvc, issue.companyId, relations)),
       revalidatePromise,
       timing.time("mentioned_projects", () => mentionedProjectIds.length > 0
         ? projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
@@ -10881,7 +10887,7 @@ export function issueRoutes(
       executionBlocker,
       interruption,
       scheduledRetry,
-      activeRecoveryAction: revalidatedActiveRecoveryAction,
+      activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, revalidatedActiveRecoveryAction),
       stalledDependencies,
       blockedBy: visibleRelations.blockedBy,
       blocks: visibleRelations.blocks,
@@ -11046,7 +11052,7 @@ export function issueRoutes(
         actionId ? eq(issueRecoveryActions.id, actionId) : undefined,
       )).orderBy(desc(issueRecoveryActions.createdAt)).limit(actionId ? 1 : 20);
       if (actionId && !rows[0]) throw notFound("Recovery source not found.");
-      const actions = rows.map(issueRecoveryActionReadModel);
+      const actions = rows.map((row) => withoutRecoveryTextForSupportSession(req.actor, issueRecoveryActionReadModel(row)));
       const sourceInspection = actionId ? await inspectWorkspaceSource(db, {
         companyId: issue.companyId, issueId: issue.id, runId, actionId,
       }) : undefined;
@@ -11068,9 +11074,10 @@ export function issueRoutes(
       ))),
     )).orderBy(desc(issueRecoveryActions.createdAt));
     res.json({
-      active,
+      active: withoutRecoveryTextForSupportSession(req.actor, active),
       actions: [...(active ? [active] : []), ...retainedHolds
-        .filter(action => action.id !== active?.id).map(issueRecoveryActionReadModel)],
+        .filter(action => action.id !== active?.id).map(issueRecoveryActionReadModel)]
+        .map((action) => withoutRecoveryTextForSupportSession(req.actor, action)),
     });
   });
 
@@ -20995,7 +21002,7 @@ export function issueRoutes(
       from: parseDateQuery(req.query.from, "from"),
       to: parseDateQuery(req.query.to, "to"),
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
-      includePayload: parseBooleanQuery(req.query.includePayload),
+      includePayload: parseBooleanQuery(req.query.includePayload) && !isCloudSupportSession(req.actor),
     });
     res.json(traces);
   });
@@ -21008,9 +21015,11 @@ export function issueRoutes(
         .json({ error: "Only users can view feedback traces" });
       return;
     }
+    // The payload packages the transcript of a run.
     const includePayload =
-      parseBooleanQuery(req.query.includePayload) ||
-      req.query.includePayload === undefined;
+      !isCloudSupportSession(req.actor) &&
+      (parseBooleanQuery(req.query.includePayload) ||
+        req.query.includePayload === undefined);
     const trace = await feedback.getFeedbackTraceById(traceId, includePayload);
     if (!trace || !actorCanAccessCompany(req, trace.companyId)) {
       res.status(404).json({ error: "Feedback trace not found" });
@@ -21032,6 +21041,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Feedback trace not found" });
       return;
     }
+    if (isCloudSupportSession(req.actor)) throw supportSessionGoogleDataRestricted();
     res.json(bundle);
   });
 

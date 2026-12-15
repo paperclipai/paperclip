@@ -1,4 +1,4 @@
-import { runsHiddenFromSupportSession } from "./cloud-support-session.js";
+import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
@@ -1837,6 +1837,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         for (const recovery of recoveryRows) {
+          const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
           const isProviderLimit = recovery.cause === "native_provider_usage_limit";
@@ -1864,7 +1865,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               kind: "recovery_action",
               id: recovery.id,
               companyId,
-              title: recovery.nextAction,
+              title: shownNextAction,
               identifier: null,
               status: recovery.status,
               href: recoveryIssue ? issueHref(prefix, recoveryIssue) : sourceIssue ? issueHref(prefix, sourceIssue) : null,
@@ -1896,7 +1897,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(recovery.updatedAt),
             relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
             ...issueContext(sourceIssue),
-            detail: genericDetail(recovery.nextAction, []),
+            detail: genericDetail(shownNextAction, []),
           }), {
             issueId: recovery.sourceIssueId,
             ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
@@ -2276,9 +2277,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const unresolvedErrors = erroredAgents.flatMap(agent => agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
-        const hiddenLastRuns = await runsHiddenFromSupportSession(readDb, options.actor, companyId, erroredAgents.map((agent) => agent.lastRunId));
         for (const agent of erroredAgents) {
-          const shownError = hiddenLastRuns.has(agent.lastRunId ?? "") ? null : agent.errorReason;
+          const shownError = withoutAgentErrorForSupportSession(options.actor, agent).errorReason;
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;
           const dedupKey = `agent_error:${agent.id}`;

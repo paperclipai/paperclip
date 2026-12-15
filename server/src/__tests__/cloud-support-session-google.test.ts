@@ -106,16 +106,18 @@ describeEmbeddedPostgres("a Paperclip support session and the owner's Google Wor
       idempotencyKey: randomUUID(), status: "succeeded" }).returning();
     const entry = (details: Record<string, unknown>) => ({ companyId: company.id, actorType: "system", actorId: "tool-gateway",
       action: "tool_gateway.call_allowed", entityType: "tool_connection", entityId: connectionId, details });
-    // One entry that its connection ties to Google, one that its call does, and one that nothing does.
+    // One entry that its connection ties to Google, one that its call does, and one of the owner's own actions.
     const all = await db.insert(activityLog).values([
       entry({ connectionId, argumentsSummary: { summary: "from:bank" } }),
       entry({ invocationId: call!.id, argumentsSummary: { summary: "from:bank" } }),
-      entry({ tool: "github", argumentsSummary: { summary: "open issues" } }),
+      // No run, connection or person accounts for this one.
+      entry({ tool: "unknown", argumentsSummary: { summary: "from:bank" } }),
+      { ...entry({ title: "Open issues" }), actorType: "user", action: "issue.updated", entityType: "issue", entityId: randomUUID() },
     ]).returning();
     const support = { type: "board", ...supportSession };
     const shown = await withoutGoogleActivityDetailsForSupportSession(db, support, company.id, all);
     expect(shown.map((row) => row.id)).toEqual(all.map((row) => row.id));
-    expect(shown.map((row) => row.details)).toEqual([null, null, { tool: "github", argumentsSummary: { summary: "open issues" } }]);
+    expect(shown.map((row) => row.details)).toEqual([null, null, null, { title: "Open issues" }]);
     expect(await withoutGoogleActivityDetailsForSupportSession(db, { ...support, supportSession: false }, company.id, all)).toBe(all);
   });
 

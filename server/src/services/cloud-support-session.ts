@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agentRuntimeState, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { googleConnectionIdsSql } from "./tool-access/connections/google-technical-information.js";
@@ -189,60 +189,132 @@ export async function withoutGoogleActiveRunsForSupportSession<T extends { activ
   return tasks.map((task) => task.activeRun && hidden.has(task.activeRun.id) ? { ...task, activeRun: withoutRunContent(task.activeRun) } : task);
 }
 
-/** Clears an agent's error text when it quotes a run that a support session may not read. */
-export async function withoutGoogleAgentErrorsForSupportSession<T extends { id: string; errorReason?: string | null }>(
+/**
+ * Session and state rows outlive the run that they point to: a goal, a saved
+ * error or a session can come from an earlier run, or be saved before any run
+ * is named. No pointer proves where their text came from, so a support session
+ * only ever sees the safe fields. The text of a readable run is on the run.
+ */
+export function withoutSavedRunTextForSupportSession<T extends object>(actor: ActorLike, row: T): T {
+  return isCloudSupportSession(actor) ? withoutRunContent(row) : row;
+}
+
+/** The same for an agent's own error text, which names no run. The status stays. */
+export function withoutAgentErrorForSupportSession<T extends { errorReason?: string | null }>(actor: ActorLike, agent: T): T {
+  return isCloudSupportSession(actor) && agent.errorReason ? { ...agent, errorReason: null } : agent;
+}
+
+const HIDDEN_TEXT = "Not shown in a Paperclip support session.";
+
+/** A session goal's own words, which a run writes before and after any run is named. Its status and usage stay. */
+export function withoutGoalTextForSupportSession<T extends { goal: { objective: string; lastReason: string | null } | null }>(actor: ActorLike, projection: T): T {
+  if (!isCloudSupportSession(actor) || !projection.goal) return projection;
+  return { ...projection, goal: { ...projection.goal, objective: HIDDEN_TEXT, lastReason: null } };
+}
+
+/** The free text of a recovery action, which can quote the failed run. Its cause, status and owner stay. */
+export function withoutRecoveryTextForSupportSession<T extends { nextAction: string; resolutionNote?: string | null; evidence: unknown } | null | undefined>(actor: ActorLike, action: T): T {
+  return isCloudSupportSession(actor) && action ? { ...action, nextAction: HIDDEN_TEXT, resolutionNote: null, evidence: {} } : action;
+}
+
+/** The progress that a finished run reported, which can quote its work. */
+export function withoutHandoffTextForSupportSession<T extends { detectedProgressSummary: string | null }>(actor: ActorLike, states: Map<string, T>): Map<string, T> {
+  if (!isCloudSupportSession(actor)) return states;
+  return new Map([...states].map(([id, state]) => [id, { ...state, detectedProgressSummary: null }]));
+}
+
+/** Why a lease failed, which is often the error of the run that held it. */
+export function withoutLeaseErrorForSupportSession<T extends { failureReason?: string | null }>(actor: ActorLike, lease: T): T {
+  return isCloudSupportSession(actor) && lease.failureReason ? { ...lease, failureReason: null } : lease;
+}
+
+/** Removes the app views and call progress of Google Workspace connections, and of the runs that used them. */
+export async function withoutGoogleToolRowsForSupportSession<T extends { runId: string | null; connectionId?: string | null }>(
   db: Pick<Db, "select">,
   actor: ActorLike,
   companyId: string,
   rows: T[],
 ): Promise<T[]> {
-  const failed = isCloudSupportSession(actor) ? rows.filter((row) => row.errorReason) : [];
-  if (failed.length === 0) return rows;
-  const states = await db.select({ agentId: agentRuntimeState.agentId, runId: agentRuntimeState.lastRunId }).from(agentRuntimeState)
-    .where(and(eq(agentRuntimeState.companyId, companyId), inArray(agentRuntimeState.agentId, failed.map((row) => row.id))));
-  const hidden = await runsHiddenFromSupportSession(db, actor, companyId, states.map((state) => state.runId));
-  const quoting = new Set(states.flatMap((state) => state.runId && hidden.has(state.runId) ? [state.agentId] : []));
-  return rows.map((row) => quoting.has(row.id) ? { ...row, errorReason: null } : row);
+  if (!isCloudSupportSession(actor) || rows.length === 0) return rows;
+  const [runs, google] = await Promise.all([
+    runsHiddenFromSupportSession(db, actor, companyId, rows.map((row) => row.runId)),
+    googleConnectionIdsAmong(db, companyId, rows.map((row) => row.connectionId)),
+  ]);
+  return rows.filter((row) => !runs.has(row.runId ?? "") && !google.has(row.connectionId ?? ""));
 }
 
-/** Drops workspace operations that belong to a run that used Google Workspace. */
-export async function withoutGoogleOperationsForSupportSession<T extends {
-  heartbeatRunId: string | null;
-  metadata: Record<string, unknown> | null;
-}>(db: Pick<Db, "select">, actor: ActorLike, companyId: string, operations: T[]): Promise<T[]> {
-  if (!isCloudSupportSession(actor)) return operations;
+/** The only fields that a support session sees of a workspace operation that it may not read. */
+export const SHOWN_OPERATION_FIELDS: ReadonlySet<string> = new Set(["id", "companyId", "executionWorkspaceId", "heartbeatRunId", "issueId",
+  "phase", "status", "exitCode", "logBytes", "logCompressed", "startedAt", "finishedAt", "createdAt", "updatedAt"]);
+
+type OperationSource = { id: string; heartbeatRunId: string | null; metadata: Record<string, unknown> | null };
+
+/** The operations that carry the work of a run that used Google Workspace, or that name no run at all. */
+export async function operationsHiddenFromSupportSession(
+  db: Pick<Db, "select">,
+  actor: ActorLike,
+  companyId: string,
+  operations: readonly OperationSource[],
+): Promise<Set<string>> {
+  if (!isCloudSupportSession(actor)) return new Set();
   // A shared operation also names the other runs whose work it carries.
-  const runIds = (operation: T) => [operation.heartbeatRunId,
+  const runIds = (operation: OperationSource) => [...(operation.heartbeatRunId ? [operation.heartbeatRunId] : []),
     ...Object.keys((operation.metadata?._runPrivacySources as Record<string, unknown> | null | undefined) ?? {})];
   const hidden = await runsHiddenFromSupportSession(db, actor, companyId, operations.flatMap(runIds));
-  return operations.filter((operation) => !runIds(operation).some((id) => id && hidden.has(id)));
+  return new Set(operations.filter((operation) => {
+    const sources = runIds(operation);
+    return sources.length === 0 || sources.some((id) => hidden.has(id));
+  }).map((operation) => operation.id));
+}
+
+/** Leaves only the safe fields of those operations, and keeps the rows. */
+export async function withoutGoogleOperationsForSupportSession<T extends OperationSource>(
+  db: Pick<Db, "select">,
+  actor: ActorLike,
+  companyId: string,
+  operations: T[],
+): Promise<T[]> {
+  const hidden = await operationsHiddenFromSupportSession(db, actor, companyId, operations);
+  if (hidden.size === 0) return operations;
+  return operations.map((operation) => hidden.has(operation.id) ? onlyFields(operation, SHOWN_OPERATION_FIELDS) as T : operation);
 }
 
 /**
- * Leaves only who did what and when of an activity entry that a Google
- * Workspace call or its run recorded. Its details can quote the call's
- * arguments and result, and an audit entry can quote the comment it is about.
+ * Leaves only who did what and when of an activity entry that can quote a
+ * Google Workspace call: its details can hold the call's arguments and result,
+ * and an audit entry can quote the comment it is about. An entry is shown in
+ * full only when its source is known: a run that did not use Google, a
+ * connection that is not Google, or a person's own action. Anything in it that
+ * names a hidden run, or a Google connection or call, hides it.
  */
 export async function withoutGoogleActivityDetailsForSupportSession<T extends {
   runId: string | null;
+  actorType: string;
+  entityId: string;
   action: string;
   details?: unknown;
 }>(db: Pick<Db, "select">, actor: ActorLike, companyId: string, rows: T[]): Promise<T[]> {
   if (!isCloudSupportSession(actor) || rows.length === 0) return rows;
-  const detail = (row: T, key: string) => {
-    const value = (row.details as Record<string, unknown> | null | undefined)?.[key];
-    return typeof value === "string" && UUID_PATTERN.test(value) ? value : null;
-  };
-  const invocationIds = [...new Set(rows.flatMap((row) => detail(row, "invocationId") ?? []))];
-  const calls = invocationIds.length ? await db.select({ id: toolInvocations.id, connectionId: toolInvocations.connectionId })
-    .from(toolInvocations).where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, invocationIds))) : [];
+  const named = rows.map((row) => [...new Set([row.runId, row.entityId, JSON.stringify(row.details ?? null)]
+    .flatMap((value) => value?.toLowerCase().match(UUID_PATTERN) ?? []))]);
+  const ids = [...new Set(named.flat())];
+  const calls = ids.length ? await db.select({ id: toolInvocations.id, connectionId: toolInvocations.connectionId })
+    .from(toolInvocations).where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, ids))) : [];
   const connectionByCall = new Map(calls.map((call) => [call.id, call.connectionId]));
-  const connectionOf = (row: T) => detail(row, "connectionId") ?? connectionByCall.get(detail(row, "invocationId") ?? "");
-  const [google, runs] = await Promise.all([
-    googleConnectionIdsAmong(db, companyId, rows.map(connectionOf)),
-    runsHiddenFromSupportSession(db, actor, companyId, rows.map((row) => row.runId)),
+  const [google, runs, connections] = await Promise.all([
+    googleConnectionIdsAmong(db, companyId, [...ids, ...connectionByCall.values()]),
+    runsHiddenFromSupportSession(db, actor, companyId, ids),
+    ids.length ? db.select({ id: toolConnections.id }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids))) : [],
   ]);
-  return rows.map((row) => google.has(connectionOf(row) ?? "") || (row.runId && runs.has(row.runId)) ? withoutActivityContent(row) : row);
+  const known = new Set(connections.map((connection) => connection.id));
+  return rows.map((row, index) => {
+    const sources = named[index]!;
+    const quotesGoogle = sources.some((id) => runs.has(id) || google.has(id) || google.has(connectionByCall.get(id) ?? ""));
+    const hasKnownSource = Boolean(row.runId) || sources.some((id) => known.has(id) || connectionByCall.get(id))
+      || (row.actorType === "user" && !row.action.startsWith("tool"));
+    return quotesGoogle || !hasKnownSource ? withoutActivityContent(row) : row;
+  });
 }
 
 function withoutActivityContent<T extends object>(row: T): T {
@@ -254,4 +326,4 @@ function withoutActivityContent<T extends object>(row: T): T {
   } as T;
 }
 
-const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;

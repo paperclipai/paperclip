@@ -9,12 +9,18 @@ import {
   assertSupportSessionMayUseConnections,
   isCloudSupportSession,
   SUPPORT_SESSION_GOOGLE_DATA_CODE,
+  withoutAgentErrorForSupportSession,
   withoutGoogleActiveRunsForSupportSession,
   withoutGoogleActivityDetailsForSupportSession,
-  withoutGoogleAgentErrorsForSupportSession,
   withoutGoogleOperationsForSupportSession,
   withoutGoogleRowsForSupportSession,
   withoutGoogleRunContentForSupportSession,
+  withoutSavedRunTextForSupportSession,
+  withoutGoalTextForSupportSession,
+  withoutGoogleToolRowsForSupportSession,
+  withoutHandoffTextForSupportSession,
+  withoutLeaseErrorForSupportSession,
+  withoutRecoveryTextForSupportSession,
 } from "./cloud-support-session.js";
 import type { Db } from "@paperclipai/db";
 
@@ -72,12 +78,22 @@ describe("cloud support session", () => {
 
   it("looks nothing up for an ordinary session, and returns its rows as they are", async () => {
     const { db, select } = fakeDb([]);
-    const rows = [{ id: "run-google", runId: "run-google", action: "read", details: {}, errorReason: "text", heartbeatRunId: "run-google", metadata: null,
+    const rows = [{ id: "run-google", runId: "run-google", actorType: "agent", entityId: "task", action: "read", details: {}, errorReason: "text", heartbeatRunId: "run-google", metadata: null,
       activeRun: { id: "run-google" } }];
     runsThatUsedGoogleWorkspace.mockClear();
     expect(await withoutGoogleRunContentForSupportSession(db, owner, "company", rows, (row) => row.runId)).toBe(rows);
     expect(await withoutGoogleActiveRunsForSupportSession(db, owner, "company", rows)).toBe(rows);
-    expect(await withoutGoogleAgentErrorsForSupportSession(db, owner, "company", rows)).toBe(rows);
+    expect(withoutAgentErrorForSupportSession(owner, rows[0]!)).toBe(rows[0]);
+    expect(withoutSavedRunTextForSupportSession(owner, rows[0]!)).toBe(rows[0]);
+    const action = { nextAction: "Retry", resolutionNote: null, evidence: { runId: "run" } };
+    const goal = { goal: { objective: "Ship", lastReason: null } };
+    const states = new Map([["task", { detectedProgressSummary: "Half done" }]]);
+    const lease = { failureReason: "Timed out" };
+    expect(withoutRecoveryTextForSupportSession(owner, action)).toBe(action);
+    expect(withoutGoalTextForSupportSession(owner, goal)).toBe(goal);
+    expect(withoutHandoffTextForSupportSession(owner, states)).toBe(states);
+    expect(withoutLeaseErrorForSupportSession(owner, lease)).toBe(lease);
+    expect(await withoutGoogleToolRowsForSupportSession(db, owner, "company", rows)).toBe(rows);
     expect(await withoutGoogleOperationsForSupportSession(db, owner, "company", rows)).toBe(rows);
     expect(await withoutGoogleActivityDetailsForSupportSession(db, owner, "company", rows)).toBe(rows);
     expect(select).not.toHaveBeenCalled();

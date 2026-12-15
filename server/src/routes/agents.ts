@@ -1,5 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, withoutGoogleOperationsForSupportSession, withoutGoogleAgentErrorsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -4218,7 +4218,7 @@ export function agentRoutes(
       canReadConfigs = actorCanReadConfigs;
       result = await filterAgentsForActor(req, listedAgents);
     }
-    result = await withoutGoogleAgentErrorsForSupportSession(db, req.actor, companyId, result);
+    result = result.map((agent) => withoutAgentErrorForSupportSession(req.actor, agent));
     if (canReadConfigs) {
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
       return;
@@ -4455,7 +4455,7 @@ export function agentRoutes(
     const id = req.params.id as string;
     const stored = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!stored) return;
-    const agent = (await withoutGoogleAgentErrorsForSupportSession(db, req.actor, stored.companyId, [stored]))[0]!;
+    const agent = withoutAgentErrorForSupportSession(req.actor, stored);
     if (!(await assertAgentReadAllowed(req, res, agent))) return;
     const isSelf = req.actor.type === "agent" && req.actor.agentId === id;
     if (isSelf) {
@@ -4621,7 +4621,7 @@ export function agentRoutes(
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const state = await heartbeat.getRuntimeState(id);
-    res.json(state && (await withoutGoogleRunContentForSupportSession(db, req.actor, agent.companyId, [state], row => row.lastRunId))[0]);
+    res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
   });
 
   router.get("/agents/:id/task-sessions", async (req, res) => {
@@ -4631,8 +4631,7 @@ export function agentRoutes(
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
-    const sessions = await withoutGoogleRunContentForSupportSession(db, req.actor, agent.companyId,
-      await heartbeat.listTaskSessions(id), row => row.lastRunId);
+    const sessions = (await heartbeat.listTaskSessions(id)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
     res.json(
       sessions.map((session) => ({
         ...session,
@@ -4661,7 +4660,7 @@ export function agentRoutes(
       details: { taskKey: taskKey ?? null },
     });
 
-    res.json(state);
+    res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
   });
 
   // Fingerprint the whole validated hire request so a retried POST inside the
@@ -8143,7 +8142,7 @@ export function agentRoutes(
       res.status(404).json({ error: "Workspace operation not found" });
       return;
     }
-    if ((await withoutGoogleOperationsForSupportSession(db, req.actor, operation.companyId, [operation])).length === 0) {
+    if ((await operationsHiddenFromSupportSession(db, req.actor, operation.companyId, [operation])).size > 0) {
       throw supportSessionGoogleDataRestricted();
     }
 
