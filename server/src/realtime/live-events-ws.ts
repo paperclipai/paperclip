@@ -1,6 +1,5 @@
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
-import { isCloudSupportSession } from "../services/cloud-support-session.js";
-import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
+import { isCloudSupportSession, runsHiddenFromSupportSession } from "../services/cloud-support-session.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
 import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-credential";
@@ -355,7 +354,7 @@ export function setupLiveEventsWebSocketServer(
         if (isCloudSupportSession(context!.actor)) {
           if (!runId) return null;
           const usedGoogle = await sharedDeliveryRead(reads, `support-google:${runId}`, async () =>
-            (await runsThatUsedGoogleWorkspace(db, event.companyId, [runId])).has(runId));
+            (await runsHiddenFromSupportSession(db, context!.actor, event.companyId, [runId])).has(runId));
           if (usedGoogle) return null;
         }
       }

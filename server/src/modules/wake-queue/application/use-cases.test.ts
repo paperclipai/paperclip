@@ -1119,6 +1119,7 @@ describe("admitWakeBehindIssueExecution", () => {
         agentId: "wake-agent",
         issueId: "issue-1",
         chatConversationId: null,
+        supportSession: false,
         durableActor: { type: "user", id: "other-user" },
       },
     );

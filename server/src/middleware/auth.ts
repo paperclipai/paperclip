@@ -1,3 +1,4 @@
+import { runInOriginScope } from "@paperclipai/db/support-session-scope";
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
@@ -511,9 +512,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
+      let supportSession = false;
       if (identityRun) {
-        Object.assign(identityRun, await resolveRequestRunIdentity(db,
-          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
+        const identity = await resolveRequestRunIdentity(db,
+          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun);
+        supportSession = identity.supportSession;
+        Object.assign(identityRun, identity);
       }
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
@@ -560,6 +564,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfUserId,
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,
+        ...(supportSession ? { supportSession: true } : {}),
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
@@ -606,8 +611,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
+    const keyRunId = normalizeOptionalString(runIdHeader);
+    const [keyRun] = keyRunId && isUuidLike(keyRunId)
+      ? await loadAgentRunAuthentication(db, { runId: keyRunId, companyId: key.companyId, agentId: key.agentId }) : [];
     req.actor = {
       type: "agent",
+      ...(keyRun?.identityContext?.supportSession ? { supportSession: true } : {}),
       agentId: key.agentId,
       companyId: key.companyId,
       keyId: key.id,
@@ -643,7 +652,8 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     } finally {
       finish();
     }
-    continueRequest?.();
+    // Everything the request saves or starts records its support-session origin.
+    if (continueRequest) runInOriginScope(req.actor?.supportSession === true, continueRequest);
   };
 }
 

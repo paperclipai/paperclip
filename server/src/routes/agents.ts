@@ -1,6 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
-import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, isCloudSupportSession } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, isCloudSupportSession, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, withoutGoogleOperationsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -7467,11 +7466,9 @@ export function agentRoutes(
     const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
     // A Paperclip support session gets the unreadable shape for runs that
     // used the owner's Google Workspace connections.
-    const googleRuns = isCloudSupportSession(req.actor)
-      ? await runsThatUsedGoogleWorkspace(db, companyId, runs.map((run) => run.id))
-      : null;
+    const googleRuns = await runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id));
     const payload = runs.map((run, index) =>
-      (readDecisions[index] && !googleRuns?.has(run.id) ? run : redactHeartbeatRunListRow(run)));
+      (readDecisions[index] && !googleRuns.has(run.id) ? run : redactHeartbeatRunListRow(run)));
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     res.json(
       preloadedRegistries
@@ -8130,7 +8127,8 @@ export function agentRoutes(
     for (const operation of operations) {
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
     }
-    res.json(redactCurrentUserValue(visibleOperations, await getCurrentUserRedactionOptions()));
+    const shown = await withoutGoogleOperationsForSupportSession(db, req.actor, run.companyId, visibleOperations);
+    res.json(redactCurrentUserValue(shown, await getCurrentUserRedactionOptions()));
   });
 
   router.get("/workspace-operations/:operationId/log", async (req, res) => {
@@ -8141,6 +8139,9 @@ export function agentRoutes(
     if (!(await canActorReadWorkspaceOperation(db, access, req.actor, operation))) {
       res.status(404).json({ error: "Workspace operation not found" });
       return;
+    }
+    if ((await withoutGoogleOperationsForSupportSession(db, req.actor, operation.companyId, [operation])).length === 0) {
+      throw supportSessionGoogleDataRestricted();
     }
 
     const offset = Number(req.query.offset ?? 0);
@@ -8167,7 +8168,9 @@ export function agentRoutes(
         "Issue not found",
       ));
       if (!issue) return;
-      const runs = await issueRunPresence.liveRuns(issue, timing);
+      const liveRuns = await issueRunPresence.liveRuns(issue, timing);
+      const runs = await withoutGoogleRunContentForSupportSession<(typeof liveRuns)[number]>(
+        db, req.actor, issue.companyId, liveRuns, run => run.id);
       timing.setAttributes({ "live_runs.row_count": runs.length });
       res.setHeader("Server-Timing", timing.header());
       res.json(runs);
@@ -8195,7 +8198,8 @@ export function agentRoutes(
       "Issue not found",
     );
     if (!issue) return;
-    res.json(await issueRunPresence.activeRun(issue));
+    const run = await issueRunPresence.activeRun(issue);
+    res.json(run && (await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, [run], row => row.id))[0]);
   });
 
   return router;

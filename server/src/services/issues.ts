@@ -122,6 +122,7 @@ import {
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { inSupportSessionScope } from "@paperclipai/db/support-session-scope";
 import {
   activityLog,
   chatActions,
@@ -3764,7 +3765,7 @@ function resolveIssueLabelsForRow(
   return { kvLabels: unifiedKvLabels, labels: projectedLabels, labelIds };
 }
 
-type IssueListInputRow = Omit<IssueRow, "claimTokenHash"> & {
+type IssueListInputRow = Omit<IssueRow, "claimTokenHash" | "supportSession"> & {
   claimTokenHash?: unknown;
 };
 
@@ -7489,6 +7490,19 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
     order by ira.id
     limit 50
   `;
+}
+
+/**
+ * Who last directed the task. A support session's edit makes later automatic
+ * work support work; a person's own assignment, status or text change takes the
+ * task back. Agents and the system change neither.
+ */
+function issueInstructionOrigin(patch: Partial<typeof issues.$inferInsert>, actorUserId?: string | null) {
+  const directs = patch.assigneeAgentId !== undefined || patch.status !== undefined
+    || patch.title !== undefined || patch.description !== undefined;
+  if (!directs) return {};
+  if (inSupportSessionScope()) return { supportSession: true };
+  return actorUserId ? { supportSession: false } : {};
 }
 
 export function issueService(db: Db) {
@@ -13406,6 +13420,7 @@ export function issueService(db: Db) {
         if (patch.originKind !== undefined || patch.originRunId !== undefined || patch.originId !== undefined) {
           await notifyRoutineExecutionStatus(tx, id);
         }
+        Object.assign(patch, issueInstructionOrigin(patch, actorUserId));
         const updated = await tx
           .update(issues)
           .set(patch)

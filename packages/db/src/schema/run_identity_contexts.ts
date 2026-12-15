@@ -1,4 +1,5 @@
 import {
+  boolean,
   pgTable,
   uuid,
   text,
@@ -27,6 +28,8 @@ export const runIdentityContexts = pgTable(
     parentContextId: uuid("parent_context_id"),
     cause: text("cause").notNull(),
     correlationId: text("correlation_id").notNull(),
+    /** The instruction came from a Paperclip support session. */
+    supportSession: boolean("support_session").notNull().default(false),
     status: text("status").notNull().default("accepted"),
     acceptedAt: timestamp("accepted_at", { withTimezone: true }),
     github: jsonb("github").$type<{

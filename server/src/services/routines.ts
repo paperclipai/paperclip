@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { inSupportSessionScope, runInOriginScope } from "@paperclipai/db/support-session-scope";
 import {
   agents,
   activityLog,
@@ -687,6 +688,16 @@ function isRoutineUuidInput(id: string): boolean {
   if (/\s/.test(id)) return false;
   const value = id.startsWith("{") && id.endsWith("}") ? id.slice(1, -1) : id;
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
+}
+
+/** The person who last saved a routine decides whether its runs are support work. */
+function savedOrigin(actor: Pick<Actor, "userId">) {
+  if (inSupportSessionScope()) return { supportSession: true };
+  return actor.userId ? { supportSession: false } : {};
+}
+
+async function markTriggerSavedFromSupportSession(db: Pick<Db, "update">, routineId: string) {
+  if (inSupportSessionScope()) await db.update(routines).set({ supportSession: true }).where(eq(routines.id, routineId));
 }
 
 export function routineService(
@@ -1587,7 +1598,13 @@ export function routineService(
     return value;
   }
 
-  async function dispatchRoutineRun(input: {
+  /** A routine last saved from a support session starts support work, whoever or whatever fires it. */
+  function dispatchRoutineRun(input: Parameters<typeof dispatchRoutineRunInOriginScope>[0]) {
+    return runInOriginScope(inSupportSessionScope() || input.routine.supportSession === true,
+      () => dispatchRoutineRunInOriginScope(input));
+  }
+
+  async function dispatchRoutineRunInOriginScope(input: {
     routine: typeof routines.$inferSelect;
     trigger: typeof routineTriggers.$inferSelect | null;
     source: "schedule" | "manual" | "api" | "webhook";
@@ -2955,6 +2972,7 @@ export function routineService(
             variables: candidate.variables,
             env: candidate.env,
             responsibleUserId: candidate.responsibleUserId,
+            ...savedOrigin(actor),
             updatedByAgentId: actor.agentId ?? null,
             updatedByUserId: actor.userId ?? null,
             updatedAt: new Date(),
@@ -3015,6 +3033,7 @@ export function routineService(
         const txDb = tx as unknown as Db;
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${routine.id} for update`);
+        await markTriggerSavedFromSupportSession(txDb, routine.id);
         const [createdTrigger] = await txDb
           .insert(routineTriggers)
           .values({
@@ -3124,6 +3143,7 @@ export function routineService(
           if (lockedRoutine.status === "archived") throw conflict("This routine is archived");
         }
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
+        await markTriggerSavedFromSupportSession(txDb, existing.routineId);
         const [updated] = await txDb
           .update(routineTriggers)
           .set({
@@ -3339,6 +3359,7 @@ export function routineService(
             activityGateScope: routineSnapshot.activityGateScope,
             variables: routineSnapshot.variables,
             env: routineSnapshot.env,
+            ...savedOrigin(actor),
             updatedByAgentId: actor.agentId ?? null,
             updatedByUserId: actor.userId ?? null,
             updatedAt: now,

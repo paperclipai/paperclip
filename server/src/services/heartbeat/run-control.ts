@@ -914,6 +914,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             responsibleUserId: actorId }
         : withQueuedCommentIdsInRunContext({
             issueId, triggeredBy: "board", actorId, responsibleUserId: actorId,
+            ...(parseObject(payload._paperclipWakeContext).supportSession === true ? { supportSession: true } : {}),
           }, commentIds),
       requestedByActorType: "user", requestedByActorId: actorId,
       ...(interrupted ? { queuedCommentInterruptId: queueId } : { queuedCommentRequestId: queueId }),

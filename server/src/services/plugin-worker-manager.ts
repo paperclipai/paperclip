@@ -1,3 +1,4 @@
+import { runInOriginScope } from "@paperclipai/db/support-session-scope";
 import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
@@ -3113,13 +3114,14 @@ export function createPluginWorkerHandle(
       TZ: process.env.TZ ?? "UTC",
     };
 
-    const child = fork(options.entrypointPath, [], {
+    // A worker serves every caller, so it never keeps the origin of the request that started it.
+    const child = runInOriginScope(false, () => fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
       execArgv: options.execArgv ?? [],
       env: workerEnv,
       // Don't let the child keep the parent alive
       detached: false,
-    });
+    }));
 
     return child;
   }

@@ -90,6 +90,7 @@ import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type 
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { enqueueWake } from "./status-decision-committer.js";
+import { markSupportSessionScope, runInOriginScope } from "@paperclipai/db/support-session-scope";
 import type { Db } from "@paperclipai/db";
 import {
   authUsers,
@@ -713,6 +714,22 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
+    // The connection that delivers a call can outlive or predate its run, so
+    // each call takes its origin from the run it is bound to.
+    return runInOriginScope(false, () => this.#execute(call));
+  }
+
+  async #identityContextId(): Promise<string | null> {
+    const { context } = await captureRunIdentity(this.db, this.binding, { readScope: "identity" });
+    if (context?.supportSession) markSupportSessionScope();
+    return context?.id ?? null;
+  }
+
+  async #execute(call: {
+    tool: string;
+    callId: string;
+    arguments: unknown;
+  }): Promise<unknown> {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
@@ -1320,10 +1337,8 @@ export class PaperclipRunnerToolAuthority {
       }
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
-      case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
-      case "create_task": return this.#createTask(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+      case "request_human_input": return this.#requestHumanInput(input, await this.#identityContextId());
+      case "create_task": return this.#createTask(input, await this.#identityContextId());
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
@@ -2423,6 +2438,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
+    if (row.run.contextSnapshot?.supportSession === true) markSupportSessionScope();
     const [company] = await this.db.select().from(companies).where(eq(companies.id, this.binding.companyId));
     if (company?.status !== "active"
       // The running run was admitted already. A temporary accounting hold

@@ -8,6 +8,7 @@ import {
 } from "../../../lib/queued-comment-context.js";
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
+import { wakeOriginsConflict } from "../../run-dispatch/index.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
 type QueuedRunSeed = {
@@ -138,7 +139,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
+      wake.id === input.boardRetryReceiptId || (isOrdinaryBoardComment(wake) &&
+        !wakeOriginsConflict(contextSnapshot, parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY])));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 

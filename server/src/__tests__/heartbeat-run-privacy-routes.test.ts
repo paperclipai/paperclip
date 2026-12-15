@@ -14,11 +14,13 @@ import {
   companyMemberships,
   connectionGrants,
   createDb,
+  executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
   issueAccessGrants,
   issues,
   nativeRunFinalizations,
+  projects,
   toolApplications,
   toolConnections,
   workspaceOperations,
@@ -46,6 +48,7 @@ vi.mock("../services/tool-access/connections/google-content-retention.js", async
 });
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
+import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { authorizationService } from "../services/authorization.js";
 import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -70,6 +73,8 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     vi.restoreAllMocks();
     await db.delete(activityLog);
     await db.delete(workspaceOperations);
+    await db.delete(executionWorkspaces);
+    await db.delete(projects);
     await db.delete(heartbeatRunEvents);
     await db.delete(issueAccessGrants);
     await db.delete(agentRuntimeState);
@@ -276,6 +281,8 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       next();
     });
     app.use("/api", agentRoutes(db));
+    app.use("/api", activityRoutes(db));
+    app.use("/api", executionWorkspaceRoutes(db));
     app.use(errorHandler);
     return app;
   }
@@ -436,6 +443,56 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       const full = ownerHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
       expect(full.resultJson.summary).toBe("Read the confidential email");
       expect((await request(owner).get(`/api/heartbeat-runs/${fixture.privateRunId}`)).status).toBe(200);
+    } finally {
+      googleRunIds.clear();
+    }
+  });
+
+  it("gives a Paperclip support session only metadata on every other run surface", async () => {
+    const f = await seedFixture();
+    googleRunIds.add(f.privateRunId);
+    const quotes = ["Read the confidential email", "private@example.test", "read private email", "Reply to the bank"];
+    await db.update(heartbeatRuns).set({ nextAction: "Reply to the bank", livenessReason: "Reply to the bank" }).where(eq(heartbeatRuns.id, f.privateRunId));
+    await db.update(issues).set({ executionRunId: f.privateRunId }).where(eq(issues.id, f.issueId));
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, agentId: f.ownerAgentId,
+      runId: f.privateRunId, action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId, issueId: f.issueId,
+      details: { tool: "gmail", argumentsSummary: { summary: "Reply to the bank" } } });
+    const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Inbox" }).returning();
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project!.id, name: "Inbox",
+      mode: "isolated_workspace", strategyType: "git_worktree" }).returning();
+    await db.update(workspaceOperations).set({ executionWorkspaceId: workspace!.id }).where(eq(workspaceOperations.id, f.operationId));
+    const paths = {
+      workspaceOperations: `/api/execution-workspaces/${workspace!.id}/workspace-operations`,
+      runs: `/api/issues/${f.issueId}/runs`,
+      recentRuns: `/api/issues/${f.issueId}/runs?view=recent`,
+      selectedRuns: `/api/issues/${f.issueId}/runs?runIds=${f.privateRunId}`,
+      liveRuns: `/api/issues/${f.issueId}/live-runs`,
+      activeRun: `/api/issues/${f.issueId}/active-run`,
+      companyLiveRuns: `/api/companies/${f.companyId}/live-runs`,
+      operations: `/api/heartbeat-runs/${f.privateRunId}/workspace-operations`,
+      taskActivity: `/api/issues/${f.issueId}/activity`,
+      recentTaskActivity: `/api/issues/${f.issueId}/activity?view=recent`,
+      companyActivity: `/api/companies/${f.companyId}/activity`,
+      audit: `/api/companies/${f.companyId}/audit/agent-actions?actorScope=all`,
+    };
+    try {
+      const admin = { source: "cloud_tenant" as const, isInstanceAdmin: true };
+      const support = createBoardApp(f.companyId, f.ownerUserId, { ...admin, supportSession: true });
+      const owner = createBoardApp(f.companyId, f.ownerUserId, admin);
+      for (const [name, path] of Object.entries(paths)) {
+        const shown = await request(support).get(path);
+        const full = await request(owner).get(path);
+        expect([shown.status, full.status], `${name}: ${JSON.stringify(shown.body)}`).toEqual([200, 200]);
+        const text = (body: unknown) => quotes.filter((quote) => JSON.stringify(body).includes(quote));
+        expect(text(shown.body), name).toEqual([]);
+        expect(text(full.body), name).not.toEqual([]);
+        // The run itself stays visible, so support can see that it happened.
+        if (!name.toLowerCase().includes("operations")) expect(JSON.stringify(shown.body), name).toContain(f.privateRunId);
+      }
+      const log = await request(support).get(`/api/workspace-operations/${f.operationId}/log`);
+      expect(log.status).toBe(403);
+      expect(log.body.code).toBe("support_session_google_data_restricted");
+      expect((await request(owner).get(`/api/workspace-operations/${f.operationId}/log`)).body.code).not.toBe("support_session_google_data_restricted");
     } finally {
       googleRunIds.clear();
     }

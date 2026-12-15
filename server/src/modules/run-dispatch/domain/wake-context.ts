@@ -159,6 +159,17 @@ export function wakeChatConversationsConflict(existing: unknown, incoming: unkno
 }
 
 /**
+ * True when one wake came from a Paperclip support session and the other is a
+ * person's own: they never share a run, in either order. A system wake
+ * (`incomingFromPerson` false) carries no new instruction, so it may join a
+ * support run, which keeps its origin.
+ */
+export function wakeOriginsConflict(existing: unknown, incoming: unknown, incomingFromPerson = true): boolean {
+  const incomingSupport = parseObject(incoming).supportSession === true;
+  return (parseObject(existing).supportSession === true) !== incomingSupport && (incomingSupport || incomingFromPerson);
+}
+
+/**
  * `allowedWakeReasons` is the issue-tree-control module's own set of wake
  * reasons that excuse an interaction wake. This file stays free of service
  * imports, so the caller passes the set in rather than this function reading

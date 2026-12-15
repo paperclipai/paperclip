@@ -4,7 +4,7 @@
 // shape; this file holds only the small pieces that are specific to
 // building the release half's promoted-run snapshot.
 
-import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict, wakeOriginsConflict } from "../../run-dispatch/index.js";
 import { parseObject, readNonEmptyString } from "./values.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
@@ -80,13 +80,15 @@ export function wakeMustNotJoinActiveRun(
   activeRunContext: unknown,
   wakeContext: Record<string, unknown>,
   interactionReceipt: boolean,
+  wakeFromPerson = true,
 ): boolean {
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
-    wakeChatConversationsConflict(activeRunContext, wakeContext);
+    wakeChatConversationsConflict(activeRunContext, wakeContext) ||
+    wakeOriginsConflict(activeRunContext, wakeContext, wakeFromPerson);
 }
 
 const WAKE_REASONS_KEY = "wakeReasons";

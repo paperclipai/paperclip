@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
 import { agents as agentsTable, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { runsHiddenFromSupportSession } from "./cloud-support-session.js";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import {
@@ -260,8 +261,9 @@ export async function listCompanyLiveRuns(
     )),
   ]);
   const readableCount = readDecisions.filter(Boolean).length;
+  const hiddenRuns = await runsHiddenFromSupportSession(db, actor, companyId, rows.map((run) => run.id));
 
-  const payload = rows.map((run, index) => !readDecisions[index] ? redactHeartbeatRunListRow(run) : ({
+  const payload = rows.map((run, index) => !readDecisions[index] || hiddenRuns.has(run.id) ? redactHeartbeatRunListRow(run) : ({
     ...heartbeat.decorateActiveRunStatus(run),
     agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
     avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),

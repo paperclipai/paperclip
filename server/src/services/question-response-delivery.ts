@@ -1,5 +1,6 @@
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { recordSupportSessionAnswer } from "./run-identity.js";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -1109,6 +1110,11 @@ export function questionResponseDeliveryService(
 
     if (resolveNativeQuestion && !externalChatBoundary) {
       try {
+        if (interaction.supportSession && interaction.sourceRunId) {
+          await recordSupportSessionAnswer(db, {
+            companyId: interaction.companyId, runId: interaction.sourceRunId, interactionId: interaction.id,
+          });
+        }
         const nativeDisposition = await withClaimLease(claimed, () =>
           resolveNativeQuestion(hydratedInteraction),
         );

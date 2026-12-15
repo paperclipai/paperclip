@@ -16,18 +16,22 @@ import type { Db } from "@paperclipai/db";
 const support = { type: "board", source: "cloud_tenant", supportSession: true };
 const owner = { type: "board", source: "cloud_tenant" };
 
-/** A select chain that answers with the given Google connection ids. */
-function fakeDb(googleIds: string[]) {
-  const select = vi.fn(() => ({ from: () => ({ where: async () => googleIds.map((id) => ({ id })) }) }));
+/** A select chain that answers with the given Google connection ids, or with the runs that were support work throughout. */
+function fakeDb(googleIds: string[], supportRunIds: string[] = []) {
+  const select = vi.fn(() => ({ from: () => ({ where: () => Object.assign(
+    Promise.resolve(googleIds.map((id) => ({ id }))),
+    { groupBy: () => ({ having: async () => supportRunIds.map((runId) => ({ runId })) }) },
+  ) }) }));
   return { db: { select } as unknown as Pick<Db, "select">, select };
 }
 
 describe("cloud support session", () => {
-  it("is only a cloud tenant board actor that Cloud marked", () => {
+  it("is a cloud tenant board actor that Cloud marked, or an agent in a run it started", () => {
     expect(isCloudSupportSession(support)).toBe(true);
     expect(isCloudSupportSession(owner)).toBe(false);
     expect(isCloudSupportSession({ ...support, source: "session" })).toBe(false);
-    expect(isCloudSupportSession({ ...support, type: "agent" })).toBe(false);
+    expect(isCloudSupportSession({ type: "agent", source: "agent_jwt", supportSession: true })).toBe(true);
+    expect(isCloudSupportSession({ type: "agent", source: "agent_jwt" })).toBe(false);
     expect(isCloudSupportSession(undefined)).toBe(false);
   });
 
@@ -58,6 +62,10 @@ describe("cloud support session", () => {
     runsThatUsedGoogleWorkspace.mockResolvedValueOnce(new Set(["run-google"]));
     await expect(assertSupportSessionMayReadRun(db, support, { id: "run-google", companyId: "company" }))
       .rejects.toMatchObject({ status: 403, details: { code: SUPPORT_SESSION_GOOGLE_DATA_CODE } });
+    // Support work only ever recorded refused Google calls.
+    runsThatUsedGoogleWorkspace.mockResolvedValueOnce(new Set(["run-support"]));
+    await expect(assertSupportSessionMayReadRun(fakeDb([], ["run-support"]).db, support, { id: "run-support", companyId: "company" }))
+      .resolves.toBeUndefined();
     runsThatUsedGoogleWorkspace.mockResolvedValueOnce(new Set());
     await expect(assertSupportSessionMayReadRun(db, support, { id: "run-plain", companyId: "company" })).resolves.toBeUndefined();
     runsThatUsedGoogleWorkspace.mockClear();

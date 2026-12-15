@@ -5,13 +5,14 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
   IssueThreadInteractionResult,
 } from "@paperclipai/shared";
-import { sql } from "drizzle-orm";
-import { pgTable, uuid, text, timestamp, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { sql, type SQL } from "drizzle-orm";
+import { boolean, pgTable, uuid, text, timestamp, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { issueComments } from "./issue_comments.js";
 import { issues } from "./issues.js";
+import { inSupportSessionScope } from "../support-session-scope.js";
 
 export const issueThreadInteractions = pgTable(
   "issue_thread_interactions",
@@ -52,6 +53,13 @@ export const issueThreadInteractions = pgTable(
     resolvedByAgentId: uuid("resolved_by_agent_id").references(() => agents.id),
     resolvedByRunId: uuid("resolved_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     resolvedByUserId: text("resolved_by_user_id"),
+    /**
+     * Answered from a Paperclip support session. Every answer path updates a
+     * pending row, so the flag follows the update that answers it and stays
+     * fixed afterwards, whoever delivers the answer.
+     */
+    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope)
+      .$onUpdateFn((): SQL => sql`case when ${issueThreadInteractions.status} = 'pending' then ${inSupportSessionScope()}::boolean else ${issueThreadInteractions.supportSession} end`),
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),
     result: jsonb("result").$type<IssueThreadInteractionResult>(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),

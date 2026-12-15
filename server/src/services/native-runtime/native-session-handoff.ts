@@ -4,6 +4,7 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { runsThatUsedGoogleWorkspace } from "../tool-access/connections/google-content-retention.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -54,6 +55,8 @@ export function renderNativeSessionHandoff(input: {
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null;
+  /** Leaves out what runs that used Google Workspace said, for support work. */
+  withoutGoogleRuns?: boolean;
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId } = input;
   const [issue] = await db.select({
@@ -88,7 +91,7 @@ export async function buildNativeSessionHandoff(input: {
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
     case when ${heartbeatRuns.runtimeMode} = 'legacy' then coalesce(${heartbeatRuns.resultJson}->>'summary', ${heartbeatRuns.resultJson}->>'result') end,
     ${heartbeatRuns.nextAction}, '')`;
-  const [origin, recent, decisions, replies, savedDocuments, runSummaries] = await Promise.all([
+  const [origin, recent, decisions, allReplies, savedDocuments, allRunSummaries] = await Promise.all([
     db.select(commentFields).from(issueComments).where(and(commentScope, isNull(issueComments.authorAgentId)))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1),
     db.select(commentFields).from(issueComments).where(commentScope)
@@ -141,6 +144,11 @@ export async function buildNativeSessionHandoff(input: {
       cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
+  const hiddenRuns = input.withoutGoogleRuns
+    ? await runsThatUsedGoogleWorkspace(db, companyId, [...new Set([...allReplies.map(row => row.runId), ...allRunSummaries.map(row => row.id)])])
+    : new Set<string>();
+  const replies = allReplies.filter(row => !hiddenRuns.has(row.runId));
+  const runSummaries = allRunSummaries.filter(row => !hiddenRuns.has(row.id));
   const entries: HandoffEntry[] = [];
   // Historical output inherits its dispatch policy. Later agent/project/task
   // edits cannot promote it. Invalid retained policy also stays quarantined.

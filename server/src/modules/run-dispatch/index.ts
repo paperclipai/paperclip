@@ -27,6 +27,7 @@ export {
   CHAT_CONVERSATION_ID_KEY,
   readWakeChatConversationId,
   wakeChatConversationsConflict,
+  wakeOriginsConflict,
   RESOLVED_INTERACTION_CONTINUATION_STATUSES,
   isNonAssigneeWorkspaceBusyRetry,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,

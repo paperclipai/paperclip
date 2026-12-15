@@ -16,10 +16,16 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 // Lets one test mark an interaction as a Google Workspace tool review; every
 // other test sees the real lookup.
 const googleReviewIds = vi.hoisted(() => new Set<string>());
+const googleRunIds = vi.hoisted(() => new Set<string>());
 vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
   return {
     ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
     interactionsCarryingGoogleWorkspaceAction: async (...args: Parameters<typeof actual.interactionsCarryingGoogleWorkspaceAction>) => {
       const found = await actual.interactionsCarryingGoogleWorkspaceAction(...args);
       for (const id of args[2]) if (googleReviewIds.has(id)) found.add(id);
@@ -144,6 +150,29 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       }
     } finally {
       googleReviewIds.clear();
+    }
+  });
+
+  it("leaves the content of a Google Workspace run out for a Paperclip support session only", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap runs");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    await ctx.db.update(heartbeatRuns).set({ nextAction: "Reply to the bank" }).where(eq(heartbeatRuns.id, task.runId));
+    await ctx.db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: task.agentId, agentId: task.agentId, runId: task.runId,
+      action: "tool_gateway.call_allowed", entityType: "issue", entityId: task.issueId, issueId: task.issueId, details: { argumentsSummary: "Reply to the bank" } });
+    googleRunIds.add(task.runId);
+    try {
+      const support = app({ ...f.actor, source: "cloud_tenant", supportSession: true } as Express.Request["actor"]);
+      const owner = app({ ...f.actor, source: "cloud_tenant" } as Express.Request["actor"]);
+      for (const [server, hidden] of [[support, true], [owner, false]] as const) {
+        const { body } = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
+        for (const field of ["recentRuns", "liveRuns", "activeRun", "recentActivity"]) {
+          const text = JSON.stringify(body[field]);
+          expect(text, field).toContain(task.runId);
+          expect(text.includes("Reply to the bank"), field).toBe(!hidden);
+        }
+      }
+    } finally {
+      googleRunIds.clear();
     }
   });
 

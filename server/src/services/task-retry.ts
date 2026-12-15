@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { inSupportSessionScope } from "@paperclipai/db/support-session-scope";
 import { conflict, forbidden, notFound, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -464,12 +465,14 @@ function admitTaskRetry(input: TaskRetryRequest) {
       throw conflict("This saved message can't be repeated exactly as it was sent. Retry continues the task from its saved work instead.",
         { code: "chat_failed_run_retry_not_authorized", reason: "saved_board_message_not_replayable" });
     }
+    // A Retry pressed in a support session, or of work one started, stays support work.
+    const retryOrigin = inSupportSessionScope() || latest.contextSnapshot?.supportSession === true ? { supportSession: true } : {};
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
-      payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+      payload: { issueId: issue.id, taskRetry: intent, ...retryOrigin }, finishedAt: active || busy ? new Date() : null });
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",
@@ -484,7 +487,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         });
       if (prepared) {
         intent.chatActionId = prepared.actionId;
-        await tx.update(agentWakeupRequests).set({ payload: { issueId: issue.id, taskRetry: intent } })
+        await tx.update(agentWakeupRequests).set({ payload: { issueId: issue.id, taskRetry: intent, ...retryOrigin } })
           .where(eq(agentWakeupRequests.id, id));
       }
     }

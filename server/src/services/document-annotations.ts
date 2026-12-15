@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import type { Db } from "@paperclipai/db";
+import { inSupportSessionScope } from "@paperclipai/db/support-session-scope";
 import {
   agentWakeupRequests,
   documentAnnotationAnchorSnapshots,
@@ -810,6 +811,7 @@ export function documentAnnotationService(db: Db) {
                   annotationReaction: "question",
                   annotationReactionUserId: input.actor.actorId,
                   source: "issue.document_annotation_reaction",
+                  ...(inSupportSessionScope() ? { supportSession: true } : {}),
                   wakeReason: "issue_commented",
                 },
               },
