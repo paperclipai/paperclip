@@ -3226,7 +3226,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       await db.insert(edgesTable).values({
         companyId,
         dependentRecordRequirementId: cycleRrIds[idx]!,
-        watchKind: "requirement",
+        watchKind: "record_requirement",
         watchRecordRequirementId: nextRrId,
       });
     }
@@ -3251,9 +3251,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         predicate: {
           kind: "collection",
           source: { kind: "database", databaseId: openDbId },
-          quantifier: "at_least",
-          count: 1,
-          whereCel: "r.id != ''",
+          cel: "rows.size() >= 1",
         },
       })
       .returning();
@@ -3267,11 +3265,13 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         position: 950,
       })
       .returning();
-    await reconcileDependentsForEntityInTx({
-      tx: db as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
-      companyId,
-      directDependentIds: [budgetRr!.id],
-      snapshotCache: createCollectionSnapshotCache(10),
+    await db.transaction(async (rawTx) => {
+      await reconcileDependentsForEntityInTx({
+        tx: rawTx as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+        companyId,
+        directDependentIds: [budgetRr!.id],
+        snapshotCache: createCollectionSnapshotCache(10),
+      });
     });
     const [afterBudgetDefer] = await db.select().from(rrTable).where(eq(rrTable.id, budgetRr!.id));
     expect(afterBudgetDefer!.cachedOutcome).toBe("unmet");
@@ -3351,11 +3351,13 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
 
     // Reopen chainGateTask in DB and reconcile with maxSyncEvaluations=1 so Chain B and Chain C are deferred!
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, chainGateTask.id));
-    await reconcileDependentsForEntityInTx({
-      tx: db as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
-      companyId,
-      issueId: chainGateTask.id,
-      maxSyncEvaluations: 1,
+    await db.transaction(async (rawTx) => {
+      await reconcileDependentsForEntityInTx({
+        tx: rawTx as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+        companyId,
+        issueId: chainGateTask.id,
+        maxSyncEvaluations: 1,
+      });
     });
     const [deferredB] = await db.select().from(rrTable).where(eq(rrTable.id, rrChainB.id));
     const [deferredC] = await db.select().from(rrTable).where(eq(rrTable.id, rrChainC.id));
