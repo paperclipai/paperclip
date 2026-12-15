@@ -378,4 +378,53 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
       root.unmount();
     });
   });
+
+  it("keeps budgets/overview active on AuditHub Budgets even after leaving an incomplete Custom date range on Costs", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="costs" />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(mockBudgetsOverview).toHaveBeenCalledTimes(1);
+    });
+
+    const customPresetButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Custom",
+    );
+    expect(customPresetButton).toBeDefined();
+
+    await act(async () => {
+      customPresetButton!.click();
+    });
+    expect(container.querySelector('[data-canonical-toolbar="cost-dates"]')).not.toBeNull();
+
+    // Switch to Audit -> Budgets while Custom dates are still empty (`customReady === false`)
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="budgets" />
+        </QueryClientProvider>,
+      );
+    });
+
+    mockBudgetsOverview.mockClear();
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["budgets", "overview", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(mockBudgetsOverview).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

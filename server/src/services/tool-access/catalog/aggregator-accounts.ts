@@ -298,7 +298,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       return { availability: "available", message: null };
     }
     const catalog = await db
-      .select({ name: toolCatalogEntries.toolName })
+      .selectDistinct({ name: toolCatalogEntries.toolName })
       .from(toolCatalogEntries)
       .where(
         and(

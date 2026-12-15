@@ -344,7 +344,7 @@ export function Costs({
   const { data: budgetData, isLoading: budgetLoading, error: budgetError } = useQuery({
     queryKey: queryKeys.budgets.overview(companyId),
     queryFn: ({ signal }) => budgetsApi.overview(companyId, { signal }),
-    enabled: !!selectedCompanyId && customReady,
+    enabled: !!selectedCompanyId,
     refetchInterval: 30_000,
     staleTime: 5_000,
   });

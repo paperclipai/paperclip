@@ -190,8 +190,37 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
         credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.authorization", versionSelector: "latest" }],
       })
       .where(eq(toolConnections.id, f.connection.id));
-    await db.insert(toolCatalogEntries).values(
-      Array.from({ length: 200 }, (_, idx) => ({
+    await db.insert(toolCatalogEntries).values([
+      // Three duplicate rows with a Composio discovery tool_name on an Executor gateway
+      // must not crowd out Executor's own `integrations` tool_name under `.limit(3)`.
+      {
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: "dup_composio_1",
+        toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      },
+      {
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: "dup_composio_2",
+        toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      },
+      {
+        companyId: f.company.id,
+        connectionId: f.connection.id,
+        name: "dup_composio_3",
+        toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+        versionHash: "v1",
+        status: "active" as const,
+        riskLevel: "read" as const,
+      },
+      ...Array.from({ length: 200 }, (_, idx) => ({
         companyId: f.company.id,
         connectionId: f.connection.id,
         name: `extra_tool_${idx}`,
@@ -200,7 +229,7 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
         status: "active" as const,
         riskLevel: "read" as const,
       })),
-    );
+    ]);
     await sync(f);
 
     const { result, queries } = await captureClientQueries(db, () =>
@@ -215,6 +244,7 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     expect(secretQueries).toHaveLength(1);
     expect(syncQueries).toHaveLength(1);
     expect(catalogQueries).toHaveLength(1);
+    expect(catalogQueries[0]!.query.toLowerCase()).toContain("distinct");
     expect(catalogQueries[0]!.query.toLowerCase()).toContain("in (");
     expect(catalogQueries[0]!.query.toLowerCase()).toContain("limit");
   });
