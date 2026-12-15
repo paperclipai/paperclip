@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -9,8 +9,10 @@ import {
   createDb,
   heartbeatRuns,
   issues,
+  nativeRunFinalizations,
   statusDecisionEffects,
   statusDecisions,
+  workAssessments,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -37,6 +39,8 @@ vi.mock("../muse-runner-broker.js", async (importOriginal) => ({
 
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { commitNativeStatusDecision } from "./status-decision-committer.js";
+import { NATIVE_STATUS_ARBITER_POLICY_VERSION, type NativeStatusEffect } from "./status-arbiter.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -223,9 +227,6 @@ describeEmbeddedPostgres("native-run-finalizer parallel pre-commit and post-comm
     expect(decisions[0]?.applicationState).toBe("applied");
     expect(issue?.status).toBe(decisions[0]?.toStatus);
 
-    const effects = await db.select().from(statusDecisionEffects).where(eq(statusDecisionEffects.decisionId, decisions[0]!.id));
-    expect(Array.isArray(effects)).toBe(true);
-
     const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
     expect(activities.some((a) => a.action === "issue.status_decision_recorded" || a.action === "issue.updated")).toBe(true);
   });
@@ -287,5 +288,83 @@ describeEmbeddedPostgres("native-run-finalizer parallel pre-commit and post-comm
 
     const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId));
     expect(decisions).toHaveLength(1);
+  });
+
+  it("batches large statusDecisionEffects inserts across chunks while preserving ordinals and delivery fields", async () => {
+    const { issueId, runId } = await seedAndCompleteRun();
+    const [coord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const assessmentId = randomUUID();
+    await db.insert(workAssessments).values({
+      id: assessmentId,
+      companyId,
+      issueId,
+      runId,
+      turnId: "turn-1",
+      contractId: contract!.id,
+      resultId: coord!.resultId!,
+      triggerKind: "run_result",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      assessmentJson: {},
+      inputDigest: `assessment-sha-${assessmentId}`,
+    });
+
+    const effects: NativeStatusEffect[] = [
+      { kind: "release_checkout" },
+      ...Array.from({ length: 501 }, (): NativeStatusEffect => ({ kind: "record_shadow_decision" })),
+    ];
+
+    const committed = await commitNativeStatusDecision({
+      db,
+      companyId,
+      issueId,
+      runId,
+      assessmentId,
+      priorStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      decision: {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve",
+        toStatus: "in_progress",
+        reasonCode: "prior_status_preserved_no_live_path",
+        unblockDescriptor: null,
+        effects,
+      },
+    });
+
+    const saved = await db
+      .select()
+      .from(statusDecisionEffects)
+      .where(eq(statusDecisionEffects.decisionId, committed.decision.id))
+      .orderBy(asc(statusDecisionEffects.ordinal));
+
+    expect(saved).toHaveLength(502);
+    expect(saved[0]).toMatchObject({
+      ordinal: 1,
+      effectKind: "release_checkout",
+      targetType: "issue_checkout",
+      targetId: issueId,
+      idempotencyKey: `native-status:${committed.decision.id}:1`,
+      deliveryState: "delivered",
+      attemptCount: 1,
+      lastError: null,
+    });
+    expect(saved[0]?.deliveredAt).toBeInstanceOf(Date);
+    expect(saved[501]).toMatchObject({
+      ordinal: 502,
+      effectKind: "record_shadow_decision",
+      targetType: "heartbeat_run",
+      targetId: runId,
+      idempotencyKey: `native-status:${committed.decision.id}:502`,
+      deliveryState: "delivered",
+      attemptCount: 1,
+      lastError: null,
+    });
+    expect(saved[501]?.deliveredAt).toBeInstanceOf(Date);
   });
 });

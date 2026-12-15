@@ -2729,26 +2729,33 @@ export async function commitNativeStatusDecision(input: {
 
     if (materialized.length > 0) {
       const deliveredAt = new Date();
-      await tx
-        .insert(statusDecisionEffects)
-        .values(
-          materialized.map((effect, index) => ({
-            companyId: input.companyId,
-            issueId: input.issueId,
-            decisionId: decisionRow.id,
-            ordinal: index + 1,
-            effectKind: effect.effectKind,
-            targetType: effect.targetType,
-            targetId: effect.targetId,
-            idempotencyKey: `native-status:${decisionRow.id}:${index + 1}`,
-            payload: effect.payload,
-            deliveryState: effect.deliveryState ?? "delivered",
-            attemptCount: 1,
-            deliveredAt: effect.deliveryState === "skipped" ? null : deliveredAt,
-            lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
-          })),
-        )
-        .onConflictDoNothing();
+      const batchSize = 500;
+      for (let offset = 0; offset < materialized.length; offset += batchSize) {
+        const chunk = materialized.slice(offset, offset + batchSize);
+        await tx
+          .insert(statusDecisionEffects)
+          .values(
+            chunk.map((effect, chunkIndex) => {
+              const ordinal = offset + chunkIndex + 1;
+              return {
+                companyId: input.companyId,
+                issueId: input.issueId,
+                decisionId: decisionRow.id,
+                ordinal,
+                effectKind: effect.effectKind,
+                targetType: effect.targetType,
+                targetId: effect.targetId,
+                idempotencyKey: `native-status:${decisionRow.id}:${ordinal}`,
+                payload: effect.payload,
+                deliveryState: effect.deliveryState ?? "delivered",
+                attemptCount: 1,
+                deliveredAt: effect.deliveryState === "skipped" ? null : deliveredAt,
+                lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
+              };
+            }),
+          )
+          .onConflictDoNothing();
+      }
     }
     const shadowOnly = input.decision.effects.some(
       (effect) => effect.kind === "record_shadow_decision",
