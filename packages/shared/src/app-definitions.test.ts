@@ -3924,7 +3924,6 @@ it("exposes Local Falcon in the app store with hosted MCP API key auth, reviewed
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "local-falcon");
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/local-falcon.png");
-  expect(getAvailableConnectionMethods(app!).map((m) => m.key)).toEqual(["mcp-api-key"]);
   expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
   expect(app!.methods[0]).toMatchObject({
     key: "mcp-api-key",

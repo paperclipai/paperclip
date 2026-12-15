@@ -168,9 +168,5 @@
         "A Local Falcon account with MCP access."
       ]
     }
-  ],
-  "ownershipAvailability": {
-    "dcr": false,
-    "customer": true
-  }
+  ]
 }
