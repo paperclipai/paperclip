@@ -508,6 +508,19 @@ describe("TaskChatComposer", () => {
       expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
     });
 
+    it("stops listening when a queued-message edit swaps the draft", () => {
+      const props = { onAdd: vi.fn(), onSaveQueuedEdit: vi.fn(), workMode: "standard" as const, draftKey: "dictation-queued" };
+      renderComposer(props);
+      typeText("My draft");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      act(() => render(<TaskChatComposer {...props} queuedEdit={{ commentId: "queued-1", body: "Queued text" }} />));
+      expect(recognition.abort).toHaveBeenCalledOnce();
+      recognition.say("late words", true);
+      expect(editable().textContent).not.toContain("late words");
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
+    });
+
     it("stops on a second click and shows a denied-microphone message", () => {
       renderComposer({ onAdd: vi.fn(), workMode: "standard" });
       flushSync(() => dictateButton()!.click());
