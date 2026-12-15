@@ -511,7 +511,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
         projectWorkspaceId: null,
         goalId: null,
         parentId: null,
-        visibility: "company",
+        visibility: undefined,
         privacyRootIssueId: null,
         title: "Task 1",
         description: null,
@@ -585,5 +585,123 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(
       filterCompactAgentTasks(tasks, { ...defaultIssueFilterState, updatedWithin: "24h" }, now).map((t) => t.id),
     ).toEqual(["active-assigned"]);
+  });
+
+  it("filters 200 compact agent tasks with all supported filters enabled within a strict linear work budget", () => {
+    const now = new Date("2026-10-31T12:00:00.000Z");
+    const TASK_COUNT = 200;
+    // At most 12 tracked field reads per task across 200 tasks (2,400 max). A nested scan across 60 filter selections would exceed 10,000.
+    const MAX_WORK_UNITS = TASK_COUNT * 12;
+    let workUnits = 0;
+    const countWork = () => {
+      workUnits += 1;
+      if (workUnits > MAX_WORK_UNITS) {
+        throw new Error(`filterCompactAgentTasks work exceeded linear budget (${workUnits} > ${MAX_WORK_UNITS})`);
+      }
+    };
+
+    const tasks: CompactIssue[] = Array.from({ length: TASK_COUNT }, (_, i) => {
+      const isMatch = i % 25 === 0;
+      const base = {
+        listProjection: "index",
+        id: `task-${i}`,
+        companyId: COMPANY_ID,
+        projectId: isMatch ? `proj-${i % 50}` : `other-proj-${i}`,
+        projectWorkspaceId: null,
+        goalId: null,
+        parentId: null,
+        visibility: undefined,
+        privacyRootIssueId: null,
+        title: `Task ${i}`,
+        description: null,
+        status: "in_progress",
+        displayStatus: isMatch ? "in_progress" : i % 3 === 0 ? "done" : undefined,
+        scope: "company",
+        workMode: "task",
+        priority: isMatch ? "high" : "low",
+        reviewPolicy: "none",
+        assigneeAgentId: isMatch ? `agent-${i % 50}` : i % 7 === 0 ? null : `unmatched-agent-${i}`,
+        assigneeUserId: null,
+        checkoutRunId: null,
+        executionRunId: isMatch || i % 2 === 0 ? `run-${i}` : null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        createdByAgentId: isMatch ? `creator-agent-${i % 50}` : null,
+        createdByUserId: isMatch ? null : `other-user-${i}`,
+        issueNumber: i + 1,
+        identifier: `ACME-${i + 1}`,
+        originKind: isMatch || i % 4 === 0 ? "routine_execution" : "manual",
+        originId: null,
+        originRunId: null,
+        requestDepth: 0,
+        billingCode: null,
+        executionWorkspaceId: null,
+        startedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        createdAt: new Date("2026-10-20T00:00:00.000Z"),
+        updatedAt: new Date("2026-10-20T00:00:00.000Z"),
+        lastActivityAt: null,
+        lastExternalCommentAt: new Date("2026-10-31T09:00:00.000Z"),
+        externalConversationState: null,
+      } as unknown as CompactIssue;
+
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string") countWork();
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const filterValues = (prefix: string) =>
+      Array.from({ length: 60 }, (_, idx) => {
+        const value = `${prefix}-${idx}`;
+        return {
+          toString: () => {
+            countWork();
+            return value;
+          },
+          valueOf: () => value,
+        };
+      }).map((entry) => String(entry));
+    // Reset after building fixture strings so we measure filterCompactAgentTasks work exclusively.
+    const assignees = ["__unassigned", ...filterValues("agent")];
+    const creators = [
+      ...Array.from({ length: 30 }, (_, idx) => `agent:creator-agent-${idx}`),
+      ...Array.from({ length: 30 }, (_, idx) => `user:creator-user-${idx}`),
+    ];
+    const projects = Array.from({ length: 60 }, (_, idx) => `proj-${idx}`);
+    workUnits = 0;
+
+    const matched = filterCompactAgentTasks(
+      tasks,
+      {
+        ...defaultIssueFilterState,
+        updatedWithin: "24h",
+        liveOnly: true,
+        routineTasksOnly: true,
+        statuses: ["in_progress", "todo"],
+        priorities: ["high", "critical"],
+        assignees,
+        creators,
+        projects,
+      },
+      now,
+    );
+
+    // Indices 0, 25, 100, 125 have creator-agent-(i % 50) < 30 (0, 25, 0, 25); 50->0, 75->25, 150->0, 175->25 also < 30 -> all 8 match!
+    expect(matched.map((t) => t.id)).toEqual([
+      "task-0",
+      "task-25",
+      "task-50",
+      "task-75",
+      "task-100",
+      "task-125",
+      "task-150",
+      "task-175",
+    ]);
+    expect(workUnits).toBeGreaterThan(0);
+    expect(workUnits).toBeLessThanOrEqual(MAX_WORK_UNITS);
   });
 });

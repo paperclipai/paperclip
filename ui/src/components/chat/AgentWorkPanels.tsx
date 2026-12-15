@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpDown, File, FileText, Image, Search, Video } from "lucide-react";
 import type { CompactIssue, CompanyArtifact, Issue } from "@paperclipai/shared";
@@ -48,24 +48,30 @@ const SORT_OPTIONS: ReadonlyArray<[AgentTaskSortField, string]> = [
   ["title", "Title"],
 ];
 
+const STATUS_ORDER_INDEX = new Map(issueStatusOrder.map((status, index) => [status, index]));
+
 export function sortAgentTasks<T extends AgentPanelTask>(
   tasks: readonly T[],
   field: AgentTaskSortField,
   dir: "asc" | "desc",
 ): T[] {
+  if (tasks.length <= 1) return [...tasks];
   const sign = dir === "asc" ? 1 : -1;
-  return [...tasks].sort((a, b) => {
-    switch (field) {
-      case "status":
-        return sign * (issueStatusOrder.indexOf(a.status) - issueStatusOrder.indexOf(b.status));
-      case "title":
-        return sign * a.title.localeCompare(b.title);
-      case "created":
-        return sign * (new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-      default:
-        return sign * (new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime());
-    }
-  });
+  if (field === "title") {
+    return [...tasks].sort((a, b) => sign * a.title.localeCompare(b.title));
+  }
+  const keyed = tasks.map((task, index) => ({
+    task,
+    index,
+    key:
+      field === "status"
+        ? (STATUS_ORDER_INDEX.get(task.status) ?? -1)
+        : field === "created"
+          ? new Date(task.createdAt).getTime()
+          : new Date(task.updatedAt).getTime(),
+  }));
+  keyed.sort((a, b) => sign * (a.key - b.key) || a.index - b.index);
+  return keyed.map((entry) => entry.task);
 }
 
 function PanelMessage({ children, tone = "muted" }: { children: React.ReactNode; tone?: "muted" | "error" }) {
@@ -85,6 +91,37 @@ export function filterCompactAgentTasks<T extends AgentPanelTask>(
   now?: Date,
 ): T[] {
   const updatedRange = issueUpdatedTimeRange(state, now);
+  const statusSet = state.statuses.length > 0 ? new Set(state.statuses) : null;
+  const prioritySet = state.priorities.length > 0 ? new Set(state.priorities) : null;
+  const hasAssigneeFilter = state.assignees.length > 0;
+  let includeUnassigned = false;
+  let assigneeAgentIds: Set<string> | null = null;
+  if (hasAssigneeFilter) {
+    assigneeAgentIds = new Set<string>();
+    for (const assignee of state.assignees) {
+      if (assignee === "__unassigned") {
+        includeUnassigned = true;
+      } else {
+        assigneeAgentIds.add(assignee);
+      }
+    }
+  }
+  const hasCreatorFilter = state.creators.length > 0;
+  let creatorAgentIds: Set<string> | null = null;
+  let creatorUserIds: Set<string> | null = null;
+  if (hasCreatorFilter) {
+    creatorAgentIds = new Set<string>();
+    creatorUserIds = new Set<string>();
+    for (const creator of state.creators) {
+      if (creator.startsWith("agent:")) {
+        creatorAgentIds.add(creator.slice("agent:".length));
+      } else if (creator.startsWith("user:")) {
+        creatorUserIds.add(creator.slice("user:".length));
+      }
+    }
+  }
+  const projectSet = state.projects.length > 0 ? new Set(state.projects) : null;
+
   return tasks.filter((task) => {
     if (updatedRange) {
       const time = new Date(
@@ -98,30 +135,24 @@ export function filterCompactAgentTasks<T extends AgentPanelTask>(
     }
     if (state.liveOnly && !task.executionRunId && !task.checkoutRunId) return false;
     if (state.routineTasksOnly && task.originKind !== "routine_execution") return false;
-    if (state.statuses.length > 0 && !state.statuses.includes(task.displayStatus ?? task.status)) {
+    if (statusSet && !statusSet.has(task.displayStatus ?? task.status)) {
       return false;
     }
-    if (state.priorities.length > 0 && !state.priorities.includes(task.priority)) return false;
-    if (state.assignees.length > 0) {
-      const matchesAssignee = state.assignees.some((assignee) => {
-        if (assignee === "__unassigned") return !task.assigneeAgentId && !task.assigneeUserId;
-        return task.assigneeAgentId === assignee;
-      });
+    if (prioritySet && !prioritySet.has(task.priority)) return false;
+    if (hasAssigneeFilter) {
+      const isUnassigned = !task.assigneeAgentId && !task.assigneeUserId;
+      const matchesAssignee =
+        (includeUnassigned && isUnassigned)
+        || (task.assigneeAgentId != null && (assigneeAgentIds?.has(task.assigneeAgentId) ?? false));
       if (!matchesAssignee) return false;
     }
-    if (state.creators.length > 0) {
-      const matchesCreator = state.creators.some((creator) => {
-        if (creator.startsWith("agent:")) {
-          return task.createdByAgentId === creator.slice("agent:".length);
-        }
-        if (creator.startsWith("user:")) {
-          return task.createdByUserId === creator.slice("user:".length);
-        }
-        return false;
-      });
+    if (hasCreatorFilter) {
+      const matchesCreator =
+        (task.createdByAgentId != null && (creatorAgentIds?.has(task.createdByAgentId) ?? false))
+        || (task.createdByUserId != null && (creatorUserIds?.has(task.createdByUserId) ?? false));
       if (!matchesCreator) return false;
     }
-    if (state.projects.length > 0 && (task.projectId == null || !state.projects.includes(task.projectId))) {
+    if (projectSet && (task.projectId == null || !projectSet.has(task.projectId))) {
       return false;
     }
     return true;
@@ -208,9 +239,23 @@ export function AgentTasksPanel({
   }, [agentTasks, excludeIssueId, query, filters, sortField, sortDir, updatedFilterNow]);
 
   const activeFilterCount = countActiveIssueFilters(filters);
-  const total = (tasksQuery.data ?? []).filter((task) => task.id !== excludeIssueId).length;
+  const total = useMemo(() => {
+    let count = 0;
+    for (const task of agentTasks) {
+      if (task.id !== excludeIssueId) count += 1;
+    }
+    return count;
+  }, [agentTasks, excludeIssueId]);
+  const projectOptions = useMemo(
+    () => projectsQuery.data?.map((project) => ({ id: project.id, name: project.name })),
+    [projectsQuery.data],
+  );
+  const handleFilterChange = useCallback(
+    (patch: Partial<IssueFilterState>) => setFilters((current) => ({ ...current, ...patch })),
+    [],
+  );
   // Search and filters run on the most recently updated tasks only.
-  const capped = (tasksQuery.data?.length ?? 0) >= AGENT_TASK_LIMIT;
+  const capped = agentTasks.length >= AGENT_TASK_LIMIT;
 
   return (
     <section className="flex flex-col gap-3" aria-label="Agent tasks">
@@ -227,9 +272,9 @@ export function AgentTasksPanel({
         </div>
         <IssueFiltersPopover
           state={filters}
-          onChange={(patch) => setFilters((current) => ({ ...current, ...patch }))}
+          onChange={handleFilterChange}
           activeFilterCount={activeFilterCount}
-          projects={projectsQuery.data?.map((project) => ({ id: project.id, name: project.name }))}
+          projects={projectOptions}
           enableExternalObjectFilters={false}
           enableLiveRunsFilter={false}
           buttonVariant="outline"
