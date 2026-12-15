@@ -74,6 +74,25 @@ import { parseObject } from "../adapters/utils.js";
 import type { RealizedExecutionWorkspace } from "./workspace-runtime.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
+/**
+ * Awaits all promises to settle before throwing the first rejection so an
+ * in-flight write (such as `updateLeaseMetadata`) can never outlive a failed
+ * caller and race with subsequent lease cleanup.
+ */
+async function allSettledOrThrow<T extends readonly Promise<unknown>[]>(
+  promises: T,
+): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  }
+  return results.map((result) => (result as PromiseFulfilledResult<unknown>).value) as {
+    [K in keyof T]: Awaited<T[K]>;
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Error types
 // ---------------------------------------------------------------------------
@@ -459,7 +478,7 @@ export function environmentRunOrchestrator(
     }
 
     // Step 3 & 4: Log lease acquisition activity and resolve execution transport in parallel
-    const [, executionTransport] = await Promise.all([
+    const [, executionTransport] = await allSettledOrThrow([
       measureRunPhase("environment.acquire.activity_log", () => logActivity(db, {
         companyId: input.companyId,
         actorType: "agent",
@@ -604,7 +623,7 @@ export function environmentRunOrchestrator(
             projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
             repoUrl: repository.repoUrl, repoRef: repository.ref })),
       };
-      const [updatedLease, refreshedWorkspace] = await measureRunPhase("environment.realize.remote_persist", () => Promise.all([
+      const [updatedLease, refreshedWorkspace] = await measureRunPhase("environment.realize.remote_persist", () => allSettledOrThrow([
         environmentsSvc.updateLeaseMetadata(lease.id, {
           ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
         }),
@@ -779,7 +798,7 @@ export function environmentRunOrchestrator(
         ...(lease.metadata ?? {}),
         workspaceRealization,
       };
-      const [updatedLease, updatedEw] = await measureRunPhase("environment.realize.persist_metadata", () => Promise.all([
+      const [updatedLease, updatedEw] = await measureRunPhase("environment.realize.persist_metadata", () => allSettledOrThrow([
         environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata),
         persistedExecutionWorkspace
           ? executionWorkspacesSvc.update(persistedExecutionWorkspace.id, {
@@ -811,6 +830,7 @@ export function environmentRunOrchestrator(
         leaseMetadata: (lease.metadata as Record<string, unknown> | null) ?? null,
         lease,
         environmentRuntime,
+        ...(supportsTasksResult !== undefined ? { supportsTasks: supportsTasksResult } : {}),
         signal: input.signal,
         duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));

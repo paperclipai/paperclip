@@ -96,13 +96,11 @@ export async function assertTaskWorkspaceSourceProjectAccess(
 }
 
 async function personalProjectHasNoWorkspaceFiles(db: Db | DbTransaction, companyId: string, projectId: string) {
-  const [[project], [source]] = await Promise.all([
-    db.select({ personalOwnerUserId: projects.personalOwnerUserId }).from(projects)
-      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId))),
-    db.select({ id: projectWorkspaces.id }).from(projectWorkspaces)
-      .where(and(eq(projectWorkspaces.projectId, projectId), eq(projectWorkspaces.companyId, companyId))).limit(1),
-  ]);
+  const [project] = await db.select({ personalOwnerUserId: projects.personalOwnerUserId }).from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
   if (!project?.personalOwnerUserId) return false;
+  const [source] = await db.select({ id: projectWorkspaces.id }).from(projectWorkspaces)
+    .where(and(eq(projectWorkspaces.projectId, projectId), eq(projectWorkspaces.companyId, companyId))).limit(1);
   return !source;
 }
 
@@ -223,10 +221,20 @@ export async function assertTaskWorkspaceExecutionAccess(
 
     const projectIds = [...new Set([task.projectId, workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))];
     const [decisions, selectedProjects] = await Promise.all([
-      measureRunPhase("workspace.access.task_authorization", () => authorizationService(db).decideReads(actor, [
-        { type: "issue", companyId, issueId: task.id },
-        ...projectIds.map(projectId => ({ type: "project" as const, companyId, projectId })),
-      ])),
+      authorizationService(db).decideReads(
+        actor,
+        [
+          { type: "issue", companyId, issueId: task.id },
+          ...projectIds.map(projectId => ({ type: "project" as const, companyId, projectId })),
+        ],
+        {
+          wrapDecision: (resource, runDecision) =>
+            measureRunPhase(
+              resource.type === "issue" ? "workspace.access.task_authorization" : "workspace.access.authorization",
+              runDecision,
+            ),
+        },
+      ),
       projectIds.length
         ? measureRunPhase("workspace.access.projects_read", async () => db.select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
           .from(projects).where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds))))

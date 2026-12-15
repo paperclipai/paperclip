@@ -136,15 +136,17 @@ describe("environmentRunOrchestrator deduplication, parallelism, and sub-spans",
       ...lease,
       metadata,
     }));
-    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
-      kind: "remote",
-      transport: "sandbox",
-      runnerTask: vi.fn(),
-    });
+    const actualTargetModule = await vi.importActual<typeof import("../services/environment-execution-target.js")>(
+      "../services/environment-execution-target.js",
+    );
+    mockResolveEnvironmentExecutionTarget.mockImplementation((args) =>
+      actualTargetModule.resolveEnvironmentExecutionTarget(args),
+    );
 
     const supportsTasks = vi.fn().mockResolvedValue(true);
     const runtime = {
       supportsTasks,
+      executeTaskOperation: vi.fn(),
       realizeWorkspace: vi.fn(),
       execute: vi.fn(),
     } as unknown as EnvironmentRuntimeService;
@@ -314,6 +316,74 @@ describe("environmentRunOrchestrator deduplication, parallelism, and sub-spans",
     expect(phases).toContain("environment.realize.resolve_target");
   });
 
+  it("waits for in-flight updateLeaseMetadata to settle before propagating executionWorkspacesSvc.update failure", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const environment: Environment = {
+      ...makePluginEnvironment(companyId),
+      driver: "sandbox",
+      config: { provider: "daytona" },
+    } as unknown as Environment;
+    const lease = makeLease(companyId, environment.id, runId, issueId);
+
+    let leaseWriteFinished = false;
+    let releaseLeaseWrite!: () => void;
+    const leaseWriteGate = new Promise<void>((resolve) => { releaseLeaseWrite = resolve; });
+
+    mockUpdateLeaseMetadata.mockImplementation(async (_leaseId: string, metadata: Record<string, unknown>) => {
+      await leaseWriteGate;
+      leaseWriteFinished = true;
+      return { ...lease, metadata };
+    });
+    mockUpdateExecutionWorkspace.mockRejectedValue(new Error("ew_update_boom"));
+
+    const runtime = {
+      supportsTasks: vi.fn().mockResolvedValue(false),
+      realizeWorkspace: vi.fn().mockResolvedValue({
+        cwd: "/workspace",
+        metadata: { workspaceRealization: { mode: "in_place", authoritativeRoot: "/workspace" } },
+      }),
+      execute: vi.fn(),
+    } as unknown as EnvironmentRuntimeService;
+
+    const orchestrator = environmentRunOrchestrator({} as never, { environmentRuntime: runtime });
+    const persistedExecutionWorkspace = {
+      id: randomUUID(),
+      companyId,
+      mode: "isolated_workspace",
+      metadata: {},
+      config: null,
+    } as unknown as ExecutionWorkspace;
+
+    let rejected = false;
+    const pending = orchestrator.realizeForRun({
+      environment,
+      lease,
+      adapterType: "paperclip_runner",
+      companyId,
+      issueId,
+      heartbeatRunId: runId,
+      executionWorkspace: { cwd: "/tmp/local" } as unknown as RealizedExecutionWorkspace,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      persistedExecutionWorkspace,
+    }).catch((err: unknown) => {
+      rejected = true;
+      return err;
+    });
+
+    // Give the immediate rejection from executionWorkspacesSvc.update time to settle.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(rejected).toBe(false);
+    expect(leaseWriteFinished).toBe(false);
+
+    releaseLeaseWrite();
+    const error = await pending;
+    expect(leaseWriteFinished).toBe(true);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("ew_update_boom");
+  });
+
   it("parallelizes logActivity and resolveTransport in acquireForRun and emits acquire sub-spans", async () => {
     const companyId = randomUUID();
     const issueId = randomUUID();
@@ -462,13 +532,23 @@ describe.skipIf(!support.supported)("task-workspace-access batching, query count
       adapterConfig: {},
       runtimeConfig: {},
     });
-    await db.insert(companyMemberships).values({
-      companyId,
-      principalType: "agent",
-      principalId: agentId,
-      membershipRole: "member",
-      status: "active",
-    });
+    const boardUserId = randomUUID();
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        membershipRole: "member",
+        status: "active",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: boardUserId,
+        membershipRole: "member",
+        status: "active",
+      },
+    ]);
     await db.insert(projects).values({
       id: projectId,
       companyId,
@@ -523,8 +603,16 @@ describe.skipIf(!support.supported)("task-workspace-access batching, query count
       source: "agent_jwt" as const,
     };
 
+    const boardActor = {
+      type: "board" as const,
+      userId: boardUserId,
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    };
+
     const { result, queries } = await captureClientQueries(db, () =>
-      assertTaskWorkspaceExecutionAccess(db, actor, companyId, {
+      assertTaskWorkspaceExecutionAccess(db, boardActor, companyId, {
         issueId,
         workspaceId: executionWorkspaceId,
         projectWorkspaceId,
@@ -536,13 +624,21 @@ describe.skipIf(!support.supported)("task-workspace-access batching, query count
     expect(result.source?.id).toBe(projectWorkspaceId);
 
     // Batched decideReads shares the actor/membership memo across issue:read and project:read:
-    // company_memberships is queried at most once during authorization (not once per resource).
+    // board user actor MUST query company_memberships once and reuse it across both resources.
     const membershipQueries = queries.filter((q) => q.query.includes('"company_memberships"'));
-    expect(membershipQueries.length).toBeLessThanOrEqual(1);
+    expect(membershipQueries.length).toBe(1);
 
-    // Also verify assertExecutionWorkspaceRecordAccess succeeds with batched authorization.
+    // Also verify agent actor execution access and assertExecutionWorkspaceRecordAccess succeed.
     await expect(
-      assertExecutionWorkspaceRecordAccess(db, actor, companyId, executionWorkspaceId),
+      assertTaskWorkspaceExecutionAccess(db, actor, companyId, {
+        issueId,
+        workspaceId: executionWorkspaceId,
+        projectWorkspaceId,
+      }),
+    ).resolves.toMatchObject({ task: { id: issueId }, workspace: { id: executionWorkspaceId } });
+
+    await expect(
+      assertExecutionWorkspaceRecordAccess(db, boardActor, companyId, executionWorkspaceId),
     ).resolves.toBeUndefined();
 
     // Auth & company-scoping boundaries remain strictly enforced:

@@ -934,11 +934,29 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return result as Promise<T>;
   }
 
-  async function decideReads(actor: AuthorizationActor, resources: ReadAuthorizationResource[]): Promise<AuthorizationDecision[]> {
-    return (await decideReadsForActors([actor], resources))[0];
+  async function decideReads(
+    actor: AuthorizationActor,
+    resources: ReadAuthorizationResource[],
+    options?: {
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[]> {
+    return (await decideReadsForActors([actor], resources, options))[0];
   }
 
-  async function decideReadsForActors(actors: AuthorizationActor[], resources: ReadAuthorizationResource[]): Promise<AuthorizationDecision[][]> {
+  async function decideReadsForActors(
+    actors: AuthorizationActor[],
+    resources: ReadAuthorizationResource[],
+    options?: {
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[][]> {
     if (!actors.length) return [];
     const memo = new Map<string, Promise<unknown>>();
     const runs: ReadAuthorizationSnapshot["runs"] = new Map();
@@ -953,7 +971,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       for (const id of ids) runs.set(id, null);
       const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
         contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
-      }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, ids));
+      }).from(heartbeatRuns).where(ids.length === 1 ? eq(heartbeatRuns.id, ids[0]!) : inArray(heartbeatRuns.id, ids));
       for (const row of rows) runs.set(row.id, row);
     }
     const privacyKey = (actor: AuthorizationActor) => JSON.stringify([actor.type, actor.agentId, actor.userId, actor.onBehalfOfUserId]);
@@ -995,9 +1013,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // per resource (a low-trust boundary's ancestry and mention grants) run
       // a few at a time, so a long list neither waits on them one by one nor
       // takes every pool connection at once.
-      results.push(await mapWithConcurrency(resources, READ_DECISION_CONCURRENCY, resource => batch.decide({
-        actor: batchActors[index], resource,
-        action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read" })));
+      results.push(await mapWithConcurrency(resources, READ_DECISION_CONCURRENCY, resource => {
+        const runDecision = () => batch.decide({
+          actor: batchActors[index], resource,
+          action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+        });
+        return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
+      }));
     }
     return results;
   }
