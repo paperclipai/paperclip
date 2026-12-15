@@ -31,9 +31,10 @@ describe("Hygraph REST/GraphQL connector", () => {
     expect(isHygraphConnection(connection)).toBe(true);
     expect(restConnectorFor(connection)?.sourceTemplateKey).toBe("hygraph");
     expect(HYGRAPH_TOOLS).toHaveLength(5);
+    expect(hygraphRisk("hygraph_mutate")).toBe("destructive");
     for (const tool of HYGRAPH_TOOLS) {
       const riskLevel = hygraphRisk(tool.name);
-      expect(["read", "write"]).toContain(riskLevel);
+      expect(["read", "destructive"]).toContain(riskLevel);
       expect(tool.inputSchema.type).toBe("object");
       expect(
         isCurrentHygraphCatalogEntry({

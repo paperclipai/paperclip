@@ -209,7 +209,7 @@
     "packages/shared/src/app-definitions/hubspot.json": "419e96a5cd608c7d417fe0f523ffd1d6303c70d2",
     "packages/shared/src/app-definitions/hugging-face.json": "6567ad1e62c007da1702fc314736c2d3aa1d4499",
     "packages/shared/src/app-definitions/hunter.json": "244d3560beafbd2e2d7a021773bd8f0bb44e8312",
-    "packages/shared/src/app-definitions/hygraph.json": "275855d6e29745b3ae392cea6e2603dd009922b8",
+    "packages/shared/src/app-definitions/hygraph.json": "3c2ecb2c9e03d757260a94ded69c193ca856cf4e",
     "packages/shared/src/app-definitions/imessage-photon.json": "8bb89ba6dc11289a6ab4e844fa0c09ac03f16c19",
     "packages/shared/src/app-definitions/inngest.json": "e5c87edbf14d034a68200dfe23606d6d0791086f",
     "packages/shared/src/app-definitions/instantly.json": "59097d3701499477a0292458cc39f85a11a69d11",

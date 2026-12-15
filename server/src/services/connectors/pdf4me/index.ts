@@ -195,7 +195,7 @@ export function pdf4meClient(
     headers: bearerHeaders,
     request: wireRequest,
     baseUrl: PDF4ME_API_URL,
-    maxBytes: MAX_RESPONSE_BYTES,
+    maxBytes: Math.ceil((MAX_RESPONSE_BYTES * 4) / 3) + 64 * 1024,
     signal,
     deadlineAt,
     defaultHeaders: { Accept: "application/json", "User-Agent": "Paperclip" },

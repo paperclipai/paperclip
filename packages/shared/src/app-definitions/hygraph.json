@@ -36,7 +36,7 @@
       "hygraph_list_assets",
       "hygraph_get_asset"
     ],
-    "write": [
+    "destructive": [
       "hygraph_mutate"
     ]
   },

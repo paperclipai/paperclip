@@ -48,9 +48,15 @@ describe("ConvertAPI reviewed REST connector", () => {
       expect(tool.inputSchema.type).toBe("object");
     }
     const convertFileTool = CONVERTAPI_TOOLS.find((t) => t.name === "convertapi_convert_file");
-    expect(convertFileTool?.inputSchema.anyOf).toEqual([
-      { required: ["fileUrl"] },
-      { required: ["fileData", "fileName"] },
+    expect(convertFileTool?.inputSchema.oneOf).toEqual([
+      {
+        required: ["fileUrl"],
+        not: { anyOf: [{ required: ["fileData"] }, { required: ["fileName"] }] },
+      },
+      {
+        required: ["fileData", "fileName"],
+        not: { required: ["fileUrl"] },
+      },
     ]);
   });
 

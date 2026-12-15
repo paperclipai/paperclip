@@ -73,8 +73,8 @@ export const hygraphOperations = [
   operation(
     "mutate",
     "Run Hygraph GraphQL mutation",
-    "Execute a GraphQL mutation (create, update, publish, or unpublish content entries) against the connected Hygraph Content API endpoint.",
-    "write",
+    "Execute a GraphQL mutation (create, update, publish, unpublish, or delete content entries) against the connected Hygraph Content API endpoint.",
+    "destructive",
     z.object({
       mutation: z.string().trim().min(10).max(32_000).describe("GraphQL mutation document (must begin with 'mutation')."),
       variables: z.record(z.string(), z.unknown()).optional().describe("Optional GraphQL variables object."),

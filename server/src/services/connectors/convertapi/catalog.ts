@@ -34,7 +34,16 @@ const convertFileJsonSchema: Record<string, unknown> = {
       })
       .strict(),
   ) as Record<string, unknown>),
-  anyOf: [{ required: ["fileUrl"] }, { required: ["fileData", "fileName"] }],
+  oneOf: [
+    {
+      required: ["fileUrl"],
+      not: { anyOf: [{ required: ["fileData"] }, { required: ["fileName"] }] },
+    },
+    {
+      required: ["fileData", "fileName"],
+      not: { required: ["fileUrl"] },
+    },
+  ],
 };
 
 export const convertapiOperations = [
