@@ -354,19 +354,39 @@ export class CodexAppServerDriver implements HarnessDriver {
           persistExtendedHistory: false,
         }),
       );
-      await cancellation.wait(this.#persistProcessOwnership(transport));
-      const collaborationMode = await cancellation.wait(
-        this.#negotiateCollaborationMode(transport, response, requestedMode),
-      );
-      const opened = this.#openedThread(
-        response,
-        initialize,
-        workingDirectory,
-        collaborationMode,
-      );
-      const goal = await cancellation.wait(
-        this.#discoverGoal(transport, opened.threadId),
-      );
+      let openedError: unknown = null;
+      let preOpened: OpenedCodexThread | null = null;
+      try {
+        preOpened = this.#openedThread(
+          response,
+          initialize,
+          workingDirectory,
+          null,
+        );
+      } catch (error) {
+        openedError = error;
+      }
+      const [ownershipResult, collaborationModeResult, goalResult] =
+        await cancellation.wait(
+          Promise.allSettled([
+            this.#persistProcessOwnership(transport),
+            this.#negotiateCollaborationMode(transport, response, requestedMode),
+            preOpened !== null
+              ? this.#discoverGoal(transport, preOpened.threadId)
+              : Promise.resolve(undefined),
+          ]),
+        );
+      if (ownershipResult.status === "rejected") throw ownershipResult.reason;
+      if (collaborationModeResult.status === "rejected")
+        throw collaborationModeResult.reason;
+      if (preOpened === null) throw openedError;
+      const collaborationMode = collaborationModeResult.value;
+      preOpened.collaborationMode = collaborationMode;
+      preOpened.context.collaborationMode =
+        collaborationMode === null ? "default" : "plan";
+      if (goalResult.status === "rejected") throw goalResult.reason;
+      const opened = preOpened;
+      const goal = goalResult.value;
       if (opened.context.liveConsole)
         opened.context.liveConsole.goals = this.#caps.goals;
       return this.#session({
@@ -490,9 +510,17 @@ export class CodexAppServerDriver implements HarnessDriver {
       const existing = await cancellation.wait(
         readCodexThreadState(transport, snapshot.driverSessionId),
       );
-      await cancellation.wait(this.#persistProcessOwnership(transport));
       const existingThread = record(existing.thread);
-      existingThread.turns = await cancellation.wait(readCodexTurnMetadata(transport, snapshot.driverSessionId));
+      const [readOwnershipResult, turnsResult] = await cancellation.wait(
+        Promise.allSettled([
+          this.#persistProcessOwnership(transport),
+          readCodexTurnMetadata(transport, snapshot.driverSessionId),
+        ]),
+      );
+      if (readOwnershipResult.status === "rejected")
+        throw readOwnershipResult.reason;
+      if (turnsResult.status === "rejected") throw turnsResult.reason;
+      existingThread.turns = turnsResult.value;
       if (text(existingThread.id) !== snapshot.driverSessionId) {
         await cancellation.wait(cancellation.close());
         return {
@@ -519,20 +547,52 @@ export class CodexAppServerDriver implements HarnessDriver {
       const response = await cancellation.wait(
         transport.request("thread/resume", this.#resumeThreadParams(snapshot.driverSessionId, workingDirectory)),
       );
-      await cancellation.wait(this.#persistProcessOwnership(transport));
-      const collaborationMode = await cancellation.wait(
-        this.#negotiateCollaborationMode(
-          transport,
+      let openedError: unknown = null;
+      let preOpened: OpenedCodexThread | null = null;
+      try {
+        preOpened = this.#openedThread(
           response,
-          this.#options.requestedCollaborationMode ?? "default",
-        ),
-      );
-      const opened = this.#openedThread(
-        response,
-        initialize,
-        workingDirectory,
-        collaborationMode,
-      );
+          initialize,
+          workingDirectory,
+          null,
+        );
+      } catch (error) {
+        openedError = error;
+      }
+      const goalThreadId =
+        preOpened !== null &&
+        preOpened.threadId === snapshot.driverSessionId &&
+        (!snapshot.providerSessionId ||
+          preOpened.providerSessionId === snapshot.providerSessionId) &&
+        (snapshot.providerIdentity === undefined ||
+          canonicalJson(preOpened.providerIdentity) ===
+            canonicalJson(snapshot.providerIdentity))
+          ? preOpened.threadId
+          : null;
+      const [resumeOwnershipResult, collaborationModeResult, goalResult] =
+        await cancellation.wait(
+          Promise.allSettled([
+            this.#persistProcessOwnership(transport),
+            this.#negotiateCollaborationMode(
+              transport,
+              response,
+              this.#options.requestedCollaborationMode ?? "default",
+            ),
+            goalThreadId !== null
+              ? this.#discoverGoal(transport, goalThreadId)
+              : Promise.resolve(undefined),
+          ]),
+        );
+      if (resumeOwnershipResult.status === "rejected")
+        throw resumeOwnershipResult.reason;
+      if (collaborationModeResult.status === "rejected")
+        throw collaborationModeResult.reason;
+      if (preOpened === null) throw openedError;
+      const collaborationMode = collaborationModeResult.value;
+      preOpened.collaborationMode = collaborationMode;
+      preOpened.context.collaborationMode =
+        collaborationMode === null ? "default" : "plan";
+      const opened = preOpened;
       if (opened.threadId !== snapshot.driverSessionId) {
         await cancellation.wait(cancellation.close());
         return {
@@ -579,9 +639,8 @@ export class CodexAppServerDriver implements HarnessDriver {
         snapshot.dispositionOnlyRecoveryTurnId ?? null;
       let reconcileUncheckpointedDispositionTurn = false;
       let providerTurnIds: Set<string> | null = null;
-      const goal = await cancellation.wait(
-        this.#discoverGoal(transport, opened.threadId),
-      );
+      if (goalResult.status === "rejected") throw goalResult.reason;
+      const goal = goalResult.value;
       const recoveringAutonomousGoal = snapshot.goal?.status === "active"
         && goal != null
         && goal.createdAt === snapshot.goal.createdAt;

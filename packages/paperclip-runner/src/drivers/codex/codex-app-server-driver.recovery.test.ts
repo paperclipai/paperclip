@@ -1831,4 +1831,129 @@ describe("Codex app-server Codex driver", () => {
     expect(recovery.cause).toBe(mismatchError);
   });
 
+  it("overlaps lazy ownership, turn metadata, plan negotiation, and goal discovery during recovery", async () => {
+    const first = new FakeCodexTransport();
+    const original = await makeDriver([first]).openSession({
+      runId: "run-parallel-recovery",
+      normalizedSessionId: "normalized-parallel-recovery",
+      workingDirectory: WORKSPACE,
+    });
+    const snapshot = await original.snapshot();
+    await original.close({ reason: "prepare parallel recovery" });
+
+    const second = new FakeCodexTransport();
+    second.goalState = {
+      threadId: snapshot.driverSessionId,
+      objective: "Resume quickly",
+      status: "active",
+      tokenBudget: null,
+      tokensUsed: 0,
+      timeUsedSeconds: 0,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    Object.assign(second, {
+      processInfo: () => ({
+        pid: second.calls.some((call) => call.method === "thread/read")
+          ? 71_020
+          : null,
+        processGroupId: 71_020,
+        startedAt: "2026-08-18T18:02:00.000Z",
+        exited: false,
+        exitCode: null,
+        signal: null,
+      }),
+    });
+    const delayMs = 100;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    let readWaveInFlight = 0;
+    let maxReadWaveInFlight = 0;
+    let resumeWaveInFlight = 0;
+    let maxResumeWaveInFlight = 0;
+    let postResumeBegin = 0;
+    const rawRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list" && maxReadWaveInFlight < 2) {
+        readWaveInFlight += 1;
+        maxReadWaveInFlight = Math.max(maxReadWaveInFlight, readWaveInFlight);
+        try {
+          await sleep(delayMs);
+          return await rawRequest(method, params);
+        } finally {
+          readWaveInFlight -= 1;
+        }
+      }
+      if (method === "collaborationMode/list" || method === "thread/goal/get") {
+        resumeWaveInFlight += 1;
+        maxResumeWaveInFlight = Math.max(maxResumeWaveInFlight, resumeWaveInFlight);
+        try {
+          await sleep(delayMs);
+          return await rawRequest(method, params);
+        } finally {
+          resumeWaveInFlight -= 1;
+        }
+      }
+      const res = await rawRequest(method, params);
+      if (method === "thread/resume") postResumeBegin = performance.now();
+      return res;
+    });
+    const onSpawn = vi.fn(async () => {
+      readWaveInFlight += 1;
+      maxReadWaveInFlight = Math.max(maxReadWaveInFlight, readWaveInFlight);
+      try {
+        await sleep(delayMs);
+      } finally {
+        readWaveInFlight -= 1;
+      }
+    });
+    const recoveryDriver = makeDriver([second], {
+      onSpawn,
+      requestedCollaborationMode: "plan",
+    });
+
+    const recovery = await recoveryDriver.recoverSession(snapshot);
+    const postResumeMs = performance.now() - postResumeBegin;
+
+    expect(recovery.recovered).toBe(true);
+    expect(maxReadWaveInFlight).toBe(2);
+    expect(maxResumeWaveInFlight).toBe(2);
+    expect(postResumeMs).toBeLessThan(190);
+    expect(onSpawn).toHaveBeenCalledOnce();
+    expect(recovery.session?.ids()).toEqual(original.ids());
+    expect((await recovery.session?.snapshot())?.goal?.objective).toBe(
+      "Resume quickly",
+    );
+    await recovery.session?.close({ reason: "fixture complete" });
+  });
+
+  it("skips goal discovery when thread/resume returns a mismatched session identity", async () => {
+    const first = new FakeCodexTransport();
+    const original = await makeDriver([first]).openSession({
+      runId: "run-mismatch-no-goal",
+      normalizedSessionId: "normalized-mismatch-no-goal",
+      workingDirectory: WORKSPACE,
+    });
+    const snapshot = await original.snapshot();
+    await original.close({ reason: "prepare mismatch recovery" });
+
+    const second = new FakeCodexTransport();
+    const rawRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      const res = await rawRequest(method, params);
+      if (method === "thread/resume") {
+        (res.thread as Record<string, unknown>).sessionId = "different-provider-session";
+      }
+      return res;
+    });
+
+    const recovery = await makeDriver([second]).recoverSession(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: "provider resumed a different provider session",
+    });
+    expect(
+      second.calls.some((call) => call.method === "thread/goal/get"),
+    ).toBe(false);
+  });
+
 });

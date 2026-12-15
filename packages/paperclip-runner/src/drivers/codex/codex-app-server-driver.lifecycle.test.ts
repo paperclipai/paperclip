@@ -360,6 +360,141 @@ describe("Codex app-server Codex driver", () => {
     );
   });
 
+  it("overlaps lazy ownership persistence, plan negotiation, and goal discovery after thread/start", async () => {
+    const transport = new FakeCodexTransport();
+    transport.goalState = {
+      threadId: "thread-1",
+      objective: "Ship fast boot",
+      status: "active",
+      tokenBudget: null,
+      tokensUsed: 0,
+      timeUsedSeconds: 0,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    Object.assign(transport, {
+      processInfo: () => ({
+        pid: transport.calls.some((call) => call.method === "thread/start")
+          ? 71_010
+          : null,
+        processGroupId: 71_010,
+        startedAt: "2026-08-18T18:01:00.000Z",
+        exited: false,
+        exitCode: null,
+        signal: null,
+      }),
+    });
+    const delayMs = 100;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const track = async <T>(work: () => Promise<T>): Promise<T> => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await sleep(delayMs);
+        return await work();
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    const rawRequest = transport.request.bind(transport);
+    let postStartBegin = 0;
+    vi.spyOn(transport, "request").mockImplementation(async (method, params) => {
+      if (method === "collaborationMode/list" || method === "thread/goal/get") {
+        return track(() => rawRequest(method, params));
+      }
+      const res = await rawRequest(method, params);
+      if (method === "thread/start") postStartBegin = performance.now();
+      return res;
+    });
+    const onSpawn = vi.fn(async () => track(async () => undefined));
+    const driver = makeDriver([transport], {
+      onSpawn,
+      requestedCollaborationMode: "plan",
+    });
+
+    const session = await driver.openSession({
+      runId: "run-parallel-open",
+      normalizedSessionId: "normalized-parallel-open",
+      workingDirectory: WORKSPACE,
+    });
+    const postStartMs = performance.now() - postStartBegin;
+
+    // All 3 post-thread/start steps (onSpawn, collaborationMode/list, thread/goal/get)
+    // must overlap in a single ~100ms wave instead of 3x100ms = 300ms serially.
+    expect(maxInFlight).toBe(3);
+    expect(postStartMs).toBeLessThan(260);
+    expect(onSpawn).toHaveBeenCalledOnce();
+    expect(onSpawn).toHaveBeenCalledWith({
+      pid: 71_010,
+      processGroupId: 71_010,
+      startedAt: "2026-08-18T18:01:00.000Z",
+    });
+    expect(session.ids().driverSessionId).toBe("thread-1");
+    expect((await session.snapshot()).goal?.objective).toBe("Ship fast boot");
+    expect(transport.calls.map((call) => call.method)).toEqual([
+      "initialize",
+      "thread/start",
+      "collaborationMode/list",
+      "thread/goal/get",
+    ]);
+    await session.close({ reason: "fixture complete" });
+  });
+
+  it("skips goal discovery when thread/start omits thread.id and waits for in-flight RPCs before closing on plan failure", async () => {
+    const emptyIdTransport = new FakeCodexTransport("");
+    const emptyDriver = makeDriver([emptyIdTransport]);
+    await expect(
+      emptyDriver.openSession({
+        runId: "run-missing-id",
+        normalizedSessionId: "normalized-missing-id",
+        workingDirectory: WORKSPACE,
+      }),
+    ).rejects.toThrow("Codex thread response omitted thread.id");
+    expect(
+      emptyIdTransport.calls.some((call) => call.method === "thread/goal/get"),
+    ).toBe(false);
+
+    const failPlanTransport = new FakeCodexTransport();
+    failPlanTransport.confirmCollaborationMode = false;
+    let releaseGoal!: () => void;
+    let goalSettled = false;
+    let closedBeforeGoalSettled = false;
+    const rawRequest = failPlanTransport.request.bind(failPlanTransport);
+    vi.spyOn(failPlanTransport, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/goal/get") {
+        await new Promise<void>((resolve) => {
+          releaseGoal = resolve;
+        });
+        goalSettled = true;
+      }
+      return rawRequest(method, params);
+    });
+    const rawClose = failPlanTransport.close.bind(failPlanTransport);
+    vi.spyOn(failPlanTransport, "close").mockImplementation(async () => {
+      if (!goalSettled) closedBeforeGoalSettled = true;
+      return rawClose();
+    });
+    const failPlanDriver = makeDriver([failPlanTransport], {
+      requestedCollaborationMode: "plan",
+    });
+    const opening = failPlanDriver.openSession({
+      runId: "run-plan-fail-settle",
+      normalizedSessionId: "normalized-plan-fail-settle",
+      workingDirectory: WORKSPACE,
+    });
+    await vi.waitFor(() => expect(releaseGoal).toBeTypeOf("function"));
+    // Flush microtasks to verify close() has not raced ahead of goal settlement.
+    await Promise.resolve();
+    expect(closedBeforeGoalSettled).toBe(false);
+    releaseGoal();
+    await expect(opening).rejects.toMatchObject({
+      name: "PlanningModeUnsupportedError",
+    });
+    expect(closedBeforeGoalSettled).toBe(false);
+  });
+
   it("persists process ownership after a lazy transport launches during recovery", async () => {
     const originalTransport = new FakeCodexTransport();
     const originalDriver = makeDriver([originalTransport]);
