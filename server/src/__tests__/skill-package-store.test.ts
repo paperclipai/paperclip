@@ -682,6 +682,31 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     }
   });
 
+  it("honors caller cancellation during post-fill cleanup without aborting a peer reader", async () => {
+    const f = await fixture();
+    let enteredTrim!: () => void;
+    const trimStarted = new Promise<void>(resolve => { enteredTrim = resolve; });
+    let releaseTrim!: () => void;
+    const trimBlocked = new Promise<void>(resolve => { releaseTrim = resolve; });
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
+      enteredTrim();
+      await trimBlocked;
+    });
+    const cancellation = new AbortController();
+    const cancelled = f.store.versionFiles(f.skills[0]!.version, true, cancellation.signal).catch(error => error);
+    const peer = f.store.versionFiles(f.skills[1]!.version);
+    try {
+      await trimStarted;
+      cancellation.abort(new Error("Caller cancelled during trim"));
+      expect((await cancelled).message).toBe("Caller cancelled during trim");
+      releaseTrim();
+      expect(await peer).toEqual([{ path: "SKILL.md", kind: "skill", content: files[1]!.content }]);
+    } finally {
+      releaseTrim();
+      await Promise.allSettled([cancelled, peer]);
+    }
+  });
+
   it("shares a cold manifest while allowing one caller to cancel without aborting another", async () => {
     const f = await fixture();
     const get = storage.getObject.bind(storage);

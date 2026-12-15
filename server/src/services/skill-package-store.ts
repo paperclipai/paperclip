@@ -58,14 +58,51 @@ function flight<T>(db: Db, key: string, action: () => Promise<T>): Promise<T> {
 }
 type SharedFlight = { work: Promise<unknown>; controller: AbortController; waiters: number };
 const sharedFlights = new WeakMap<Db, Map<string, SharedFlight>>();
+type PackageFillOutcome = { published: true } | { published: false; root: string };
 type PackageFill = {
   work: Promise<void>;
   controller: AbortController;
-  waiters: number;
-  ready: Promise<string>;
+  subscribers: number;
+  stagingWaiters: number;
+  published: boolean;
+  outcome: Promise<PackageFillOutcome>;
   notifyIdle: () => void;
 };
 const packageFills = new WeakMap<Db, Map<string, PackageFill>>();
+function awaitWithCancellation<T>(
+  promise: Promise<T>,
+  cancellation: AbortSignal | undefined,
+  onAbort?: () => Promise<void> | void,
+): Promise<T> {
+  cancellation?.throwIfAborted();
+  if (!cancellation) return promise;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const aborted = () => {
+      if (settled) return;
+      settled = true;
+      void Promise.resolve(onAbort?.()).then(
+        () => reject(cancellation.reason),
+        () => reject(cancellation.reason),
+      );
+    };
+    cancellation.addEventListener("abort", aborted, { once: true });
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        cancellation.removeEventListener("abort", aborted);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        cancellation.removeEventListener("abort", aborted);
+        reject(error);
+      },
+    );
+  });
+}
 function sharedFlight<T>(db: Db, key: string, cancellation: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
   cancellation?.throwIfAborted();
   let pending = sharedFlights.get(db);
@@ -376,7 +413,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
   }
   async function readIsolatedPackage<T>(row: Descriptor, manifest: SkillPackageManifest,
     consume: (root: string, manifest: SkillPackageManifest, signal: AbortSignal) => Promise<T>, allowRecovery: boolean,
-    cancellation: AbortSignal | undefined, cacheRead: boolean) {
+    cancellation: AbortSignal | undefined, cacheRead: boolean,
+    onPublishSkipped?: (staging: string, signal: AbortSignal) => Promise<void>) {
     const { companyId, id } = row;
     let published = false;
     const result = await withPackageIo(signal => withDedicatedDbConnection(cacheOwner, async database => {
@@ -409,6 +447,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
             }, true, "shared");
           } catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
           finally { await fs.rm(previous, { recursive: true, force: true }); }
+          if (!published && onPublishSkipped) {
+            await onPublishSkipped(staging, signal);
+          }
         }
         return result;
       } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archive, { force: true }); }
@@ -691,95 +732,154 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     let entry = pending.get(key);
     if (!entry) {
       const controller = new AbortController();
-      let resolveReady!: (root: string) => void;
-      let rejectReady!: (error: unknown) => void;
-      const ready = new Promise<string>((resolve, reject) => {
-        resolveReady = resolve;
-        rejectReady = reject;
+      let resolveOutcome!: (outcome: PackageFillOutcome) => void;
+      let rejectOutcome!: (error: unknown) => void;
+      const outcome = new Promise<PackageFillOutcome>((resolve, reject) => {
+        resolveOutcome = resolve;
+        rejectOutcome = reject;
       });
-      // Prevent unhandled rejection when all waiters cancel before ready settles.
-      void ready.catch(() => undefined);
+      void outcome.catch(() => undefined);
       let notifyIdle = () => {};
       const created: PackageFill = {
         controller,
-        waiters: 0,
-        ready,
+        subscribers: 1,
+        stagingWaiters: 0,
+        published: false,
+        outcome,
         work: Promise.resolve(),
         notifyIdle: () => notifyIdle(),
       };
+      let ownerActive = true;
+      let hasOwnerResult = false;
+      let ownerResult: T | undefined;
       created.work = withPackageIo(
         () => readIsolatedPackage(
           row,
           manifest,
-          async root => {
-            resolveReady(root);
-            while (created.waiters > 0) {
-              await new Promise<void>(resolve => { notifyIdle = resolve; });
+          async (root, _m, innerSignal) => {
+            if (!ownerActive) return;
+            try {
+              const result = await withPackageIo(
+                signal => readFromDirectory(root, signal),
+                innerSignal,
+                inventoryIo,
+                PACKAGE_IO_DEADLINE_MS,
+              );
+              if (ownerActive) {
+                ownerResult = result;
+                hasOwnerResult = true;
+              }
+            } catch (error) {
+              if (ownerActive) throw error;
             }
-            if (pending!.get(key) === created) pending!.delete(key);
           },
           allowRecovery,
           controller.signal,
           true,
+          async staging => {
+            if (pending!.get(key) === created) pending!.delete(key);
+            resolveOutcome({ published: false, root: staging });
+            while (created.stagingWaiters > 0) {
+              await new Promise<void>(resolve => { notifyIdle = resolve; });
+            }
+          },
         ),
         controller.signal,
         coldResponses,
       )
-        .catch(error => { rejectReady(error); throw error; })
-        .finally(() => { if (pending!.get(key) === created) pending!.delete(key); });
+        .then(() => {
+          created.published = true;
+          if (pending!.get(key) === created) pending!.delete(key);
+          resolveOutcome({ published: true });
+        })
+        .catch(error => {
+          if (pending!.get(key) === created) pending!.delete(key);
+          rejectOutcome(error);
+          throw error;
+        });
       void created.work.catch(() => undefined);
       pending.set(key, created);
-      entry = created;
+
+      let ownerReleased = false;
+      const releaseOwner = () => {
+        if (ownerReleased) return;
+        ownerReleased = true;
+        ownerActive = false;
+        ownerResult = undefined;
+        hasOwnerResult = false;
+        created.subscribers--;
+      };
+      try {
+        await awaitWithCancellation(created.work, cancellation, () => {
+          releaseOwner();
+          if (created.subscribers === 0 && !created.published) {
+            if (pending!.get(key) === created) pending!.delete(key);
+            created.controller.abort(cancellation!.reason);
+            return created.work.then(() => undefined, () => undefined);
+          }
+        });
+        if (!hasOwnerResult) {
+          throw new Error("Skill package cold read completed without a result");
+        }
+        return ownerResult!;
+      } finally {
+        if (!ownerReleased) {
+          ownerReleased = true;
+          created.subscribers--;
+        }
+      }
     }
 
     const current = entry;
-    current.waiters++;
-    let released = false;
-    const releaseWaiter = () => {
-      if (released) return false;
-      released = true;
-      current.waiters--;
+    current.subscribers++;
+    current.stagingWaiters++;
+    let subscriberReleased = false;
+    let stagingReleased = false;
+    const releaseStagingWaiter = () => {
+      if (stagingReleased) return;
+      stagingReleased = true;
+      current.stagingWaiters--;
       current.notifyIdle();
-      return true;
+    };
+    const releaseSubscriber = () => {
+      if (subscriberReleased) return;
+      subscriberReleased = true;
+      current.subscribers--;
     };
 
-    const root = await new Promise<string>((resolve, reject) => {
-      const aborted = () => {
-        if (!releaseWaiter()) return;
-        if (current.waiters > 0) {
-          reject(cancellation!.reason);
-          return;
-        }
-        if (pending!.get(key) === current) pending!.delete(key);
-        current.controller.abort(cancellation!.reason);
-        void current.work.then(() => reject(cancellation!.reason), () => reject(cancellation!.reason));
-      };
-      cancellation?.addEventListener("abort", aborted, { once: true });
-      current.ready.then(
-        value => {
-          cancellation?.removeEventListener("abort", aborted);
-          if (!released) resolve(value);
-        },
-        error => {
-          cancellation?.removeEventListener("abort", aborted);
-          if (releaseWaiter()) reject(error);
-        },
-      );
-    });
-
-    let result: T;
     try {
-      result = await withPackageIo(
-        signal => readFromDirectory(root, signal),
-        cancellation,
-        inventoryIo,
-        PACKAGE_IO_DEADLINE_MS,
-      );
+      const outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
+        releaseStagingWaiter();
+        releaseSubscriber();
+        if (current.subscribers === 0 && !current.published) {
+          if (pending!.get(key) === current) pending!.delete(key);
+          current.controller.abort(cancellation!.reason);
+          return current.work.then(() => undefined, () => undefined);
+        }
+      });
+      if (outcome.published) {
+        releaseStagingWaiter();
+        return await withPackageIo(
+          signal => readFromDirectory(directory, signal),
+          cancellation,
+          inventoryIo,
+          PACKAGE_IO_DEADLINE_MS,
+        );
+      }
+      try {
+        return await withPackageIo(
+          signal => readFromDirectory(outcome.root, signal),
+          cancellation,
+          inventoryIo,
+          PACKAGE_IO_DEADLINE_MS,
+        );
+      } finally {
+        releaseStagingWaiter();
+      }
     } finally {
-      releaseWaiter();
+      releaseStagingWaiter();
+      releaseSubscriber();
     }
-    await current.work;
-    return result;
   }
   async function versionFiles(version: StoredSkillVersion, allowRecovery = true, cancellation?: AbortSignal): Promise<CompanySkillVersionFileInventoryEntry[]> {
     cancellation?.throwIfAborted();
