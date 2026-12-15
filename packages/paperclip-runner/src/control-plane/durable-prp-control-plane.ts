@@ -2420,7 +2420,7 @@ class DurableCoreStore {
   #commandsDirty = true;
   #eventsFullRebuild = true;
   #eventDeltas: StoreEventDelta[] = [];
-  #committedEventIndexById: Map<string, number> | null = null;
+  #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
   #committedEventsIndexedRef: readonly DurableRecoveryCommittedEvent[] | null = null;
   revision = 0;
   onChange: (() => void) | null = null;
@@ -2467,38 +2467,42 @@ class DurableCoreStore {
     return this.#state;
   }
 
+  #invalidateCommittedEventIndex(): void {
+    this.#committedEventsById = null;
+    this.#committedEventsIndexedRef = null;
+  }
+
   #syncCommittedEventIndex(events: readonly DurableRecoveryCommittedEvent[], delta?: StoreEventDelta): void {
-    if (this.#committedEventIndexById !== null && delta !== undefined) {
-      if (delta.kind === "append" && delta.evicted === undefined) {
-        this.#committedEventIndexById.set(delta.added.sourceEventId, events.length - 1);
+    if (this.#committedEventsById !== null && delta !== undefined) {
+      if (delta.kind === "append") {
+        if (delta.evicted !== undefined) {
+          this.#committedEventsById.delete(delta.evicted.sourceEventId);
+        }
+        this.#committedEventsById.set(delta.added.sourceEventId, delta.added);
         this.#committedEventsIndexedRef = events;
         return;
       }
       if (delta.kind === "replay") {
+        this.#committedEventsById.set(delta.updated.sourceEventId, delta.updated);
         this.#committedEventsIndexedRef = events;
         return;
       }
     }
-    this.#committedEventIndexById = null;
-    this.#committedEventsIndexedRef = null;
-  }
-
-  findCommittedEventIndex(sourceEventId: string): number {
-    const events = this.#state.committedEvents;
-    if (this.#committedEventIndexById === null || this.#committedEventsIndexedRef !== events) {
-      const map = new Map<string, number>();
-      for (let i = 0; i < events.length; i += 1) {
-        map.set(events[i]!.sourceEventId, i);
-      }
-      this.#committedEventIndexById = map;
-      this.#committedEventsIndexedRef = events;
-    }
-    return this.#committedEventIndexById.get(sourceEventId) ?? -1;
+    this.#invalidateCommittedEventIndex();
   }
 
   findCommittedEvent(sourceEventId: string): DurableRecoveryCommittedEvent | undefined {
-    const idx = this.findCommittedEventIndex(sourceEventId);
-    return idx >= 0 ? this.#state.committedEvents[idx] : undefined;
+    const events = this.#state.committedEvents;
+    if (this.#committedEventsById === null || this.#committedEventsIndexedRef !== events) {
+      const map = new Map<string, DurableRecoveryCommittedEvent>();
+      for (let i = 0; i < events.length; i += 1) {
+        const entry = events[i]!;
+        map.set(entry.sourceEventId, entry);
+      }
+      this.#committedEventsById = map;
+      this.#committedEventsIndexedRef = events;
+    }
+    return this.#committedEventsById.get(sourceEventId);
   }
 
   #recordEventDelta(delta: StoreEventDelta): void {
@@ -2557,6 +2561,9 @@ class DurableCoreStore {
     this.assertWritable();
     ++this.#writeRevision;
     try {
+      if (!options?.eventsUnchanged) {
+        this.#invalidateCommittedEventIndex();
+      }
       const pending = this.#pendingEvent;
       const withEvent = pending && !pending.committed && pending.isCurrentOwner()
         ? pending.buildCandidate(this.#state) : null;
@@ -5825,12 +5832,13 @@ export class DurablePrpControlPlane {
     }
 
     const buildCandidate = (state: StoredCoreState): { state: StoredCoreState; delta: StoreEventDelta } | null => {
-      const replayIndex = state === this.#store.state
-        ? this.#store.findCommittedEventIndex(sourceEventId)
-        : state.committedEvents.findIndex(
+      const replayTarget = state === this.#store.state
+        ? this.#store.findCommittedEvent(sourceEventId)
+        : state.committedEvents.find(
             (candidate) => candidate.sourceEventId === sourceEventId,
           );
-      if (replayIndex >= 0) {
+      if (replayTarget !== undefined) {
+        const replayIndex = state.committedEvents.indexOf(replayTarget);
         const committedEvents = [...state.committedEvents];
         const replay = committedEvents[replayIndex]!;
         const updated: DurableRecoveryCommittedEvent = {
@@ -5853,7 +5861,7 @@ export class DurablePrpControlPlane {
       }
       const added: DurableRecoveryCommittedEvent = {
         sourceSeq, sourceEventId, eventType, priority,
-        envelope: isSemanticInput ? structuredClone(envelope) : envelope,
+        envelope: structuredClone(envelope),
         deliveryCount: 1, logicalEffectCount: 1,
       };
       committedEvents.push(added);
