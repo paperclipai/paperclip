@@ -37,7 +37,33 @@ const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 export type ExecutionProjectionPhase = "finalizations" | "queue_lines" | "predecessor_cleanup";
 type Run = ExecutionProjectionRunInput;
-type Coordinator = typeof nativeRunFinalizations.$inferSelect;
+type Coordinator = Pick<
+  typeof nativeRunFinalizations.$inferSelect,
+  | "runId"
+  | "issueId"
+  | "phase"
+  | "attempt"
+  | "leaseExpiresAt"
+  | "resultId"
+  | "decisionId"
+  | "failureCode"
+  | "failureDetail"
+  | "controlDeadlineAt"
+  | "nextAttemptAt"
+>;
+const coordinatorColumns = {
+  runId: nativeRunFinalizations.runId,
+  issueId: nativeRunFinalizations.issueId,
+  phase: nativeRunFinalizations.phase,
+  attempt: nativeRunFinalizations.attempt,
+  leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+  resultId: nativeRunFinalizations.resultId,
+  decisionId: nativeRunFinalizations.decisionId,
+  failureCode: nativeRunFinalizations.failureCode,
+  failureDetail: nativeRunFinalizations.failureDetail,
+  controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
+  nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+};
 type WaitingExternalProvider = "muse" | "openai_dot";
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -122,6 +148,7 @@ export async function executionProjectionsForRuns(
   const responseWaitRuns = runs.filter((run) => run.status === "succeeded"
     && run.resultJson?.finalizationReasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && issueIdOf(run));
   const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!))];
+  const runIdsText = runs.map((run) => run.id);
 
   // Wave 1: run every independent projection lookup in parallel instead of
   // serializing 7+ sequential database round-trips.
@@ -139,7 +166,7 @@ export async function executionProjectionsForRuns(
     responseWaitIssues,
   ] = await timePhase("finalizations", () => Promise.all([
     read(async () => db
-      .select()
+      .select(coordinatorColumns)
       .from(nativeRunFinalizations)
       .where(
         and(
@@ -181,6 +208,8 @@ export async function executionProjectionsForRuns(
               "escalated",
               "resolved",
             ]),
+            sql`(${issueRecoveryActions.evidence}->>'runId' = any(${sql.param(runIdsText)}::text[])
+              or ${issueRecoveryActions.evidence}->>'sourceRunId' = any(${sql.param(runIdsText)}::text[]))`,
           ),
         )
         .orderBy(desc(issueRecoveryActions.updatedAt)))

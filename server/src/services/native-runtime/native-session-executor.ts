@@ -671,6 +671,9 @@ const CODEX_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "auth-refresh.json.tmp",
   ...CODEX_HOME_REDOWNLOADABLE_ENTRIES,
 ] as const;
+const CODEX_HOME_REMOTE_BACKUP_EXCLUDED_ENTRIES = [
+  "skills",
+] as const;
 const OPENCODE_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
   OPENCODE_ISOLATED_HOMES_DIRECTORY,
   "config/opencode/node_modules",
@@ -8641,16 +8644,57 @@ export function resolveNativeHarnessPersistenceProfile(
   };
 }
 
+/**
+ * Entries excluded during remote sandbox checkpoint backup (`syncOut`).
+ * Remote Codex launches unconditionally wipe and re-stage `codex-home/skills`
+ * from the control plane (`clearRemoteCodexSkills`), so downloading and
+ * hashing skills back out of the sandbox on every turn settle is wasted I/O.
+ * Kept separate from `resolveNativeHarnessPersistenceProfile` so local
+ * Railway-volume WEB-evidence verification continues to preserve local skills.
+ */
+export function remoteHarnessBackupExcludeEntries(
+  directory: Pick<NativeHarnessPersistenceDirectory, "name" | "excludeEntries">,
+): readonly string[] {
+  if (directory.name === "codex-home") {
+    return [
+      ...directory.excludeEntries,
+      ...CODEX_HOME_REMOTE_BACKUP_EXCLUDED_ENTRIES,
+    ];
+  }
+  return directory.excludeEntries;
+}
+
 function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) out += ",";
+      if (index in value) out += canonicalJson(value[index]);
+    }
+    return `${out}]`;
+  }
   if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(
-      ([left], [right]) => left.localeCompare(right),
-    );
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    for (let index = 1; index < keys.length; index += 1) {
+      if (keys[index - 1]!.localeCompare(keys[index]!) > 0) {
+        keys.sort((left, right) => left.localeCompare(right));
+        break;
+      }
+    }
+    let out = "{";
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index]!;
+      if (index > 0) out += ",";
+      out += `${JSON.stringify(key)}:${canonicalJson(record[key])}`;
+    }
+    return `${out}}`;
   }
   return JSON.stringify(value) ?? "null";
 }
+
+export const nativeSessionCanonicalJson = canonicalJson;
 
 function runnerProviderStateFilename(execution: NativeExecutionInput): string {
   switch (execution.provider.kind) {
@@ -19946,7 +19990,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     sourcePath,
                     targetPath,
                     mode: 0o700,
-                    excludeEntries: directory.excludeEntries,
+                    excludeEntries: remoteHarnessBackupExcludeEntries(directory),
                   });
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");

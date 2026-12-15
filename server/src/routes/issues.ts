@@ -9349,9 +9349,10 @@ export function issueRoutes(
               ? { onPageRowRefs: issueOpts.onPageRows }
               : {}),
           })),
-          loadFailures: () => timing.time("failures", async () => {
+          loadFailures: (failureOpts) => timing.time("failures", async () => {
             if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
+            failureOpts?.onCandidateRuns?.(runs);
             if (runs.length === 0) return [];
             const [decisions, redact] = await Promise.all([
               getHeartbeatRunReadDecisions(db, access, req.actor, runs),
