@@ -1,6 +1,7 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
@@ -46,6 +47,54 @@ export interface HeartbeatRunOutputInput {
  * or mirrored to object storage; output sequence and final size are recorded
  * after that. A row with none of them has no durable log prefix to restore.
  */
+const HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL = new PgDialect().sqlToQuery(
+  sql`update ${heartbeatRuns} set "last_output_at" = ${sql.placeholder("lastOutputAt")}, "last_output_seq" = ${sql.placeholder("lastOutputSeq")}, "last_output_stream" = ${sql.placeholder("lastOutputStream")}, "last_output_bytes" = ${sql.placeholder("lastOutputBytes")}, "updated_at" = ${sql.placeholder("updatedAt")} where ${heartbeatRuns.id} = ${sql.placeholder("id")}`,
+).sql;
+
+export async function updateHeartbeatRunOutputProgress(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  input: {
+    runId: string;
+    lastOutputAt: Date;
+    lastOutputSeq: number;
+    lastOutputStream: "stdout" | "stderr";
+    lastOutputBytes: number;
+    updatedAt: Date;
+  },
+): Promise<void> {
+  const raw = tx as unknown as {
+    $client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
+    session?: {
+      client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
+    };
+  };
+  const client = raw.$client ?? raw.session?.client;
+  if (client && typeof client.unsafe === "function") {
+    await client.unsafe(
+      HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL,
+      [
+        input.lastOutputAt.toISOString(),
+        input.lastOutputSeq,
+        input.lastOutputStream,
+        input.lastOutputBytes,
+        input.updatedAt.toISOString(),
+        input.runId,
+      ],
+    );
+    return;
+  }
+  await tx
+    .update(heartbeatRuns)
+    .set({
+      lastOutputAt: input.lastOutputAt,
+      lastOutputSeq: input.lastOutputSeq,
+      lastOutputStream: input.lastOutputStream,
+      lastOutputBytes: input.lastOutputBytes,
+      updatedAt: input.updatedAt,
+    })
+    .where(eq(heartbeatRuns.id, input.runId));
+}
+
 export function isNewRunLog(
   run: Pick<Run, "logStore" | "logRef" | "logBytes" | "lastOutputSeq">,
 ): boolean {
@@ -104,15 +153,14 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (!shouldFlush) return;
     progressWrite = db.transaction(async tx => {
       await notifyActiveRunSilence(tx, { companyId: run.companyId, runId: run.id });
-      await tx.update(heartbeatRuns)
-      .set({
+      await updateHeartbeatRunOutputProgress(tx, {
+        runId: run.id,
         lastOutputAt: pendingOutputProgress.at,
         lastOutputSeq: pendingOutputProgress.seq,
         lastOutputStream: pendingOutputProgress.stream,
         lastOutputBytes: pendingOutputProgress.bytes,
         updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, run.id));
+      });
     })
       .then(() => {
         lastOutputFlushAt = pendingOutputProgress.at;

@@ -4,6 +4,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "./chat-work-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerChatQueueWork } from "./chat-delivery-work.js";
+import { preparedStatements } from "./prepared-statements.js";
 
 export const SLACK_COMMAND_POST_STALE_MS = 60_000;
 export const SLACK_COMMAND_EXPLICIT_RETRY_STALE_MS = 5 * 60_000;
@@ -75,11 +76,17 @@ export function dueChatAction(kind: ScheduledChatAction, now = Date.now()) {
   return and(pendingChatAction(kind), lte(chatActionDeadline(kind), now));
 }
 
-export async function nextChatActionAt(db: Db, kind: ScheduledChatAction): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
+const nextChatActionAtStatements = preparedStatements((db, kind: ScheduledChatAction) =>
+  db
+    .select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
     .from(chatActions)
     .leftJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
-    .where(pendingChatAction(kind));
+    .where(pendingChatAction(kind))
+    .prepare(`chat_action_next_at_${kind}`),
+);
+
+export async function nextChatActionAt(db: Db, kind: ScheduledChatAction): Promise<number | null> {
+  const [row] = await nextChatActionAtStatements(db, kind).execute();
   return row?.at == null ? null : Number(row.at);
 }
 
