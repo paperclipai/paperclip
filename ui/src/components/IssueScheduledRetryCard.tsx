@@ -3,7 +3,7 @@ import { Clock, RotateCcw, AlertCircle, Loader2, CheckCircle2 } from "lucide-rea
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { cn, formatDateTime } from "@/lib/utils";
-import { formatMonitorOffset } from "@/lib/issue-monitor";
+import { deriveMonitorState, formatMonitorOffset, useMonitorCountdown } from "@/lib/issue-monitor";
 import { formatRetryReason } from "@/lib/runRetryState";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
 import { useRetryNowMutation, type RetryNowError } from "../hooks/useRetryNowMutation";
@@ -25,11 +25,14 @@ interface IssueScheduledRetryCardProps {
   scheduledRetry: IssueScheduledRetry | null | undefined;
 }
 
-const QUIET_SYSTEM_WAIT_REASONS = new Set([
+const ALWAYS_QUIET_RESOURCE_WAIT_REASONS = new Set([
   "workspace_busy",
   "environment_provider_wait",
   "runtime_update_wait",
   "runner_revision_wait",
+]);
+
+const ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS = new Set([
   "storage_unavailable_wait",
   "ai_connection_busy",
   "agent_directory_wait",
@@ -43,20 +46,25 @@ export function IssueScheduledRetryCard({
 }: IssueScheduledRetryCardProps) {
   const retryNow = useRetryNowMutation(issueId);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const dueAtIso = scheduledRetry?.scheduledRetryAt
+    ? new Date(scheduledRetry.scheduledRetryAt).toISOString()
+    : null;
+  const now = useMonitorCountdown(scheduledRetry?.status === "scheduled_retry" ? dueAtIso : null);
 
   if (!scheduledRetry || !issueId) return null;
   if (scheduledRetry.status !== "scheduled_retry") return null;
 
-  // Transient infrastructure waits have nothing for the user to do.
-  // The composer strip and properties row carry the quiet status instead.
-  if (scheduledRetry.scheduledRetryReason && QUIET_SYSTEM_WAIT_REASONS.has(scheduledRetry.scheduledRetryReason)) {
+  const reasonCode = scheduledRetry.scheduledRetryReason ?? "";
+  if (ALWAYS_QUIET_RESOURCE_WAIT_REASONS.has(reasonCode)) {
+    return null;
+  }
+  const isOverdue = deriveMonitorState({ scheduledRetry }, now).state === "overdue";
+  // On-schedule infrastructure retries stay quiet; once overdue, surface the card so Retry now is available.
+  if (!isOverdue && ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS.has(reasonCode)) {
     return null;
   }
 
   const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);
-  const dueAtIso = scheduledRetry.scheduledRetryAt
-    ? new Date(scheduledRetry.scheduledRetryAt).toISOString()
-    : null;
   const relative = dueAtIso ? formatMonitorOffset(dueAtIso) : null;
   const absolute = scheduledRetry.scheduledRetryAt
     ? formatDateTime(scheduledRetry.scheduledRetryAt)

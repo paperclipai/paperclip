@@ -306,6 +306,27 @@ it("hides IssueScheduledRetryCard for quiet infrastructure waits and tucks raw e
     "server_restart",
   ]) {
     expect(renderCard(quietReason, "internal rpc stack trace").innerHTML).toBe("");
+
+    const overdueWait = waitingIssue(quietReason);
+    overdueWait.scheduledRetry!.scheduledRetryAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const checkNow = vi.fn();
+    const overdueBanner = render(<IssueMonitorBanner issue={overdueWait} onCheckNow={checkNow} />);
+    expect(overdueBanner.textContent).toContain("Agent retry overdue");
+    expect(findCheckNowButton(overdueBanner)).toBeDefined();
+
+    const overdueCard = render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <ToastProvider>
+            <IssueScheduledRetryCard
+              issueId="issue-1"
+              scheduledRetry={overdueWait.scheduledRetry}
+            />
+          </ToastProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(overdueCard.textContent).toContain("Retry now");
   }
 
   const transientCard = renderCard("transient_failure", "ECONNRESET 10.0.0.12:5432 socket hang up");

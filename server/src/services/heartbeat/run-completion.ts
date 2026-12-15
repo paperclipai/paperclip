@@ -1215,11 +1215,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             executionStatusDeliveryId: randomUUID(),
-            ...(autoRetryScheduled
-              ? {
-                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"autoRetryScheduled":true}'::jsonb`,
-                }
-              : {}),
+            resultJson: autoRetryScheduled
+              ? sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'autoRetryDecisionPending') || '{"autoRetryScheduled":true}'::jsonb`
+              : sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'autoRetryDecisionPending'`,
+            updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, targetRun.id))
           .returning()

@@ -4,6 +4,18 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { publishLiveEvent } from "./live-events.js";
 import { logger } from "../middleware/logger.js";
 
+/**
+ * Holds outbox delivery while in-process retry evaluation is settling on a
+ * terminal write, bounded to 60s so a crashed server still delivers the saved
+ * failure notification once the grace window elapses.
+ */
+export function pendingAutoRetryDecisionCondition() {
+  return sql<boolean>`(
+    coalesce(${heartbeatRuns.resultJson} ->> 'autoRetryDecisionPending', 'false') = 'true'
+    and ${heartbeatRuns.updatedAt} > clock_timestamp() - interval '60 seconds'
+  )`;
+}
+
 /** Status delivery is at-least-once; clients invalidate by run id. It grants no execution authority. */
 export async function deliverExecutionStatuses(
   db: Db,
@@ -49,7 +61,12 @@ export async function deliverExecutionStatuses(
         eq(nativeRunFinalizations.runId, heartbeatRuns.id),
       ),
     )
-    .where(isNotNull(heartbeatRuns.executionStatusDeliveryId))
+    .where(
+      and(
+        isNotNull(heartbeatRuns.executionStatusDeliveryId),
+        sql`(${pendingAutoRetryDecisionCondition()}) is not true`,
+      ),
+    )
     .limit(100);
   let delivered = 0;
   for (const run of rows) {

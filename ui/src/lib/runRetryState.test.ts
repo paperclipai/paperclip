@@ -18,7 +18,7 @@ describe("runRetryState", () => {
     expect(formatRetryReason("runtime_update_wait")).toBe("Waiting for computer update");
     expect(formatRetryReason("runner_revision_wait")).toBe("Waiting for Runner update");
     expect(formatRetryReason("environment_provider_wait")).toBe("Waiting for sandbox provider");
-    expect(formatRetryReason("interaction_continuation_infrastructure")).toBe("Temporary interruption");
+    expect(formatRetryReason("interaction_continuation_infra_retry")).toBe("Temporary interruption");
     expect(formatRetryReason("native_safe_replacement")).toBe("Fresh session continuation");
     expect(formatRetryReason("custom_reason")).toBe("custom reason");
   });

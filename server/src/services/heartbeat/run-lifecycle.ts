@@ -1307,6 +1307,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
       };
     }
+    if (options?.deferLiveStatusBroadcast) {
+      patch = {
+        ...patch,
+        resultJson: {
+          ...previousStatus?.resultJson,
+          ...patch?.resultJson,
+          autoRetryDecisionPending: true,
+        },
+      };
+    }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
     const write = () => writeRunStatus(status, previousStatus, async writer => {
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
@@ -1329,7 +1339,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             patch,
             fromStatuses,
             reconcileIfNeeded: true,
-            deferStatusDelivery: options?.deferLiveStatusBroadcast,
             writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
           })
         : writer
@@ -1339,7 +1348,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ...patch,
               ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson, options?.setupFailure) } : {}),
               ...(patch?.usageJson ? { usageJson: preserveAcceptedRunUsageProjectionSql(patch.usageJson) } : {}),
-              ...(options?.deferLiveStatusBroadcast ? {} : { executionStatusDeliveryId: randomUUID() }),
+              executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),
             })
             .where(

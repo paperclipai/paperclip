@@ -6,6 +6,10 @@ export interface RecoverableRunRecord {
   issueId?: string | null;
   nativeIssueId?: string | null;
   retryOfRunId?: string | null;
+  invocationSource?: string | null;
+  triggerDetail?: string | null;
+  scheduledRetryReason?: string | null;
+  scheduledRetryAttempt?: number | null;
   createdAt?: string | Date | null;
   startedAt?: string | Date | null;
   resultJson?: Record<string, unknown> | null;
@@ -43,18 +47,42 @@ function resolveScopeIssueId(run: RecoverableRunRecord): string | null {
 }
 
 /**
- * Indexes self-healed retry chains and active automatic retries in O(N) time.
- * Retains every run in the caller's underlying collection so full diagnostic
- * history stays accessible behind disclosure or direct deep links.
+ * Distinguishes system-scheduled automatic retries from manual person-initiated
+ * retries so user intervention is never presented as automatic self-healing.
+ */
+export function isAutomaticRetryChild(run: RecoverableRunRecord): boolean {
+  if (run.invocationSource === "on_demand" || run.triggerDetail === "manual") {
+    return false;
+  }
+  const ctx = run.contextSnapshot;
+  if (
+    ctx &&
+    (ctx.triggeredBy === "board" ||
+      ctx.triggeredBy === "user" ||
+      typeof ctx.taskRetryRequestId === "string")
+  ) {
+    return false;
+  }
+  if (readId(run.scheduledRetryReason)) return true;
+  if (typeof run.scheduledRetryAttempt === "number" && run.scheduledRetryAttempt > 0) return true;
+  if (run.invocationSource === "automation" || run.triggerDetail === "system") return true;
+  return false;
+}
+
+/**
+ * Indexes self-healed automatic retry chains and active automatic retries in O(N) time.
+ * Normalizes keys once per item and retains every run in the caller's underlying collection
+ * so full diagnostic history stays accessible behind disclosure or direct deep links.
  */
 export function indexRecoveredRetryRuns<T extends RecoverableRunRecord>(
   runs: readonly T[],
   getRunId: (run: T) => string = (run) => readId(run.id) ?? readId(run.runId) ?? "",
-  options?: { sameScope?: boolean },
+  options?: { sameScope?: boolean; onVisit?: () => void },
 ): RecoveredRetryRunsIndex<T> {
   const recoveredByRunId = new Map<string, string>();
   const healedAttemptsByWinnerId = new Map<string, T[]>();
   const activeRetryByRunId = new Map<string, string>();
+  const onVisit = options?.onVisit;
 
   if (runs.length <= 1) {
     return { recoveredByRunId, healedAttemptsByWinnerId, activeRetryByRunId };
@@ -63,12 +91,20 @@ export function indexRecoveredRetryRuns<T extends RecoverableRunRecord>(
   const byId = new Map<string, T>();
   const orderTimeById = new Map<string, number>();
   const childrenByParentId = new Map<string, string[]>();
+  let hasSupersededCandidate = false;
 
   for (const run of runs) {
+    onVisit?.();
     const id = getRunId(run);
     if (!id) continue;
     byId.set(id, run);
     orderTimeById.set(id, toTimestamp(run.createdAt ?? run.startedAt));
+    if (
+      FOLDABLE_FAILURE_STATUSES.has(run.status) &&
+      typeof run.resultJson?.freshContinuationSupersededAt === "string"
+    ) {
+      hasSupersededCandidate = true;
+    }
   }
 
   const addChildEdge = (parentId: string, childId: string) => {
@@ -84,21 +120,19 @@ export function indexRecoveredRetryRuns<T extends RecoverableRunRecord>(
   };
 
   for (const [id, run] of byId) {
+    onVisit?.();
+    if (!isAutomaticRetryChild(run)) continue;
     const parentId = readId(run.retryOfRunId) ?? readId(run.contextSnapshot?.retryOfRunId);
     if (parentId) {
       addChildEdge(parentId, id);
     }
   }
 
-  // Link fresh-continuation superseded attempts to their next chronological same-agent run on the same task.
-  const hasSupersededCandidate = runs.some(
-    (run) =>
-      FOLDABLE_FAILURE_STATUSES.has(run.status) &&
-      typeof run.resultJson?.freshContinuationSupersededAt === "string",
-  );
+  // Link fresh-continuation superseded attempts to their next chronological automatic same-agent run on the task.
   if (hasSupersededCandidate) {
     const groups = new Map<string, string[]>();
     for (const [id, run] of byId) {
+      onVisit?.();
       const agentKey = readId(run.agentId) ?? "_";
       const issueKey = options?.sameScope ? "same" : resolveScopeIssueId(run);
       if (!issueKey) continue;
@@ -114,14 +148,19 @@ export function indexRecoveredRetryRuns<T extends RecoverableRunRecord>(
       if (ids.length < 2) continue;
       ids.sort((a, b) => (orderTimeById.get(a) ?? 0) - (orderTimeById.get(b) ?? 0));
       for (let i = 0; i < ids.length - 1; i++) {
+        onVisit?.();
         const currentId = ids[i]!;
         const current = byId.get(currentId)!;
+        const nextId = ids[i + 1]!;
+        const next = byId.get(nextId)!;
         if (
           FOLDABLE_FAILURE_STATUSES.has(current.status) &&
           typeof current.resultJson?.freshContinuationSupersededAt === "string" &&
-          !childrenByParentId.has(currentId)
+          !childrenByParentId.has(currentId) &&
+          next.invocationSource !== "on_demand" &&
+          next.triggerDetail !== "manual"
         ) {
-          addChildEdge(currentId, ids[i + 1]!);
+          addChildEdge(currentId, nextId);
         }
       }
     }
@@ -136,6 +175,7 @@ export function indexRecoveredRetryRuns<T extends RecoverableRunRecord>(
     if (cached) return cached;
     if (visiting.has(runId)) return { winnerId: null, activeRetryId: null };
 
+    onVisit?.();
     const run = byId.get(runId);
     if (!run) return { winnerId: null, activeRetryId: null };
 
@@ -177,25 +217,29 @@ export function indexRecoveredRetryRuns<T extends RecoverableRunRecord>(
     return res;
   };
 
+  const healedIdsByWinnerId = new Map<string, string[]>();
   for (const [id, run] of byId) {
+    onVisit?.();
     if (!FOLDABLE_FAILURE_STATUSES.has(run.status)) continue;
     const { winnerId, activeRetryId } = resolve(id);
     if (winnerId && winnerId !== id) {
       recoveredByRunId.set(id, winnerId);
-      let list = healedAttemptsByWinnerId.get(winnerId);
+      let list = healedIdsByWinnerId.get(winnerId);
       if (!list) {
         list = [];
-        healedAttemptsByWinnerId.set(winnerId, list);
+        healedIdsByWinnerId.set(winnerId, list);
       }
-      list.push(run);
+      list.push(id);
     } else if (activeRetryId && activeRetryId !== id) {
       activeRetryByRunId.set(id, activeRetryId);
     }
   }
 
-  for (const attempts of healedAttemptsByWinnerId.values()) {
-    attempts.sort(
-      (a, b) => (orderTimeById.get(getRunId(a)) ?? 0) - (orderTimeById.get(getRunId(b)) ?? 0),
+  for (const [winnerId, attemptIds] of healedIdsByWinnerId) {
+    attemptIds.sort((a, b) => (orderTimeById.get(a) ?? 0) - (orderTimeById.get(b) ?? 0));
+    healedAttemptsByWinnerId.set(
+      winnerId,
+      attemptIds.map((attemptId) => byId.get(attemptId)!),
     );
   }
 

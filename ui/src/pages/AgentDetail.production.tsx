@@ -2713,7 +2713,14 @@ export function RunsTab({
   // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest top-level run
   const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? topLevelRuns[0]?.id ?? sorted[0]?.id ?? null);
   const selectedWinnerId = effectiveRunId ? recoveryIndex.recoveredByRunId.get(effectiveRunId) : undefined;
-  const isWinnerExpanded = (winnerId: string) => Boolean(expandedWinnerIds[winnerId] || selectedWinnerId === winnerId);
+  useEffect(() => {
+    if (!selectedWinnerId) return;
+    setExpandedWinnerIds((prev) => ({ ...prev, [selectedWinnerId]: true }));
+  }, [selectedWinnerId]);
+  const isWinnerExpanded = (winnerId: string) =>
+    expandedWinnerIds[winnerId] !== undefined
+      ? Boolean(expandedWinnerIds[winnerId])
+      : selectedWinnerId === winnerId;
   const toggleWinner = (winnerId: string) =>
     setExpandedWinnerIds((prev) => ({ ...prev, [winnerId]: !isWinnerExpanded(winnerId) }));
   const selection = useSelectedHeartbeatRun(sorted, effectiveRunId, companyId, agentId);

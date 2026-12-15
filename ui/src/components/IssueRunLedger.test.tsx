@@ -3,10 +3,12 @@ import type { ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun } from "@paperclipai/shared";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ActivityEvent, Agent, HeartbeatRun } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
+import { PanelProvider } from "../context/PanelContext";
+import { ToastProvider } from "../context/ToastContext";
 import { RunsTab } from "../pages/AgentDetail";
 import { IssueRunLedgerContent } from "./IssueRunLedger";
 import { RecoveredAttemptNotice } from "./RecoveredRetryDisclosure";
@@ -62,6 +64,7 @@ describe("IssueRunLedgerContent self-healed retry folding", () => {
         runId: "winner00-1111-2222-3333-444444444444",
         status: "succeeded",
         livenessState: "completed",
+        invocationSource: "automation",
         retryOfRunId: "failed00-1111-2222-3333-444444444444",
         scheduledRetryAttempt: 1,
         scheduledRetryReason: "transient_failure",
@@ -126,6 +129,7 @@ describe("IssueRunLedgerContent self-healed retry folding", () => {
           makeLedgerRun({
             runId: "sched000-1111-2222-3333-444444444444",
             status: "scheduled_retry",
+            invocationSource: "automation",
             retryOfRunId: "blip0000-1111-2222-3333-444444444444",
             scheduledRetryReason: "transient_failure",
             createdAt: "2026-12-15T10:01:00.000Z",
@@ -154,7 +158,7 @@ describe("IssueRunLedgerContent self-healed retry folding", () => {
     expect(notice.querySelector('a[href="/agents/codie/runs/winner00-1111-2222-3333-444444444444"]')).not.toBeNull();
   });
 
-  it("folds self-healed attempts in AgentDetail RunsTab by default and reveals them on toggle or direct deep link", () => {
+  it("folds self-healed attempts in AgentDetail RunsTab, auto-expands when deep-linked, and lets Hide attempts collapse it", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, enabled: false } } });
     const runs = [
       {
@@ -162,8 +166,10 @@ describe("IssueRunLedgerContent self-healed retry folding", () => {
         companyId: "comp-1",
         agentId: "agent-1",
         status: "succeeded",
-        invocationSource: "assignment",
+        invocationSource: "automation",
         retryOfRunId: "failed00-1111-2222-3333-444444444444",
+        scheduledRetryReason: "transient_failure",
+        scheduledRetryAttempt: 1,
         createdAt: "2026-12-15T10:02:00.000Z",
         startedAt: "2026-12-15T10:02:01.000Z",
         finishedAt: "2026-12-15T10:02:10.000Z",
@@ -206,13 +212,131 @@ describe("IssueRunLedgerContent self-healed retry folding", () => {
 
     expect(listView.textContent).toContain("winner00");
     expect(listView.textContent).not.toContain("failed00");
-    expect(listView.textContent).toContain("Recovered after 1 automatic retry");
 
-    const toggle = Array.from(listView.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Recovered after 1 automatic retry"),
+    // Desktop deep link to the folded attempt auto-expands the group, and Hide attempts can still collapse it.
+    sidebarState.isMobile = false;
+    const deepLinked = render(
+      <QueryClientProvider client={client}>
+        <PanelProvider>
+          <ToastProvider>
+            <RunsTab
+              runs={runs}
+              companyId="comp-1"
+              agentId="agent-1"
+              agentRouteId="codie"
+              selectedRunId="failed00-1111-2222-3333-444444444444"
+              adapterType="codex_local"
+              adapterConfig={{}}
+            />
+          </ToastProvider>
+        </PanelProvider>
+      </QueryClientProvider>,
     );
-    expect(toggle).toBeDefined();
-    flushSync(() => toggle!.click());
-    expect(listView.textContent).toContain("failed00");
+    const leftPane = deepLinked.querySelector(".w-72")!;
+    expect(leftPane.textContent).toContain("failed00");
+    expect(deepLinked.textContent).toContain("Recovered automatically in run winner00");
+
+    const hideButton = Array.from(leftPane.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Hide attempts"),
+    );
+    expect(hideButton).toBeDefined();
+    flushSync(() => hideButton!.click());
+    expect(leftPane.textContent).not.toContain("failed00");
+  });
+
+  it("renders a 300-run ledger derived from shipped fixtures with all grouping and feed modes active within a strict linear work bound", async () => {
+    const { storybookAgents, storybookIssueRuns, storybookLiveRuns } =
+      await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
+        "../../storybook/fixtures/paperclipData",
+      );
+    const seedRuns = storybookIssueRuns;
+    expect(seedRuns.length).toBeGreaterThan(0);
+
+    const runs: RunForIssue[] = [];
+    for (let i = 0; i < 300; i += 2) {
+      const template = seedRuns[i % seedRuns.length]!;
+      const failedId = `failed-${String(i).padStart(4, "0")}-1111-2222-333333333333`;
+      const winnerId = `winner-${String(i + 1).padStart(4, "0")}-1111-2222-333333333333`;
+      const useSuperseded = i % 4 === 0;
+      const failedTime = new Date(1_700_000_000_000 + i * 1000).toISOString();
+      const winnerTime = new Date(1_700_000_000_000 + (i + 1) * 1000).toISOString();
+      runs.push(
+        {
+          ...template,
+          runId: failedId,
+          status: "failed",
+          livenessState: "failed",
+          responsibleUserId: "user-1",
+          createdAt: failedTime,
+          startedAt: failedTime,
+          finishedAt: failedTime,
+          retryOfRunId: null,
+          scheduledRetryReason: null,
+          scheduledRetryAttempt: 0,
+          resultJson: useSuperseded
+            ? { ...(template.resultJson ?? {}), freshContinuationSupersededAt: winnerTime }
+            : template.resultJson,
+        },
+        {
+          ...template,
+          runId: winnerId,
+          status: "succeeded",
+          livenessState: "completed",
+          invocationSource: "automation",
+          responsibleUserId: "user-1",
+          createdAt: winnerTime,
+          startedAt: winnerTime,
+          finishedAt: winnerTime,
+          retryOfRunId: useSuperseded ? null : failedId,
+          scheduledRetryReason: useSuperseded ? null : "transient_failure",
+          scheduledRetryAttempt: useSuperseded ? 0 : 1,
+        },
+      );
+    }
+
+    const activityEvents: ActivityEvent[] = Array.from({ length: 40 }, (_, idx) => ({
+      id: `evt-${idx}`,
+      companyId: "company-storybook",
+      actorType: "system",
+      actorId: "system",
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: "issue-1",
+      details: {},
+      createdAt: new Date(1_700_000_000_000 + idx * 5000),
+    })) as unknown as ActivityEvent[];
+
+    const agentsByName = new Map(storybookAgents.map((agent) => [agent.id, { name: agent.name }]));
+    let labelLookups = 0;
+    let renderedEvents = 0;
+    const maxVisibleSliceWork = 25;
+
+    const container = render(
+      <IssueRunLedgerContent
+        runs={runs}
+        liveRuns={storybookLiveRuns}
+        issueStatus="in_progress"
+        childIssues={[]}
+        agentMap={agentsByName}
+        activityEvents={activityEvents}
+        renderActivityEvent={(event) => {
+          renderedEvents += 1;
+          if (renderedEvents > maxVisibleSliceWork) {
+            throw new Error(`Exceeded visible feed slice render bound: ${renderedEvents}`);
+          }
+          return <span>{event.id}</span>;
+        }}
+        resolveUserLabel={(userId) => {
+          labelLookups += 1;
+          if (labelLookups > maxVisibleSliceWork) {
+            throw new Error(`Exceeded visible row user-label lookup bound: ${labelLookups}`);
+          }
+          return userId;
+        }}
+      />,
+    );
+
+    expect(container.textContent).toContain("Recovered after 1 automatic retry");
+    expect(container.textContent).toContain("older items not shown");
   });
 });

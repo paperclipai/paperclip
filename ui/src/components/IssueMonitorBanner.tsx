@@ -155,7 +155,7 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "scheduled-retry" && scheduledRetryReason === "storage_unavailable_wait") {
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "storage_unavailable_wait") {
     return {
       bannerTitle: "Waiting for file storage",
       stripTitle: "Waiting for file storage",
@@ -167,7 +167,7 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "scheduled-retry" && scheduledRetryReason === "ai_connection_busy") {
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "ai_connection_busy") {
     return {
       bannerTitle: "Waiting for AI connection",
       stripTitle: "Waiting for AI connection",
@@ -179,7 +179,7 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "scheduled-retry" && scheduledRetryReason === "agent_directory_wait") {
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "agent_directory_wait") {
     return {
       bannerTitle: "Waiting for agent files",
       stripTitle: "Waiting for agent files",
@@ -191,7 +191,7 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "scheduled-retry" && scheduledRetryReason === "interrupted_preparation") {
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "interrupted_preparation") {
     return {
       bannerTitle: "Restarting interrupted setup",
       stripTitle: "Restarting interrupted setup",
@@ -202,7 +202,7 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "scheduled-retry" && scheduledRetryReason === "server_restart") {
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "server_restart") {
     return {
       bannerTitle: "Resuming after server update",
       stripTitle: "Resuming after server update",

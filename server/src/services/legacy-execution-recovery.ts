@@ -182,8 +182,6 @@ export async function terminalizeLegacyExecution(input: {
   /** Adapter settlement records a copy-back failure before host finalization. */
   recordRestoreFailureOnly?: boolean;
   workspaceRestoreSource?: LegacyWorkspaceRestoreSource;
-  /** Defer stamping executionStatusDeliveryId until post-failure retry evaluation settles. */
-  deferStatusDelivery?: boolean;
 }) {
   const { db, run, status } = input;
   let patch = input.patch;
@@ -235,10 +233,8 @@ export async function terminalizeLegacyExecution(input: {
       .set({
         status: input.recordRestoreFailureOnly ? current.status : status,
         ...patch,
-        executionStatusDeliveryId: input.deferStatusDelivery
-          ? current.executionStatusDeliveryId
-          : input.recordRestoreFailureOnly || current.status !== status || Object.keys(patch ?? {}).length > 0
-            ? randomUUID() : current.executionStatusDeliveryId,
+        executionStatusDeliveryId: input.recordRestoreFailureOnly || current.status !== status || Object.keys(patch ?? {}).length > 0
+          ? randomUUID() : current.executionStatusDeliveryId,
         updatedAt: new Date(),
       })
       .where(
@@ -266,7 +262,7 @@ export async function terminalizeLegacyExecution(input: {
       };
       const [retained] = await tx.update(heartbeatRuns).set({
         resultJson: retainedResult,
-        ...(input.deferStatusDelivery ? {} : { executionStatusDeliveryId: randomUUID() }),
+        executionStatusDeliveryId: randomUUID(),
       }).where(and(eq(heartbeatRuns.id, updated.id), eq(heartbeatRuns.companyId, updated.companyId),
         sql`${heartbeatRuns.resultJson} is distinct from ${JSON.stringify(retainedResult)}::jsonb`)).returning();
       if (retained) updated = retained;
