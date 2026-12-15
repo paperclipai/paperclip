@@ -17,6 +17,7 @@ const VALID_SCOPES = new Set<string>(CACHE_INVALIDATION_SCOPES);
 const MAX_ID_LENGTH = 256;
 export const CACHE_INVALIDATION_MAX_TRACKED_ORIGINS = 256;
 export const CACHE_INVALIDATION_SEQ_WINDOW = 256;
+export const CACHE_INVALIDATION_MAX_STALE_ENVELOPE_AGE_MS = 60_000;
 
 export type CacheInvalidationEvent = {
   scope: CacheInvalidationScope;
@@ -183,12 +184,19 @@ export function parsePeerCacheInvalidationEnvelope(
 export function createCacheInvalidationBus(options?: {
   maxTrackedOrigins?: number;
   seqWindowSize?: number;
+  maxStaleEnvelopeAgeMs?: number;
+  now?: () => number;
 }): CacheInvalidationBus {
   const maxTrackedOrigins = Math.max(
     1,
     options?.maxTrackedOrigins ?? CACHE_INVALIDATION_MAX_TRACKED_ORIGINS,
   );
   const seqWindowSize = Math.max(1, options?.seqWindowSize ?? CACHE_INVALIDATION_SEQ_WINDOW);
+  const maxStaleEnvelopeAgeMs = Math.max(
+    0,
+    options?.maxStaleEnvelopeAgeMs ?? CACHE_INVALIDATION_MAX_STALE_ENVELOPE_AGE_MS,
+  );
+  const now = options?.now ?? Date.now;
 
   let peerTransport: CacheInvalidationPeerTransport | null = null;
   let localSeq = 0;
@@ -208,6 +216,7 @@ export function createCacheInvalidationBus(options?: {
   function recordOriginSeq(
     originBootId: string,
     originSeq: number,
+    emittedAtMs: number,
   ): "accept" | "duplicate" | "stale_sequence" {
     let state = originStates.get(originBootId);
     if (!state) {
@@ -237,7 +246,11 @@ export function createCacheInvalidationBus(options?: {
 
     const minRetained = state.maxSeq - seqWindowSize + 1;
     if (originSeq < minRetained) {
-      return "stale_sequence";
+      // Cache invalidation is idempotent and fail-closed: only reject out-of-window
+      // sequences when the envelope is genuinely old; apply fresh out-of-order bursts
+      // without expanding seenSeqs beyond seqWindowSize.
+      const ageMs = now() - emittedAtMs;
+      return ageMs > maxStaleEnvelopeAgeMs ? "stale_sequence" : "accept";
     }
     if (state.seenSeqs.has(originSeq)) {
       return "duplicate";
@@ -339,7 +352,7 @@ export function createCacheInvalidationBus(options?: {
         version: 1,
         originBootId: transport.localBootId,
         originSeq: localSeq,
-        emittedAtMs: Date.now(),
+        emittedAtMs: now(),
       };
 
       const handleBroadcastError = (error: unknown) => {
@@ -388,7 +401,11 @@ export function createCacheInvalidationBus(options?: {
         return { applied: false, reason: "self_origin" };
       }
 
-      const seqStatus = recordOriginSeq(envelope.originBootId, envelope.originSeq);
+      const seqStatus = recordOriginSeq(
+        envelope.originBootId,
+        envelope.originSeq,
+        envelope.emittedAtMs,
+      );
       if (seqStatus !== "accept") {
         return { applied: false, reason: seqStatus };
       }
@@ -453,4 +470,201 @@ export function receivePeerCacheInvalidation(
   options?: ReceivePeerCacheInvalidationOptions,
 ): ReceiveCacheInvalidationResult {
   return cacheInvalidationBus.receivePeerInvalidation(envelope, options);
+}
+
+type DrizzleMutationHooksTarget = {
+  insert?: (table: unknown, ...rest: unknown[]) => unknown;
+  update?: (table: unknown, ...rest: unknown[]) => unknown;
+  delete?: (table: unknown, ...rest: unknown[]) => unknown;
+  transaction?: (callback: (tx: unknown) => unknown, ...rest: unknown[]) => unknown;
+};
+
+function extractUniformCompanyId(valuesArg: unknown): string | undefined {
+  if (!valuesArg || typeof valuesArg !== "object") return undefined;
+  if (Array.isArray(valuesArg)) {
+    if (valuesArg.length === 0) return undefined;
+    let shared: string | undefined;
+    for (const item of valuesArg) {
+      if (!item || typeof item !== "object") return undefined;
+      const candidate = (item as Record<string, unknown>).companyId;
+      if (typeof candidate !== "string" || candidate.length === 0) return undefined;
+      if (shared === undefined) shared = candidate;
+      else if (shared !== candidate) return undefined;
+    }
+    return shared;
+  }
+  const candidate = (valuesArg as Record<string, unknown>).companyId;
+  return typeof candidate === "string" && candidate.length > 0 ? candidate : undefined;
+}
+
+function hookDrizzleThenableOnce(builder: unknown, onSettled: () => void): void {
+  if (!builder || typeof builder !== "object") return;
+  const target = builder as { then?: (...args: unknown[]) => unknown };
+  if (typeof target.then !== "function") return;
+  const origThen = target.then;
+  let settled = false;
+  const settleOnce = () => {
+    if (settled) return;
+    settled = true;
+    onSettled();
+  };
+  Object.defineProperty(target, "then", {
+    configurable: true,
+    writable: true,
+    value(this: unknown, onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) {
+      return origThen.call(
+        this,
+        (value: unknown) => {
+          settleOnce();
+          return onFulfilled ? onFulfilled(value) : value;
+        },
+        (err: unknown) => {
+          settleOnce();
+          if (onRejected) return onRejected(err);
+          throw err;
+        },
+      );
+    },
+  });
+}
+
+/**
+ * Installs composable Drizzle mutation hooks (`insert`, `update`, `delete`,
+ * `transaction`) on a `Db` handle so writes to watched tables invoke
+ * `onSettled` only after the query or transaction settles.
+ */
+export function installDrizzleTableSettlementHooks(
+  db: object,
+  options: {
+    watchedTables: ReadonlySet<unknown>;
+    hookedDbs: WeakSet<object>;
+    onSettled: (hint: { companyId?: string }) => void;
+  },
+): void {
+  if (!db || typeof db !== "object" || !Object.isExtensible(db)) return;
+  if (typeof (db as { rollback?: unknown }).rollback === "function") return;
+  if (options.hookedDbs.has(db)) return;
+  options.hookedDbs.add(db);
+
+  const target = db as DrizzleMutationHooksTarget;
+  const { watchedTables, onSettled } = options;
+
+  for (const method of ["insert", "update", "delete"] as const) {
+    const orig = target[method];
+    if (typeof orig !== "function") continue;
+    const bound = orig.bind(db);
+    try {
+      Object.defineProperty(target, method, {
+        configurable: true,
+        writable: true,
+        value(table: unknown, ...rest: unknown[]) {
+          const builder = bound(table, ...rest);
+          if (!watchedTables.has(table) || !builder || typeof builder !== "object") {
+            return builder;
+          }
+          if (method === "delete") {
+            hookDrizzleThenableOnce(builder, () => onSettled({}));
+            return builder;
+          }
+          const chainMethod = method === "insert" ? "values" : "set";
+          const builderTarget = builder as Record<
+            string,
+            ((...args: unknown[]) => unknown) | undefined
+          >;
+          const origChain = builderTarget[chainMethod];
+          if (typeof origChain === "function") {
+            Object.defineProperty(builderTarget, chainMethod, {
+              configurable: true,
+              writable: true,
+              value(this: unknown, ...args: unknown[]) {
+                const companyId =
+                  method === "insert" ? extractUniformCompanyId(args[0]) : undefined;
+                const next = origChain.apply(this, args);
+                hookDrizzleThenableOnce(next, () =>
+                  onSettled(companyId ? { companyId } : {}),
+                );
+                return next;
+              },
+            });
+          } else {
+            hookDrizzleThenableOnce(builder, () => onSettled({}));
+          }
+          return builder;
+        },
+      });
+    } catch {
+      return;
+    }
+  }
+
+  const origTransaction = target.transaction;
+  if (typeof origTransaction === "function") {
+    const boundTransaction = origTransaction.bind(db);
+    try {
+      Object.defineProperty(target, "transaction", {
+        configurable: true,
+        writable: true,
+        value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
+          let touched = false;
+          const wrapTx = (tx: unknown): unknown => {
+            if (!tx || typeof tx !== "object" || !Object.isExtensible(tx)) return tx;
+            const txTarget = tx as DrizzleMutationHooksTarget;
+            for (const method of ["insert", "update", "delete"] as const) {
+              const origTxMethod = txTarget[method];
+              if (typeof origTxMethod !== "function") continue;
+              const boundTxMethod = origTxMethod.bind(tx);
+              try {
+                Object.defineProperty(txTarget, method, {
+                  configurable: true,
+                  writable: true,
+                  value(table: unknown, ...args: unknown[]) {
+                    if (watchedTables.has(table)) touched = true;
+                    return boundTxMethod(table, ...args);
+                  },
+                });
+              } catch {
+                break;
+              }
+            }
+            const origNestedTx = txTarget.transaction;
+            if (typeof origNestedTx === "function") {
+              const boundNestedTx = origNestedTx.bind(tx);
+              try {
+                Object.defineProperty(txTarget, "transaction", {
+                  configurable: true,
+                  writable: true,
+                  value(nestedCallback: (nestedTx: unknown) => unknown, ...nestedRest: unknown[]) {
+                    return boundNestedTx(
+                      (nestedTx) => nestedCallback(wrapTx(nestedTx)),
+                      ...nestedRest,
+                    );
+                  },
+                });
+              } catch {
+                return tx;
+              }
+            }
+            return tx;
+          };
+
+          const flush = () => {
+            if (touched) onSettled({});
+          };
+          const result = boundTransaction((tx) => callback(wrapTx(tx)), ...rest);
+          return Promise.resolve(result).then(
+            (resolved) => {
+              flush();
+              return resolved;
+            },
+            (error) => {
+              flush();
+              throw error;
+            },
+          );
+        },
+      });
+    } catch {
+      return;
+    }
+  }
 }

@@ -174,18 +174,28 @@ describe("cache-invalidation-bus", () => {
     }
   });
 
-  it("applies out-of-order unseen sequences, drops exact duplicates and ancient replays, and bounds origin map size", () => {
-    const bus = createCacheInvalidationBus({ maxTrackedOrigins: 4, seqWindowSize: 4 });
+  it("applies out-of-order unseen sequences and fresh bursts beyond seqWindowSize, drops exact duplicates and ancient replays, and bounds origin map size", () => {
+    let fakeNow = 1_000_000;
+    const bus = createCacheInvalidationBus({
+      maxTrackedOrigins: 4,
+      seqWindowSize: 4,
+      maxStaleEnvelopeAgeMs: 60_000,
+      now: () => fakeNow,
+    });
     const received: number[] = [];
     bus.subscribe("principal_permission_grants", (_event, meta) => {
       received.push(meta.originSeq ?? -1);
     });
 
-    const mk = (originBootId: string, originSeq: number): PeerCacheInvalidationEnvelope => ({
+    const mk = (
+      originBootId: string,
+      originSeq: number,
+      emittedAtMs = fakeNow,
+    ): PeerCacheInvalidationEnvelope => ({
       version: 1,
       originBootId,
       originSeq,
-      emittedAtMs: Date.now(),
+      emittedAtMs,
       scope: "principal_permission_grants",
       companyId: "co-1",
     });
@@ -202,15 +212,20 @@ describe("cache-invalidation-bus", () => {
       reason: "duplicate",
     });
 
-    // Advance maxSeq to 6 (window retains [3..6]); seq 2 is now ancient stale replay.
-    expect(bus.receivePeerInvalidation(mk("peer-a", 6)).applied).toBe(true);
-    expect(bus.receivePeerInvalidation(mk("peer-a", 2))).toEqual({
+    // Fresh concurrent burst > seqWindowSize: high seq 10 arrives before fresh seq 4 & 5.
+    // All fresh revocations MUST fail-closed apply (never dropped as stale_sequence)!
+    expect(bus.receivePeerInvalidation(mk("peer-a", 10, fakeNow)).applied).toBe(true);
+    expect(bus.receivePeerInvalidation(mk("peer-a", 4, fakeNow - 5)).applied).toBe(true);
+    expect(bus.receivePeerInvalidation(mk("peer-a", 5, fakeNow - 3)).applied).toBe(true);
+    // Unseen seq inside [7..10] also applies.
+    expect(bus.receivePeerInvalidation(mk("peer-a", 8, fakeNow)).applied).toBe(true);
+    expect(received).toEqual([3, 1, 2, 10, 4, 5, 8]);
+
+    // Genuine ancient replay outside seqWindowSize (older than maxStaleEnvelopeAgeMs) is rejected.
+    expect(bus.receivePeerInvalidation(mk("peer-a", 2, fakeNow - 60_001))).toEqual({
       applied: false,
       reason: "stale_sequence",
     });
-    // Seq 4 is still unseen within [3..6] and must be applied.
-    expect(bus.receivePeerInvalidation(mk("peer-a", 4)).applied).toBe(true);
-    expect(received).toEqual([3, 1, 2, 6, 4]);
 
     // Tracked origin map stays strictly bounded with zero timers.
     for (let i = 0; i < 20; i += 1) {

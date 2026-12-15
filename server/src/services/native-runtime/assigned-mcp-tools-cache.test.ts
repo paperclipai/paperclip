@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import {
   CACHE_INVALIDATION_PEER_TOPIC,
@@ -16,6 +17,7 @@ import type { ToolGatewayDescriptor, ToolGatewayService } from "../tool-gateway.
 import {
   ASSIGNED_CATALOG_CACHE_BYTES,
   ASSIGNED_CATALOG_CACHE_ENTRIES,
+  ASSIGNED_CATALOG_MAX_SCOPE_IDS,
   ASSIGNED_CATALOG_RETAIN_BYTES,
   ASSIGNED_CATALOG_RETAIN_ENTRIES,
   ASSIGNED_CATALOG_RETAIN_TTL_MS,
@@ -34,6 +36,7 @@ import {
   assignedToolNameCacheSize,
   createAssignedMcpTools,
   invalidateAssignedMcpToolsCache,
+  registerAssignedMcpGateway,
 } from "./assigned-mcp-tools.js";
 
 function sizedSchema(bytes: number): Record<string, unknown> {
@@ -692,5 +695,158 @@ describe("cross-peer assigned MCP tool cache invalidation", () => {
     expect(assignedCatalogCacheStats().entries).toBe(1);
     freshSession.close();
     expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+  });
+
+  it("preserves fail-closed hasUntaggedAgent when an untagged session joins a tagged pending build", async () => {
+    const company = `co-untagged-join-${randomUUID()}`;
+    const sharedTools = makeDescriptors("untagged-join", 2);
+    const gateway = {
+      listToolsForNamedGateway: async () => sharedTools.map((tool) => structuredClone(tool)),
+    } as unknown as ToolGatewayService;
+
+    // Session 1 has agentId="agent-1"; Session 2 omits agentId and joins Session 1's pending build.
+    const [taggedSession, untaggedSession] = await Promise.all([
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: "gw-join",
+        bearerToken: "token",
+        companyId: company,
+        agentId: "agent-1",
+      }),
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: "gw-join",
+        bearerToken: "token",
+        companyId: company,
+      }),
+    ]);
+
+    expect(taggedSession.definitions()[0]!.inputSchema).toBe(untaggedSession.definitions()[0]!.inputSchema);
+    taggedSession.close();
+    untaggedSession.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+
+    // Invalidating a different agentId must still fail-closed and evict the shared retained catalog
+    // because an untagged session joined the build.
+    receivePeerCacheInvalidation({
+      version: 1,
+      originBootId: "boot-web-untagged",
+      originSeq: 1,
+      emittedAtMs: Date.now(),
+      scope: "assigned_mcp_tools",
+      companyId: company,
+      agentId: "agent-2",
+    });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
+  });
+
+  it("automatically publishes assigned_mcp_tools invalidations on Drizzle tool-table write and transaction settlement", async () => {
+    const companyA = `co-db-hook-a-${randomUUID()}`;
+    const companyB = `co-db-hook-b-${randomUUID()}`;
+    const broadcasted: PeerCacheInvalidationEnvelope[] = [];
+    attachCacheInvalidationPeerTransport({
+      localBootId: "boot-web-drizzle",
+      broadcast: (envelope) => {
+        broadcasted.push(envelope);
+      },
+    });
+
+    let resolveUpdate!: () => void;
+    const mockDb = {
+      insert: (_table: unknown) => ({
+        values: (_row: unknown) => ({
+          then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+            Promise.resolve().then(onFulfilled, onRejected),
+        }),
+      }),
+      update: (_table: unknown) => ({
+        set: (_values: unknown) => ({
+          then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+            new Promise<void>((resolve) => {
+              resolveUpdate = resolve;
+            }).then(onFulfilled, onRejected),
+        }),
+      }),
+      transaction: (callback: (tx: unknown) => Promise<unknown>) => {
+        const tx = {
+          delete: (_table: unknown) => Promise.resolve(),
+          rollback: () => {},
+        };
+        return callback(tx);
+      },
+    };
+    const gateway = {
+      listToolsForNamedGateway: async () => makeDescriptors("db-hook", 2),
+    } as unknown as ToolGatewayService;
+    registerAssignedMcpGateway(mockDb as unknown as Db, gateway);
+
+    // Warm retained catalogs for companyA and companyB.
+    const sA = await createAssignedMcpTools({ gateway, gatewayPublicId: "gw-a", bearerToken: "t", companyId: companyA, agentId: "agent-a" });
+    const sB = await createAssignedMcpTools({ gateway, gatewayPublicId: "gw-b", bearerToken: "t", companyId: companyB, agentId: "agent-b" });
+    sA.close();
+    sB.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(2);
+
+    // 1. Scoped insert into toolConnections with companyId evicts only companyA and broadcasts scoped envelope.
+    await mockDb.insert(toolConnections).values({ companyId: companyA });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+    expect(broadcasted).toHaveLength(1);
+    expect(broadcasted[0]).toMatchObject({ scope: "assigned_mcp_tools", companyId: companyA });
+
+    // 2. Pending update on toolConnections must NOT broadcast before settlement, and evicts on settlement.
+    const pendingUpdate = mockDb.update(toolConnections).set({ status: "revoked" });
+    const updatePromise = Promise.resolve(pendingUpdate);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(broadcasted).toHaveLength(1);
+    resolveUpdate();
+    await updatePromise;
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
+    expect(broadcasted).toHaveLength(2);
+    expect(broadcasted[1]).toMatchObject({ scope: "assigned_mcp_tools" });
+
+    // 3. Transaction deleting connectionGrants publishes on transaction settlement.
+    const sB2 = await createAssignedMcpTools({ gateway, gatewayPublicId: "gw-b", bearerToken: "t", companyId: companyB, agentId: "agent-b" });
+    sB2.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+    await mockDb.transaction(async (tx) => {
+      await (tx as { delete: (table: unknown) => Promise<void> }).delete(connectionGrants);
+    });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
+    expect(broadcasted).toHaveLength(3);
+  });
+
+  it("caps agentIds and gatewayPublicIds metadata at ASSIGNED_CATALOG_MAX_SCOPE_IDS and falls back fail-closed", async () => {
+    const company = `co-scope-cap-${randomUUID()}`;
+    const sharedTools = makeDescriptors("scope-cap", 1);
+    const gateway = {
+      listToolsForNamedGateway: async () => sharedTools.map((tool) => structuredClone(tool)),
+    } as unknown as ToolGatewayService;
+
+    // Warm and sequentially reuse the same catalog across more distinct agents/gateways than the cap.
+    for (let i = 0; i < ASSIGNED_CATALOG_MAX_SCOPE_IDS + 5; i += 1) {
+      const s = await createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: `gw-cap-${i}`,
+        bearerToken: "token",
+        companyId: company,
+        agentId: `agent-cap-${i}`,
+      });
+      s.close();
+    }
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+
+    // Once capped, the entry falls back to fail-closed company-wide matching, so any agent/gateway
+    // invalidation for this company evicts it cleanly.
+    receivePeerCacheInvalidation({
+      version: 1,
+      originBootId: "boot-web-cap",
+      originSeq: 1,
+      emittedAtMs: Date.now(),
+      scope: "assigned_mcp_tools",
+      companyId: company,
+      agentId: "agent-never-seen",
+      gatewayPublicId: "gw-never-seen",
+    });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
   });
 });
