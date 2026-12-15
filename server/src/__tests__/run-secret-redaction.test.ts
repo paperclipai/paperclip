@@ -165,6 +165,49 @@ describe("batched run secret redaction", () => {
     expect(select).toHaveBeenCalledTimes(1);
     expect(fallback).toEqual([{ id: "a", text: REDACTED_EVENT_VALUE }, { id: "b", text: REDACTED_EVENT_VALUE }]);
   });
+
+  it("batches issue secret redactions in one non-empty-registry SQL query and isolates secrets per issue", async () => {
+    const sharedEntry = { fingerprintSha256: "shared-fp", material: { value: secret } };
+    const onlyBEntry = { fingerprintSha256: "only-b-fp", material: { value: "only-b-secret" } };
+    const dualBoundEntry = { fingerprintSha256: "dual-fp", material: { value: "dual-bound-secret" } };
+    const { registry, select, where } = fixture([
+      { contextIssueId: "issue-a", paperclipIssueId: null, contextSnapshot: { paperclipSecretRedactions: [sharedEntry] } },
+      { contextIssueId: null, paperclipIssueId: "issue-b", contextSnapshot: { paperclipSecretRedactions: [sharedEntry, onlyBEntry] } },
+      { contextIssueId: "issue-a", paperclipIssueId: "issue-c", contextSnapshot: { paperclipSecretRedactions: [dualBoundEntry] } },
+    ]);
+
+    const emptyRedactor = await registry.prepareRedactorForIssues("company-1", []);
+    expect(select).not.toHaveBeenCalled();
+    expect(emptyRedactor("issue-a", { body: secret, paperclipSecretRedactions: ["strip-me"] })).toEqual({ body: secret });
+
+    const redact = await registry.prepareRedactorForIssues("company-1", ["issue-a", "issue-b", "issue-c", "issue-a"]);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(resolveVersion).toHaveBeenCalledTimes(3);
+
+    const dialect = new PgDialect();
+    const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
+    expect(predicate.sql).toContain("jsonb_typeof");
+    expect(predicate.sql).toContain("jsonb_array_length");
+
+    expect(redact("issue-a", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${REDACTED_EVENT_VALUE} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
+    });
+    expect(redact("issue-b", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${REDACTED_EVENT_VALUE} and ${REDACTED_EVENT_VALUE} and dual-bound-secret`,
+    });
+    expect(redact("issue-c", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${secret} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
+    });
+  });
+
+  it("filters single-issue valuesForIssue SQL to rows with non-empty paperclipSecretRedactions arrays", async () => {
+    const { registry, where } = fixture([]);
+    expect(await registry.redactionValuesForIssue("company-1", "issue-a")).toEqual([]);
+    const dialect = new PgDialect();
+    const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
+    expect(predicate.sql).toContain("jsonb_typeof");
+    expect(predicate.sql).toContain("jsonb_array_length");
+  });
 });
 
 describe("bounded task notification redaction", () => {
