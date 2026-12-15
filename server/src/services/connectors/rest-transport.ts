@@ -20,6 +20,26 @@ export interface GovernedRestErrors {
   httpError: (status: number) => HttpError;
 }
 
+/**
+ * The provider refused the connection's credential (HTTP 401 or 403). The
+ * provider adapter still owns the code and message; this marker lets shared
+ * callers, such as the connection health check, treat the refusal as a
+ * customer setup problem rather than a Paperclip fault.
+ */
+export function isUpstreamCredentialRejection(error: unknown): boolean {
+  if (!(error instanceof HttpError)) return false;
+  const details = error.details;
+  return Boolean(details && typeof details === "object" && (details as Record<string, unknown>).upstreamCredentialRejected === true);
+}
+
+function markUpstreamCredentialRejection(error: HttpError): HttpError {
+  const details = error.details && typeof error.details === "object" && !Array.isArray(error.details)
+    ? error.details as Record<string, unknown>
+    : {};
+  error.details = { ...details, upstreamCredentialRejected: true };
+  return error;
+}
+
 export interface GovernedRestTransportOptions {
   headers: Record<string, string>;
   request: GovernedRestRequest;
@@ -203,7 +223,10 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
           code: errors.outcomeUnknown.code,
         });
       }
-      throw errors.httpError(response.status);
+      const failure = errors.httpError(response.status);
+      throw response.status === 401 || response.status === 403
+        ? markUpstreamCredentialRejection(failure)
+        : failure;
     }
 
     if (response.status === 204 || !response.body) {

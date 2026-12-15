@@ -8,12 +8,14 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
-import { and, desc, eq, inArray, sql, or, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, sql, or, isNull, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 import {
   agents,
   approvals,
+  browserUseRuns,
+  browserUseSessions,
   budgetEvaluationWork,
   budgetIncidents,
   budgetPolicies,
@@ -22,6 +24,7 @@ import {
   companies,
   costEvents,
   heartbeatRuns,
+  issues,
   projects,
 } from "@paperclipai/db";
 import type {
@@ -43,7 +46,7 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
-import { computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
+import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { listPendingBudgetCancellationScopes } from "./heartbeat/budget-cancellation.js";
 import { withBudgetSpan } from "./budget-tracing.js";
@@ -63,7 +66,101 @@ export type InvocationBlockCause = "company_paused" | "budget_exhausted";
 
 type PolicyRow = typeof budgetPolicies.$inferSelect;
 type IncidentRow = typeof budgetIncidents.$inferSelect;
-const overviewExposureBatchSize = 16;
+
+type OverviewPolicyPayload = Pick<
+  PolicyRow,
+  | "id"
+  | "companyId"
+  | "scopeType"
+  | "scopeId"
+  | "metric"
+  | "windowKind"
+  | "amount"
+  | "reservationCents"
+  | "warnPercent"
+  | "hardStopEnabled"
+  | "unpricedUsagePolicy"
+  | "notifyEnabled"
+  | "isActive"
+>;
+
+type OverviewScopeCompany = {
+  companyId: string;
+  name: string;
+  status: string;
+  pauseReason: string | null;
+  pausedAt: string | null;
+};
+
+type OverviewScopeAgent = {
+  companyId: string;
+  name: string;
+  status: string;
+  pauseReason: string | null;
+  lifecycleHolds: string[];
+};
+
+type OverviewScopeProject = {
+  companyId: string;
+  name: string;
+  pauseReason: string | null;
+  pausedAt: string | null;
+};
+
+type OverviewPolicyResultRow = {
+  policy: OverviewPolicyPayload;
+  company: OverviewScopeCompany | null;
+  agent: OverviewScopeAgent | null;
+  project: OverviewScopeProject | null;
+  ledgerCents: string;
+  unpricedEventCount: number;
+  liveObservedCents: string;
+  pendingRunCount: number;
+  unknownBrowserRunCount: number;
+  attemptCount: number;
+  attemptManual: number;
+  attemptScheduled: number;
+  attemptDelegated: number;
+  attemptWebhook: number;
+  attemptRetried: number;
+  attemptPreLeaseFailed: number;
+  attemptOldest: string | null;
+};
+
+type OverviewIncidentResultRow = {
+  incident: {
+    id: string;
+    companyId: string;
+    policyId: string;
+    scopeType: string;
+    scopeId: string;
+    metric: string;
+    windowKind: string;
+    windowStart: string;
+    windowEnd: string;
+    thresholdType: string;
+    amountLimit: number;
+    amountObserved: number;
+    status: string;
+    approvalId: string | null;
+    resolvedAt: string | null;
+    createdAt: string;
+    updatedAt: string;
+  };
+  approvalStatus: BudgetIncident["approvalStatus"];
+  company: OverviewScopeCompany | null;
+  agent: OverviewScopeAgent | null;
+  project: OverviewScopeProject | null;
+};
+
+function overviewNumericCentsSql(value: SQL, usd = false) {
+  const scale = usd ? 1_000_000_000 : 10_000_000;
+  return sql`case when length(${value}) <= 160 and ${value} ~ '^[+]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]{1,3})?$'
+    then case when abs(coalesce(substring(${value} from '[eE]([+-]?[0-9]+)$'), '0')::int) <= 100
+      then case when round((${value})::numeric * ${scale}) <= 999999999999999999999999::numeric
+        then round((${value})::numeric * ${scale}) / 10000000::numeric else null end
+      else null end else null end`;
+}
 
 export type BudgetEnforcementScope = {
   companyId: string;
@@ -291,7 +388,7 @@ function scopePauseBlock(scopeType: BudgetScopeType, scopeId: string, scope: Sco
   return null;
 }
 
-function unpricedUsageBlocks(policy: PolicyRow, observed: ObservedSpend) {
+function unpricedUsageBlocks(policy: Pick<PolicyRow, "unpricedUsagePolicy">, observed: ObservedSpend) {
   return policy.unpricedUsagePolicy !== "allow"
     && (observed.unpricedEventCount > 0 || observed.unknownBrowserRunCount > 0);
 }
@@ -303,7 +400,7 @@ function shouldResolveSoftIncident(policy: PolicyRow, observed: ObservedSpend) {
 
 /** Spend reached the limit, or the operator blocks unpriced usage. Only this
  * opens a hard-stop incident, pauses a scope, or stops running work. */
-function hardStopReached(policy: PolicyRow, observed: Awaited<ReturnType<typeof computeObservedSpend>>) {
+function hardStopReached(policy: Pick<PolicyRow, "isActive" | "hardStopEnabled" | "amount" | "unpricedUsagePolicy">, observed: Awaited<ReturnType<typeof computeObservedSpend>>) {
   if (!policy.isActive || !policy.hardStopEnabled || policy.amount <= 0) return false;
   return compareCents(observed.totalExact, policy.amount) >= 0 || unpricedUsageBlocks(policy, observed);
 }
@@ -539,7 +636,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .orderBy(desc(budgetPolicies.updatedAt));
   }
 
-  function buildPolicySummary(policy: PolicyRow, scope: ScopeRecord, observed: ObservedSpend): BudgetPolicySummary {
+  function buildPolicySummary(policy: OverviewPolicyPayload, scope: ScopeRecord, observed: ObservedSpend): BudgetPolicySummary {
     const { total: observedAmount, totalExact: observedAmountExact, unpricedEventCount, pendingRunCount } = observed;
     const { windowStart: start, windowEnd: end } = observed;
     const amount = policy.isActive ? policy.amount : 0;
@@ -1085,18 +1182,535 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     openIncidents: listOpenIncidents,
 
     overview: async (companyId: string): Promise<BudgetOverview> => {
-      const rows = await db.select({
-        policy: budgetPolicies, ...joinedScopeFields,
-      })
-        .from(budgetPolicies)
-        .leftJoin(companies, and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, companies.id)))
-        .leftJoin(agents, and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agents.id)))
-        .leftJoin(projects, and(eq(budgetPolicies.scopeType, "project"), eq(budgetPolicies.scopeId, projects.id)))
-        .where(eq(budgetPolicies.companyId, companyId))
-        .orderBy(desc(budgetPolicies.updatedAt));
-      const spend = await computeObservedSpends(db, rows.map(({ policy }) => policy), now, overviewExposureBatchSize);
-      const policies = rows.map((row, index) => buildPolicySummary(row.policy, joinedSummaryScope(row.policy, row), spend[index]));
-      const activeIncidents = await listOpenIncidents(companyId);
+      const monthWindow = currentUtcMonthWindow(now);
+      const nowIso = now.toISOString();
+      const monthStartIso = monthWindow.start.toISOString();
+      const monthEndIso = monthWindow.end.toISOString();
+      const rolling24hStartIso = new Date(now.getTime() - rollingWindowDurationMs("rolling_24h")!).toISOString();
+      const rolling72hStartIso = new Date(now.getTime() - rollingWindowDurationMs("rolling_72h")!).toISOString();
+      const rolling7dStartIso = new Date(now.getTime() - rollingWindowDurationMs("rolling_7d")!).toISOString();
+
+      const projectedLiveCost = overviewNumericCentsSql(sql`hr.usage_json->'budgetExposure'->>'costCents'`);
+      const legacyLiveCost = sql`case
+        when coalesce(hr.usage_json->>'usageSource', 'per_run') <> 'session_cumulative'
+          and coalesce(hr.usage_json->>'usageBasis', 'per_run') <> 'session_cumulative'
+        then coalesce(
+          ${overviewNumericCentsSql(sql`hr.usage_json->>'cacheAdjustedCostUsd'`, true)},
+          ${overviewNumericCentsSql(sql`hr.usage_json->>'costUsdExact'`, true)},
+          ${overviewNumericCentsSql(sql`hr.usage_json->>'costUsd'`, true)}
+        )
+        else null end`;
+      const browserHoldExpr = sql`bur.result->'paperclipBudgetHold'`;
+      const hasBrowserHoldExpr = sql`coalesce(jsonb_typeof(${browserHoldExpr}) = 'object'
+        and ${browserHoldExpr}->>'invocationId' = bur.invocation_id::text, false)`;
+      const legacyBrowserPendingExpr = sql`not ${hasBrowserHoldExpr} and bur.events_drained = 0
+        and (bur.provider_run_id is not null or bur.status in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
+      const browserUncappedExpr = sql`case
+        when ${browserHoldExpr}->>'uncapped' = 'false' then false
+        when ${browserHoldExpr}->>'uncapped' = 'true' then true
+        else coalesce(${overviewNumericCentsSql(sql`${browserHoldExpr}->>'amountCents'`)}, 0) = 0 end`;
+      const browserDispatchedExpr = sql`(bur.provider_run_id is not null or ${browserHoldExpr}->>'dispatchCommittedAt' is not null)`;
+
+      const queryRows = (await db.execute(sql`
+        WITH policy_rows AS (
+          SELECT
+            row_number() OVER (ORDER BY bp.updated_at DESC) AS ord,
+            bp.id,
+            bp.company_id,
+            bp.scope_type,
+            bp.scope_id,
+            bp.metric,
+            bp.window_kind,
+            bp.amount,
+            bp.reservation_cents,
+            bp.warn_percent,
+            bp.hard_stop_enabled,
+            bp.unpriced_usage_policy,
+            bp.notify_enabled,
+            bp.is_active,
+            CASE bp.window_kind
+              WHEN 'lifetime' THEN '-infinity'::timestamptz
+              WHEN 'rolling_24h' THEN ${rolling24hStartIso}::timestamptz
+              WHEN 'rolling_72h' THEN ${rolling72hStartIso}::timestamptz
+              WHEN 'rolling_7d' THEN ${rolling7dStartIso}::timestamptz
+              ELSE ${monthStartIso}::timestamptz
+            END AS w_start,
+            CASE bp.window_kind
+              WHEN 'lifetime' THEN 'infinity'::timestamptz
+              WHEN 'rolling_24h' THEN ${nowIso}::timestamptz
+              WHEN 'rolling_72h' THEN ${nowIso}::timestamptz
+              WHEN 'rolling_7d' THEN ${nowIso}::timestamptz
+              ELSE ${monthEndIso}::timestamptz
+            END AS w_end,
+            c.id AS c_company_id,
+            c.name AS c_name,
+            c.status AS c_status,
+            c.pause_reason AS c_pause_reason,
+            c.paused_at AS c_paused_at,
+            a.company_id AS a_company_id,
+            a.name AS a_name,
+            a.status AS a_status,
+            a.pause_reason AS a_pause_reason,
+            a.lifecycle_holds AS a_lifecycle_holds,
+            p.company_id AS p_company_id,
+            p.name AS p_name,
+            p.pause_reason AS p_pause_reason,
+            p.paused_at AS p_paused_at
+          FROM ${budgetPolicies} AS bp
+          LEFT JOIN ${companies} AS c ON bp.scope_type = 'company' AND bp.scope_id = c.id
+          LEFT JOIN ${agents} AS a ON bp.scope_type = 'agent' AND bp.scope_id = a.id
+          LEFT JOIN ${projects} AS p ON bp.scope_type = 'project' AND bp.scope_id = p.id
+          WHERE bp.company_id = ${companyId}
+        ),
+        billable_policies AS (
+          SELECT id, scope_type, scope_id, window_kind, unpriced_usage_policy, w_start, w_end
+          FROM policy_rows
+          WHERE metric = 'billed_cents'
+        ),
+        run_cap_policies AS (
+          SELECT id, scope_type, scope_id, window_kind, w_start, w_end
+          FROM policy_rows
+          WHERE metric = 'attempted_runs'
+        ),
+        ledger_totals AS (
+          SELECT bp.id AS policy_id, s.total
+          FROM billable_policies AS bp
+          CROSS JOIN LATERAL (
+            SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
+            FROM ${costEvents} AS ce
+            WHERE ce.company_id = ${companyId}
+              AND ce.occurred_at >= bp.w_start
+              AND ce.occurred_at < bp.w_end
+          ) AS s
+          WHERE bp.scope_type = 'company'
+          UNION ALL
+          SELECT bp.id AS policy_id, s.total
+          FROM billable_policies AS bp
+          CROSS JOIN LATERAL (
+            SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
+            FROM ${costEvents} AS ce
+            WHERE ce.company_id = ${companyId}
+              AND ce.agent_id = bp.scope_id
+              AND ce.occurred_at >= bp.w_start
+              AND ce.occurred_at < bp.w_end
+          ) AS s
+          WHERE bp.scope_type = 'agent'
+          UNION ALL
+          SELECT bp.id AS policy_id, s.total
+          FROM billable_policies AS bp
+          CROSS JOIN LATERAL (
+            SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
+            FROM ${costEvents} AS ce
+            WHERE ce.company_id = ${companyId}
+              AND ce.project_id = bp.scope_id
+              AND ce.occurred_at >= bp.w_start
+              AND ce.occurred_at < bp.w_end
+          ) AS s
+          WHERE bp.scope_type = 'project'
+        ),
+        unpriced_events AS MATERIALIZED (
+          SELECT ce.agent_id, ce.project_id, ce.occurred_at
+          FROM ${costEvents} AS ce
+          WHERE EXISTS (SELECT 1 FROM billable_policies)
+            AND ce.company_id = ${companyId}
+            AND ce.cost_status = 'unpriced'
+            AND ce.billing_type <> 'subscription_included'
+            AND ce.occurred_at >= (SELECT min(w_start) FROM billable_policies)
+            AND ce.occurred_at < (SELECT max(w_end) FROM billable_policies)
+            AND NOT (
+              (ce.idempotency_key = 'heartbeat:' || ce.heartbeat_run_id::text || ':final'
+                AND EXISTS (
+                  SELECT 1 FROM ${heartbeatRuns} AS lost_receipt_run
+                  WHERE lost_receipt_run.id = ce.heartbeat_run_id
+                    AND lost_receipt_run.company_id = ce.company_id
+                    AND (
+                      lost_receipt_run.usage_json->>'accountingReceiptUnavailable' = 'true'
+                      OR lost_receipt_run.usage_json->>'accountingClosureTimedOut' = 'true'
+                      OR lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
+                      OR coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') LIKE '%lost on restore%'
+                    )
+                ))
+              OR ce.cost_cents > 0
+              OR (ce.billing_type IN ('metered_api', 'api', 'subscription')
+                AND ce.input_tokens = 0
+                AND ce.cached_input_tokens = 0
+                AND ce.output_tokens = 0)
+            )
+        ),
+        pending_runs AS MATERIALIZED (
+          SELECT
+            hr.agent_id,
+            hr.usage_json->'ledgerScope'->>'projectId' AS project_id,
+            hr.status,
+            hr.finished_at,
+            coalesce(hr.usage_json->>'accountingLateReceiptPending', 'false') = 'true' AS late_receipt_debt,
+            CASE
+              WHEN hr.cost_accounted_at IS NULL
+                AND coalesce(hr.usage_json->>'billingType', '') NOT IN ('subscription_included', 'subscription')
+              THEN CASE
+                WHEN jsonb_typeof(hr.usage_json->'budgetExposure') = 'object'
+                  AND jsonb_typeof(hr.usage_json->'budgetExposure'->'sourceId') = 'string'
+                  AND jsonb_typeof(hr.usage_json->'budgetExposure'->'sequence') = 'number'
+                THEN coalesce(${projectedLiveCost}, 0)
+                ELSE coalesce(${projectedLiveCost}, ${legacyLiveCost}, 0)
+              END
+              ELSE 0
+            END AS live_cost
+          FROM ${heartbeatRuns} AS hr
+          WHERE EXISTS (SELECT 1 FROM billable_policies)
+            AND hr.company_id = ${companyId}
+            AND hr.cost_accounting_pending = true
+        ),
+        unknown_browser_runs AS MATERIALIZED (
+          SELECT
+            bus.agent_id,
+            CASE
+              WHEN ${hasBrowserHoldExpr} THEN ${browserHoldExpr}->>'projectId'
+              ELSE i.project_id::text
+            END AS project_id
+          FROM ${browserUseSessions} AS bus
+          INNER JOIN ${browserUseRuns} AS bur
+            ON bur.session_id = bus.id AND bur.company_id = bus.company_id
+          LEFT JOIN ${issues} AS i
+            ON i.id = bus.issue_id AND i.company_id = bus.company_id
+          WHERE EXISTS (SELECT 1 FROM billable_policies WHERE unpriced_usage_policy <> 'allow')
+            AND bus.company_id = ${companyId}
+            AND (
+              (${hasBrowserHoldExpr}
+                AND ${browserHoldExpr}->>'state' = 'held'
+                AND (${browserHoldExpr}->>'billingUnknown' = 'true' OR (${browserUncappedExpr} AND ${browserDispatchedExpr})))
+              OR (${legacyBrowserPendingExpr})
+            )
+        ),
+        attempt_stats AS (
+          SELECT rp.id AS policy_id, s.*
+          FROM run_cap_policies AS rp
+          CROSS JOIN LATERAL (
+            SELECT
+              count(*)::int AS attempt_count,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'manual')::int AS attempt_manual,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'scheduled')::int AS attempt_scheduled,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'delegated')::int AS attempt_delegated,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'webhook')::int AS attempt_webhook,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'retried')::int AS attempt_retried,
+              count(*) FILTER (WHERE bra.outcome = 'pre_lease_failed' OR bra.trigger_kind = 'pre_lease_failed')::int AS attempt_pre_lease_failed,
+              min(bra.attempted_at) AS attempt_oldest
+            FROM ${budgetRunAttempts} AS bra
+            WHERE bra.company_id = ${companyId}
+              AND bra.outcome <> 'blocked'
+              AND bra.attempted_at >= rp.w_start
+              AND bra.attempted_at <= rp.w_end
+          ) AS s
+          WHERE rp.scope_type = 'company'
+          UNION ALL
+          SELECT rp.id AS policy_id, s.*
+          FROM run_cap_policies AS rp
+          CROSS JOIN LATERAL (
+            SELECT
+              count(*)::int AS attempt_count,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'manual')::int AS attempt_manual,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'scheduled')::int AS attempt_scheduled,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'delegated')::int AS attempt_delegated,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'webhook')::int AS attempt_webhook,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'retried')::int AS attempt_retried,
+              count(*) FILTER (WHERE bra.outcome = 'pre_lease_failed' OR bra.trigger_kind = 'pre_lease_failed')::int AS attempt_pre_lease_failed,
+              min(bra.attempted_at) AS attempt_oldest
+            FROM ${budgetRunAttempts} AS bra
+            WHERE bra.company_id = ${companyId}
+              AND bra.agent_id = rp.scope_id
+              AND bra.outcome <> 'blocked'
+              AND bra.attempted_at >= rp.w_start
+              AND bra.attempted_at <= rp.w_end
+          ) AS s
+          WHERE rp.scope_type = 'agent'
+          UNION ALL
+          SELECT rp.id AS policy_id, s.*
+          FROM run_cap_policies AS rp
+          CROSS JOIN LATERAL (
+            SELECT
+              count(*)::int AS attempt_count,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'manual')::int AS attempt_manual,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'scheduled')::int AS attempt_scheduled,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'delegated')::int AS attempt_delegated,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'webhook')::int AS attempt_webhook,
+              count(*) FILTER (WHERE bra.outcome <> 'pre_lease_failed' AND bra.trigger_kind = 'retried')::int AS attempt_retried,
+              count(*) FILTER (WHERE bra.outcome = 'pre_lease_failed' OR bra.trigger_kind = 'pre_lease_failed')::int AS attempt_pre_lease_failed,
+              min(bra.attempted_at) AS attempt_oldest
+            FROM ${budgetRunAttempts} AS bra
+            WHERE bra.company_id = ${companyId}
+              AND bra.project_id = rp.scope_id
+              AND bra.outcome <> 'blocked'
+              AND bra.attempted_at >= rp.w_start
+              AND bra.attempted_at <= rp.w_end
+          ) AS s
+          WHERE rp.scope_type = 'project'
+        ),
+        policy_results AS (
+          SELECT
+            bp.ord,
+            json_build_object(
+              'policy', json_build_object(
+                'id', bp.id,
+                'companyId', bp.company_id,
+                'scopeType', bp.scope_type,
+                'scopeId', bp.scope_id,
+                'metric', bp.metric,
+                'windowKind', bp.window_kind,
+                'amount', bp.amount,
+                'reservationCents', bp.reservation_cents::text,
+                'warnPercent', bp.warn_percent,
+                'hardStopEnabled', bp.hard_stop_enabled,
+                'unpricedUsagePolicy', bp.unpriced_usage_policy,
+                'notifyEnabled', bp.notify_enabled,
+                'isActive', bp.is_active
+              ),
+              'company', CASE WHEN bp.c_company_id IS NOT NULL THEN json_build_object(
+                'companyId', bp.c_company_id,
+                'name', bp.c_name,
+                'status', bp.c_status,
+                'pauseReason', bp.c_pause_reason,
+                'pausedAt', bp.c_paused_at
+              ) ELSE null END,
+              'agent', CASE WHEN bp.a_company_id IS NOT NULL THEN json_build_object(
+                'companyId', bp.a_company_id,
+                'name', bp.a_name,
+                'status', bp.a_status,
+                'pauseReason', bp.a_pause_reason,
+                'lifecycleHolds', bp.a_lifecycle_holds
+              ) ELSE null END,
+              'project', CASE WHEN bp.p_company_id IS NOT NULL THEN json_build_object(
+                'companyId', bp.p_company_id,
+                'name', bp.p_name,
+                'pauseReason', bp.p_pause_reason,
+                'pausedAt', bp.p_paused_at
+              ) ELSE null END,
+              'ledgerCents', coalesce(lt.total, '0'),
+              'unpricedEventCount', CASE WHEN bp.metric = 'billed_cents' THEN (
+                SELECT count(*)::int
+                FROM unpriced_events AS ue
+                WHERE ue.occurred_at >= bp.w_start
+                  AND ue.occurred_at < bp.w_end
+                  AND (
+                    bp.scope_type = 'company'
+                    OR (bp.scope_type = 'agent' AND ue.agent_id = bp.scope_id)
+                    OR (bp.scope_type = 'project' AND ue.project_id = bp.scope_id)
+                  )
+              ) ELSE 0 END,
+              'liveObservedCents', CASE WHEN bp.metric = 'billed_cents' THEN (
+                SELECT coalesce(sum(pr.live_cost), 0)::text
+                FROM pending_runs AS pr
+                WHERE (
+                    bp.scope_type = 'company'
+                    OR (bp.scope_type = 'agent' AND pr.agent_id = bp.scope_id)
+                    OR (bp.scope_type = 'project' AND pr.project_id = bp.scope_id::text)
+                  )
+                  AND (
+                    bp.window_kind <> 'calendar_month_utc'
+                    OR (
+                      coalesce(pr.finished_at, ${nowIso}::timestamptz) >= bp.w_start
+                      AND coalesce(pr.finished_at, ${nowIso}::timestamptz) < bp.w_end
+                    )
+                  )
+              ) ELSE '0' END,
+              'pendingRunCount', CASE WHEN bp.metric = 'billed_cents' THEN (
+                SELECT count(*)::int
+                FROM pending_runs AS pr
+                WHERE pr.status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+                  AND (
+                    bp.scope_type = 'company'
+                    OR (bp.scope_type = 'agent' AND pr.agent_id = bp.scope_id)
+                    OR (bp.scope_type = 'project' AND pr.project_id = bp.scope_id::text)
+                  )
+                  AND (
+                    pr.late_receipt_debt
+                    OR bp.window_kind <> 'calendar_month_utc'
+                    OR (
+                      coalesce(pr.finished_at, ${nowIso}::timestamptz) >= bp.w_start
+                      AND coalesce(pr.finished_at, ${nowIso}::timestamptz) < bp.w_end
+                    )
+                  )
+              ) ELSE 0 END,
+              'unknownBrowserRunCount', CASE WHEN bp.metric = 'billed_cents' AND bp.unpriced_usage_policy <> 'allow' THEN (
+                SELECT count(*)::int
+                FROM unknown_browser_runs AS ubr
+                WHERE bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND ubr.agent_id = bp.scope_id)
+                  OR (bp.scope_type = 'project' AND ubr.project_id = bp.scope_id::text)
+              ) ELSE 0 END,
+              'attemptCount', coalesce(ast.attempt_count, 0),
+              'attemptManual', coalesce(ast.attempt_manual, 0),
+              'attemptScheduled', coalesce(ast.attempt_scheduled, 0),
+              'attemptDelegated', coalesce(ast.attempt_delegated, 0),
+              'attemptWebhook', coalesce(ast.attempt_webhook, 0),
+              'attemptRetried', coalesce(ast.attempt_retried, 0),
+              'attemptPreLeaseFailed', coalesce(ast.attempt_pre_lease_failed, 0),
+              'attemptOldest', ast.attempt_oldest
+            ) AS payload
+          FROM policy_rows AS bp
+          LEFT JOIN ledger_totals AS lt ON lt.policy_id = bp.id
+          LEFT JOIN attempt_stats AS ast ON ast.policy_id = bp.id
+        ),
+        incident_results AS (
+          SELECT
+            row_number() OVER (ORDER BY bi.created_at DESC) AS ord,
+            json_build_object(
+              'incident', json_build_object(
+                'id', bi.id,
+                'companyId', bi.company_id,
+                'policyId', bi.policy_id,
+                'scopeType', bi.scope_type,
+                'scopeId', bi.scope_id,
+                'metric', bi.metric,
+                'windowKind', bi.window_kind,
+                'windowStart', bi.window_start,
+                'windowEnd', bi.window_end,
+                'thresholdType', bi.threshold_type,
+                'amountLimit', bi.amount_limit,
+                'amountObserved', bi.amount_observed,
+                'status', bi.status,
+                'approvalId', bi.approval_id,
+                'resolvedAt', bi.resolved_at,
+                'createdAt', bi.created_at,
+                'updatedAt', bi.updated_at
+              ),
+              'approvalStatus', ap.status,
+              'company', CASE WHEN c.id IS NOT NULL THEN json_build_object(
+                'companyId', c.id,
+                'name', c.name,
+                'status', c.status,
+                'pauseReason', c.pause_reason,
+                'pausedAt', c.paused_at
+              ) ELSE null END,
+              'agent', CASE WHEN a.id IS NOT NULL THEN json_build_object(
+                'companyId', a.company_id,
+                'name', a.name,
+                'status', a.status,
+                'pauseReason', a.pause_reason,
+                'lifecycleHolds', a.lifecycle_holds
+              ) ELSE null END,
+              'project', CASE WHEN p.id IS NOT NULL THEN json_build_object(
+                'companyId', p.company_id,
+                'name', p.name,
+                'pauseReason', p.pause_reason,
+                'pausedAt', p.paused_at
+              ) ELSE null END
+            ) AS payload
+          FROM ${budgetIncidents} AS bi
+          LEFT JOIN ${approvals} AS ap ON ap.id = bi.approval_id
+          LEFT JOIN ${companies} AS c ON bi.scope_type = 'company' AND bi.scope_id = c.id
+          LEFT JOIN ${agents} AS a ON bi.scope_type = 'agent' AND bi.scope_id = a.id
+          LEFT JOIN ${projects} AS p ON bi.scope_type = 'project' AND bi.scope_id = p.id
+          WHERE bi.company_id = ${companyId}
+            AND bi.status = 'open'
+        )
+        SELECT
+          EXISTS (SELECT 1 FROM ${companies} WHERE id = ${companyId}) AS company_exists,
+          coalesce((SELECT json_agg(pr.payload ORDER BY pr.ord) FROM policy_results AS pr), '[]'::json) AS policies,
+          coalesce((SELECT json_agg(ir.payload ORDER BY ir.ord) FROM incident_results AS ir), '[]'::json) AS incidents
+      `)) as unknown as Array<{
+        company_exists: boolean;
+        policies: OverviewPolicyResultRow[];
+        incidents: OverviewIncidentResultRow[];
+      }>;
+
+      const row = queryRows[0];
+      if (!row?.company_exists) throw notFound("Company not found");
+
+      const policies = (row.policies ?? []).map((item) => {
+        const policy = item.policy;
+        const scope = joinedSummaryScope(policy, {
+          company: item.company
+            ? { ...item.company, pausedAt: item.company.pausedAt ? new Date(item.company.pausedAt) : null }
+            : null,
+          agent: item.agent,
+          project: item.project
+            ? { ...item.project, pausedAt: item.project.pausedAt ? new Date(item.project.pausedAt) : null }
+            : null,
+        });
+        const win = budgetWindow(policy.windowKind, now);
+        let observed: ObservedSpend;
+        if (policy.metric === "attempted_runs") {
+          const count = Number(item.attemptCount ?? 0);
+          const totalExact = normalizeCents(String(count));
+          const rollingMs = rollingWindowDurationMs(policy.windowKind);
+          const oldestAttemptExpiresAt =
+            item.attemptOldest && rollingMs !== null ? new Date(new Date(item.attemptOldest).getTime() + rollingMs) : null;
+          observed = {
+            windowStart: win.start,
+            windowEnd: win.end,
+            ledgerCents: totalExact,
+            liveObservedCents: "0.0000000",
+            effectiveHeldCents: "0.0000000",
+            total: count,
+            totalExact,
+            pendingRunCount: 0,
+            pendingTerminalRunCount: 0,
+            unpricedEventCount: 0,
+            unknownBrowserRunCount: 0,
+            attemptBreakdown: {
+              manual: Number(item.attemptManual ?? 0),
+              scheduled: Number(item.attemptScheduled ?? 0),
+              delegated: Number(item.attemptDelegated ?? 0),
+              webhook: Number(item.attemptWebhook ?? 0),
+              retried: Number(item.attemptRetried ?? 0),
+              preLeaseFailed: Number(item.attemptPreLeaseFailed ?? 0),
+            },
+            oldestAttemptExpiresAt,
+          };
+        } else {
+          const ledgerCents = normalizeCents(String(item.ledgerCents ?? 0));
+          const liveObservedCents = normalizeCents(String(item.liveObservedCents ?? 0));
+          const totalExact = addCents(ledgerCents, liveObservedCents);
+          const pendingRunCount = Number(item.pendingRunCount ?? 0);
+          observed = {
+            windowStart: win.start,
+            windowEnd: win.end,
+            ledgerCents,
+            liveObservedCents,
+            effectiveHeldCents: "0.0000000",
+            total: Number(totalExact),
+            totalExact,
+            pendingRunCount,
+            pendingTerminalRunCount: pendingRunCount,
+            unpricedEventCount: Number(item.unpricedEventCount ?? 0),
+            unknownBrowserRunCount: Number(item.unknownBrowserRunCount ?? 0),
+          };
+        }
+        return buildPolicySummary(policy, scope, observed);
+      });
+
+      const activeIncidents = (row.incidents ?? []).map((item) => {
+        const incidentRow: IncidentRow = {
+          id: item.incident.id,
+          companyId: item.incident.companyId,
+          policyId: item.incident.policyId,
+          scopeType: item.incident.scopeType,
+          scopeId: item.incident.scopeId,
+          metric: item.incident.metric,
+          windowKind: item.incident.windowKind,
+          windowStart: new Date(item.incident.windowStart),
+          windowEnd: new Date(item.incident.windowEnd),
+          thresholdType: item.incident.thresholdType,
+          amountLimit: Number(item.incident.amountLimit),
+          amountObserved: Number(item.incident.amountObserved),
+          status: item.incident.status,
+          approvalId: item.incident.approvalId ?? null,
+          resolvedAt: item.incident.resolvedAt ? new Date(item.incident.resolvedAt) : null,
+          createdAt: new Date(item.incident.createdAt),
+          updatedAt: new Date(item.incident.updatedAt),
+        };
+        const scope = joinedSummaryScope(incidentRow, {
+          company: item.company
+            ? { ...item.company, pausedAt: item.company.pausedAt ? new Date(item.company.pausedAt) : null }
+            : null,
+          agent: item.agent,
+          project: item.project
+            ? { ...item.project, pausedAt: item.project.pausedAt ? new Date(item.project.pausedAt) : null }
+            : null,
+        });
+        return buildIncident(incidentRow, scope, item.approvalStatus ?? null);
+      });
+
       return {
         companyId,
         policies,
@@ -1651,8 +2265,7 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
   return {
     listPolicies: (companyId: string) => withAccountingReadSnapshot(db, companyId,
       tx => budgetServiceInTransaction(tx).listPolicies(companyId)),
-    overview: (companyId: string) => withAccountingReadSnapshot(db, companyId,
-      tx => budgetServiceInTransaction(tx).overview(companyId)),
+    overview: (companyId: string) => budgetServiceInTransaction(db).overview(companyId),
     dashboardCounts: async (companyId: string): Promise<BudgetDashboardCounts> => {
       const rows = (await db.execute(sql`
         WITH incident_counts AS (

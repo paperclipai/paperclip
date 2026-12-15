@@ -75,11 +75,14 @@ const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so 
 const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
 const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
 
-const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed"]);
+const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
+  "managed_project_auth_check_unavailable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
   workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: "Reading the task's files took too long, so no agent work started. Press Retry to start it again." },
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
+  managed_project_auth_check_unavailable: { title: "Environment check did not finish", nextAction: "Paperclip could not reach the environment "
+    + "to check its project authentication settings, so no agent work started. Paperclip tries again automatically." },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },

@@ -534,6 +534,7 @@ import {
   renewNativeSessionExecutionLease,
   runtimeInputLifecycleMetric,
   firstMeaningfulAgentEventKind,
+  localDirectoryByteSize,
   runtimeQuestionFallbackFromEvent,
   resolveNativeRuntimeRequest,
   resolveNativeHarnessPersistenceProfile,
@@ -4410,7 +4411,7 @@ describe("remote provider pack manifest", () => {
     const payload = {
       pins: {
         nodeMinimum: "24.11.0",
-        codex: "0.170.0",
+        codex: "0.177.4",
         opencode: "1.18.34",
         acpx: "0.22.0",
         claudeAcp: "0.73.0",
@@ -6209,6 +6210,81 @@ describe("remote provider checkpoint snapshots", () => {
     );
   });
 
+  it("scales syncOut minimumTimeoutMs beyond 300s for large checkpoint directories", async () => {
+    {
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          timedOut: false,
+          stdout: `${150 * 1024 * 1024}\n`,
+          stderr: "",
+        })
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" });
+      const syncOut = vi.fn(async () => ({ operations: [] }));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute, syncOut } as never,
+        sourcePath: "/remote/session/filesystem/opencode",
+        targetPath: "/tmp/paperclip-checkpoint-large-opencode",
+        mode: 0o700,
+        excludeEntries: ["tmp"],
+      });
+      expect(syncOut).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 150 * 2_000 },
+      );
+    }
+
+    {
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          timedOut: false,
+          stdout: `${200 * 1024}\t/remote/session/filesystem/runner\n`,
+          stderr: "",
+        });
+      const syncOut = vi.fn(async () => ({ operations: [] }));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute, syncOut } as never,
+        sourcePath: "/remote/session/filesystem/runner",
+        targetPath: "/tmp/paperclip-checkpoint-large-runner",
+        mode: 0o700,
+      });
+      expect(syncOut).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 200 * 2_000 },
+      );
+    }
+
+    {
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          timedOut: false,
+          stdout: `tar: .: file changed as we read it\n__PAPERCLIP_ARCHIVE_BYTES__=${160 * 1024 * 1024}\n`,
+          stderr: "",
+        })
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" });
+      const syncOut = vi.fn(async () => ({ operations: [] }));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute, syncOut } as never,
+        sourcePath: "/remote/session/filesystem/opencode",
+        targetPath: "/tmp/paperclip-checkpoint-merged-stderr-opencode",
+        mode: 0o700,
+        excludeEntries: ["tmp"],
+      });
+      expect(syncOut).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 160 * 2_000 },
+      );
+    }
+  });
+
   it("rejects unsafe relative checkpoint exclusions", async () => {
     const execute = vi.fn().mockResolvedValue({
       exitCode: 0,
@@ -6547,6 +6623,77 @@ describe("remote provider checkpoint restores", () => {
       await rm(sourcePath, { recursive: true, force: true });
     }
   });
+
+  it("scales syncIn minimumTimeoutMs beyond 300s when staging a large directory", async () => {
+    const sourcePath = await mkdtemp(join(tmpdir(), "paperclip-large-restore-source-"));
+    try {
+      const largeFile = join(sourcePath, "session.db");
+      await writeFile(largeFile, "");
+      await truncate(largeFile, 150 * 1024 * 1024);
+      const syncIn = vi.fn(async () => ({ operations: [] }));
+
+      await stageRemoteRunnerDirectory({
+        target: {
+          kind: "remote",
+          transport: "provider",
+          remoteCwd: "/remote",
+          runner: { syncIn } as never,
+        } as never,
+        runner: { syncIn } as never,
+        sourcePath,
+        targetPath: "/remote/opencode",
+        mode: 0o700,
+      });
+
+      expect(syncIn).toHaveBeenCalledWith(
+        [expect.objectContaining({ files: expect.any(Array) })],
+        { minimumTimeoutMs: 60_000 + 150 * 2_000 },
+      );
+    } finally {
+      await rm(sourcePath, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the event loop responsive to unrelated work while local checkpoint sizing is pending", async () => {
+    let releaseStat!: () => void;
+    const statEntered = new Promise<void>((resolve) => {
+      releaseStat = resolve;
+    });
+    let resolveSizing!: (size: number) => void;
+    const pendingSizing = new Promise<number>((resolve) => {
+      resolveSizing = resolve;
+    });
+    const fakeFs = {
+      readdir: vi.fn(async () => [
+        {
+          name: "session.db",
+          isSymbolicLink: () => false,
+          isDirectory: () => false,
+          isFile: () => true,
+        },
+      ]) as unknown as typeof readdir,
+      lstat: vi.fn(async () => {
+        releaseStat();
+        const size = await pendingSizing;
+        return { isDirectory: () => false, isFile: () => true, size };
+      }) as unknown as typeof lstat,
+    };
+
+    const sizingPromise = localDirectoryByteSize("/tmp/slow-checkpoint", fakeFs);
+    await statEntered;
+
+    let unrelatedRanWhilePending = false;
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        unrelatedRanWhilePending = true;
+        resolve();
+      }, 0);
+    });
+    expect(unrelatedRanWhilePending).toBe(true);
+
+    resolveSizing(4096);
+    await expect(sizingPromise).resolves.toBe(4096);
+  });
 });
 
 describe("remote preinstalled executable discovery", () => {
@@ -6561,7 +6708,7 @@ describe("remote preinstalled executable discovery", () => {
       const shim =
         '#!/bin/sh\ncat "$(dirname "$0")/version.txt"\nprintf "%s\\n" "$@"\n';
       await writeFile(source, shim, { mode: 0o755 });
-      await writeFile(join(installation, "version.txt"), "codex-cli 0.170.0\n");
+      await writeFile(join(installation, "version.txt"), "codex-cli 0.177.4\n");
       // Existing deployments may already have the old symlink. Never write
       // through it into the shared installation while upgrading the launcher.
       await symlink(source, target);
@@ -6574,7 +6721,7 @@ describe("remote preinstalled executable discovery", () => {
           execFileSync(target, ["--version", "argument with 'quotes'"], {
             encoding: "utf8",
           }),
-        ).toBe("codex-cli 0.170.0\n--version\nargument with 'quotes'\n");
+        ).toBe("codex-cli 0.177.4\n--version\nargument with 'quotes'\n");
         expect(await readFile(source, "utf8")).toBe(shim);
       }
       expect(await readdir(join(root, "workspace", "bin"))).toEqual(["codex"]);
@@ -20989,7 +21136,7 @@ describe("runnerd provider runtime wiring", () => {
         schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-      }) : request.args[0] === "--version" ? "codex-cli 0.170.0"
+      }) : request.args[0] === "--version" ? "codex-cli 0.177.4"
         : script.includes("base64") && script.includes("runner-state.json") ? Buffer.from(JSON.stringify(runnerState)).toString("base64")
         : script.includes("base64") ? Buffer.from(JSON.stringify(providerState)).toString("base64")
         : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "";
@@ -22048,7 +22195,7 @@ describe("runnerd provider runtime wiring", () => {
               prpTransportModes: ["listen_ws"],
             })
           : request.args[0] === "--version"
-            ? "codex-cli 0.170.0"
+            ? "codex-cli 0.177.4"
           : script.includes("base64") && script.includes("runner-state.json")
             ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
           : script.includes("base64")
@@ -22280,7 +22427,7 @@ describe("runnerd provider runtime wiring", () => {
                 prpTransportModes: ["listen_ws"],
               })
             : request.args[0] === "--version"
-              ? "codex-cli 0.170.0"
+              ? "codex-cli 0.177.4"
             : script.includes("base64") && script.includes("runner-state.json")
               ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
             : script.includes("base64")
@@ -22485,7 +22632,7 @@ describe("runnerd provider runtime wiring", () => {
                 prpTransportModes: ["listen_ws"],
               })
             : request.args[0] === "--version"
-              ? "codex-cli 0.170.0"
+              ? "codex-cli 0.177.4"
             : script.includes("base64") && script.includes("runner-state.json")
               ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
             : "",
@@ -22628,7 +22775,7 @@ describe("runnerd provider runtime wiring", () => {
           schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
           packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
           durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-        }) : request.args[0] === "--version" ? "codex-cli 0.170.0" : script.includes("base64")
+        }) : request.args[0] === "--version" ? "codex-cli 0.177.4" : script.includes("base64")
           ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "turn_active", outbox: [{ id: 2205 }], pendingTerminalDelivery: null,
             nextSourceSeq: mode === "progressing" ? 2345 : 2205, ackedSourceSeq: 2204, lastControllerCommandSeq: 61 })).toString("base64")
           : script.includes("cat --") ? `nonce\n1806\n2026-11-13T08:30:36.187Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "" };
@@ -22694,7 +22841,7 @@ describe("runnerd provider runtime wiring", () => {
           };
         }
         if (request.args[0] === "--version") {
-          return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.170.0" };
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.177.4" };
         }
         if (request.args[2] === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
           return {
@@ -23059,7 +23206,7 @@ describe("runnerd provider runtime wiring", () => {
         schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-      }) : request.args[0] === "--version" ? "codex-cli 0.170.0" : request.args[1]?.includes("base64")
+      }) : request.args[0] === "--version" ? "codex-cli 0.177.4" : request.args[1]?.includes("base64")
         ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "ready", outbox: [], pendingTerminalDelivery: null })).toString("base64")
         : request.args[1]?.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "" }));
     const revalidate = vi.fn(async () => undefined);
@@ -23083,7 +23230,7 @@ describe("runnerd provider runtime wiring", () => {
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
   });
 
-  it.each(["claude", "codex"].flatMap(provider => (["per_turn", "warm"] as const).flatMap(policy => ["canonical", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "quarantined", "empty-runner", "empty-runner-quarantined", "nonempty-runner", "wrong-identity", "active", "foreign-scope", "no-stop-proof", "not-suspended", "pending-outbox", "pending-command", "missing-terminal", "ambiguous", "contradictory"].filter(mode => policy === "per_turn" || !mode.startsWith("resumed")).map(mode => [provider, policy, mode] as const))))(
+  it.each(["claude", "codex"].flatMap(provider => (["per_turn", "warm"] as const).flatMap(policy => ["canonical", "suspend-ack-lost", "suspend-ack-unproven", "suspend-ack-journal-changed", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "quarantined", "empty-runner", "empty-runner-quarantined", "nonempty-runner", "wrong-identity", "active", "foreign-scope", "no-stop-proof", "not-suspended", "pending-outbox", "pending-command", "missing-terminal", "ambiguous", "contradictory"].filter(mode => policy === "per_turn" || !mode.startsWith("resumed")).map(mode => [provider, policy, mode] as const))))(
     "recovers a blocked %s %s plugin checkpoint on a replacement lease: %s", async (provider, policy, mode) => {
       const { permissionPolicy: _permissionPolicy, ...claudeProfile } = QUALIFIED_ACPX_PROFILES.claude;
       const first = { ...scopedNativeExecution(`plugin-${provider}-${policy}-${mode}`),
@@ -23098,7 +23245,12 @@ describe("runnerd provider runtime wiring", () => {
         runnerInstanceId: "plugin-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item" };
       const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
       await mkdir(join(scoped, "control-plane"), { recursive: true });
-      const journal = JSON.stringify({ ...durableControlPlaneState(identity), commands: [{ status: mode.endsWith("pending-command") ? "pending" : "completed" }],
+      const suspend = { schema: "paperclip.prp.command.v1", commandId: `command_close_suspend_${"e".repeat(32)}`,
+        controllerSeq: 2, type: "runner.suspend", issuedAt: "2020-01-01T00:00:00.000Z", payload: {}, status: "pending", result: null };
+      const commands = mode.startsWith("suspend-ack-")
+        ? [{ ...suspend, commandId: "command_prp_00000001", controllerSeq: 1, type: "run.prepare", status: "completed" }, suspend]
+        : [{ status: mode.endsWith("pending-command") ? "pending" : "completed" }];
+      const journal = JSON.stringify({ ...durableControlPlaneState(identity), commands,
         committedEvents: mode.endsWith("missing-terminal") ? [] : [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "blocked" } } },
           ...(mode === "local-receipt-late-notice" ? [{ eventType: "provider.notice.recorded", envelope: { ...identity, payload: { schema: "paperclip.prp.event.v1", eventType: "provider.notice.recorded",
             runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, sourceInstanceId: identity.runnerInstanceId, sourceKind: "runner",
@@ -23128,7 +23280,7 @@ describe("runnerd provider runtime wiring", () => {
         ? priorNativeRunDb(mode === "foreign-scope" ? { ...first, binding: { ...first.binding, agentId: "foreign" } } : first,
           mode === "active" ? "running" : "succeeded").select(fields as never)
         : ordinarySelect(fields as never)) as Db["select"];
-      const throughExecutor = policy === "warm" && ["canonical", "local-receipt", "pending-outbox"].includes(mode);
+      const throughExecutor = policy === "warm" && ["canonical", "local-receipt", "pending-outbox", "suspend-ack-lost"].includes(mode);
       let inspected = false;
       const resume = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockImplementation(async (_db, request) => {
         if (request.inspectCheckpoint) inspected = true;
@@ -23143,9 +23295,23 @@ describe("runnerd provider runtime wiring", () => {
           timedOut = true;
           throw new Error("fixture_remote_state_timeout");
         }
+        if (mode === "suspend-ack-journal-changed" && operation.kind === "read_state") {
+          await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+            ...JSON.parse(journal), commands: [...commands, { ...suspend, commandId: "late-work", controllerSeq: 3, type: "turn.start" }],
+          }));
+        }
         if (operation.kind === "read_state") return { kind: "state", taskId: "replacement-task", state: {
           ...durableRunnerState(identity, mode === "not-suspended" ? "ready" : "suspended"),
           outbox: mode === "pending-outbox" ? [{}] : [], pendingTerminalDelivery: null,
+          ...(mode.startsWith("suspend-ack-") ? {
+            lastControllerCommandSeq: suspend.controllerSeq,
+            processedCommands: mode === "suspend-ack-unproven" ? {} : {
+              [suspend.commandId]: { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+                commandType: suspend.type, status: "completed", result: { status: "suspended" } },
+            },
+            pendingTerminalDelivery: { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+              commandType: suspend.type, lifecycle: "suspended" },
+          } : {}),
           ...(mode === "wrong-identity" ? { itemId: "foreign" } : {}),
         } };
         return { kind: "description", taskId: "replacement-task", launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1,
@@ -23177,7 +23343,7 @@ describe("runnerd provider runtime wiring", () => {
           expect(await readFile(join(scoped, "control-plane/control-plane-state.json"), "utf8")).toBe(journal);
         }
         const backend = throughExecutor ? executePaperclipNativeSession({ ...launch, useRunnerd: true }) : createRunnerdBackend(launch);
-        if (["canonical", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "quarantined", "empty-runner", "empty-runner-quarantined"].includes(mode)) {
+        if (["canonical", "suspend-ack-lost", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "quarantined", "empty-runner", "empty-runner-quarantined"].includes(mode)) {
           await expect(backend).resolves.toBeDefined();
           expect(state.createBackend).toHaveBeenCalledOnce();
           expect(owner).toHaveBeenCalledWith(expect.objectContaining({ priorIdentity: identity,
@@ -23188,6 +23354,8 @@ describe("runnerd provider runtime wiring", () => {
           expect(await readFile(join(scoped, "control-plane/control-plane-state.json"), "utf8")).toBe(journal);
         } else {
           await expect(backend).rejects.toThrow({
+            "suspend-ack-unproven": "plugin_checkpoint_recovery_unproven: checkpoint_not_settled",
+            "suspend-ack-journal-changed": "plugin_checkpoint_recovery_unproven: journal_changed",
             "local-receipt-late-work": "plugin_checkpoint_recovery_unproven: journal_not_settled",
             "local-receipt-missing-terminal": "plugin_checkpoint_recovery_unproven: journal_not_settled",
             "local-receipt-pending-command": "plugin_checkpoint_recovery_unproven: journal_not_settled",
@@ -23198,6 +23366,7 @@ describe("runnerd provider runtime wiring", () => {
             "pending-outbox": "plugin_checkpoint_recovery_unproven: checkpoint_not_settled",
           }[mode as string] ?? "");
           expect(state.createBackend).not.toHaveBeenCalled();
+          if (mode.startsWith("suspend-ack-")) expect(existsSync(join(scoped, "plugin-runner-state.json"))).toBe(false);
           if (["local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "active", "foreign-scope", "pending-command", "missing-terminal", "ambiguous", "contradictory", "nonempty-runner", "no-stop-proof"].includes(mode)) {
             expect(task).not.toHaveBeenCalled();
           }
@@ -23220,7 +23389,7 @@ describe("runnerd provider runtime wiring", () => {
       .toBe(!antigravityRelease.antigravityForcesSameSessionRecovery(antigravity.provider));
   });
 
-  it.each([
+  it.each(([
     "stopped-state-unavailable",
     "stopped-availability-omitted",
     "stop-unconfirmed",
@@ -23228,9 +23397,9 @@ describe("runnerd provider runtime wiring", () => {
     "run-stopped-state-unavailable",
     "run-stopped-unacknowledged",
     "run-stopped-other-failure",
-  ] as const)(
-    "handles unconfirmed plugin checkpoint status on replacement lease: %s",
-    async mode => {
+  ] as const).flatMap(mode => [false, true].map(pendingSuspend => [mode, pendingSuspend] as const)))(
+    "handles unconfirmed plugin checkpoint status on replacement lease: %s (pending suspend=%s)",
+    async (mode, pendingSuspend) => {
       const first = {
         ...scopedNativeExecution(`plugin-checkpoint-unconfirmed-${mode}`),
         schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
@@ -23248,7 +23417,10 @@ describe("runnerd provider runtime wiring", () => {
       await mkdir(join(scoped, "control-plane"), { recursive: true });
       const journal = JSON.stringify({
         ...durableControlPlaneState(identity),
-        commands: [{ type: "turn.start", status: "completed" }],
+        commands: [
+          { commandId: "turn-start", controllerSeq: 1, type: "turn.start", status: "completed" },
+          ...(pendingSuspend ? [{ commandId: "command_close_suspend_1", controllerSeq: 2, type: "runner.suspend", status: "pending", result: null }] : []),
+        ],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       });
       await writeFile(join(scoped, "control-plane/control-plane-state.json"), journal);
@@ -25617,7 +25789,7 @@ describe("runnerd provider runtime wiring", () => {
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
-      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
       // The archive script and the harness inspection run for real against
       // the local directory that stands in for the sandbox filesystem.
       if (command.args?.[1]?.includes("base64")) {
@@ -25712,7 +25884,7 @@ describe("runnerd provider runtime wiring", () => {
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
-      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
       if (command.args?.[1]?.includes("base64")) {
         try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8" }), stderr: "" }; }
         catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
@@ -28061,7 +28233,7 @@ describe("runnerd provider runtime wiring", () => {
         command.args?.[0] === "--build-metadata" ? JSON.stringify({
           schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner",
           binaryContractVersion: 2, durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-        }) : command.args?.[0] === "--version" ? "codex-cli 0.170.0" : "" };
+        }) : command.args?.[0] === "--version" ? "codex-cli 0.177.4" : "" };
     });
     const controllerArtifact = join(isolatedStateDirectory, "backup-fixture-runnerd");
     await writeFile(controllerArtifact, "fixture bootstrap artifact");
@@ -28119,7 +28291,7 @@ describe("runnerd provider runtime wiring", () => {
         command.args?.[0] === "--build-metadata" ? JSON.stringify({
           schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner",
           binaryContractVersion: 2, durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
-        }) : command.args?.[0] === "--version" ? "codex-cli 0.170.0" : "" };
+        }) : command.args?.[0] === "--version" ? "codex-cli 0.177.4" : "" };
     });
     const controllerArtifact = join(isolatedStateDirectory, "backup-fixture-runnerd");
     await writeFile(controllerArtifact, "fixture bootstrap artifact");
@@ -28192,7 +28364,7 @@ describe("runnerd provider runtime wiring", () => {
       }
       return { exitCode: command.args?.[1]?.includes("base64") ? 1 : 0, timedOut: false, stderr: "", stdout:
         command.args?.[0] === "--build-metadata" ? buildMetadataStdout
-          : command.args?.[0] === "--version" ? "codex-cli 0.170.0" : "" };
+          : command.args?.[0] === "--version" ? "codex-cli 0.177.4" : "" };
     });
     const firstOnLog = vi.fn(async () => undefined);
     const secondOnLog = vi.fn(async () => undefined);
@@ -28314,7 +28486,7 @@ describe("runnerd provider runtime wiring", () => {
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
-      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
       if (command.args?.[1]?.includes("base64")) {
         try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8" }), stderr: "" }; }
         catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
@@ -28491,7 +28663,7 @@ describe("runnerd provider runtime wiring", () => {
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
-      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
       if (command.args?.[1]?.includes("base64")) {
         try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8" }), stderr: "" }; }
         catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
@@ -28618,7 +28790,7 @@ describe("runnerd provider runtime wiring", () => {
         packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
-      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
       if (command.command === "sh" && command.args?.[1] === "paperclip-runner-claim-unstarted-session") {
         try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8" }), stderr: "" }; }
         catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
@@ -28686,7 +28858,7 @@ describe("runnerd provider runtime wiring", () => {
         }), stderr: "",
       };
       if (command.args?.[0] === "--version") return {
-        exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "",
+        exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "",
       };
       if (command.args?.[1]?.includes("base64")) return {
         exitCode: 1, timedOut: false, stdout: "", stderr: "",
@@ -28815,7 +28987,7 @@ describe("runnerd provider runtime wiring", () => {
         }), stderr: "",
       };
       if (command.args?.[0] === "--version") return {
-        exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "",
+        exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "",
       };
       if (command.args?.includes("paperclip-remote-home")) return {
         exitCode: 0, timedOut: false, stdout: "/home/executor\n", stderr: "",
@@ -29113,7 +29285,7 @@ describe("runnerd provider runtime wiring", () => {
         }), stderr: "",
       };
       if (command.args?.[0] === "--version") return {
-        exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "",
+        exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "",
       };
       if (command.args?.[1]?.includes("base64")) return {
         exitCode: 1, timedOut: false, stdout: "", stderr: "",
@@ -29213,10 +29385,10 @@ describe("runnerd provider runtime wiring", () => {
 
   it.each([
     ...["current", "preinstalled-exact", "preinstalled-mismatch", "preinstalled-error", "preinstalled-timeout", "preinstalled-explicit", "preinstalled-explicit-mismatch", "preinstalled-explicit-discover-fails", "stale", "missing", "retained", "retained-mismatch", "retained-error", "retained-timeout", "retained-explicit"]
-      .map((image) => ({ image, version: "0.170.0" })),
+      .map((image) => ({ image, version: "0.177.4" })),
     ...["0.149.0", "0.149.1", "0.153.4", "0.156.0", "0.160.1"]
       .map((version) => ({ image: "current", version })),
-    ...["0.148.9", "0.171.0", "1.0.0", "0.160.0-alpha.1", "unknown"]
+    ...["0.148.9", "0.178.0", "1.0.0", "0.160.0-alpha.1", "unknown"]
       .map((version) => ({ image: "current", version })),
   ])("uses shared Codex and the server-owned replacement artifact (image=$image, Codex=$version)", async ({ image, version }) => {
     const retained = image.startsWith("retained");
@@ -29311,7 +29483,7 @@ describe("runnerd provider runtime wiring", () => {
     await expect(transport.controlPlaneRegistration({})).rejects.toThrow(
       "reached-preinstalled-codex-verification",
     );
-    if (version !== "0.170.0") {
+    if (version !== "0.177.4") {
       expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`using installed Codex ${version === "unknown" || version.includes("alpha") ? "unrecognized version" : version}`));
     }
     if (needsReplacement) {

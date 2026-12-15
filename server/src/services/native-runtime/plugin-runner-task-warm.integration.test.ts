@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,7 @@ import { expect, it } from "vitest";
 import { createRunnerdCodexTransport, createRunnerProviderLaunch, defaultCapabilityRunnerdBinary,
   runnerLaunchRequirementsDigest, readRunnerdArtifactBinding, type RunnerProcessLaunchSpec, type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
+import { isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 
 const fakeCodex = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/runner/target/debug/fake-codex-app-server");
 
@@ -82,8 +83,8 @@ it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex
   }, 30_000,
 );
 
-it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex))(
-  "keeps a real per-turn plugin Runner session quiet during an active turn and settles cleanly on close", async () => {
+it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex)).each([false, true])(
+  "retains a real per-turn plugin Runner session across close (suspend acknowledgement lost=%s)", async lostAcknowledgement => {
     const root = await mkdtemp(join(tmpdir(), "plugin-per-turn-owner-")), calls = join(root, "calls");
     const runnerStateDir = join(root, "runner-state");
     const identity = { runnerInstanceId: "per-turn-runner", environmentLeaseId: "per-turn-lease", runId: "per-turn-run",
@@ -156,7 +157,8 @@ it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex
       },
     });
     try {
-      const opened = (await bundle.transport.request("thread/start", { cwd: root, dynamicTools: [] })).thread as { id: string; sessionId: string };
+      const opened = (await bundle.transport.request("thread/start", { cwd: root, dynamicTools: [],
+        completionContract: { revision: "1", criterionIds: ["objective"] } })).thread as { id: string; sessionId: string };
       expect(runningObserved).toBe(true);
       turnActive = true;
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Complete once." }] });
@@ -171,6 +173,27 @@ it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex
       await bundle.transport.close();
       expect(Date.now() - closeStartedAt).toBeLessThan(5_000);
       expect(retained.count).toBe(1);
+
+      const controlPath = join(root, "controller", "control-plane", "control-plane-state.json");
+      const runnerPath = join(runnerStateDir, "runner-state.json");
+      const control = JSON.parse(await readFile(controlPath, "utf8"));
+      const runnerState = JSON.parse(await readFile(runnerPath, "utf8"));
+      const journalSummary = JSON.stringify({ identity: control.identity,
+        events: control.committedEvents.map((event: { eventType: string }) => event.eventType),
+        commands: control.commands.map((command: { type: string; status: string }) => ({ type: command.type, status: command.status })) });
+      if (lostAcknowledgement) {
+        const suspend = control.commands.at(-1);
+        expect(suspend.type).toBe("runner.suspend");
+        expect(runnerState.processedCommands[suspend.commandId].status).toBe("completed");
+        suspend.status = "pending";
+        suspend.result = null;
+        runnerState.pendingTerminalDelivery = { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+          commandType: suspend.type, lifecycle: "suspended" };
+        expect(pendingPluginRunnerSuspend(control, identity), journalSummary).not.toBeNull();
+        await writeFile(controlPath, JSON.stringify(control));
+        await writeFile(runnerPath, JSON.stringify(runnerState));
+      }
+      expect(isPluginRunnerCheckpointSettled(control, identity, runnerState), journalSummary).toBe(true);
 
       // Resume the retained per-turn session on a second run and verify thread continuity.
       const nextIdentity = { ...identity, runId: "per-turn-run-2", turnId: "per-turn-turn-2", itemId: "per-turn-item-2" };

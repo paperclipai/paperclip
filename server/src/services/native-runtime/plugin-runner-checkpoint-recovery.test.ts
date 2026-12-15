@@ -1,0 +1,93 @@
+import { describe, expect, it } from "vitest";
+import { isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+
+const identity = { runId: "previous-run", normalizedSessionId: "session", runnerInstanceId: "runner",
+  environmentLeaseId: "previous-lease", turnId: "previous-turn", itemId: "previous-item" };
+
+function fixture() {
+  const suspend = { commandId: "command_close_suspend_1", controllerSeq: 2, type: "runner.suspend",
+    status: "pending", result: null };
+  const receipt = { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+    commandType: suspend.type, status: "completed", result: { status: "suspended" } };
+  const control = { identity, commands: [{ ...suspend, commandId: "prepare", controllerSeq: 1, type: "run.prepare", status: "completed" }, suspend],
+    committedEvents: [{ eventType: "run.terminal", envelope: { ...identity } }] };
+  const runnerState: Record<string, unknown> = { schema: "paperclip.runner.durable.state.v1", ...identity,
+    lifecycle: "suspended", outbox: [], pendingProviderCleanup: null, warmTransition: null,
+    lastControllerCommandSeq: suspend.controllerSeq, processedCommands: { [suspend.commandId]: receipt },
+    pendingTerminalDelivery: { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+      commandType: suspend.type, lifecycle: "suspended" } };
+  return { control, runnerState, suspend, receipt };
+}
+
+describe("plugin Runner suspension checkpoint recovery", () => {
+  it.each([true, false])("recovers the completed shutdown when its delivery fence is retained=%s", retainedFence => {
+    const { control, runnerState, suspend } = fixture();
+    if (!retainedFence) runnerState.pendingTerminalDelivery = null;
+    const before = structuredClone(control);
+    expect(pendingPluginRunnerSuspend(control, identity)).toBe(suspend);
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(true);
+    expect(control).toEqual(before);
+    expect(suspend.status).toBe("pending");
+  });
+
+  it("requires a matching completed receipt after a shutdown result became indeterminate", () => {
+    const { control, runnerState, suspend, receipt } = fixture();
+    suspend.status = "indeterminate";
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(true);
+    receipt.status = "indeterminate";
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+  });
+
+  it.each(Object.keys(identity))("refuses another %s in the retained Runner", field => {
+    const { control, runnerState } = fixture();
+    runnerState[field] = "different";
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+  });
+
+  it.each([
+    ["no completion receipt", { processedCommands: {} }],
+    ["an unexecuted shutdown", { lastControllerCommandSeq: 1 }],
+    ["a Runner that is still ready", { lifecycle: "ready" }],
+    ["undelivered events", { outbox: [{ sourceSeq: 1 }] }],
+    ["unfinished provider cleanup", { pendingProviderCleanup: { commandType: "runner.suspend" } }],
+    ["an unfinished authority transition", { warmTransition: {} }],
+    ["a different terminal fence", { pendingTerminalDelivery: { commandType: "turn.stop" } }],
+  ] as const)("refuses %s", (_label, patch) => {
+    const { control, runnerState } = fixture();
+    Object.assign(runnerState, patch);
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+  });
+
+  it.each([
+    { commandId: "different-command" }, { controllerSeq: 1 }, { commandType: "turn.stop" }, { status: "failed" },
+  ])("refuses a contradictory completed command: %j", patch => {
+    const { control, runnerState, receipt } = fixture();
+    Object.assign(receipt, patch);
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+  });
+
+  it.each([2, 3])("refuses a second Runner receipt at controller sequence %s", controllerSeq => {
+    const { control, runnerState, receipt } = fixture();
+    runnerState.processedCommands = { [receipt.commandId]: receipt, other: { ...receipt, commandId: "other", controllerSeq } };
+    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+  });
+
+  it.each(["turn.start", "runner.drain", "session.snapshot"])("leaves an unresolved %s to its existing recovery", type => {
+    const { control, suspend } = fixture();
+    suspend.type = type;
+    expect(pendingPluginRunnerSuspend(control, identity)).toBeNull();
+  });
+
+  it("refuses new work, duplicate commands and a missing terminal before reading a checkpoint", () => {
+    const { control, suspend } = fixture();
+    const malformed = [
+      { ...control, commands: [...control.commands, { ...suspend, commandId: "later", controllerSeq: 3, type: "turn.start" }] },
+      { ...control, commands: [...control.commands, { ...suspend }] },
+      { ...control, committedEvents: [] },
+      { ...control, committedEvents: [...control.committedEvents, { eventType: "turn.started", envelope: { ...identity } }] },
+      { ...control, warmTransition: {} },
+      { ...control, stagedRunAttachment: {} },
+    ];
+    for (const journal of malformed) expect(pendingPluginRunnerSuspend(journal, identity)).toBeNull();
+  });
+});

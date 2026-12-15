@@ -33,6 +33,7 @@ import { issueRecoveryActionService } from "../../../services/issue-recovery-act
 import { RECOVERY_ORIGIN_KINDS } from "../../../services/recovery/origins.js";
 import { isTerminalIssueStatus } from "../domain/policy.js";
 import type { FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
+import type { PreloadedRunOutputSilenceState } from "../application/use-cases.js";
 import type {
   EvaluationIssueSnapshot,
   FoldOutcome,
@@ -45,6 +46,72 @@ import type {
 
 const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.staleActiveRunEvaluation;
 const RECOVERY_ORIGIN_KIND_VALUES = new Set<string>(Object.values(RECOVERY_ORIGIN_KINDS));
+
+export function singlePassRunOutputSilenceSql(now: Date) {
+  return sql<Record<string, unknown>>`jsonb_build_object(
+    'dismissedFalsePositive', exists (
+      select 1
+      from ${heartbeatRunWatchdogDecisions} d
+      where d.company_id = ${heartbeatRuns.companyId}
+        and d.run_id = ${heartbeatRuns.id}
+        and d.decision = 'dismissed_false_positive'
+    ),
+    'snoozedUntil', (
+      select d.snoozed_until
+      from ${heartbeatRunWatchdogDecisions} d
+      where d.company_id = ${heartbeatRuns.companyId}
+        and d.run_id = ${heartbeatRuns.id}
+        and d.decision in ('snooze', 'continue')
+        and d.snoozed_until > ${now.toISOString()}::timestamptz
+      order by d.created_at desc
+      limit 1
+    ),
+    'evaluation', (
+      select jsonb_build_object(
+        'id', eval_issue.id,
+        'identifier', eval_issue.identifier,
+        'assigneeAgentId', eval_issue.assignee_agent_id
+      )
+      from ${issues} eval_issue
+      where eval_issue.company_id = ${heartbeatRuns.companyId}
+        and eval_issue.origin_kind = ${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND}
+        and eval_issue.origin_id = ${heartbeatRuns.id}::text
+        and eval_issue.hidden_at is null
+        and eval_issue.harness_kind is null
+        and eval_issue.status not in ('done', 'cancelled')
+      limit 1
+    )
+  )`;
+}
+
+export function parsePreloadedRunOutputSilenceState(raw: unknown): PreloadedRunOutputSilenceState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.dismissedFalsePositive !== "boolean") return null;
+  let snoozedUntil: Date | null = null;
+  if (record.snoozedUntil instanceof Date) {
+    snoozedUntil = Number.isNaN(record.snoozedUntil.getTime()) ? null : record.snoozedUntil;
+  } else if (typeof record.snoozedUntil === "string" && record.snoozedUntil.length > 0) {
+    const parsed = new Date(record.snoozedUntil);
+    snoozedUntil = Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  let evaluation: PreloadedRunOutputSilenceState["evaluation"] = null;
+  if (record.evaluation && typeof record.evaluation === "object" && !Array.isArray(record.evaluation)) {
+    const evalRecord = record.evaluation as Record<string, unknown>;
+    if (typeof evalRecord.id === "string") {
+      evaluation = {
+        id: evalRecord.id,
+        identifier: typeof evalRecord.identifier === "string" ? evalRecord.identifier : null,
+        assigneeAgentId: typeof evalRecord.assigneeAgentId === "string" ? evalRecord.assigneeAgentId : null,
+      };
+    }
+  }
+  return {
+    dismissedFalsePositive: record.dismissedFalsePositive,
+    snoozedUntil,
+    evaluation,
+  };
+}
 
 function isRecoveryOriginKind(originKind: string | null): boolean {
   return originKind !== null && RECOVERY_ORIGIN_KIND_VALUES.has(originKind);

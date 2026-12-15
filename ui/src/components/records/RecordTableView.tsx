@@ -53,8 +53,13 @@ import {
   getRecordAttachmentItems,
   type ColumnOptionsMap,
 } from "./record-utils";
+import {
+  RECORD_TABLE_TITLE_COLUMN_KEY,
+  useRecordTableColumnWidths,
+} from "./useRecordTableColumnWidths";
 
 export interface RecordTableViewProps {
+  databaseId?: string;
   records: readonly CompanyRecord[];
   columns: readonly RecordColumn[];
   companyId?: string;
@@ -165,11 +170,11 @@ const RecordTableRow = memo(function RecordTableRow({
     >
       <td
         className={cn(
-          "max-w-80 min-w-44 border-r border-border/50 px-2.5 py-1.5 align-middle last:border-r-0 sm:min-w-56",
-          !wrapContent && "h-9 whitespace-nowrap",
+          "border-r border-border/50 px-2.5 py-1.5 align-middle",
+          !wrapContent && "h-9 overflow-hidden whitespace-nowrap",
         )}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="relative flex items-center">
           <button
             type="button"
             onClick={() => onOpenRecord(record.id)}
@@ -197,7 +202,7 @@ const RecordTableRow = memo(function RecordTableRow({
             size="xs"
             aria-label={`Open ${record.title}`}
             onClick={() => onOpenRecord(record.id)}
-            className="hidden h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground sm:inline-flex"
+            className="pointer-events-none absolute top-1/2 right-0 z-10 hidden h-6 -translate-y-1/2 gap-1 bg-background px-1.5 text-xs text-muted-foreground opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 hover:bg-accent hover:text-foreground dark:bg-background dark:hover:bg-accent sm:inline-flex"
           >
             <PanelRightOpen className="size-3" />
             <span>Open</span>
@@ -209,7 +214,7 @@ const RecordTableRow = memo(function RecordTableRow({
         <td
           key={col.id}
           className={cn(
-            "max-w-64 min-w-36 border-r border-border/50 px-2.5 py-1 align-middle last:border-r-0",
+            "border-r border-border/50 px-2.5 py-1 align-middle",
             !wrapContent && "h-9 overflow-hidden whitespace-nowrap",
             col.kind === "number" && "text-right",
           )}
@@ -232,11 +237,41 @@ const RecordTableRow = memo(function RecordTableRow({
           />
         </td>
       ))}
+      <td aria-hidden="true" className="p-0" />
     </tr>
   );
 });
 
+function ColumnResizeHandle({
+  handleProps,
+  isLast,
+}: {
+  handleProps: ReturnType<ReturnType<typeof useRecordTableColumnWidths>["getResizeHandleProps"]>;
+  isLast: boolean;
+}) {
+  const { isDragging, ...divProps } = handleProps;
+  return (
+    <div
+      {...divProps}
+      className={cn(
+        "pane-resize-handle group/resize absolute inset-y-0 z-10 w-2 cursor-col-resize touch-none outline-none",
+        isLast ? "right-0" : "-right-1",
+      )}
+    >
+      <div
+        className={cn(
+          "mx-auto h-full w-0.5 transition-colors",
+          isDragging
+            ? "bg-ring"
+            : "bg-transparent group-hover/resize:bg-ring group-focus-visible/resize:bg-ring",
+        )}
+      />
+    </div>
+  );
+}
+
 export function RecordTableView({
+  databaseId,
   records,
   columns,
   companyId,
@@ -272,6 +307,8 @@ export function RecordTableView({
     [activeColumns, onOptionIndexEntry],
   );
 
+  const { getColumnWidth, getResizeHandleProps } = useRecordTableColumnWidths(databaseId);
+
   const primarySort = sorts[0] ?? null;
 
   const ariaSortFor = (field: string): "ascending" | "descending" | "none" => {
@@ -279,42 +316,72 @@ export function RecordTableView({
     return primarySort.direction === "asc" ? "ascending" : "descending";
   };
 
-  const totalColSpan = activeColumns.length + 1;
+  // Title column + active property columns + trailing unsized spacer column.
+  const totalColSpan = activeColumns.length + 2;
+  const titleWidth = getColumnWidth(RECORD_TABLE_TITLE_COLUMN_KEY);
+  const totalTableWidth =
+    titleWidth + activeColumns.reduce((sum, col) => sum + getColumnWidth(col.id), 0);
 
   return (
     <RecordHorizontalScrollArea>
-      <table className="w-full border-collapse border-t border-b border-border text-left text-sm">
+      <table
+        className="table-fixed border-collapse border-t border-b border-border text-left text-sm"
+        style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}
+      >
+        <colgroup>
+          <col
+            data-column-key={RECORD_TABLE_TITLE_COLUMN_KEY}
+            style={{ width: `${titleWidth}px` }}
+          />
+          {activeColumns.map((col) => (
+            <col
+              key={col.id}
+              data-column-key={col.id}
+              style={{ width: `${getColumnWidth(col.id)}px` }}
+            />
+          ))}
+          <col aria-hidden="true" data-column-spacer="true" />
+        </colgroup>
         <thead>
           <tr className="border-b border-border text-xs text-muted-foreground">
             <th
               aria-sort={ariaSortFor("title")}
-              className="max-w-80 min-w-44 border-r border-border/50 px-2.5 py-2 font-normal last:border-r-0 sm:min-w-56"
+              className="relative border-r border-border/50 px-2.5 py-2 font-normal"
             >
-              {onSortColumn ? (
-                <button
-                  type="button"
-                  onClick={() => onSortColumn("title")}
-                  className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  <RecordColumnIcon kind="title" />
-                  <span className="capitalize">{primaryTitleLabel}</span>
-                  {primarySort?.field === "title" ? (
-                    primarySort.direction === "asc" ? (
-                      <ArrowUp className="size-3" />
-                    ) : (
-                      <ArrowDown className="size-3" />
-                    )
-                  ) : null}
-                </button>
-              ) : (
-                <span className="inline-flex items-center gap-1.5">
-                  <RecordColumnIcon kind="title" />
-                  <span className="capitalize">{primaryTitleLabel}</span>
-                </span>
-              )}
+              <div className="flex min-w-0 items-center overflow-hidden">
+                {onSortColumn ? (
+                  <button
+                    type="button"
+                    onClick={() => onSortColumn("title")}
+                    className="inline-flex min-w-0 items-center gap-1.5 truncate text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <RecordColumnIcon kind="title" />
+                    <span className="truncate capitalize">{primaryTitleLabel}</span>
+                    {primarySort?.field === "title" ? (
+                      primarySort.direction === "asc" ? (
+                        <ArrowUp className="size-3 shrink-0" />
+                      ) : (
+                        <ArrowDown className="size-3 shrink-0" />
+                      )
+                    ) : null}
+                  </button>
+                ) : (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <RecordColumnIcon kind="title" />
+                    <span className="truncate capitalize">{primaryTitleLabel}</span>
+                  </span>
+                )}
+              </div>
+              <ColumnResizeHandle
+                handleProps={getResizeHandleProps(
+                  RECORD_TABLE_TITLE_COLUMN_KEY,
+                  primaryTitleLabel,
+                )}
+                isLast={activeColumns.length === 0}
+              />
             </th>
 
-            {activeColumns.map((col) => {
+            {activeColumns.map((col, colIndex) => {
               const sortable =
                 col.kind !== "relation" && col.kind !== "json" && col.kind !== "files";
               const isSorted =
@@ -325,9 +392,9 @@ export function RecordTableView({
                 <th
                   key={col.id}
                   aria-sort={sortable ? ariaSortFor(col.key) : undefined}
-                  className="group/th max-w-64 min-w-36 border-r border-border/50 px-2.5 py-2 font-normal last:border-r-0"
+                  className="group/th relative border-r border-border/50 px-2.5 py-2 font-normal"
                 >
-                  <div className="flex items-center justify-between gap-1">
+                  <div className="flex min-w-0 items-center justify-between gap-1 overflow-hidden">
                     {sortable && onSortColumn ? (
                       <button
                         type="button"
@@ -390,9 +457,14 @@ export function RecordTableView({
                       </DropdownMenu>
                     ) : null}
                   </div>
+                  <ColumnResizeHandle
+                    handleProps={getResizeHandleProps(col.id, col.name)}
+                    isLast={colIndex === activeColumns.length - 1}
+                  />
                 </th>
               );
             })}
+            <th aria-hidden="true" className="p-0" />
           </tr>
         </thead>
 

@@ -30,6 +30,7 @@ import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
+import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -42,13 +43,7 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
 
-/** The remote project authentication check could not finish; no conflict was found or ruled out. */
-export class ManagedProjectAuthCheckUnavailableError extends Error {
-  constructor(readonly outcome: string) {
-    super(`Paperclip could not check the environment's project authentication settings (${outcome}). The run did not start; it can be retried.`);
-    this.name = "ManagedProjectAuthCheckUnavailableError";
-  }
-}
+export { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 function projectAuthConflict(files: string[]) {
   return unprocessable(

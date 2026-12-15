@@ -406,14 +406,15 @@ describe("image build source monitor", () => {
     assert.equal(f.cancellations.length, 1);
   });
 
-  test("a rerun racing a failed job is retried rather than canceling the image", async () => {
+  test("a rerun racing a failed job is retried after the 60s default interval rather than canceling the image", async () => {
     const f = fixture({ jobs: [{ ...proof, name: "General tests", conclusion: "failure" }],
       current: { ...sourceRun, run_attempt: 2 } });
-    let time = 0;
+    let time = 0, waits = [];
     const api = f.api;
     f.api = async path => time > 0 ? fixture().api(path) : api(path);
-    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } });
+    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { waits.push(ms); time += ms; } });
     assert.equal(result.jobId, proof.id);
+    assert.deepEqual(waits, [60_000]);
     assert.deepEqual(f.cancellations, []);
   });
 

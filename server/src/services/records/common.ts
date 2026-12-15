@@ -57,23 +57,18 @@ export interface RecordServiceActor {
 
 const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function sanitizeAuthorizationActorForRecords(authActor: AuthorizationActor): AuthorizationActor {
+  if (authActor.type === "agent" && authActor.runId && !RECORD_RUN_ID_UUID_RE.test(authActor.runId)) {
+    return { ...authActor, runId: undefined };
+  }
+  return authActor;
+}
+
 export function toAuthorizationActorForRecords(
   actor: RecordServiceActor,
   companyId: string,
 ): AuthorizationActor {
-  if (actor.authActor) {
-    if (
-      actor.authActor.type === "agent" &&
-      actor.authActor.runId &&
-      !RECORD_RUN_ID_UUID_RE.test(actor.authActor.runId)
-    ) {
-      return {
-        ...actor.authActor,
-        runId: undefined,
-      };
-    }
-    return actor.authActor;
-  }
+  if (actor.authActor) return sanitizeAuthorizationActorForRecords(actor.authActor);
   if (actor.actorType === "agent") {
     return {
       type: "agent",
@@ -660,12 +655,14 @@ export async function resolveRecordServiceActor(
       code: "record_scope_denied",
     });
   }
-  const resolved = await resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId);
-  const scopeDecision = await authorizationService(db as Db).decide({
-    actor: toAuthorizationActorForRecords(resolved, companyId),
-    action: "company_scope:read",
-    resource: { type: "company", companyId },
-  });
+  const [resolved, scopeDecision] = await Promise.all([
+    resolveRecordServiceActorFromAuthorizationActor(db, req.actor, companyId),
+    authorizationService(db as Db).decide({
+      actor: sanitizeAuthorizationActorForRecords(req.actor),
+      action: "company_scope:read",
+      resource: { type: "company", companyId },
+    }),
+  ]);
   if (!scopeDecision.allowed) {
     throw forbidden(
       scopeDecision.explanation || "Record databases are outside this actor's authorization boundary",

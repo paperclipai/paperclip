@@ -1,5 +1,6 @@
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
+import { retryTransientLockContention } from "../../transient-lock-contention.js";
 import { credentialScope } from "./client-settings.js";
 import { withoutOAuthRefreshLease } from "./refresh-leases.js";
 import type { ActorInfo } from "../types.js";
@@ -217,9 +218,10 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       ? new Date(connectedAt.getTime() + token.expiresIn * 1000).toISOString()
       : null;
     if (stateRow.subjectUserId) {
-      let personalCredentialSecretRefs: typeof connectionGrants.$inferSelect.credentialSecretRefs =
-        [];
-      await db.transaction(async (tx) => {
+      const initialConnection = connection;
+      connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
+        let personalCredentialSecretRefs: typeof connectionGrants.$inferSelect.credentialSecretRefs =
+          [];
         // Serialize callback persistence with suspension/removal. Those paths
         // lock this same membership row before sweeping personal credentials.
         const [membership] = await tx
@@ -227,7 +229,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .from(companyMemberships)
           .where(
             and(
-              eq(companyMemberships.companyId, connection.companyId),
+              eq(companyMemberships.companyId, initialConnection.companyId),
               eq(companyMemberships.principalType, "user"),
               eq(companyMemberships.principalId, stateRow.subjectUserId!),
               eq(companyMemberships.status, "active"),
@@ -421,14 +423,13 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .returning();
         if (!updatedConnection)
           throw new Error("OAuth connection was not found");
-        connection = updatedConnection;
         await tx
           .update(toolApplications)
           .set({
             status: "active",
             updatedAt: new Date(),
           })
-          .where(eq(toolApplications.id, connection.applicationId));
+          .where(eq(toolApplications.id, updatedConnection.applicationId));
         const linkedInteraction = stateRow.interactionId
           ? await tx
               .select({ kind: issueThreadInteractions.kind, issueId: issueThreadInteractions.issueId })
@@ -441,7 +442,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           stateRow.interactionId &&
           linkedInteraction?.kind === "request_confirmation"
         ) {
-          await notifyIssueReviewState(tx, { companyId: connection.companyId, issueId: linkedInteraction.issueId });
+          await notifyIssueReviewState(tx, { companyId: updatedConnection.companyId, issueId: linkedInteraction.issueId });
           await tx
             .update(issueThreadInteractions)
             .set({
@@ -454,18 +455,19 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             .where(
               and(
                 eq(issueThreadInteractions.id, stateRow.interactionId),
-                eq(issueThreadInteractions.companyId, connection.companyId),
+                eq(issueThreadInteractions.companyId, updatedConnection.companyId),
               ),
             );
         }
         await syncCredentialBindings(
-          connection,
-          connection.credentialPolicy === "per_user"
+          updatedConnection,
+          updatedConnection.credentialPolicy === "per_user"
             ? personalCredentialSecretRefs
             : [],
           tx,
         );
-      });
+        return updatedConnection;
+      }));
       emitConnectionUpdated(
         connection,
         preCallbackLifecycle,
@@ -520,7 +522,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         "Organization OAuth completion requires the user who started sign-in",
       );
     }
-    await db.transaction(async (tx) => {
+    connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
       // Keep callback persistence serialized with membership suspension, role
       // downgrade, and removal. Once this row is locked, authority cannot be
       // revoked between the live check and the shared credential/grant writes.
@@ -694,23 +696,25 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
-      connection = updatedConnection;
+      if (!updatedConnection)
+        throw new Error("OAuth connection was not found");
       await tx
         .update(toolApplications)
         .set({ status: "active", updatedAt: new Date() })
-        .where(eq(toolApplications.id, connection.applicationId));
+        .where(eq(toolApplications.id, updatedConnection.applicationId));
       // The organization grant is created before OAuth has any secrets to attach.
       // Synchronize it after every successful callback/rotation so all real tool
       // execution paths receive the credentials that setup and catalog discovery
       // just proved.
-      await ensureDefaultOrganizationGrant(connection, tx, undefined, {
+      await ensureDefaultOrganizationGrant(updatedConnection, tx, undefined, {
         scopes: organizationGrantedScopes.scopes,
         scopeSource: organizationGrantedScopes.scopeSource,
         unrequestedScopes: organizationGrantedScopes.unrequestedScopes,
         requestedScopes: authorizedScopes,
       });
-      await syncCredentialBindings(connection, [], tx);
-    });
+      await syncCredentialBindings(updatedConnection, [], tx);
+      return updatedConnection;
+    }));
     emitConnectionUpdated(
       connection,
       preCallbackLifecycle,
