@@ -957,7 +957,6 @@ export function agentInstructionsService(db?: Db) {
       return result;
     }));
     if (write) return runExclusive();
-    if (agentInstructionsBundleMode(agent) === "external") return operation(agent, db);
     return withSharedAgentFileProjectionRead(
       db,
       { companyId: agent.companyId, id: agent.id },

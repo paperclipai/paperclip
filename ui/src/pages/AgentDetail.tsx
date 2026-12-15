@@ -1944,7 +1944,7 @@ export function PromptsTab({
   const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
   const [instructionMode, setInstructionMode] = useState<"edit" | "raw">("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
   const draftBaseRevisionRef = useRef<string | null | undefined>(undefined);
   const draftBaseHashRef = useRef<string | null | undefined>(undefined);
   const [candidateRunId, setCandidateRunId] = useState<string | null>(null);
@@ -2044,9 +2044,9 @@ export function PromptsTab({
   );
   const visibleFilePaths = useMemo(
     () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles])]
-      : [currentEntryFile, ...pendingFiles],
-    [bundleMatchesDraft, currentEntryFile, fileOptions, pendingFiles],
+      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draft ? [draft.path] : [])])]
+      : [...new Set([currentEntryFile, ...pendingFiles, ...(draft ? [draft.path] : [])])],
+    [bundleMatchesDraft, currentEntryFile, draft, fileOptions, pendingFiles],
   );
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
@@ -2120,7 +2120,7 @@ export function PromptsTab({
       if (file) queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, candidate.entryFile), file);
       draftBaseRevisionRef.current = file?.revision?.id ?? null;
       setCandidateRunId(candidate.runId);
-      setDraft(candidate.content);
+      setDraft(candidate.content === null ? null : { path: candidate.entryFile, content: candidate.content });
       setInstructionMode("edit");
     },
   });
@@ -2227,6 +2227,7 @@ export function PromptsTab({
 
   useEffect(() => {
     if (!bundle) return;
+    if (draft && draft.path === selectedFile) return;
     if (!bundleMatchesDraft) {
       if (selectedFile !== currentEntryFile) setSelectedFile(currentEntryFile);
       return;
@@ -2240,7 +2241,7 @@ export function PromptsTab({
     if (!availablePaths.includes(selectedFile) && selectedFile !== currentEntryFile && !pendingFiles.includes(selectedFile)) {
       setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!);
     }
-  }, [bundle, bundleMatchesDraft, currentEntryFile, pendingFiles, selectedFile]);
+  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, pendingFiles, selectedFile, setSelectedFile]);
 
   useEffect(() => {
     const nextExpanded = new Set<string>();
@@ -2293,18 +2294,6 @@ export function PromptsTab({
   }, [awaitingRefresh, currentMode, currentRootPath, selectedFileDetail, selectedFileExists, selectedOrEntryFile]);
 
   useEffect(() => {
-    if (!bundle) return;
-    setBundleDraft((current) => {
-      if (current) return current;
-      return {
-        mode: persistedMode,
-        rootPath: persistedRootPath,
-        entryFile: bundle.entryFile,
-      };
-    });
-  }, [bundle, persistedMode, persistedRootPath]);
-
-  useEffect(() => {
     if (!bundle || currentMode !== "external") return;
     externalBundleRef.current = {
       rootPath: currentRootPath,
@@ -2314,7 +2303,8 @@ export function PromptsTab({
   }, [bundle, currentEntryFile, currentMode, currentRootPath, selectedOrEntryFile]);
 
   const currentContent = selectedFileExists ? (selectedFileDetail?.content ?? "") : "";
-  const displayValue = draft ?? currentContent;
+  const activeDraft = draft && draft.path === selectedOrEntryFile ? draft.content : null;
+  const displayValue = activeDraft ?? currentContent;
   const selectedFileBinary = selectedFileDetail?.binary ?? selectedFileSummary?.binary ?? false;
   const selectedFileKind = classifyInstructionFile({
     path: selectedOrEntryFile,
@@ -2341,7 +2331,7 @@ export function PromptsTab({
         bundleDraft.entryFile !== (bundle?.entryFile ?? "AGENTS.md")
       ),
   );
-  const fileDirty = (fileNameDraft !== null && fileNameDraft !== selectedOrEntryFile) || (draft !== null && draft !== currentContent) || pendingFiles.includes(selectedOrEntryFile);
+  const fileDirty = (fileNameDraft !== null && fileNameDraft !== selectedOrEntryFile) || (activeDraft !== null && activeDraft !== currentContent) || pendingFiles.includes(selectedOrEntryFile);
   const isDirty = bundleDirty || fileDirty || candidateRunId !== null;
   const isSaving = fileSaveInProgress || updateBundle.isPending || saveFile.isPending || resolveCandidate.isPending || loadCandidate.isPending || refreshCandidateBase.isPending || deleteFile.isPending || awaitingRefresh;
 
@@ -2454,15 +2444,9 @@ export function PromptsTab({
       setEditingFileName(false);
       setFileNameError(null);
       if (pendingFiles.includes(selectedOrEntryFile)) setSelectedFile(currentEntryFile);
-      if (bundle) {
-        setBundleDraft({
-          mode: persistedMode,
-          rootPath: persistedRootPath,
-          entryFile: bundle.entryFile,
-        });
-      }
+      setBundleDraft(null);
     } : null);
-  }, [bundle, isDirty, onCancelActionChange, persistedMode, persistedRootPath, resolveCandidate, pendingFiles, selectedOrEntryFile, currentEntryFile, setSelectedFile]);
+  }, [isDirty, onCancelActionChange, resolveCandidate, pendingFiles, selectedOrEntryFile, currentEntryFile, setSelectedFile]);
 
   const handleSeparatorDrag = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -2561,7 +2545,7 @@ export function PromptsTab({
                     setSelectedFile(candidate);
                     draftBaseRevisionRef.current = null;
                     draftBaseHashRef.current = null;
-                    setDraft("");
+                    setDraft({ path: candidate, content: "" });
                     setFileNameDraft(null);
                     setFileNameError(null);
                     setEditingFileName(true);
@@ -2608,7 +2592,7 @@ export function PromptsTab({
               setFileNameError(null);
               setSelectedFile(filePath);
               setInstructionMode("raw");
-              if (!fileOptions.includes(filePath)) setDraft("");
+              if (!fileOptions.includes(filePath)) setDraft({ path: filePath, content: "" });
               if (isMobile) setShowFilePanel(false);
             }}
             onToggleCheck={() => {}}
@@ -2858,12 +2842,12 @@ export function PromptsTab({
                 if (!editorInteractedRef.current) return;
                 if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
                 if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                setDraft(next);
+                setDraft({ path: selectedOrEntryFile, content: next });
               }}
               onTextChange={(next) => {
                 if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
                 if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                setDraft(next);
+                setDraft({ path: selectedOrEntryFile, content: next });
               }}
               onUploadImage={async (file) => {
                 const namespace = `agents/${agent.id}/instructions/${selectedOrEntryFile.replaceAll("/", "-")}`;
