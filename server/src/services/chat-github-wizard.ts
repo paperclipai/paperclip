@@ -996,7 +996,7 @@ export function githubChatWizardService(
           githubUserId: prior.githubUserId,
           login: prior.login,
           avatarUrl: null,
-        });
+        }, managementContext?.actor ?? null);
         linked = true;
       }
     }
@@ -1585,6 +1585,7 @@ export function githubChatWizardService(
     id: string,
     userId: string,
     githubUserId: string,
+    requester: SupportSessionActor | null,
   ) {
     const bot = await endpoint(id, userId),
       session = await registration(bot),
@@ -1609,7 +1610,7 @@ export function githubChatWizardService(
       )
         throw conflict("GitHub identity changed. Connect your account again.");
       await assertOwned();
-      await management.linkObservedIdentity(id, userId, candidate);
+      await management.linkObservedIdentity(id, userId, candidate, requester);
       await db
         .update(chatGitHubRegistrations)
         .set({ handoff: sql`${chatGitHubRegistrations.handoff} - 'identity'` })

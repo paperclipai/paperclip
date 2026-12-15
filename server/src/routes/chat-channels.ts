@@ -222,7 +222,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     const userId = connectionRequestUserId(req);
     if (!userId) throw forbidden("A responsible user is required");
     return { userId, sessionId: req.actor.type === "board" ? req.actor.sessionId ?? null : null,
-      managementContext: connectionRequestContext(req),
+      managementContext: connectionRequestContext(req), requester: req.actor,
       bypassPermissionCheck: req.actor.type === "board" && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true) };
   };
   router.get("/companies/:companyId/chat-slack/setup-options", managementGuard("connections:read", "GET /companies/:companyId/chat-slack/setup-options"), async (req, res) => {
@@ -270,6 +270,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.redirect(303, await service.slackRegistration.returnPath(id));
   });
   router.post("/chat-endpoints/:endpointId/slack/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/slack/test-message"), validate(slackTestMessageSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.sendSlackTestMessage(endpointId(req), slackActor(req), req.body));
@@ -357,7 +358,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   router.post("/chat-endpoints/:endpointId/github/identity", (req, _res, next) => { assertBoard(req); next(); }, validate(z.object({ connectionId: z.string().uuid(), confirmedGithubUserId: z.string().regex(/^[1-9][0-9]*$/).optional() }).strict()), async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointAccess(req, res, service))) return;
-    res.json(await github.identity(endpointId(req), req.body.connectionId, githubUser(req), req.body.confirmedGithubUserId));
+    res.json(await github.identity(endpointId(req), req.body.connectionId, githubUser(req), req.actor, req.body.confirmedGithubUserId));
   });
   router.post("/chat-endpoints/:endpointId/github/people/lookup", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/people/lookup"), validate(z.object({ login: z.string().min(1).max(44) }).strict()), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
@@ -402,7 +403,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
-    res.json(await service.githubWizard.confirmIdentity(endpointId(req), githubUser(req), req.body.githubUserId));
+    res.json(await service.githubWizard.confirmIdentity(endpointId(req), githubUser(req), req.body.githubUserId, req.actor));
   });
   router.post("/chat-endpoints/:endpointId/github/app", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/app"), async (req, res, next) => {
     assertSupportSessionMayMintCredentials(req.actor);
@@ -548,6 +549,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
             endpointId(req),
             req.params.principalId as string,
             req.body.expiresInSeconds,
+            req.actor,
           ),
         );
     },
@@ -573,7 +575,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       const { userId, experimental } = await assertIdentityLinkAccess(req);
       const preview = await service.previewIdentityLink(req.body.token, userId);
       assertIdentityProviderEnabled(preview.provider, experimental);
-      res.json(await service.confirmIdentityLink(req.body.token, userId));
+      res.json(await service.confirmIdentityLink(req.body.token, userId, req.actor));
     },
   );
 
@@ -582,7 +584,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     const { userId, experimental } = await assertIdentityLinkAccess(req);
     const preview = await service.previewIdentityLink(req.body.token, userId);
     assertIdentityProviderEnabled(preview.provider, experimental);
-    res.json(await service.requestIdentityAccess(req.body.token, userId, req.ip ?? "unknown"));
+    res.json(await service.requestIdentityAccess(req.body.token, userId, req.ip ?? "unknown", req.actor));
   });
 
   router.get("/chat-identity-links/preview", async (req, res) => {

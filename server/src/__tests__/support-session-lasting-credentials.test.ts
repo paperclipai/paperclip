@@ -13,7 +13,9 @@ import {
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { createChatCredentials } from "../services/chat-channels/credentials.js";
-import type { ConnectionManagementContext } from "../services/connection-management.js";
+import { createChatIdentityLinks } from "../services/chat-channels/identity-links.js";
+import { createSlackSetupServices } from "../services/chat-channels/slack/setup-services.js";
+import { githubChatManagementService } from "../services/chat-github-management.js";
 import { createSlackRegistrationStore } from "../services/connectors/slack/setup/registration.js";
 import { companyPortabilityService } from "../services/company-portability.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -62,6 +64,13 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
     "services/chat-channels/identity-links.ts": 1, "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
     "services/chat-channels/telegram/commands.ts": 1, "services/chat-github-management.ts": 1,
   },
+  "update(chatIdentityLinks)": { "services/chat-channels/identity-links.ts": 2 },
+  // The chat side starts the links in the two `commands.ts` files: the person asks from their own account.
+  // Every other link writer takes who asked and refuses support sessions itself.
+  "createLinkIntent(": { "routes/chat-channels.ts": 1, "services/chat-channels/identity-links.ts": 1, "services/connectors/slack/test-message.ts": 1 },
+  "confirmIdentityLink(": { "routes/chat-channels.ts": 1, "services/chat-channels/identity-links.ts": 1 },
+  "linkInstaller(": { "services/connectors/slack/setup/completion.ts": 1, "services/connectors/slack/test-message.ts": 1 },
+  "linkObservedIdentity(": { "services/chat-github-management.ts": 2, "services/chat-github-wizard.ts": 2 },
   ".createApiKey(": { "routes/access.ts": 1, "routes/agents.ts": 1 },
   ".createNamedBoardApiKey(": { "routes/access.ts": 1 },
   ".approveCliAuthChallenge(": { "routes/access.ts": 1 },
@@ -297,6 +306,7 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
       [`${chat}/github/registration/restart`, { registrationId: randomUUID(), appNotCreated: true }],
       [`${chat}/github/setup`, {}],
       [`${chat}/slack/registration`, { requestId: randomUUID(), credentials: { configurationToken: "xoxe-test" } }],
+      [`${chat}/slack/test-message`, { requestId: randomUUID() }],
       [`${chat}/slack/install`, {}],
       [`${chat}/slack/resume`, {}],
       [`${chat}/slack/managed/authorize`, {}],
@@ -314,9 +324,17 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
     const { persistCredentials } = createChatCredentials(db, {} as Parameters<typeof createChatCredentials>[1]);
     await expect(persistCredentials(endpoint!, githubApp, { assertOwned }, userId, actor)).rejects.toMatchObject({ status: 403 });
     const { saveSecrets } = createSlackRegistrationStore(db, {} as Parameters<typeof createSlackRegistrationStore>[1]);
-    const managementContext = { actor, reauthorize: async () => {} } as unknown as ConnectionManagementContext;
-    await expect(saveSecrets({} as Parameters<typeof saveSecrets>[0], { botToken: "t" }, { userId, sessionId: null, bypassPermissionCheck: false, managementContext }, { assertOwned }))
+    await expect(saveSecrets({} as Parameters<typeof saveSecrets>[0], { botToken: "t" }, { userId, sessionId: null, bypassPermissionCheck: false, requester: actor }, { assertOwned }))
       .rejects.toMatchObject({ status: 403 });
     expect(assertOwned).not.toHaveBeenCalled();
+    // So do the functions that link a chat account to a person.
+    const links = createChatIdentityLinks(db, {} as Parameters<typeof createChatIdentityLinks>[1]);
+    const token = "t".repeat(43);
+    await expect(links.createLinkIntent(endpoint!.id, randomUUID(), 600, actor)).rejects.toMatchObject({ status: 403 });
+    await expect(links.confirmIdentityLink(token, userId, actor)).rejects.toMatchObject({ status: 403 });
+    await expect(links.requestIdentityAccess(token, userId, "127.0.0.1", actor)).rejects.toMatchObject({ status: 403 });
+    await expect(githubChatManagementService(db).linkObservedIdentity(endpoint!.id, userId, { githubUserId: "1", login: "person" }, actor)).rejects.toMatchObject({ status: 403 });
+    const { linkSlackAccount } = createSlackSetupServices(db, {} as Parameters<typeof createSlackSetupServices>[1]);
+    await expect(linkSlackAccount(endpoint!.id, { id: "U1" }, { userId, sessionId: null, bypassPermissionCheck: false, requester: actor }, { assertOwned })).rejects.toMatchObject({ status: 403 });
   });
 });
