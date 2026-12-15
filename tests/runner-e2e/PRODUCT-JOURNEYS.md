@@ -603,6 +603,9 @@ mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
 intent save stops the send. Once submission can occur, the intent remains subject
 to the existing creation-receipt and uncertain-outcome cleanup checks.
+An unexpected browser failure during delegation writes
+`private-stories/hire-delegate-reuse/hire-handoff-failure.json` with the operation
+and a fixed failure category. The receipt excludes browser errors, selectors, and draft text.
 A journey failure from a hosted API call keeps its fixed code, such as
 `api_status_500` or `api_request_failed`; other errors stay
 `journey_operation_failed`.
