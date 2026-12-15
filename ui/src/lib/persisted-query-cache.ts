@@ -12,13 +12,8 @@ export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
-/**
- * Least time between two scheduled saves from one tab. Every localStorage
- * write is copied into every other open tab of the origin, and a record can be
- * megabytes, so saving after each query update made background tabs run out
- * of memory. pagehide, hiding the tab and refused reads still save at once.
- */
-export const QUERY_CACHE_MIN_WRITE_INTERVAL = 15_000;
+export const QUERY_CACHE_WRITE_BYTES_PER_SECOND = 100_000;
+const UNCHANGED_RECORD_REFRESH = 60 * 60 * 1000;
 export const REVISION_PREFIX = "paperclip:query-cache-revision:";
 const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
@@ -265,7 +260,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   now?: () => number;
   eventTarget?: Window | null;
   debounceMs?: number;
-  minWriteIntervalMs?: number;
+  writeBytesPerSecond?: number;
 }): { flush: () => void; clear: () => void; dispose: () => void } {
   const storage = options.storage === undefined ? browserStorage() : options.storage;
   const buildId = options.buildId;
@@ -275,9 +270,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   let owner: string | null = null;
   let ownerRevision: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  // Unsaved query changes, and when this tab last saved them.
   let dirty = false;
-  let lastFlushAt = Number.NEGATIVE_INFINITY;
+  let nextWriteAt = Number.NEGATIVE_INFINITY;
   let suspended = false;
   let disposed = false;
   let sessionEpoch = 0;
@@ -490,7 +484,6 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   const flush = () => {
     cancelTimer();
     dirty = false;
-    lastFlushAt = now();
     if (observeStorage()) return;
     if (!storage || disposed || suspended || hasUnverifiedSession(client)) return;
     const session = client.getQueryData(queryKeys.auth.session);
@@ -560,6 +553,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const task = chatTaskOf(query);
       return task === null || savedChatTasks.has(task);
     });
+    let written = 0;
     try {
       const expected = new Set([QUERY_CACHE_ACTIVE]);
       for (const companyId of [null, ...companies]) {
@@ -573,10 +567,16 @@ export function startPersistedQueryCache(client: QueryClient, options: {
             const at = visits.get(identity);
             return at === undefined ? [] : [[identity, at]];
           }));
-          const serialized = JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt: now(),
+          const envelope = (savedAt: number) => JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt,
             state: { mutations: [], queries: records }, visits: savedVisits } satisfies Envelope);
+          const previous = entries.find(entry => entry.companyId === companyId);
+          if (previous && now() - previous.savedAt < UNCHANGED_RECORD_REFRESH) {
+            const unchanged = envelope(previous.savedAt);
+            if (unchanged.length <= MAX_RECORD_BYTES && storage.getItem(key) === unchanged) return true;
+          }
+          const serialized = envelope(now());
           if (serialized.length > MAX_RECORD_BYTES) return false;
-          try { storage.setItem(key, serialized); return true; } catch { return false; }
+          try { storage.setItem(key, serialized); written += serialized.length; return true; } catch { return false; }
         };
         // Saved chat is optional: when it does not fit, keep the rest of the record.
         if (!write(scoped) && !write(scoped.filter(query => taskChatFirstFrameRef(query.queryKey) === null))) storage.removeItem(key);
@@ -588,18 +588,28 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const active = storage.getItem(QUERY_CACHE_ACTIVE);
       if (ownerRevision !== revisionFor(userId) || (active && active !== userId)) { suspendAccount(); return; }
       if (active !== userId) storage.setItem(QUERY_CACHE_ACTIVE, userId);
-    } catch {}
+    } catch {} finally {
+      nextWriteAt = now() + written * 1000 / (options.writeBytesPerSecond ?? QUERY_CACHE_WRITE_BYTES_PER_SECOND);
+    }
   };
-  // Saves the latest cache state after a short quiet period, at most once per
-  // minimum interval, and not while the tab is hidden. A pending save is kept
-  // rather than pushed back: flush() reads the cache as it is when it runs.
   const schedule = () => {
     dirty = true;
     if (page?.visibilityState === "hidden") { cancelTimer(); return; }
     if (timer !== undefined) return;
-    const debounce = options.debounceMs ?? 250;
-    const wait = Math.max(debounce, lastFlushAt + (options.minWriteIntervalMs ?? QUERY_CACHE_MIN_WRITE_INTERVAL) - now());
-    timer = setTimeout(flush, wait);
+    timer = setTimeout(flush, Math.max(options.debounceMs ?? 250, nextWriteAt - now()));
+  };
+  const dropsSavedCompany = (query: Query) => {
+    if (!owner || !storage || hashKey(query.queryKey) !== hashKey(queryKeys.companies.list(owner))) return false;
+    const companies = object(query.state.data)?.companies;
+    if (!Array.isArray(companies)) return false;
+    const kept = new Set(companies.flatMap(company => {
+      const id = object(company)?.id;
+      return typeof id === "string" ? [recordKey(owner!, id)] : [];
+    }));
+    const prefix = `${QUERY_CACHE_PREFIX}${encodeURIComponent(owner)}:`;
+    try {
+      return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
+    } catch { return true; }
   };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (disposed) return;
@@ -687,6 +697,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (userId) scrubSaved(userId, saved);
       flush(); return;
     }
+    if (event.type === "updated" && event.action.type === "success" && dropsSavedCompany(event.query)) { flush(); return; }
     schedule();
   });
   const onStorage = (event: StorageEvent) => {
@@ -699,8 +710,6 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     observeStorage();
   };
   const onPageHide = () => flush();
-  // A hidden tab saves once as it hides and then waits; the visible tab
-  // keeps the saved reads current.
   const onVisibilityChange = () => {
     if (!dirty) return;
     if (page?.visibilityState === "hidden") flush();
