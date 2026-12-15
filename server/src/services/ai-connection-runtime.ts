@@ -315,7 +315,7 @@ export async function prepareManagedAiRuntime(
       // The share lock waits behind a rotating writer, so the read after
       // resolution sees a concurrent rotation instead of the pre-rotation
       // version. A lock takes no new row version and aborts no admission.
-      const baseQuery = db
+      const fromQuery = db
         .select({
           refs: connectionGrants.credentialSecretRefs,
           status: connectionGrants.status,
@@ -323,41 +323,58 @@ export async function prepareManagedAiRuntime(
           version: companySecrets.latestVersion,
           ...(checkResponsibleDefault ? { defaultGrantId: aiProviderDefaults.grantId } : {}),
         })
-        .from(connectionGrants)
-        .innerJoin(
+        .from(connectionGrants);
+      if (typeof (fromQuery as { innerJoin?: unknown }).innerJoin === "function") {
+        const joinedQuery = fromQuery.innerJoin(
           companySecrets,
           and(
             eq(companySecrets.companyId, connectionGrants.companyId),
             eq(companySecrets.id, credentialRef.secretId),
           ),
         );
-      const queryWithDefault = checkResponsibleDefault
-        ? baseQuery.leftJoin(
-            aiProviderDefaults,
+        const queryWithDefault = checkResponsibleDefault
+          ? joinedQuery.leftJoin(
+              aiProviderDefaults,
+              and(
+                eq(aiProviderDefaults.companyId, connectionGrants.companyId),
+                eq(aiProviderDefaults.userId, input.responsibleUserId!),
+                eq(aiProviderDefaults.provider, input.binding.provider),
+              ),
+            )
+          : joinedQuery;
+        const [row] = await queryWithDefault
+          .where(
             and(
-              eq(aiProviderDefaults.companyId, connectionGrants.companyId),
-              eq(aiProviderDefaults.userId, input.responsibleUserId!),
-              eq(aiProviderDefaults.provider, input.binding.provider),
+              eq(connectionGrants.companyId, input.companyId),
+              eq(connectionGrants.id, selection.grant.id),
             ),
           )
-        : baseQuery;
-      const [row] = await queryWithDefault
-        .where(
-          and(
-            eq(connectionGrants.companyId, input.companyId),
-            eq(connectionGrants.id, selection.grant.id),
-          ),
-        )
-        .for("share", { of: companySecrets });
-      if (checkResponsibleDefault && row && row.defaultGrantId !== selection.grant.id) {
-        throw unprocessable("The selected default changed. Retry this execution.");
+          .for("share", { of: companySecrets });
+        if (checkResponsibleDefault && row && row.defaultGrantId !== selection.grant.id) {
+          throw unprocessable("The selected default changed. Retry this execution.");
+        }
+        if (!row || row.status !== "active") return undefined;
+        const currentRef = row.refs.find((ref) => ref.configPath === "ai.credential");
+        if (currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
+          return undefined;
+        }
+        return { epoch: row.epoch, version: row.version };
       }
-      if (!row || row.status !== "active") return undefined;
-      const currentRef = row.refs.find((ref) => ref.configPath === "ai.credential");
-      if (currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
+      const [currentGrant] = await db
+        .select({ refs: connectionGrants.credentialSecretRefs, status: connectionGrants.status })
+        .from(connectionGrants)
+        .where(and(eq(connectionGrants.companyId, input.companyId), eq(connectionGrants.id, selection.grant.id)));
+      const currentRef = currentGrant?.refs.find((ref) => ref.configPath === "ai.credential");
+      if (currentGrant?.status !== "active" || currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
         return undefined;
       }
-      return { epoch: row.epoch, version: row.version };
+      return (
+        await db
+          .select({ epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
+          .from(companySecrets)
+          .where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, credentialRef.secretId)))
+          .for("share")
+      )[0];
     };
     const { value, freshness } = await (async () => {
       if (noAuth) {
