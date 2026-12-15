@@ -19,6 +19,7 @@ import { healthRoutes } from "../routes/health.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { nativeRestartRecoverySummary } from "../services/native-runtime/native-restart-recovery.js";
+import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -455,6 +456,7 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
 
   it("preserves priority dispatch ordering when multiple runs are queued for the same agent", async () => {
     const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
     const agentId = randomUUID();
     const userId = randomUUID();
     const lowIssueId = randomUUID();
@@ -557,5 +559,150 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.id).toBe(highRunId);
     expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("skips external-bot gate when the agent queue is empty", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Queue Empty Gate Co",
+      issuePrefix: `QEG${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Queue Empty Gate Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent!);
+    const queue = createHeartbeatQueue(db, deps);
+
+    const claimed = await queue.startNextQueuedRunForAgent(agentId);
+    expect(claimed).toEqual([]);
+    expect(deps.canStartNewExternalBotWork).not.toHaveBeenCalled();
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("releases the automatic run brake reservation when the concurrent queued-run row fetch fails or finds no queued row", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const userId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Queue Reservation Release Co",
+      issuePrefix: `QRR${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Queue Reservation Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Reservation release test task",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "queued",
+      invocationSource: "assignment",
+      responsibleUserId: userId,
+      contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_assigned" },
+    });
+
+    const originalSelect = db.select.bind(db);
+
+    // Case 1: Concurrent full queued-run row fetch rejects -> reservation must be released and no run started.
+    const releaseOnError = vi.fn().mockResolvedValue(undefined);
+    const reserveErrorSpy = vi
+      .spyOn(automaticRunBrake, "reserveStart")
+      .mockResolvedValueOnce({ held: false, release: releaseOnError });
+    const selectErrorSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
+      if (args.length === 0) {
+        return {
+          from: (table: unknown) => {
+            if (table === heartbeatRuns) {
+              return { where: () => Promise.reject(new Error("simulated queued row fetch failure")) };
+            }
+            return originalSelect().from(table as never);
+          },
+        } as never;
+      }
+      return (originalSelect as (...inner: unknown[]) => unknown)(...args) as never;
+    }) as typeof db.select);
+    try {
+      const deps = createHeartbeatQueueTestDependencies(db);
+      deps.getAgent.mockResolvedValue(agent!);
+      const queue = createHeartbeatQueue(db, deps);
+      await expect(queue.startNextQueuedRunForAgent(agentId)).rejects.toThrow(
+        "simulated queued row fetch failure",
+      );
+      expect(releaseOnError).toHaveBeenCalledTimes(1);
+      expect(deps.executeRun).not.toHaveBeenCalled();
+    } finally {
+      selectErrorSpy.mockRestore();
+      reserveErrorSpy.mockRestore();
+    }
+
+    // Case 2: Concurrent full queued-run row fetch returns empty (run claimed/cancelled concurrently)
+    // -> reservation must be released and no run started.
+    const releaseOnMissing = vi.fn().mockResolvedValue(undefined);
+    const reserveMissingSpy = vi
+      .spyOn(automaticRunBrake, "reserveStart")
+      .mockResolvedValueOnce({ held: false, release: releaseOnMissing });
+    const selectMissingSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
+      if (args.length === 0) {
+        return {
+          from: (table: unknown) => {
+            if (table === heartbeatRuns) {
+              return { where: () => Promise.resolve([]) };
+            }
+            return originalSelect().from(table as never);
+          },
+        } as never;
+      }
+      return (originalSelect as (...inner: unknown[]) => unknown)(...args) as never;
+    }) as typeof db.select);
+    try {
+      const deps = createHeartbeatQueueTestDependencies(db);
+      deps.getAgent.mockResolvedValue(agent!);
+      const queue = createHeartbeatQueue(db, deps);
+      const claimed = await queue.startNextQueuedRunForAgent(agentId);
+      expect(claimed).toEqual([]);
+      expect(releaseOnMissing).toHaveBeenCalledTimes(1);
+      expect(deps.executeRun).not.toHaveBeenCalled();
+    } finally {
+      selectMissingSpy.mockRestore();
+      reserveMissingSpy.mockRestore();
+    }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

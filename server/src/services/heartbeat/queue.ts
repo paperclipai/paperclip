@@ -2641,11 +2641,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agent = agentResult.value;
       if (!agent) return [];
 
-      // Wave 2: overlap company org rows, queued candidate scan, and external-bot gate.
-      const [companyAgentsResult, queuedRunsResult, externalBotAllowedResult] = await Promise.allSettled([
+      // Wave 2: overlap company org rows and queued candidate scan.
+      // Keep canStartNewExternalBotWork conditional below so empty queues, saturated
+      // agents, and already-started runs do not wait on external-bot reconciliation.
+      const [companyAgentsResult, queuedRunsResult] = await Promise.allSettled([
         listCompanyAgentOrgRows(agent.companyId),
         listQueuedRunCandidates(agentId, cutoff),
-        canStartNewExternalBotWork(agent),
       ]);
       if (companyAgentsResult.status === "rejected") throw companyAgentsResult.reason;
       const companyAgents = companyAgentsResult.value;
@@ -2666,10 +2667,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const queuedRuns = queuedRunsResult.value;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
-      if (queuedRuns.every(run => !run.startedAt)) {
-        if (externalBotAllowedResult.status === "rejected") throw externalBotAllowedResult.reason;
-        if (!externalBotAllowedResult.value) return [];
-      }
+      if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
       // Single-candidate fast path: when only one run is queued and not in backoff,
       // multi-run dispatch sorting (dependency readiness, issue priority, and start-history
