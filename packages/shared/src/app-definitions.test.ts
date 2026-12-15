@@ -976,7 +976,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(108);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(128);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1609,6 +1609,7 @@ describe("AppDefinition catalog", () => {
       "clickhouse:mcp-oauth:serviceId",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
+      "plausible:plausible-api-key:siteId",
       "shopify:storefront-mcp:storeDomain",
       "shopify:ucp-commerce:storeDomain",
       "supabase:management-api:projectRef",
@@ -2059,5 +2060,380 @@ it("exposes Apollo in the app store with Allowed read/write defaults", () => {
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/apollo.svg");
   expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Clay in the app store with DCR MCP OAuth, reviewed tools, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "clay");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/clay.png");
+  expect(app!.redirectConstraints).toBe("https-or-loopback-http");
+  expect(app!.agentInstructions?.id).toBe("clay-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("get-current-workspace");
+  expect(app!.reviewedTools?.write).toContain("run_subroutine");
+  expect(getAppDefinitionForUrl("https://api.clay.com/v3/mcp")?.slug).toBe("clay");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.clay.com/v3/mcp",
+      scopesHint: ["mcp"],
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Lusha in the app store with x-api-key primary, OAuth DCR secondary, reviewed tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lusha");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/lusha.png");
+  expect(app!.agentInstructions?.id).toBe("lusha-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("account_usage");
+  expect(app!.reviewedTools?.write).toContain("contacts_search");
+  expect(app!.reviewedTools?.destructive).toContain("table_delete");
+  expect(app!.methods[0]?.key).toBe("mcp-api-key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({
+    location: "header",
+    name: "x-api-key",
+    prefix: "",
+  });
+  const oauthMethod = app!.methods.find((method) => method.key === "mcp-oauth");
+  expect(oauthMethod?.oauthClientRegistration).toBe("dcr");
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+});
+
+it("exposes Brevo in the app store with OAuth DCR primary, MCP key fallback, and Allowed read/write defaults", () => {
+  const app = getAppStoreDefinition("brevo");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/brevo.svg");
+  expect(app!.redirectConstraints).toBe("https-or-loopback-http");
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions).toMatchObject({
+    id: "brevo-default-v1",
+    version: 1,
+  });
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: { serverUrl: "https://mcp.brevo.com/v1/brevo/mcp", scopesHint: ["all"] },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Copper in the app store with Allowed read/write defaults and reviewedTools", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "copper");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/copper.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.copper.com/developer_api/v1" },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Hunter in the app store with hosted MCP API key + OAuth DCR, reviewed tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "hunter");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/hunter.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({ location: "header", name: "Authorization", prefix: "Bearer " });
+  expect(app!.methods[1]?.oauthClientRegistration).toBe("dcr");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(44);
+  expect(app!.reviewedTools?.write).toHaveLength(32);
+  expect(app!.reviewedTools?.destructive).toHaveLength(37);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["Get-Account-Details", "Get-Usage", "Email-Count", "List-Leads-Lists"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["Domain-Search", "Email-Finder", "Create-Lead-If-Missing"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["Delete-Lead", "Bulk-Delete-Leads", "Start-Sequence", "Create-API-Key"]));
+  expect(app!.agentInstructions?.id).toBe("hunter-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes PandaDoc in the app store with API-key REST method and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "pandadoc");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/pandadoc.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key"]);
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({ location: "header", name: "Authorization", prefix: "API-Key " });
+  expect(app!.agentInstructions?.id).toBe("pandadoc-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Twenty in the app store with hosted MCP API-key method, quarantine, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "twenty");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/twenty.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(33);
+  expect(app!.reviewedTools?.write).toHaveLength(57);
+  expect(app!.reviewedTools?.destructive).toHaveLength(16);
+  expect(app!.agentInstructions?.id).toBe("twenty-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Instantly in the app store with Allowed read/write defaults and reviewedTools", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "instantly");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/instantly.png");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(154);
+  expect(app!.reviewedTools?.write).toHaveLength(116);
+  expect(app!.reviewedTools?.destructive).toHaveLength(34);
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    defaults: { serverUrl: "https://mcp.instantly.ai/mcp" },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Smartlead in the app store with hosted MCP API-key method, quarantine, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "smartlead");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/smartlead.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(144);
+  expect(app!.reviewedTools?.write).toHaveLength(14);
+  expect(app!.reviewedTools?.destructive).toHaveLength(67);
+  expect(app!.agentInstructions?.id).toBe("smartlead-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Folk in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "folk");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/folk.png");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/folk-dark.png");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.folk.app/v1" },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Amplitude in the app store with OAuth DCR, reviewed MCP tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "amplitude");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/amplitude.png");
+  expect(app!.agentInstructions?.id).toBe("amplitude-default-v1");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toContain("get_amplitude_context");
+  expect(app!.reviewedTools?.read).toContain("query_amplitude_data");
+  expect(app!.reviewedTools?.write).toContain("use_amplitude_cohorts");
+  expect(app!.reviewedTools?.destructive).toContain("manage_amp_events");
+  const oauthMethod = app!.methods.find((method) => method.key === "mcp-oauth");
+  expect(oauthMethod).toBeDefined();
+  expect(oauthMethod?.transport).toBe("mcp_remote");
+  expect(oauthMethod?.auth).toBe("oauth");
+  expect(oauthMethod?.oauthClientRegistration).toBe("dcr");
+  expect(oauthMethod?.defaults?.serverUrl).toBe("https://mcp.amplitude.com/mcp");
+  expect(oauthMethod?.defaults?.scopesHint).toEqual(["all:read", "all:write", "offline_access"]);
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+});
+
+it("exposes Mailchimp in the app store as a reviewed REST adapter with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "mailchimp");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/mailchimp.png");
+  expect(app!.agentInstructions?.id).toBe("mailchimp-default-v1");
+  expect(getAppDefinitionForUrl("https://us5.api.mailchimp.com/3.0/lists")?.slug).toBe("mailchimp");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.mailchimp.com/3.0" },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Typeform in the app store with reviewed REST adapter, dark logo, and Allowed read/write defaults", () => {
+  const app = getAppStoreDefinition("typeform");
+  expect(app).toBeDefined();
+  expect(app!.branding).toMatchObject({
+    logoUrl: "/brands/apps/typeform.svg",
+    darkLogoUrl: "/brands/apps/typeform-dark.svg",
+  });
+  expect(app!.agentInstructions).toMatchObject({
+    id: "typeform-default-v1",
+    version: 1,
+  });
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.typeform.com" },
+    consoleLinks: {
+      keys: "https://admin.typeform.com/user/tokens",
+      docs: "https://www.typeform.com/developers/",
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Framer in the app store with OAuth DCR, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "framer");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/framer.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/framer-dark.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: {
+      serverUrl: "https://mcp.framer.com/mcp",
+      scopesHint: ["mcp:project"],
+    },
+  });
+  expect(app!.agentInstructions?.id).toBe("framer-default-v1");
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toEqual(["list_projects", "list_workspaces", "open_project", "read_docs", "view_image"]);
+  expect(app!.reviewedTools?.write).toEqual(["create_project", "create_upload_url", "submit_feedback"]);
+  expect(app!.reviewedTools?.destructive).toEqual(["exec"]);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes SurveyMonkey in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "survey-monkey");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/survey-monkey.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes MailerLite in the app store with REST API key auth, agent instructions, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "mailerlite");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/mailerlite.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key"]);
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({ location: "header", name: "Authorization", prefix: "Bearer " });
+  expect(app!.agentInstructions?.id).toBe("mailerlite-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Jotform in the app store with API-key REST method and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "jotform");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/jotform.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key"]);
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({ location: "header", name: "APIKEY", prefix: "" });
+  expect(app!.agentInstructions?.id).toBe("jotform-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Tally in the app store with 35 reviewed MCP tools, Bearer API key + OAuth DCR, light/dark PNG, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "tally");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/tally.png");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/tally-dark.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[1]!.oauthClientRegistration).toBe("dcr");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(11);
+  expect(app!.reviewedTools?.write).toHaveLength(18);
+  expect(app!.reviewedTools?.destructive).toHaveLength(6);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining([
+    "list_workspaces",
+    "list_forms",
+    "load_form",
+    "fetch_submissions",
+  ]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining([
+    "create_new_form",
+    "create_blocks",
+    "publish_form",
+    "create_webhook",
+  ]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining([
+    "delete_forms",
+    "delete_submissions",
+    "delete_webhook",
+    "remove_blocks",
+  ]));
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Kit in the app store with API-key REST method and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "kit");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/kit.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key"]);
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({ location: "header", name: "X-Kit-Api-Key", prefix: "" });
+  expect(app!.agentInstructions?.id).toBe("kit-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Plausible in the app store with Allowed read defaults and reviewed tools", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "plausible");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/plausible.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.reviewedTools).toEqual({
+    reviewedAt: "2026-12-13",
+    quarantineNewEntries: true,
+    read: [
+      "plausible_get_realtime_visitors",
+      "plausible_get_aggregate",
+      "plausible_get_timeseries",
+      "plausible_get_breakdown",
+    ],
+    write: [],
+    destructive: [],
+  });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
