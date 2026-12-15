@@ -1426,6 +1426,13 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         termination ? { cleanupStatus: "success", remoteExecutionTermination: termination } : undefined);
     },
 
+    async retryPendingSandboxTeardown({ environment, lease }) {
+      if (!environment) throw new Error("SSH lease cleanup needs the lease's environment to reach the host.");
+      const termination = await sshRunStopReceipt(db, environment, lease);
+      if (!termination) throw new Error("The SSH host did not confirm that the run's processes stopped.");
+      return termination;
+    },
+
     async realizeWorkspace(input) {
       const record = buildWorkspaceRealizationRecordFromDriverInput({
         environment: input.environment,
