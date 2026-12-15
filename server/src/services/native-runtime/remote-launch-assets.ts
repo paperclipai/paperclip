@@ -2,7 +2,10 @@ import { existsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import {
+  materializeNativeRuntimeSkills,
+  type NativeRuntimeContextSnapshot,
+} from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import { remoteStagingFailure } from "./remote-runner-disk-reserve.js";
 
@@ -224,6 +227,9 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     await materializeLaunchState();
     const localSkillsPath = resolve(input.root, "codex-home", "skills");
     if (validated.stdout.trim() === "skills_absent") {
+      if (!existsSync(localSkillsPath) && input.runtimeContext && input.runtimeContext.source.skills.length > 0) {
+        await materializeNativeRuntimeSkills(input.runtimeContext.source, localSkillsPath);
+      }
       if (existsSync(localSkillsPath)) {
         if (input.runtimeContext) {
           await measure("stage.asset.codex_skills.verify", () =>
@@ -246,38 +252,6 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
             targetPath: posix.join(home.targetPath!, "skills"),
             mode: 0o555,
           });
-        });
-      } else if (input.runtimeContext && input.runtimeContext.source.skills.length > 0) {
-        const sourceSkills = input.runtimeContext.source.skills;
-        const seenNames = new Set<string>();
-        for (const skill of sourceSkills) {
-          if (!/^[A-Za-z0-9._-]+$/.test(skill.runtimeName) || skill.runtimeName === "." || skill.runtimeName === ".." || seenNames.has(skill.runtimeName)) {
-            throw new Error("runner_remote_codex_skills_invalid");
-          }
-          seenNames.add(skill.runtimeName);
-        }
-        const allowRecoveryConcurrent =
-          input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
-        await measure("stage.asset.codex_skills", async () => {
-          const cleared = await input.runner.execute({
-            command: "node",
-            args: ["-e", clearRemoteCodexSkills, home.targetPath!, input.isolatedCodexSkills!.workspaceRoot],
-            bypassSession: true,
-            timeoutMs: 10_000,
-          });
-          if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
-          const stageSkill = async (skill: (typeof sourceSkills)[number]) => {
-            await input.stageDirectory({
-              sourcePath: skill.bundle.rootPath,
-              targetPath: posix.join(home.targetPath!, "skills", skill.runtimeName),
-              mode: 0o555,
-            });
-          };
-          if (allowRecoveryConcurrent) {
-            await runWithConcurrency(sourceSkills, RUNTIME_CONTEXT_STAGE_CONCURRENCY, stageSkill);
-          } else {
-            for (const skill of sourceSkills) await stageSkill(skill);
-          }
         });
       }
     }

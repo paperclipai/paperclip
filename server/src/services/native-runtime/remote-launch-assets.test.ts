@@ -204,14 +204,33 @@ it("rebuilds missing codex-home/skills during replacement-sandbox recovery witho
   expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
 });
 
-it("rebuilds missing codex-home/skills from runtimeContext when a replacement controller also lacks the local skills tree", async () => {
+it("rebuilds missing codex-home/skills from runtimeContext with nested runtimeName and rewritten SKILL.md name when a replacement controller lacks the local skills tree", async () => {
   const f = await filesystemFixture();
+  const nestedSkillRoot = join(f.root, "nested-skill-source");
+  mkdirSync(nestedSkillRoot, { recursive: true });
+  writeFileSync(join(nestedSkillRoot, "SKILL.md"), "---\nname: review\ndescription: Nested review skill\n---\n\nRun review checks.\n");
+  f.input.runtimeContext!.source.skills = [
+    ...f.input.runtimeContext!.source.skills,
+    {
+      ...f.input.runtimeContext!.source.skills[0]!,
+      key: "group/review",
+      runtimeName: "group/review--abc123",
+      bundle: {
+        ...f.input.runtimeContext!.source.skills[0]!.bundle,
+        rootPath: nestedSkillRoot,
+      },
+    },
+  ];
   await releaseMaterializedNativeRuntimeSkills(join(f.root, "codex-home", "skills"));
   expect(existsSync(join(f.root, "codex-home", "skills"))).toBe(false);
   expect(existsSync(join(f.remote, "skills"))).toBe(false);
   await stageRemoteLaunchAssets({ ...f.input, scope: "recovery" });
   expect(existsSync(join(f.remote, "skills", "test", "SKILL.md"))).toBe(true);
   expect(readFileSync(join(f.remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+  const nestedRecovered = readFileSync(join(f.remote, "skills", "group", "review--abc123", "SKILL.md"), "utf8");
+  expect(nestedRecovered).toContain('name: "group/review--abc123"');
+  expect(nestedRecovered).toContain("Run review checks.");
+  expect(statSync(join(f.remote, "skills", "group", "review--abc123", "SKILL.md")).mode & 0o777).toBe(0o444);
   expect(existsSync(join(f.input.runtimeContext!.filesystemRoot, "runtime-context.json"))).toBe(false);
 });
 
