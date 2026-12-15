@@ -11,7 +11,7 @@ import { IssuesList } from "./IssuesList";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const issuesApiMock = vi.hoisted(() => ({
-  listCompact: vi.fn(async () => []),
+  listCompact: vi.fn(async (_companyId: string, _filters?: { displayStatus?: string }) => [] as Issue[]),
   listLabels: vi.fn(async () => []),
 }));
 const executionWorkspacesApiMock = vi.hoisted(() => ({
@@ -38,6 +38,12 @@ vi.mock("./IssueRow", async (importOriginal) => ({
       <span>{issue.title}</span>
       {desktopTrailing}
     </div>
+  ),
+}));
+vi.mock("./KanbanBoard", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./KanbanBoard")>()),
+  KanbanBoard: ({ issues }: { issues: Issue[] }) => (
+    <div data-board>{issues.map((issue) => <span key={issue.id} data-task-row>{issue.title}</span>)}</div>
   ),
 }));
 
@@ -146,4 +152,112 @@ describe("IssuesList scoped executionWorkspaces summary fetching", () => {
       "exec-beta",
     ]);
   });
+
+  it.each(["list", "board"] as const)(
+    "keeps workspace-ID collection memoized across unchanged rerenders at realistic collection size in %s mode",
+    async (viewMode) => {
+      localStorage.setItem(
+        `scoped-workspaces-scale-${viewMode}:company-1`,
+        JSON.stringify({ viewMode, groupBy: "none", nestingEnabled: false }),
+      );
+      localStorage.setItem(
+        `scoped-workspaces-scale-${viewMode}:company-1:issue-columns`,
+        JSON.stringify(["status", "id"]),
+      );
+
+      const TOTAL_TASKS = 320;
+      // Initial render may read executionWorkspaceId across referenced-workspace collection,
+      // filtering, and visible row projection, bounded linearly in TOTAL_TASKS.
+      const MAX_READ_BUDGET = TOTAL_TASKS * 12;
+      let workspaceIdReads = 0;
+
+      function countedIssue(issue: Issue): Issue {
+        return new Proxy(issue, {
+          get(target, prop, receiver) {
+            if (prop === "executionWorkspaceId") {
+              workspaceIdReads += 1;
+              if (workspaceIdReads > MAX_READ_BUDGET) {
+                throw new Error(
+                  `IssuesList exceeded executionWorkspaceId read budget (${workspaceIdReads} > ${MAX_READ_BUDGET})`,
+                );
+              }
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      }
+
+      const tasks = Array.from({ length: TOTAL_TASKS }, (_, index) =>
+        countedIssue(
+          createIssue({
+            id: `scale-task-${index}`,
+            companyId: "company-1",
+            title: `Scale task ${index}`,
+            status: index % 2 === 0 ? "todo" : "in_progress",
+            executionWorkspaceId: index % 40 === 0 ? `exec-ws-${index}` : null,
+          }),
+        ),
+      );
+
+      issuesApiMock.listCompact.mockImplementation(async (_companyId: string, filters?: { displayStatus?: string }) => {
+        if (filters?.displayStatus === "todo") return tasks.slice(0, 160);
+        if (filters?.displayStatus === "in_progress") return tasks.slice(160);
+        return [];
+      });
+      executionWorkspacesApiMock.listSummariesByIds.mockResolvedValue(
+        Array.from({ length: 8 }, (_, i) => ({
+          id: `exec-ws-${i * 40}`,
+          name: `Worktree ${i}`,
+          mode: "isolated_workspace",
+          projectWorkspaceId: "pw-1",
+        })) as ExecutionWorkspaceSummary[],
+      );
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <IssuesList
+              issues={tasks}
+              agents={[]}
+              projects={[]}
+              viewStateKey={`scoped-workspaces-scale-${viewMode}`}
+              createIssueLabel="Task"
+              onUpdateIssue={() => {}}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(executionWorkspacesApiMock.listSummariesByIds).toHaveBeenCalledTimes(1);
+        expect(client.isFetching()).toBe(0);
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const collectSpy = vi.spyOn(await import("@/lib/inbox"), "collectReferencedExecutionWorkspaceIds");
+      const readsBeforeRerender = workspaceIdReads;
+
+      // Rerender with unchanged issue collections and a changed non-collection prop.
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <IssuesList
+              issues={tasks}
+              agents={[]}
+              projects={[]}
+              viewStateKey={`scoped-workspaces-scale-${viewMode}`}
+              createIssueLabel="Updated Task"
+              onUpdateIssue={() => {}}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(collectSpy).not.toHaveBeenCalled();
+      expect(workspaceIdReads).toBe(readsBeforeRerender);
+      collectSpy.mockRestore();
+    },
+  );
 });

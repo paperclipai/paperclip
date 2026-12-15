@@ -223,24 +223,23 @@ export function ActiveAgentsPanel({
     staleTime: 30_000,
   });
   const freshSummaries = issueSummariesQuery.data ?? EMPTY_ISSUE_SUMMARIES;
-  const issueSummariesSettled =
-    issueSummariesQuery.isError ||
-    (issueSummariesQuery.isSuccess && !issueSummariesQuery.isPlaceholderData);
+  const hasAuthoritativeSummaries =
+    issueSummariesQuery.isSuccess && !issueSummariesQuery.isPlaceholderData;
+  const issueSummariesSettled = issueSummariesQuery.isError || hasAuthoritativeSummaries;
 
   const issueById = useMemo(() => {
-    const freshById = new Map<string, RunCardIssue>();
-    for (const summary of freshSummaries) {
-      freshById.set(summary.id, summary);
+    if (hasAuthoritativeSummaries) {
+      const freshById = new Map<string, RunCardIssue>();
+      for (const summary of freshSummaries) {
+        freshById.set(summary.id, summary);
+      }
+      return freshById;
     }
-    const missingIds = sortedVisibleIssueIds.filter((id) => !freshById.has(id));
-    if (missingIds.length === 0) return freshById;
-
-    const merged = collectCachedIssuesById(queryClient, companyId, missingIds);
-    for (const [id, summary] of freshById) {
-      merged.set(id, summary);
+    if (issueSummariesSettled) {
+      return new Map<string, RunCardIssue>();
     }
-    return merged;
-  }, [companyId, freshSummaries, queryClient, sortedVisibleIssueIds]);
+    return collectCachedIssuesById(queryClient, companyId, sortedVisibleIssueIds);
+  }, [companyId, freshSummaries, hasAuthoritativeSummaries, issueSummariesSettled, queryClient, sortedVisibleIssueIds]);
 
   const { transcriptByRun, hasOutputForRun } = useLiveRunTranscripts({
     runs: showTranscripts ? visibleRuns : EMPTY_RUNS,

@@ -150,6 +150,8 @@ function findIssuesScrollContainer(element: HTMLElement | null): HTMLElement | n
   return null;
 }
 const boardIssueStatuses = [...ISSUE_STATUSES, "monitoring"] as const;
+const EMPTY_ISSUE_LIST: Issue[] = [];
+const EMPTY_EXECUTION_WORKSPACES: import("@paperclipai/shared").ExecutionWorkspaceSummary[] = [];
 const issueStatusLabels: Record<IssueDisplayStatus, string> = {
   backlog: "Backlog",
   todo: "Todo",
@@ -975,7 +977,7 @@ function StreamlinedIssuesList({
   }, [issues]);
 
   const creationRequestFilters = issueCreationRequestFilters(viewState, enableAgentCreatedVisibilityFilter);
-  const { data: searchedIssues = [] } = useQuery({
+  const { data: searchedIssues = EMPTY_ISSUE_LIST } = useQuery({
     queryKey: [
       ...queryKeys.issues.search(selectedCompanyId!, normalizedIssueSearch, projectId),
       searchFilters ?? {},
@@ -1022,28 +1024,44 @@ function StreamlinedIssuesList({
       placeholderData: (previousData: Issue[] | undefined) => previousData,
     })),
   });
+  const boardColumnsSnapshotRef = useRef<{
+    columns: ReadonlyArray<Issue[] | undefined>;
+    isPending: boolean;
+  }>({ columns: [], isPending: false });
+  const nextBoardIsPending = boardIssueQueries.some((query) => query.isPending);
+  const nextBoardColumns = boardIssueQueries.map((query) => query.data);
+  if (
+    boardColumnsSnapshotRef.current.isPending !== nextBoardIsPending ||
+    boardColumnsSnapshotRef.current.columns.length !== nextBoardColumns.length ||
+    nextBoardColumns.some((column, index) => column !== boardColumnsSnapshotRef.current.columns[index])
+  ) {
+    boardColumnsSnapshotRef.current = {
+      columns: nextBoardColumns,
+      isPending: nextBoardIsPending,
+    };
+  }
+  const boardColumnsSnapshot = boardColumnsSnapshotRef.current;
+
   const boardIssues = useMemo(() => {
     if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
     const merged = new Map<string, Issue>();
-    let isPending = false;
-    for (const query of boardIssueQueries) {
-      isPending ||= query.isPending;
-      for (const issue of query.data ?? []) {
+    for (const columnIssues of boardColumnsSnapshot.columns) {
+      for (const issue of columnIssues ?? EMPTY_ISSUE_LIST) {
         merged.set(issue.id, issue);
       }
     }
     if (merged.size > 0) return [...merged.values()];
-    return isPending ? issues : [];
-  }, [boardIssueQueries, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
+    return boardColumnsSnapshot.isPending ? issues : EMPTY_ISSUE_LIST;
+  }, [boardColumnsSnapshot, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
 
   const referencedExecutionWorkspaceIds = useMemo(
-    () => collectReferencedExecutionWorkspaceIds(issues, searchedIssues, boardIssues ?? []),
+    () => collectReferencedExecutionWorkspaceIds(issues, searchedIssues, boardIssues ?? EMPTY_ISSUE_LIST),
     [boardIssues, issues, searchedIssues],
   );
   const referencedExecutionWorkspaceIdsKey = referencedExecutionWorkspaceIds.join(",");
   const workspaceLookupEnabled =
     !!selectedCompanyId && isolatedWorkspacesEnabled && referencedExecutionWorkspaceIds.length > 0;
-  const { data: executionWorkspaces = [] } = useQuery({
+  const { data: executionWorkspaces = EMPTY_EXECUTION_WORKSPACES } = useQuery({
     queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
       ids: referencedExecutionWorkspaceIdsKey,
     }),
@@ -1243,8 +1261,8 @@ function StreamlinedIssuesList({
     () =>
       viewState.viewMode === "board" &&
       !searchWithinLoadedIssues && !pagedIssuesProvided &&
-      boardIssueQueries.some((query) => (query.data?.length ?? 0) === ISSUE_BOARD_COLUMN_RESULT_LIMIT),
-    [boardIssueQueries, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
+      boardColumnsSnapshot.columns.some((columnIssues) => (columnIssues?.length ?? 0) === ISSUE_BOARD_COLUMN_RESULT_LIMIT),
+    [boardColumnsSnapshot, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
   );
 
   const sourceIssues = useMemo(() => {

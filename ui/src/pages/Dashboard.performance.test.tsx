@@ -319,12 +319,26 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     });
   });
 
-  it("renders 'Task unavailable' instead of 'Loading task…' when a completed summaries response omits a hidden task", async () => {
+  it("renders 'Task unavailable' and drops stale cached rows when a completed summaries response omits a revoked or hidden task", async () => {
     api.liveRuns.mockResolvedValue([
       makeRun("run-visible", ISSUE_1, 0),
-      makeRun("run-hidden", ISSUE_2, 1),
+      makeRun("run-revoked", ISSUE_2, 1),
     ]);
-    // Server omits ISSUE_2 because the task is hidden/unreadable while its run is readable.
+    // Seed stale cached rows in both detail and listIndex caches for ISSUE_2 before summaries resolve.
+    client.setQueryData(queryKeys.issues.detail(ISSUE_2), {
+      id: ISSUE_2,
+      companyId: COMPANY_ID,
+      identifier: "ACME-SECRET",
+      title: "Revoked secret task",
+      status: "in_progress",
+      externalConversationState: null,
+    });
+    client.setQueryData(queryKeys.issues.listIndex(COMPANY_ID), [
+      { id: ISSUE_1, identifier: "ACME-101", title: "Visible task", status: "in_progress", updatedAt: "2026-04-02T10:00:00.000Z" },
+      { id: ISSUE_2, identifier: "ACME-SECRET", title: "Revoked secret task", status: "in_progress", updatedAt: "2026-04-02T10:00:00.000Z" },
+    ] as unknown as CompactIssue[]);
+
+    // Authoritative server summaries response omits ISSUE_2 because viewer lost read permission.
     api.issueSummaries.mockResolvedValue([
       {
         id: ISSUE_1,
@@ -349,6 +363,8 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       expect(container.textContent).toContain("Visible task");
       expect(container.textContent).toContain("Task unavailable");
     });
+    expect(container.textContent).not.toContain("Revoked secret task");
+    expect(container.textContent).not.toContain("ACME-SECRET");
     expect(container.textContent).not.toContain("Loading task…");
   });
 
