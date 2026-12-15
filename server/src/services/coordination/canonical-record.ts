@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
+  agents,
   companyMemberships,
   documents,
+  instanceUserRoles,
   issues,
   recordColumns,
   recordDatabasePermissions,
@@ -12,9 +14,11 @@ import {
   type CompanyRecordRow,
   type Db,
   type RecordColumnRow,
+  type RecordDatabaseRow,
   type RequirementRow,
 } from "@paperclipai/db";
 import {
+  AGENT_ROLES,
   inspectAndValidateCelExpression,
   type ApprovedRequirementSnapshot,
   type CanonicalRecordView,
@@ -26,8 +30,10 @@ import {
 import { badRequest, forbidden } from "../../errors.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import {
+  evaluateEffectivePermissions,
   toAuthorizationActorForRecords,
   type DbOrTx,
+  type EvaluableRecordDatabasePermission,
   type RecordServiceActor,
 } from "../records/common.js";
 
@@ -590,12 +596,9 @@ export function createSubjectDatabaseScopeGuard(params: {
   subjectDatabaseId: string;
 }) {
   const { tx, companyId, subjectDatabaseId } = params;
-  type DbMeta = { id: string; accessMode: string; createdByUserId: string | null };
+  type DbMeta = Pick<RecordDatabaseRow, "id" | "accessMode" | "createdByUserId">;
   const dbMetaCache = new Map<string, DbMeta | null>();
-  const permCache = new Map<
-    string,
-    Array<{ principalType: string; principalId: string; canRead: boolean }>
-  >();
+  const permCache = new Map<string, EvaluableRecordDatabasePermission[]>();
   const scopeDecisionCache = new Map<string, boolean>();
 
   const loadDbMeta = async (dbId: string): Promise<DbMeta | null> => {
@@ -614,7 +617,7 @@ export function createSubjectDatabaseScopeGuard(params: {
     return val;
   };
 
-  const loadPermissionRows = async (dbId: string) => {
+  const loadPermissionRows = async (dbId: string): Promise<EvaluableRecordDatabasePermission[]> => {
     const cached = permCache.get(dbId);
     if (cached) return cached;
     const rows = await tx
@@ -630,32 +633,29 @@ export function createSubjectDatabaseScopeGuard(params: {
           eq(recordDatabasePermissions.databaseId, dbId),
         ),
       );
-    permCache.set(dbId, rows);
-    return rows;
+    const evaluable: EvaluableRecordDatabasePermission[] = rows.map((r) => ({
+      ...r,
+      canCreate: false,
+      canUpdate: false,
+      canDelete: false,
+      canManageSchema: false,
+    }));
+    permCache.set(dbId, evaluable);
+    return evaluable;
   };
 
   const USER_ROLE_TOKENS = new Set(["user", "owner", "admin", "member", "viewer"]);
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   const canReadDatabase = async (targetDbId: string): Promise<boolean> => {
     if (targetDbId === subjectDatabaseId) return true;
     const cached = scopeDecisionCache.get(targetDbId);
     if (cached !== undefined) return cached;
-    const targetDb = await loadDbMeta(targetDbId);
-    if (!targetDb) {
-      scopeDecisionCache.set(targetDbId, false);
-      return false;
-    }
-    if (targetDb.accessMode !== "restricted") {
-      scopeDecisionCache.set(targetDbId, true);
-      return true;
-    }
-    const subjectDb = await loadDbMeta(subjectDatabaseId);
-    if (
-      !subjectDb ||
-      subjectDb.accessMode !== "restricted" ||
-      !subjectDb.createdByUserId ||
-      subjectDb.createdByUserId !== targetDb.createdByUserId
-    ) {
+    const [targetDb, subjectDb] = await Promise.all([
+      loadDbMeta(targetDbId),
+      loadDbMeta(subjectDatabaseId),
+    ]);
+    if (!targetDb || !subjectDb) {
       scopeDecisionCache.set(targetDbId, false);
       return false;
     }
@@ -663,64 +663,163 @@ export function createSubjectDatabaseScopeGuard(params: {
       loadPermissionRows(subjectDb.id),
       loadPermissionRows(targetDb.id),
     ]);
-    const subjectReadGrants = subjectPerms.filter((g) => g.canRead);
-    const targetDirectByKey = new Map(
-      targetPerms
-        .filter((g) => g.principalType === "user" || g.principalType === "agent")
-        .map((g) => [`${g.principalType}:${g.principalId}`, g.canRead]),
+    if (targetDb.accessMode === "company_open" && targetPerms.every((p) => p.canRead)) {
+      scopeDecisionCache.set(targetDbId, true);
+      return true;
+    }
+
+    const impliesRead = (actor: RecordServiceActor): boolean =>
+      !evaluateEffectivePermissions(actor, subjectDb, subjectPerms).read ||
+      evaluateEffectivePermissions(actor, targetDb, targetPerms).read;
+
+    const concreteUserSet = new Set<string>();
+    const concreteAgentSet = new Set<string>();
+    if (subjectDb.createdByUserId) concreteUserSet.add(subjectDb.createdByUserId);
+    if (targetDb.createdByUserId) concreteUserSet.add(targetDb.createdByUserId);
+    const customRoleTokens = new Set<string>();
+    for (const p of [...subjectPerms, ...targetPerms]) {
+      if (p.principalType === "user" && p.principalId) {
+        concreteUserSet.add(p.principalId);
+      } else if (p.principalType === "agent" && p.principalId) {
+        concreteAgentSet.add(p.principalId);
+      } else if (p.principalType === "role" && p.principalId) {
+        const tok = p.principalId.toLowerCase();
+        if (tok !== "*" && tok !== "user" && tok !== "agent") {
+          customRoleTokens.add(tok);
+        }
+      }
+    }
+
+    const concreteUserIds = [...concreteUserSet];
+    const concreteAgentIds = [...concreteAgentSet];
+    const uuidAgentIds = concreteAgentIds.filter((id) => UUID_RE.test(id));
+    const [membershipRows, adminRows, agentRows] = await Promise.all([
+      concreteUserIds.length > 0
+        ? tx
+            .select({
+              principalId: companyMemberships.principalId,
+              membershipRole: companyMemberships.membershipRole,
+            })
+            .from(companyMemberships)
+            .where(
+              and(
+                eq(companyMemberships.companyId, companyId),
+                eq(companyMemberships.principalType, "user"),
+                inArray(companyMemberships.principalId, concreteUserIds),
+                eq(companyMemberships.status, "active"),
+              ),
+            )
+        : Promise.resolve([]),
+      concreteUserIds.length > 0
+        ? tx
+            .select({ userId: instanceUserRoles.userId })
+            .from(instanceUserRoles)
+            .where(
+              and(
+                inArray(instanceUserRoles.userId, concreteUserIds),
+                eq(instanceUserRoles.role, "instance_admin"),
+              ),
+            )
+        : Promise.resolve([]),
+      uuidAgentIds.length > 0
+        ? tx
+            .select({ id: agents.id, role: agents.role })
+            .from(agents)
+            .where(and(eq(agents.companyId, companyId), inArray(agents.id, uuidAgentIds)))
+        : Promise.resolve([]),
+    ]);
+
+    const membershipByUser = new Map(
+      membershipRows.map((r) => [r.principalId, r.membershipRole?.toLowerCase() ?? undefined]),
     );
-    const targetReadRoles = new Set(
-      targetPerms
-        .filter((g) => g.canRead && g.principalType === "role")
-        .map((g) => g.principalId.toLowerCase()),
-    );
-    const targetHasDirectDenialForUser = targetPerms.some(
-      (g) => !g.canRead && g.principalType === "user" && g.principalId !== targetDb.createdByUserId,
-    );
-    const targetHasDirectDenialForAgent = targetPerms.some(
-      (g) => !g.canRead && g.principalType === "agent",
+    const adminUserIds = new Set(adminRows.map((r) => r.userId));
+    const roleByAgent = new Map(
+      agentRows.map((r) => [r.id, r.role?.toLowerCase() ?? undefined]),
     );
 
-    const ok = subjectReadGrants.every((sg) => {
-      if (sg.principalType === "user") {
-        if (sg.principalId === targetDb.createdByUserId) return true;
-        const direct = targetDirectByKey.get(`user:${sg.principalId}`);
-        if (direct !== undefined) return direct;
-        return targetReadRoles.has("*") || targetReadRoles.has("user");
+    for (const uid of concreteUserIds) {
+      const actor: RecordServiceActor = {
+        actorType: "user",
+        actorId: uid,
+        userId: uid,
+        agentId: null,
+        membershipRole: membershipByUser.get(uid),
+        isInstanceAdmin: adminUserIds.has(uid),
+        isLocalImplicit: false,
+      };
+      if (!impliesRead(actor)) {
+        scopeDecisionCache.set(targetDbId, false);
+        return false;
       }
-      if (sg.principalType === "agent") {
-        const direct = targetDirectByKey.get(`agent:${sg.principalId}`);
-        if (direct !== undefined) return direct;
-        return targetReadRoles.has("*") || targetReadRoles.has("agent");
+    }
+
+    for (const aid of concreteAgentIds) {
+      const actor: RecordServiceActor = {
+        actorType: "agent",
+        actorId: aid,
+        userId: null,
+        agentId: aid,
+        agentRole: roleByAgent.get(aid),
+        isInstanceAdmin: false,
+        isLocalImplicit: false,
+      };
+      if (!impliesRead(actor)) {
+        scopeDecisionCache.set(targetDbId, false);
+        return false;
       }
-      if (sg.principalType === "role") {
-        const token = sg.principalId.toLowerCase();
-        if (token === "*") {
-          return (
-            !targetHasDirectDenialForUser &&
-            !targetHasDirectDenialForAgent &&
-            targetReadRoles.has("*")
-          );
+    }
+
+    const userRoleCandidates: Array<string | undefined> = [
+      undefined,
+      "owner",
+      "admin",
+      "member",
+      "viewer",
+      "__unlisted_user_role__",
+      ...[...customRoleTokens].filter((t) => !AGENT_ROLES.includes(t as (typeof AGENT_ROLES)[number])),
+    ];
+    for (const isAdmin of [false, true]) {
+      for (const membershipRole of userRoleCandidates) {
+        const actor: RecordServiceActor = {
+          actorType: "user",
+          actorId: "__unlisted_user__",
+          userId: "__unlisted_user__",
+          agentId: null,
+          membershipRole,
+          isInstanceAdmin: isAdmin,
+          isLocalImplicit: false,
+        };
+        if (!impliesRead(actor)) {
+          scopeDecisionCache.set(targetDbId, false);
+          return false;
         }
-        if (USER_ROLE_TOKENS.has(token)) {
-          if (targetHasDirectDenialForUser) return false;
-          return (
-            targetReadRoles.has("*") ||
-            targetReadRoles.has("user") ||
-            targetReadRoles.has(token)
-          );
-        }
-        if (targetHasDirectDenialForAgent) return false;
-        return (
-          targetReadRoles.has("*") ||
-          targetReadRoles.has("agent") ||
-          targetReadRoles.has(token)
-        );
       }
-      return false;
-    });
-    scopeDecisionCache.set(targetDbId, ok);
-    return ok;
+    }
+
+    const agentRoleCandidates: Array<string | undefined> = [
+      undefined,
+      "__unlisted_agent_role__",
+      ...AGENT_ROLES,
+      ...[...customRoleTokens].filter((t) => !USER_ROLE_TOKENS.has(t)),
+    ];
+    for (const agentRole of agentRoleCandidates) {
+      const actor: RecordServiceActor = {
+        actorType: "agent",
+        actorId: "00000000-0000-0000-0000-000000000000",
+        userId: null,
+        agentId: "00000000-0000-0000-0000-000000000000",
+        agentRole,
+        isInstanceAdmin: false,
+        isLocalImplicit: false,
+      };
+      if (!impliesRead(actor)) {
+        scopeDecisionCache.set(targetDbId, false);
+        return false;
+      }
+    }
+
+    scopeDecisionCache.set(targetDbId, true);
+    return true;
   };
 
   const assertIssueReadableFromSubjectScope = async (issueId: string): Promise<void> => {
@@ -776,7 +875,7 @@ export function createSubjectDatabaseScopeGuard(params: {
         });
       };
       const pushAgent = (aid: string) => {
-        if (addedAgents.has(aid)) return;
+        if (!UUID_RE.test(aid) || addedAgents.has(aid)) return;
         addedAgents.add(aid);
         audienceActors.push({
           actorType: "agent",
@@ -800,6 +899,8 @@ export function createSubjectDatabaseScopeGuard(params: {
           const token = g.principalId.toLowerCase();
           if (token === "*") {
             audienceActors.push(genericViewer, genericAgent);
+          } else if (token === "owner") {
+            // Active company owners were already added above via activeOwners.
           } else if (USER_ROLE_TOKENS.has(token)) {
             audienceActors.push(genericViewer);
           } else {

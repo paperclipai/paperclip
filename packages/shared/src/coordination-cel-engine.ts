@@ -428,6 +428,14 @@ export function extractCelMemberChain(node: CelAstNode): string[] | null {
     const prefix = extractCelMemberChain(node.target);
     return prefix ? [...prefix, node.property] : null;
   }
+  if (
+    node.kind === "index" &&
+    node.index.kind === "literal" &&
+    typeof node.index.value === "string"
+  ) {
+    const prefix = extractCelMemberChain(node.target);
+    return prefix ? [...prefix, node.index.value] : null;
+  }
   return null;
 }
 
@@ -814,7 +822,7 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
   const relationKeys = new Set<string>();
   const propertyKeys = new Set<string>();
 
-  const walk = (current: CelAstNode, depth: number) => {
+  const walk = (current: CelAstNode, depth: number, parent: CelAstNode | null) => {
     nodeCount += 1;
     if (depth > maxDepth) maxDepth = depth;
     if (depth > MAX_COORDINATION_CEL_AST_DEPTH) {
@@ -826,6 +834,42 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
       throw new CoordinationCelValidationError(
         `CEL expression exceeds maximum AST node count of ${MAX_COORDINATION_CEL_AST_NODES}`,
       );
+    }
+
+    if (current.kind === "id" && current.name === "rel") {
+      const usedAsStaticTarget =
+        parent !== null &&
+        ((parent.kind === "member" && parent.target === current) ||
+          (parent.kind === "index" && parent.target === current));
+      if (!usedAsStaticTarget) {
+        throw new CoordinationCelValidationError(
+          "Direct access to 'rel' map is not supported; access a named relation such as rel.items",
+        );
+      }
+    }
+
+    if (current.kind === "index") {
+      const targetChain = extractCelMemberChain(current.target);
+      if (targetChain) {
+        const isRootBinding =
+          targetChain.length === 1 &&
+          (targetChain[0] === "rel" ||
+            targetChain[0] === "r" ||
+            targetChain[0] === "self" ||
+            targetChain[0] === "record");
+        const isPropsBinding =
+          targetChain.length === 2 &&
+          (targetChain[0] === "r" || targetChain[0] === "self" || targetChain[0] === "record") &&
+          targetChain[1] === "props";
+        if (
+          (isRootBinding || isPropsBinding) &&
+          !(current.index.kind === "literal" && typeof current.index.value === "string")
+        ) {
+          throw new CoordinationCelValidationError(
+            "Dynamic relation or property indexing is not supported; use a static string key",
+          );
+        }
+      }
     }
 
     if (current.kind === "call" && !SUPPORTED_CEL_GLOBAL_FNS.has(current.fn)) {
@@ -858,11 +902,11 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
     }
 
     for (const child of collectCelChildNodes(current)) {
-      walk(child, depth + 1);
+      walk(child, depth + 1, current);
     }
   };
 
-  walk(ast, 1);
+  walk(ast, 1, null);
 
   return {
     depth: maxDepth,

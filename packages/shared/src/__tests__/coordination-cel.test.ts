@@ -365,5 +365,21 @@ describe("coordination CEL & predicate engine", () => {
     expect(segmentsToPlainText(compound.structuredRule.gateLine)).toContain("not");
     expect(segmentsToPlainText(compound.structuredRule.gateLine)).toContain("Draft");
     expect(segmentsToPlainText(compound.structuredRule.gateLine)).toContain("Marquee");
+
+    // Static bracket relation/property access is extracted identically to dot access, while dynamic or bare rel is rejected
+    const bracketInspected = inspectAndValidateCelExpression(
+      'rel["assets"].all(a, a.props.statusGroup == "done") && r.props["tier"] == "marquee"',
+    );
+    expect(bracketInspected.referencedRelationKeys).toEqual(["assets"]);
+    expect(bracketInspected.referencedPropertyKeys).toEqual(["tier"]);
+    expect(() => inspectAndValidateCelExpression("rel[dynamicKey].size() > 0")).toThrow(
+      CoordinationCelValidationError,
+    );
+    expect(() => inspectAndValidateCelExpression("r.props[dynamicKey] == 1")).toThrow(
+      CoordinationCelValidationError,
+    );
+    expect(() => inspectAndValidateCelExpression("size(rel) > 0")).toThrow(
+      CoordinationCelValidationError,
+    );
   });
 });

@@ -1871,6 +1871,124 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .expect(200);
     expect(recBReqs.body.requirements[0].outcome).toBe("met");
 
+    // 17e. Bracket relation syntax `rel["assets"].all(...)` loads linked records and evaluates unmet
+    // when a linked asset does not satisfy the predicate!
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recB.body.record.id}/relations`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ column: "assets", targetRecords: [openProbeRec.body.record.id] })
+      .expect(200);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: recB.body.record.id,
+        key: "bracket_rel_check",
+        title: "Bracket relation check",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "record",
+          recordId: "self",
+          cel: 'rel["assets"].all(a, a.title == "Approved Asset")',
+        },
+      })
+      .expect(201);
+    const recBBracketReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${recB.body.record.id}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    const bracketReq = recBBracketReqs.body.requirements.find(
+      (r: { requirement: { key: string } }) => r.requirement.key === "bracket_rel_check",
+    );
+    expect(bracketReq?.outcome).toBe("unmet");
+
+    // 17f. Two restricted databases sharing identical `role:agent` read grants AND identical direct
+    // read denials (`canRead: false` for unprivAgentId) pass cross-database scope comparison!
+    const matchedPermGrants = [
+      {
+        principalType: "role",
+        principalId: "agent",
+        canRead: true,
+        canCreate: false,
+        canUpdate: false,
+        canDelete: false,
+        canManageSchema: false,
+      },
+      {
+        principalType: "agent",
+        principalId: unprivAgent!.id,
+        canRead: false,
+        canCreate: false,
+        canUpdate: false,
+        canDelete: false,
+        canManageSchema: false,
+      },
+    ];
+    const matchedSubjDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/matched-restricted-subj",
+        name: "Matched Restricted Subject",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    const matchedTgtDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/matched-restricted-tgt",
+        name: "Matched Restricted Target",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${matchedSubjDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "restricted", permissions: matchedPermGrants })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${matchedTgtDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "restricted", permissions: matchedPermGrants })
+      .expect(200);
+    const matchedSubjRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${matchedSubjDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "ms-1", title: "Matched Subject" })
+      .expect(201);
+    const matchedTgtRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${matchedTgtDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "mt-1", title: "Matched Target Ready" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: matchedSubjRec.body.record.id,
+        key: "matched_denial_cross_db",
+        title: "Cross-DB with matching denial",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "record",
+          recordId: matchedTgtRec.body.record.id,
+          cel: 'r.title == "Matched Target Ready"',
+        },
+      })
+      .expect(201);
+    const matchedReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${matchedSubjRec.body.record.id}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(matchedReqs.body.requirements[0].outcome).toBe("met");
+
     // 18. Shared responsibility edits & deletes honor responsibility_permissions when enableRecords === true
     const privateOwnerResp = await request(app)
       .post(`/api/companies/${companyId}/responsibilities`)
