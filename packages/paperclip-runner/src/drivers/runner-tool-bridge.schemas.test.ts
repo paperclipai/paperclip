@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { startRunnerToolBridge, type RunnerToolBridge } from "./runner-tool-bridge.js";
 
 type FixtureCase = { name: string; accepted: boolean; schema: Record<string, unknown>; valid?: unknown[]; invalid?: unknown[] };
@@ -61,4 +61,91 @@ it("refuses a Paperclip-owned private tool whose schema cannot compile", async (
     privateTools: [{ name: "__paperclip_permission", inputSchema: { type: "object", properties: { a: { type: "text" } } } }],
     handler: async () => ({ ok: true }),
   })).rejects.toThrow("has an invalid input schema");
+});
+
+it("caches pre-serialized tools/list payloads and isolates caller schema mutations across bridges", async () => {
+  const mutableSchema: Record<string, unknown> = {
+    type: "object",
+    title: "MutableCallerSchema",
+    description: "Original description",
+    properties: {
+      id: { type: "string", pattern: "^[a-z0-9-]+$", description: "Identifier" },
+    },
+    required: ["id"],
+    additionalProperties: false,
+  };
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: [{ name: "custom_lookup", description: "Lookup item", inputSchema: mutableSchema }],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(bridge);
+
+  mutableSchema.title = "MutatedAfterStart";
+  (mutableSchema.properties as Record<string, unknown>).injected = { type: "string" };
+
+  const stringifySpy = vi.spyOn(JSON, "stringify");
+  try {
+    const first = await rpc(bridge, { id: 1, method: "tools/list" });
+    const second = await rpc(bridge, { id: "req-2", method: "tools/list" });
+    const third = await rpc(bridge, { id: null, method: "tools/list" });
+
+    expect(first.result.tools).toEqual(second.result.tools);
+    expect(second.result.tools).toEqual(third.result.tools);
+    const custom = first.result.tools!.find((tool) => tool.name === "custom_lookup") as
+      | { name: string; inputSchema: Record<string, unknown> }
+      | undefined;
+    expect(custom).toBeDefined();
+    expect(custom!.inputSchema.title).not.toBe("MutatedAfterStart");
+    expect((custom!.inputSchema.properties as Record<string, unknown>).injected).toBeUndefined();
+
+    const fullToolsStringifies = stringifySpy.mock.calls.filter(
+      ([value]) => Array.isArray(value) && value.some((item) => item && typeof item === "object" && (item as { name?: unknown }).name === "custom_lookup"),
+    );
+    expect(fullToolsStringifies).toHaveLength(1);
+  } finally {
+    stringifySpy.mockRestore();
+  }
+
+  expect((await rpc(bridge, { id: 10, method: "tools/call", params: { name: "custom_lookup", arguments: { id: "abc-1", injected: "bad" } } })).result.isError).toBe(true);
+  expect((await rpc(bridge, { id: 11, method: "tools/call", params: { name: "custom_lookup", arguments: { id: "abc-1" } } })).result.isError).not.toBe(true);
+});
+
+it("keys cached served schemas by dialect and compaction options", async () => {
+  const schema = {
+    type: "object",
+    title: "SharedDialectSchema",
+    description: "Long description text",
+    properties: {
+      code: { type: "string", pattern: "^(?!bad)[a-z]+$", description: "Code field" },
+    },
+    required: ["code"],
+    additionalProperties: false,
+  };
+  const compactBridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: [{ name: "shared_tool", description: "Tool desc", inputSchema: schema }],
+    handler: async () => ({ ok: true }),
+  });
+  const fullBridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    compactToolSchemas: false,
+    tools: [{ name: "shared_tool", description: "Tool desc", inputSchema: schema }],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(compactBridge, fullBridge);
+
+  const compactTool = (await rpc(compactBridge, { id: 1, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
+    | { inputSchema: { properties: { code: { pattern?: string; description?: string } } } }
+    | undefined;
+  const fullTool = (await rpc(fullBridge, { id: 2, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
+    | { inputSchema: { properties: { code: { pattern?: string; description?: string } } } }
+    | undefined;
+  expect(compactTool!.inputSchema.properties.code.pattern).toBeUndefined();
+  expect(fullTool!.inputSchema.properties.code.pattern).toBe("^(?!bad)[a-z]+$");
+  expect(fullTool!.inputSchema.properties.code.description).toBe("Code field");
 });
