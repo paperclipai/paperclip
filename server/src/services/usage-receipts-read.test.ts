@@ -149,9 +149,13 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
     });
     await lockHeld;
     try {
-      let persisted = false;
-      const persisting = persistUsageReceipt(db, f.receipt(1)).then(() => { persisted = true; });
-      await vi.waitFor(() => expect(persisted).toBe(true), { timeout: 3_000 });
+      const outcome: { settled: boolean; error?: unknown } = { settled: false };
+      const persisting = persistUsageReceipt(db, f.receipt(1)).then(
+        () => { outcome.settled = true; },
+        (error: unknown) => { outcome.settled = true; outcome.error = error; },
+      );
+      await vi.waitFor(() => expect(outcome.settled).toBe(true), { timeout: 3_000 });
+      expect(outcome.error).toBeUndefined();
       await persisting;
       const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
       expect(stored.usageJson).toMatchObject({ preserved: "receipt metadata", accountingReceiptSequence: 1 });
