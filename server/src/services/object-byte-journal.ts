@@ -657,10 +657,9 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     signal?: AbortSignal;
   }) {
     if (current?.head.deleted) throw new ObjectJournalConflictError();
-    if (qualifiedProviders.has(provider)) {
-      await input.assertAuthority();
-    } else {
-      await input.assertAuthority();
+    const alreadyQualified = qualifiedProviders.has(provider);
+    await input.assertAuthority();
+    if (!alreadyQualified) {
       await qualifyConditionalWrites(provider, prefix, input.signal);
       await input.assertAuthority();
     }

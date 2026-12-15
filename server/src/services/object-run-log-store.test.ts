@@ -734,4 +734,47 @@ describe("S3 run log store", () => {
     expect(content).toContain("再開");
     await store.finalize(recovered, { computeDigest: false });
   });
+  it("rejects without publishing a head when writer authority is revoked during qualification", async () => {
+    const m = memory();
+    let authorityCalls = 0;
+    const store = createObjectRunLogStore({
+      provider: m.provider,
+      keyPrefix: "logs",
+      assertWriterAuthority: async () => {
+        authorityCalls += 1;
+        if (authorityCalls === 2) throw new Error("authority revoked during qualification");
+      },
+    });
+
+    await expect(store.begin({ ...input, runId: "revoked-qual-run", newRun: true })).rejects.toThrow(
+      "authority revoked during qualification",
+    );
+    expect(authorityCalls).toBe(2);
+    expect(
+      await m.provider.headObject({
+        objectKey: `logs/segments-v1/${input.companyId}/${input.agentId}/revoked-qual-run/head.json`,
+      }),
+    ).toMatchObject({ exists: false });
+  });
+  it("rejects newRun against a deleted tombstone without overwriting it", async () => {
+    const m = memory();
+    const store = createObjectRunLogStore({
+      provider: m.provider,
+      keyPrefix: "logs",
+      assertWriterAuthority: async () => undefined,
+    });
+
+    const first = await store.begin({ ...input, runId: "deleted-tombstone-run", newRun: true });
+    await store.append(first, event(1));
+    await store.finalize(first, { computeDigest: false });
+    await store.remove!(first);
+
+    await expect(store.begin({ ...input, runId: "deleted-tombstone-run", newRun: true })).rejects.toThrow();
+    const head = await m.provider.getObject({
+      objectKey: `logs/segments-v1/${first.logRef}/head.json`,
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of head.stream) chunks.push(Buffer.from(chunk));
+    expect(JSON.parse(Buffer.concat(chunks).toString("utf8"))).toMatchObject({ deleted: true });
+  });
 });
