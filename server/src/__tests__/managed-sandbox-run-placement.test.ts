@@ -73,6 +73,17 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
         .toMatchObject({ kind: "remote", transport: "sandbox" });
     }, 30_000);
 
+  it.each([
+    [{ provider: "some_unlisted_provider" }],
+    [{ provider: "acpx", acpxAgent: "some_unlisted_agent" }],
+    [{ provider: "headless" }],
+    [{}],
+  ])(
+    "runs a Paperclip Runner whose provider is not in the telemetry list (the \"other\" bucket) on a managed sandbox: %o", async (config) => {
+      expect((await prepare("paperclip_runner", "sandbox", true, config)).executionTarget)
+        .toMatchObject({ kind: "remote", transport: "sandbox" });
+    }, 30_000);
+
   it.each([...HOST.map((adapter) => [adapter, "sandbox"] as const), ["process", "computer"] as const, ["claude_local", "computer"] as const])(
     "refuses %s, which would start a host process, on a managed %s", async (adapter, kind) => {
       await expect(prepare(adapter, kind)).rejects.toMatchObject(REFUSED);
