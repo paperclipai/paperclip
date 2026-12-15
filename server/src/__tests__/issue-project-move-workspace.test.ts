@@ -6,7 +6,6 @@ import {
   companies,
   companyMemberships,
   createDb,
-  applyPendingMigrations,
   executionWorkspaces,
   heartbeatRuns,
   instanceSettings,
@@ -23,23 +22,17 @@ import { issueService } from "../services/issues.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { assertTaskWorkspaceExecutionAccess } from "../services/task-workspace-access.js";
 import { preparePluginWorkspace } from "../services/plugin-workspaces.js";
-import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-
-const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_PROJECT_MOVE_TEST_DATABASE_URL");
 
 describe("project move workspace reconciliation", () => {
   let pg: EmbeddedPostgresTestDatabase;
   let db: Db;
 
   beforeAll(async () => {
-    if (externalDatabaseUrl) await applyPendingMigrations(externalDatabaseUrl);
-    pg = externalDatabaseUrl ? { connectionString: externalDatabaseUrl, cleanup: async () => {} }
-      : await startEmbeddedPostgresTestDatabase("paperclip-issue-project-move-");
+    pg = await startEmbeddedPostgresTestDatabase("paperclip-issue-project-move-");
     db = createDb(pg.connectionString);
   }, 60_000);
 
   afterAll(async () => {
-    await db?.$client.end();
     await pg?.cleanup();
   }, 30_000);
 
