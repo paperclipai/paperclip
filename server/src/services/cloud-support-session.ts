@@ -1,9 +1,9 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { runIdentityContexts, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, runIdentityContexts, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { googleConnectionIdsSql } from "./tool-access/connections/google-technical-information.js";
-import { runsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
+import { runsThatUsedGoogleWorkspace, sessionRunsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 
 /**
  * A Paperclip staff member can enter a Cloud workspace as its owner through
@@ -136,6 +136,21 @@ export async function withoutGoogleRowsForSupportSession<T>(
   });
 }
 
+/**
+ * Support can see that Google is connected, never Google's own words about the
+ * owner's account. An agent in support work reads the same limited rows.
+ */
+export async function withoutGoogleConnectionErrorsForSupportSession<T extends { id: string; healthMessage?: string | null; lastError?: string | null }>(
+  db: Pick<Db, "select">,
+  actor: ActorLike,
+  companyId: string,
+  connections: T[],
+): Promise<T[]> {
+  if (!isCloudSupportSession(actor)) return connections;
+  const google = await googleConnectionIdsAmong(db, companyId, connections.map(connection => connection.id));
+  return connections.map(connection => google.has(connection.id) ? { ...connection, healthMessage: null, lastError: null } : connection);
+}
+
 /** Refuses a support session a run's transcript, log or events when the run used Google Workspace. */
 export async function assertSupportSessionMayReadRun(
   db: Pick<Db, "select">,
@@ -155,12 +170,37 @@ export async function runsHiddenFromSupportSession(
   runIds: readonly (string | null | undefined)[],
 ): Promise<Set<string>> {
   if (!isCloudSupportSession(actor)) return new Set();
-  const used = await runsThatUsedGoogleWorkspace(db, companyId, [...new Set(runIds.filter((id): id is string => Boolean(id)))]);
+  return runsHoldingGoogleData(db, companyId, runIds);
+}
+
+/** The runs whose content can hold Google data. */
+export async function runsHoldingGoogleData(
+  db: Pick<Db, "select">,
+  companyId: string,
+  runIds: readonly (string | null | undefined)[],
+): Promise<Set<string>> {
+  return withoutSupportOnlyRuns(db, companyId,
+    await runsThatUsedGoogleWorkspace(db, companyId, [...new Set(runIds.filter((id): id is string => Boolean(id)))]));
+}
+
+/** Whether a provider session can remember Google data. */
+export async function sessionHoldsGoogleData(...args: Parameters<typeof sessionRunsThatUsedGoogleWorkspace>): Promise<boolean> {
+  const [db, input] = args;
+  return (await withoutSupportOnlyRuns(db, input.companyId, await sessionRunsThatUsedGoogleWorkspace(db, input))).size > 0;
+}
+
+/**
+ * Support work is refused Google from its first turn, but its refused calls are
+ * recorded too. Only a run that was support work for its whole life is free of
+ * Google data: an owner's run that support later answered is not, and neither
+ * is one that was handed the result of a reviewed call.
+ */
+async function withoutSupportOnlyRuns(db: Pick<Db, "select">, companyId: string, used: Set<string>): Promise<Set<string>> {
   if (used.size === 0) return used;
-  // Support work was refused Google from its first turn. Its refused calls are
-  // recorded too, and support still has to be able to read why they failed.
   const refused = await db.select({ runId: runIdentityContexts.runId }).from(runIdentityContexts)
-    .where(and(eq(runIdentityContexts.companyId, companyId), inArray(runIdentityContexts.runId, [...used])))
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, runIdentityContexts.runId))
+    .where(and(eq(runIdentityContexts.companyId, companyId), inArray(runIdentityContexts.runId, [...used]),
+      sql`${heartbeatRuns.contextSnapshot} -> 'toolActionRequestIds' is null`))
     .groupBy(runIdentityContexts.runId).having(sql`bool_and(${runIdentityContexts.supportSession})`);
   for (const { runId } of refused) used.delete(runId);
   return used;

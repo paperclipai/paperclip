@@ -53,6 +53,7 @@
   "originIssueId": null,
   "originIdentityContextId": null,
   "continuationIdentityContextId": null,
+  "supportSession": false,
   "originFingerprint": "default",
   "requestDepth": 0,
   "billingCode": null,

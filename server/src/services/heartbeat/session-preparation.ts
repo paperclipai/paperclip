@@ -20,7 +20,7 @@ import {
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
-import { sessionUsedGoogleWorkspace } from "../tool-access/connections/google-content-retention.js";
+import { sessionHoldsGoogleData } from "../cloud-support-session.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -209,7 +209,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // never continues one that used the workspace's Google data.
   const supportSession = context.supportSession === true;
   const hiddenSession = supportSession && (taskSession != null || explicitResumeSessionParams != null || explicitResumeSessionDisplayId != null)
-    && await sessionUsedGoogleWorkspace(db, { companyId: agent.companyId, agentId: agent.id, runId: taskSession?.lastRunId ?? run.id,
+    && await sessionHoldsGoogleData(db, { companyId: agent.companyId, agentId: agent.id, runId: taskSession?.lastRunId ?? run.id,
       sessionIds: [taskSessionId, taskSession?.sessionDisplayId ?? null, explicitResumeSessionDisplayId ?? null,
         readNonEmptyString(explicitResumeSessionParams?.sessionId)] });
   const resetTaskSession = hiddenSession ||

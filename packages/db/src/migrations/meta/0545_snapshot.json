@@ -1,5 +1,5 @@
 {
-  "id": "44c50056-853f-4a62-b277-2d956c75d708",
+  "id": "a34faba7-8857-4b93-8caf-2523fe1b8506",
   "prevId": "a265750b-7f0f-4e3a-ab2a-aa4a0328d2c6",
   "version": "7",
   "dialect": "postgresql",
@@ -37035,6 +37035,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "support_session": {
+          "name": "support_session",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "last_run_at": {
           "name": "last_run_at",
           "type": "timestamp with time zone",
@@ -46162,6 +46169,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "support_session": {
+          "name": "support_session",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         },
         "status": {
           "name": "status",
@@ -60072,6 +60086,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "support_session_parts": {
+          "name": "support_session_parts",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
         },
         "restored_from_revision_id": {
           "name": "restored_from_revision_id",

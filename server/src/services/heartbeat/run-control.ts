@@ -1,3 +1,4 @@
+import { originMarker, originOf } from "@paperclipai/db/work-origin";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -914,7 +915,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             responsibleUserId: actorId }
         : withQueuedCommentIdsInRunContext({
             issueId, triggeredBy: "board", actorId, responsibleUserId: actorId,
-            ...(parseObject(payload._paperclipWakeContext).supportSession === true ? { supportSession: true } : {}),
+            ...originMarker(originOf(payload._paperclipWakeContext)),
           }, commentIds),
       requestedByActorType: "user", requestedByActorId: actorId,
       ...(interrupted ? { queuedCommentInterruptId: queueId } : { queuedCommentRequestId: queueId }),

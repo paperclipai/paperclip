@@ -12,7 +12,7 @@ import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { issueComments } from "./issue_comments.js";
 import { issues } from "./issues.js";
-import { inSupportSessionScope } from "../support-session-scope.js";
+import { inSupportSessionScope } from "../work-origin.js";
 
 export const issueThreadInteractions = pgTable(
   "issue_thread_interactions",

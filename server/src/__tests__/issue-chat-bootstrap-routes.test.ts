@@ -158,7 +158,7 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const task = await seedTask(f.companyId, { userId: f.userId });
     await ctx.db.update(heartbeatRuns).set({ nextAction: "Reply to the bank" }).where(eq(heartbeatRuns.id, task.runId));
     await ctx.db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: task.agentId, agentId: task.agentId, runId: task.runId,
-      action: "tool_gateway.call_allowed", entityType: "issue", entityId: task.issueId, issueId: task.issueId, details: { argumentsSummary: "Reply to the bank" } });
+      action: "tool_gateway.call_allowed", entityType: "issue", entityId: task.issueId, details: { argumentsSummary: "Reply to the bank" } });
     googleRunIds.add(task.runId);
     try {
       const support = app({ ...f.actor, source: "cloud_tenant", supportSession: true } as Express.Request["actor"]);

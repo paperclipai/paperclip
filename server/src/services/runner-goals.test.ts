@@ -9,7 +9,10 @@ import {
   createDb,
   heartbeatRuns,
   issues,
+  runIdentityContexts,
 } from "@paperclipai/db";
+import { runInOriginScope } from "@paperclipai/db/work-origin";
+import { runOrigin } from "./run-identity.js";
 
 import {
   getEmbeddedPostgresTestSupport,
@@ -126,6 +129,23 @@ describeEmbeddedPostgres("runner goal service", () => {
       ...binding, adapterType: "paperclip_runner",
     }, requestId, "duplicate_failure")).toBeNull();
     expect((await service.projection(binding.companyId, binding.issueId))?.revision).toBe(failed?.revision);
+  });
+
+  it.each([true, false])("gives the live run the origin of the person who changes its goal (support session: %s)", async (support) => {
+    const binding = await seed();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: binding.companyId, agentId: binding.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: binding.issueId, contextSnapshot: { issueId: binding.issueId } }).returning();
+    const [identity] = await db.insert(runIdentityContexts).values({ companyId: binding.companyId, runId: run!.id, revision: 1,
+      cause: "dispatch", correlationId: "dispatch", acceptedAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: identity!.id }).where(eq(heartbeatRuns.id, run!.id));
+    const atDelivery: boolean[] = [];
+    const service = runnerGoalService(db, { queueLiveCommand: () => null, dispatchLiveControl: () => ({ runId: run!.id,
+      completion: runOrigin(db, { companyId: binding.companyId, runId: run!.id }).then((value) => { atDelivery.push(value === "support_session"); }) }) });
+    await runInOriginScope(support ? "support_session" : "ordinary", () => service.act(binding.companyId, binding.issueId, { requestId: randomUUID(), agentId: binding.agentId,
+      expectedRevision: 0, action: "create", objective: "Summarize the inbox" }));
+    await vi.waitFor(() => expect(atDelivery).toEqual([support]));
+    const [task] = await db.select().from(issues).where(eq(issues.id, binding.issueId));
+    expect(task!.supportSession).toBe(support);
   });
 
   it("enforces revisions, correlates acknowledgements, and fences cleared goals", async () => {

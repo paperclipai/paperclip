@@ -13,7 +13,7 @@ import { issues } from "./issues.js";
 import { agents } from "./agents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { authUsers } from "./auth.js";
-import { inSupportSessionScope } from "../support-session-scope.js";
+import { inSupportSessionScope } from "../work-origin.js";
 
 export const issueComments = pgTable(
   "issue_comments",

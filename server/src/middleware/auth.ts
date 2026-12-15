@@ -1,4 +1,4 @@
-import { runInOriginScope } from "@paperclipai/db/support-session-scope";
+import { originOf, runInOriginScope } from "@paperclipai/db/work-origin";
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
@@ -653,7 +653,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       finish();
     }
     // Everything the request saves or starts records its support-session origin.
-    if (continueRequest) runInOriginScope(req.actor?.supportSession === true, continueRequest);
+    if (continueRequest) runInOriginScope(originOf(req.actor), continueRequest);
   };
 }
 

@@ -18,10 +18,10 @@ const owner = { type: "board", source: "cloud_tenant" };
 
 /** A select chain that answers with the given Google connection ids, or with the runs that were support work throughout. */
 function fakeDb(googleIds: string[], supportRunIds: string[] = []) {
-  const select = vi.fn(() => ({ from: () => ({ where: () => Object.assign(
-    Promise.resolve(googleIds.map((id) => ({ id }))),
-    { groupBy: () => ({ having: async () => supportRunIds.map((runId) => ({ runId })) }) },
-  ) }) }));
+  const select = vi.fn(() => ({ from: () => ({
+    where: async () => googleIds.map((id) => ({ id })),
+    innerJoin: () => ({ where: () => ({ groupBy: () => ({ having: async () => supportRunIds.map((runId) => ({ runId })) }) }) }),
+  }) }));
   return { db: { select } as unknown as Pick<Db, "select">, select };
 }
 

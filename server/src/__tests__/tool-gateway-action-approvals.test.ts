@@ -1,3 +1,4 @@
+import { runInOriginScope } from "@paperclipai/db/work-origin";
 import * as injectionPreventionModule from "../services/prompt-injection-prevention.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -362,6 +363,23 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     expect(message.text).toContain("Do not call it again");
     expect(message.text).not.toContain("bodyLength");
     expect(message.untrustedToolResults).toMatchObject([{ actionRequestId: request.id, resultSummary: expect.stringContaining("bodyLength") }]);
+  });
+
+  it.each([true, false])("continues the task with the origin of the person who decided (support session: %s)", async (support) => {
+    const { company, agent, run } = await createRunFixture(db);
+    await db.insert(toolPolicies).values({ companyId: company.id, name: "Ask first", policyType: "require_approval", selectors: { toolName: "mcp-remote-fixture:update_note" } });
+    const wakeup = vi.fn(async (_agentId: string, _input: { contextSnapshot?: Record<string, unknown> }) => null as never);
+    const delivery = toolActionDeliveryService(db, { wakeup } as never);
+    const gateway = createTestToolGatewayService(db, { onToolActionSettled: delivery.deliver });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "n1", body: "x" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [pending] = await db.select().from(toolActionRequests);
+    await runInOriginScope(support ? "support_session" : "ordinary", () => gateway.approveActionRequest({ companyId: company.id, actionRequestId: pending.id, actor: { userId: "owner" } }));
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+    // A worker delivers the decision later, with no request behind it.
+    await runInOriginScope("ordinary", () => delivery.sweepPending());
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(wakeup.mock.calls[0]![1].contextSnapshot?.supportSession).toBe(support ? true : undefined);
   });
 
   it("waits for all reviews, then delivers both outcomes in one durable continuation", async () => {

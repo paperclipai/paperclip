@@ -22,7 +22,7 @@ import { heartbeatRuns } from "./heartbeat_runs.js";
 import { projectWorkspaces } from "./project_workspaces.js";
 import { executionWorkspaces } from "./execution_workspaces.js";
 import { channels } from "./channels.js";
-import { inSupportSessionScope } from "../support-session-scope.js";
+import { inSupportSessionScope } from "../work-origin.js";
 import type { IssueReviewPolicy, IssueScope, IssueUnblockDescriptor, SchemaBlock, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
 
 export const issues = pgTable(

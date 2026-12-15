@@ -90,7 +90,7 @@ import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type 
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { enqueueWake } from "./status-decision-committer.js";
-import { markSupportSessionScope, runInOriginScope } from "@paperclipai/db/support-session-scope";
+import { runInOriginScope } from "@paperclipai/db/work-origin";
 import type { Db } from "@paperclipai/db";
 import {
   authUsers,
@@ -125,7 +125,7 @@ import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
-import { captureRunIdentity } from "../run-identity.js";
+import { captureRunIdentity, runOrigin } from "../run-identity.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
@@ -716,12 +716,11 @@ export class PaperclipRunnerToolAuthority {
   }): Promise<unknown> {
     // The connection that delivers a call can outlive or predate its run, so
     // each call takes its origin from the run it is bound to.
-    return runInOriginScope(false, () => this.#execute(call));
+    return runInOriginScope(await runOrigin(this.db, this.binding), () => this.#execute(call));
   }
 
   async #identityContextId(): Promise<string | null> {
     const { context } = await captureRunIdentity(this.db, this.binding, { readScope: "identity" });
-    if (context?.supportSession) markSupportSessionScope();
     return context?.id ?? null;
   }
 
@@ -2438,7 +2437,6 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    if (row.run.contextSnapshot?.supportSession === true) markSupportSessionScope();
     const [company] = await this.db.select().from(companies).where(eq(companies.id, this.binding.companyId));
     if (company?.status !== "active"
       // The running run was admitted already. A temporary accounting hold

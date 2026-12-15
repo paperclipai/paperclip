@@ -1,3 +1,4 @@
+import { inSupportSessionScope, originOf, runInOriginScope, savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -826,6 +827,10 @@ async function updateIssueWatchdogRow(
       watchdogAgentId: input.agentId,
       instructions: normalizeInstructions(input.instructions),
       status: "active",
+      // A person who keeps a support session's instructions, and changes only
+      // who checks, has not replaced them.
+      ...savedInstructionOrigin(input.actor?.userId,
+        !existing.instructions || normalizeInstructions(input.instructions) !== existing.instructions),
       updatedByAgentId: input.actor?.agentId ?? null,
       updatedByUserId: input.actor?.userId ?? null,
       updatedByRunId: input.actor?.runId ?? null,
@@ -1652,7 +1657,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
 
   async function evaluateWatchdogSafely(row: IssueWatchdogRow, opts: Parameters<typeof evaluateWatchdog>[1] = {}) {
     try {
-      return await evaluateWatchdog(row, opts);
+      return await runInOriginScope(inSupportSessionScope() ? "support_session" : originOf(row), () => evaluateWatchdog(row, opts));
     } catch (err) {
       logger.error({
         err,

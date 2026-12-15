@@ -1,4 +1,4 @@
-import { runInOriginScope } from "@paperclipai/db/support-session-scope";
+import { currentOrigin, runInOriginScope, type WorkOrigin } from "@paperclipai/db/work-origin";
 import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
@@ -568,6 +568,7 @@ interface ActiveInvocation {
   startupContextId?: string;
   providerSpanBudget: {remaining:number};
   scope: PluginInvocationScope;
+  origin: WorkOrigin;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -1333,7 +1334,7 @@ export function createPluginWorkerHandle(
       scope,
       ...(traceparent ? { traceparent } : {}),
     };
-    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256} };
+    const entry: ActiveInvocation = { scope, origin: currentOrigin(), traceparent, providerSpanBudget:{remaining:256} };
     if (ttlMs !== undefined) {
       entry.timer = setTimeout(() => {
         activeInvocations.delete(invocation.id);
@@ -2947,7 +2948,12 @@ export function createPluginWorkerHandle(
       });
       const source = context.invocationScope?.agentOrigin;
       const origin = source && context.invocationScope ? { ...source, companyId: context.invocationScope.companyId } : undefined;
-      const result = await withPluginInteractionOrigin(origin, () => handler(request.params, context));
+      // The worker serves everyone. What it does for one caller records that
+      // caller's origin; a call of its own records ordinary work.
+      const invocation = activeInvocations.get(readNonEmptyString(
+        (request as { paperclipInvocationId?: unknown }).paperclipInvocationId) ?? "");
+      const result = await runInOriginScope(invocation?.origin ?? "ordinary", () =>
+        withPluginInteractionOrigin(origin, () => handler(request.params, context)));
       sendMessage({
         jsonrpc: JSONRPC_VERSION,
         id: request.id,
@@ -3115,7 +3121,7 @@ export function createPluginWorkerHandle(
     };
 
     // A worker serves every caller, so it never keeps the origin of the request that started it.
-    const child = runInOriginScope(false, () => fork(options.entrypointPath, [], {
+    const child = runInOriginScope("ordinary", () => fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
       execArgv: options.execArgv ?? [],
       env: workerEnv,

@@ -1,3 +1,4 @@
+import { canJoin, originMarker, originOf } from "@paperclipai/db/work-origin";
 import {
   and,
   asc,
@@ -186,10 +187,12 @@ export function toolActionDeliveryService(
       if (!readyOutcomes.length) return false;
       // A task can have reviews from different external conversations. Never
       // combine their results into a wake that would publish to only one origin.
+      // The same holds for a support session's decisions and everyone else's.
       const sourceOutcome = readyOutcomes.find((row) => row.request.id === source.actionRequestId);
       if (!sourceOutcome) return false;
       const outcomes = readyOutcomes.filter(
-        (row) => row.invocation.runId === sourceOutcome.invocation.runId,
+        (row) => row.invocation.runId === sourceOutcome.invocation.runId
+          && canJoin(originOf(sourceOutcome.interaction), originOf(row.interaction)),
       );
       const sourceRunIds = outcomes.flatMap((row) =>
         row.invocation.runId ? [row.invocation.runId] : [],
@@ -279,6 +282,7 @@ export function toolActionDeliveryService(
           interactionKind: first.interaction.kind,
           interactionStatus: first.interaction.status,
           sourceRunId: first.invocation.runId,
+          ...originMarker(originOf(sourceOutcome.interaction)),
           toolAction: toolActions[0],
           toolActions,
           toolActionRequestIds: inlineOutcomes.map((row) => row.request.id),

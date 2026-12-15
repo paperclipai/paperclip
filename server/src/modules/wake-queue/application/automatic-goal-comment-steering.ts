@@ -5,7 +5,9 @@ type AutomaticGoalCommentSteeringPorts = {
     companyId: string,
     issueId: string,
     assigneeAgentId: string,
-  ): Promise<{ goal: Pick<NonNullable<RunnerGoalProjection["goal"]>, "status"> | null; workingNow: boolean } | null>;
+  ): Promise<{ goal: Pick<NonNullable<RunnerGoalProjection["goal"]>, "status"> | null; workingNow: boolean; activeRunId?: string | null } | null>;
+  /** Whether the live run and this comment come from the same side: a support session, or everyone else. */
+  sharesOrigin(companyId: string, runId: string | null): Promise<boolean>;
   queueCommand(input: {
     companyId: string;
     issueId: string;
@@ -32,6 +34,8 @@ export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSt
 
     const goal = await ports.readGoal(issue.companyId, issue.id, agentId);
     if (goal?.goal?.status !== "active" || !goal.workingNow) return false;
+    // The boundary wake gives a comment from the other side its own run.
+    if (!await ports.sharesOrigin(issue.companyId, goal.activeRunId ?? null)) return false;
 
     const command = ports.queueCommand({
       companyId: issue.companyId,

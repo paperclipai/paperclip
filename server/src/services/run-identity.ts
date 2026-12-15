@@ -1,3 +1,4 @@
+import { canJoin, originMarker, originOf, resolveWorkOrigin, type WorkOrigin } from "@paperclipai/db/work-origin";
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -193,6 +194,10 @@ async function activate(executor: Executor, context: RunIdentityContext) {
     .set({
       responsibleUserId: context.responsibleUserId,
       activeIdentityContextId: context.id,
+      // Retries, continuations and joining wakes read the saved context.
+      ...(context.supportSession ? {
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(originMarker("support_session"))}::jsonb`,
+      } : {}),
       updatedAt: new Date(),
     })
     .where(
@@ -216,29 +221,12 @@ async function activate(executor: Executor, context: RunIdentityContext) {
       );
 }
 
-/**
- * Whether a run is support work: its wake, or an input it was given, came from
- * a Paperclip support session. A run with neither continues earlier work and
- * inherits that work's origin. Unmarked saved rows are ordinary work.
- */
-function runIsFromSupportSession(input: {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot">;
-  comments: Pick<typeof issueComments.$inferSelect, "authorUserId" | "supportSession">[];
-  interaction: Pick<typeof issueThreadInteractions.$inferSelect, "supportSession"> | undefined;
-  operatorStarted: boolean;
-  isRetry: boolean;
-  parent: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot"> | undefined;
-  origin: RunIdentityContext | undefined;
-  task: { supportSession: boolean; continuationIdentityContextId: string | null } | null;
-}) {
-  if (input.run.contextSnapshot?.supportSession === true || input.interaction?.supportSession
-    || input.comments.some(comment => comment.supportSession)) return true;
-  if (input.isRetry) return input.origin?.supportSession ?? input.parent?.contextSnapshot?.supportSession === true;
-  if (input.operatorStarted || input.comments.some(comment => comment.authorUserId)) return false;
-  // The task records a person taking it back after its latest run; its stored
-  // continuation identity does not.
-  if (input.task?.supportSession) return true;
-  return Boolean(input.origin?.supportSession && input.origin.id !== input.task?.continuationIdentityContextId);
+/** The origin of a live run now. A support session's input can change it after the run starts. */
+export async function runOrigin(db: Pick<Db, "select">, run: { companyId: string; runId: string }): Promise<WorkOrigin> {
+  const [active] = await db.select({ supportSession: runIdentityContexts.supportSession }).from(heartbeatRuns)
+    .innerJoin(runIdentityContexts, eq(runIdentityContexts.id, heartbeatRuns.activeIdentityContextId))
+    .where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId)));
+  return originOf(active);
 }
 
 /** Called only for newly dispatched runs. Historical rows are never backfilled. */
@@ -392,14 +380,8 @@ export async function initializeRunIdentity(
               ),
             )
         : [];
-    const supportSession = runIsFromSupportSession({ run, comments, interaction, operatorStarted: operatorIdentity !== null,
-      isRetry, parent, origin, task });
-    // Retries and continuations copy the saved context, so the origin follows them.
-    if (supportSession && run.contextSnapshot?.supportSession !== true) {
-      await tx.update(heartbeatRuns).set({
-        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || '{"supportSession":true}'::jsonb`,
-      }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
-    }
+    const supportSession = resolveWorkOrigin({ run: run.contextSnapshot, comments, interaction, operatorStarted: operatorIdentity !== null,
+      isRetry, retriedRun: parent?.contextSnapshot, continues: origin, task }) === "support_session";
     let current = await append(tx, {
       companyId: input.companyId,
       runId: input.runId,
@@ -475,7 +457,7 @@ export async function prepareSteeredIdentity(
     .from(runIdentityContexts).where(eq(runIdentityContexts.id, run.activeIdentityContextId)) : [];
   // A person's live work never takes a support session's message, and support
   // work never takes a person's. The message stays queued and gets its own run.
-  if (comment && comment.supportSession !== (active?.supportSession ?? false)) {
+  if (comment && !canJoin(originOf(active), originOf(comment))) {
     throw conflict("This message starts its own turn after the current one finishes.", { code: "steering_origin_mismatch" });
   }
   return append(executor, {
@@ -492,12 +474,13 @@ export async function prepareSteeredIdentity(
 }
 
 /**
- * A support session answered a question that a person's live run is waiting
- * for. The run takes the answer, and everything after it is support work.
+ * A support session directed a person's live run: it answered the question the
+ * run waits for, or changed its goal. The run takes it, and everything after it
+ * is support work.
  */
-export async function recordSupportSessionAnswer(
+export async function recordSupportSessionInput(
   db: Db,
-  input: { companyId: string; runId: string; interactionId: string },
+  input: { companyId: string; runId: string; inputId: string },
 ) {
   await db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
@@ -514,7 +497,7 @@ export async function recordSupportSessionAnswer(
       parentContextId: active.id,
       cause: active.cause === "company_default" ? "company_default" : "steering",
       supportSession: true,
-      correlationId: `support-answer:${input.interactionId}`,
+      correlationId: `support-input:${input.inputId}`,
     });
   });
 }

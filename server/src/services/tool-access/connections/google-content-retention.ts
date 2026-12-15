@@ -92,12 +92,17 @@ export async function runsThatUsedGoogleWorkspace(db: Pick<Db, "select">, compan
   return new Set([...direct, ...sameSession.map((row) => row.runId)]);
 }
 
-export async function sessionUsedGoogleWorkspace(db: Pick<Db, "select">, input: {
+export async function sessionUsedGoogleWorkspace(...args: Parameters<typeof sessionRunsThatUsedGoogleWorkspace>): Promise<boolean> {
+  return (await sessionRunsThatUsedGoogleWorkspace(...args)).size > 0;
+}
+
+/** The run and every other run of its provider sessions that called Google. */
+export async function sessionRunsThatUsedGoogleWorkspace(db: Pick<Db, "select">, input: {
   companyId: string;
   agentId: string;
   runId: string;
   sessionIds: Array<string | null>;
-}): Promise<boolean> {
+}): Promise<Set<string>> {
   const sessionIds = input.sessionIds.flatMap((id) => id ? [id] : []);
   const sameSession = sessionIds.length > 0
     ? or(inArray(heartbeatRuns.sessionIdBefore, sessionIds), inArray(heartbeatRuns.sessionIdAfter, sessionIds))
@@ -107,7 +112,7 @@ export async function sessionUsedGoogleWorkspace(db: Pick<Db, "select">, input: 
     eq(heartbeatRuns.agentId, input.agentId),
     sameSession ? or(eq(heartbeatRuns.id, input.runId), sameSession) : eq(heartbeatRuns.id, input.runId),
   )})`;
-  return (await googleRunIds(db, input.companyId, runs)).size > 0;
+  return googleRunIds(db, input.companyId, runs);
 }
 
 export async function interactionCarriesGoogleWorkspaceAction(db: Pick<Db, "select">, companyId: string, interactionId: string): Promise<boolean> {

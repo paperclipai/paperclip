@@ -1,3 +1,5 @@
+import { canJoin, currentOrigin } from "@paperclipai/db/work-origin";
+import { runOrigin } from "../services/run-identity.js";
 import {
   hasPluginAvailabilitySubscription,
   lockSubscription,
@@ -4001,6 +4003,8 @@ export function issueRoutes(
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    sharesOrigin: async (companyId, runId) =>
+      canJoin(runId === null ? "ordinary" : await runOrigin(db, { companyId, runId }), currentOrigin()),
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",
@@ -10053,6 +10057,7 @@ export function issueRoutes(
           issue.companyId,
           issue.id,
           req.body,
+          req.actor.type === "board" ? req.actor.userId : null,
         );
         res.status(202).json(accepted);
       } catch (error) {
@@ -19213,7 +19218,7 @@ export function issueRoutes(
         if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
             deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
             await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
-              responsibleUserId: locked.activeRun.responsibleUserId,
+              responsibleUserId: locked.activeRun.responsibleUserId, run: locked.activeRun,
               commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
             await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
           return { firstTurnRunId: locked.activeRun.id };

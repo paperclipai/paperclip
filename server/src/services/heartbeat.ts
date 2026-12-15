@@ -381,7 +381,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { markSupportSessionScope, runInOriginScope } from "@paperclipai/db/support-session-scope";
+import { markSupportSessionScope, runInOriginScope } from "@paperclipai/db/work-origin";
 import {
   CHAT_PROVIDERS,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
@@ -1983,7 +1983,7 @@ export function heartbeatService(
     } = {},
   ) {
     return withRunExecutionTiming(runId, () => runInOwnStorageScope(() =>
-      runInOriginScope(false, () => executeRunAttempt(runId, runOptions))));
+      runInOriginScope("ordinary", () => executeRunAttempt(runId, runOptions))));
   }
 
   const { deferRunForProviderLimit } = createProviderLimitWait(db, {

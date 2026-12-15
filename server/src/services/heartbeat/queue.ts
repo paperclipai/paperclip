@@ -110,7 +110,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { inSupportSessionScope, runInOriginScope } from "@paperclipai/db/support-session-scope";
+import { originMarker, originOf, runInOriginScope } from "@paperclipai/db/work-origin";
 import {
   agents,
   agentWakeupRequests,
@@ -2579,7 +2579,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   function requestQueuedDispatch(agentId: string, request: QueuedDispatchRequest) {
     // A pass starts every queued run of the agent, so it never inherits the
     // support session whose request happened to trigger it.
-    return runInOriginScope(false, () => dispatchForAgent<QueuedDispatchRequest, Array<typeof heartbeatRuns.$inferSelect>>(agentId, {
+    return runInOriginScope("ordinary", () => dispatchForAgent<QueuedDispatchRequest, Array<typeof heartbeatRuns.$inferSelect>>(agentId, {
       request,
       idle: [],
       merge: (current, next) => ({
@@ -2817,7 +2817,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const triggerDetail = opts.triggerDetail ?? null;
     const contextSnapshot: Record<string, unknown> = {
       ...(opts.contextSnapshot ?? {}),
-      ...(inSupportSessionScope() ? { supportSession: true } : {}),
+      ...originMarker(),
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
@@ -2907,7 +2907,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
-      if (receipt.payload?.supportSession === true) enrichedContextSnapshot.supportSession = true;
+      Object.assign(enrichedContextSnapshot, originMarker(originOf(receipt.payload)));
     }
 
 
@@ -2980,7 +2980,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           (failed.nativeIssueId ?? readNonEmptyString(failed.contextSnapshot?.issueId)) !== issueId) {
         throw conflict("The selected failed run cannot be retried for this task.");
       }
-      if (failed.contextSnapshot?.supportSession === true) enrichedContextSnapshot.supportSession = true;
+      Object.assign(enrichedContextSnapshot, originMarker(originOf(failed.contextSnapshot)));
       if (!activeRunExecutions.has(failed.id) && !adapterExecutionControls.has(failed.id)) {
         await sweepPendingCleanupLeases({ explicitRetry: {
           companyId: failed.companyId, runId: failed.id, actorId: opts.requestedByActorId,

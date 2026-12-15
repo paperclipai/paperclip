@@ -1,3 +1,4 @@
+import { markSupportSessionScope } from "@paperclipai/db/work-origin";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import { googleConnectionIdsAmong, runMayUseConnection, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportRunGoogleDataRestricted, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
@@ -2815,6 +2816,7 @@ export function createToolGatewayService(
       agentId: session.agentId,
       runId: session.runId,
     }, { readScope: "identity" });
+    if (captured.context?.supportSession) markSupportSessionScope();
     return {
       ...session,
       identityContextId: captured.context?.id,
@@ -13599,6 +13601,7 @@ export function createToolGatewayService(
               "identity_context_unavailable",
             );
           session.identityContextId = origin.id;
+          session.supportSession ||= origin.supportSession;
           session.responsibleUserId =
             origin.cause === "company_default"
               ? null

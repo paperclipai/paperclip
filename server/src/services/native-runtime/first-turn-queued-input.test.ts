@@ -1,3 +1,4 @@
+import { runInOriginScope } from "@paperclipai/db/work-origin";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -112,6 +113,25 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(await claimFirstTurnQueuedInput(db, binding(f, f.runId))).not.toContain("one more thing");
     expect(firstTurnClaimedCommentIds(await readRun(f.runId)).has(later)).toBe(false);
     expect(sealMs).toBeLessThan(1_000);
+  });
+
+  // A support session writes as the owner, so only the saved origin tells them apart.
+  it("takes only the messages that share the run's origin, for the owner and for a support session", async () => {
+    for (const support of [false, true]) {
+      const f = await seed();
+      if (support) await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, supportSession: true } }).where(eq(heartbeatRuns.id, f.runId));
+      const other = await runInOriginScope(support ? "ordinary" : "support_session", () => queueMessage(f, "from the other session"));
+      const takesAll = async () => firstTurnTakesAllQueuedComments(db, { companyId: f.companyId, issueId: f.issueId, responsibleUserId: USER,
+        run: await readRun(f.runId), commentIds: [other] });
+      expect(await takesAll()).toBe(false);
+      const own = await runInOriginScope(support ? "support_session" : "ordinary", () => queueMessage(f, "from this session"));
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      expect(await firstTurnQueuedCommentIds(db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, wake: wake! })).toEqual([own]);
+      const firstTurn = await claimFirstTurnQueuedInput(db, binding(f, f.runId));
+      expect(firstTurn).toContain("from this session");
+      expect(firstTurn).not.toContain("from the other session");
+      expect([...firstTurnClaimedCommentIds(await readRun(f.runId))]).toEqual([own]);
+    }
   });
 
   it("delivers two messages from preparation in their queued order", async () => {
@@ -253,7 +273,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const queuedIds = (wake!.payload?._paperclipWakeContext as { wakeCommentIds: string[] }).wakeCommentIds;
     // Interrupt keeps its meaning for this queue: the first turn cannot take all of it.
     expect(await firstTurnTakesAllQueuedComments(db, { companyId: f.companyId, issueId: f.issueId, responsibleUserId: USER,
-      commentIds: queuedIds })).toBe(false);
+      run: await readRun(f.runId), commentIds: queuedIds })).toBe(false);
     const firstTurn = await claimFirstTurnQueuedInput(db, binding(f, f.runId));
     expect(firstTurn).toContain("text only");
     expect(firstTurn).not.toContain("see the attached screenshot");

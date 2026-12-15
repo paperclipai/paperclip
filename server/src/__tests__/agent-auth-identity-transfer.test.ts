@@ -9,7 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import { inSupportSessionScope } from "@paperclipai/db/support-session-scope";
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { captureRunIdentity, initializeRunIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 
 const support = await getEmbeddedPostgresTestSupport();

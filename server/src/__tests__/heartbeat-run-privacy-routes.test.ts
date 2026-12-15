@@ -455,7 +455,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.update(heartbeatRuns).set({ nextAction: "Reply to the bank", livenessReason: "Reply to the bank" }).where(eq(heartbeatRuns.id, f.privateRunId));
     await db.update(issues).set({ executionRunId: f.privateRunId }).where(eq(issues.id, f.issueId));
     await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, agentId: f.ownerAgentId,
-      runId: f.privateRunId, action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId, issueId: f.issueId,
+      runId: f.privateRunId, action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId,
       details: { tool: "gmail", argumentsSummary: { summary: "Reply to the bank" } } });
     const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Inbox" }).returning();
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project!.id, name: "Inbox",

@@ -122,7 +122,7 @@ import {
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { inSupportSessionScope } from "@paperclipai/db/support-session-scope";
+import { savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import {
   activityLog,
   chatActions,
@@ -7494,15 +7494,15 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
 
 /**
  * Who last directed the task. A support session's edit makes later automatic
- * work support work; a person's own assignment, status or text change takes the
- * task back. Agents and the system change neither.
+ * work support work. A person takes the task back when they start it (assignment
+ * or status) or rewrite its description. A person's title or monitor change
+ * leaves a support session's instructions in place, so it does not.
  */
 function issueInstructionOrigin(patch: Partial<typeof issues.$inferInsert>, actorUserId?: string | null) {
-  const directs = patch.assigneeAgentId !== undefined || patch.status !== undefined
-    || patch.title !== undefined || patch.description !== undefined;
-  if (!directs) return {};
-  if (inSupportSessionScope()) return { supportSession: true };
-  return actorUserId ? { supportSession: false } : {};
+  const takesBack = patch.assigneeAgentId !== undefined || patch.status !== undefined || patch.description !== undefined;
+  const directs = takesBack || patch.title !== undefined
+    || patch.executionPolicy !== undefined || patch.monitorNextCheckAt !== undefined;
+  return directs ? savedInstructionOrigin(actorUserId, takesBack) : {};
 }
 
 export function issueService(db: Db) {

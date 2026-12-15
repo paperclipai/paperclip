@@ -1,3 +1,5 @@
+import { inSupportSessionScope, savedInstructionOrigin } from "@paperclipai/db/work-origin";
+import { recordSupportSessionInput } from "./run-identity.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -353,6 +355,7 @@ export function runnerGoalService(
     companyId: string,
     issueId: string,
     request: RunnerGoalActionRequest,
+    actorUserId?: string | null,
   ): Promise<RunnerGoalActionAccepted> {
     const binding = await readBinding(companyId, issueId, request.agentId);
     if (!binding) throw new RunnerGoalActionError("issue_not_found", "Issue not found.");
@@ -370,6 +373,8 @@ export function runnerGoalService(
       );
     }
 
+    // Pause and clear only stop work. The other actions tell the agent what to do.
+    const directs = request.action !== "pause" && request.action !== "clear";
     const accepted = await db.transaction(async (tx) => {
       await tx.insert(agentTaskSessions).values({
         companyId,
@@ -447,6 +452,11 @@ export function runnerGoalService(
         : request.action === "clear"
           ? null
           : "active";
+      // Recovery can start the goal's run later, from the task alone.
+      const goalOrigin = directs ? savedInstructionOrigin(actorUserId, request.action !== "resume") : {};
+      if (goalOrigin.supportSession !== undefined) {
+        await tx.update(issues).set(goalOrigin).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+      }
       await tx.update(agentTaskSessions).set({
         goalDesiredState: desiredState,
         goalRevision: nextRevision,
@@ -499,6 +509,9 @@ export function runnerGoalService(
       // projection proves a run is currently active; otherwise the outbox
       // resumes the provider session through the goal_control heartbeat.
       const hasActiveRun = typeof originalProjection?.activeRunId === "string";
+      if (hasActiveRun && directs && inSupportSessionScope()) {
+        await recordSupportSessionInput(db, { companyId, runId: originalProjection!.activeRunId!, inputId: request.requestId });
+      }
       const adapterControl = hasActiveRun
         ? dispatchLiveControl({
             companyId,

@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
-import { inSupportSessionScope } from "@paperclipai/db/support-session-scope";
+import { inSupportSessionScope, originMarker, originOf } from "@paperclipai/db/work-origin";
 import { conflict, forbidden, notFound, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -466,7 +466,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         { code: "chat_failed_run_retry_not_authorized", reason: "saved_board_message_not_replayable" });
     }
     // A Retry pressed in a support session, or of work one started, stays support work.
-    const retryOrigin = inSupportSessionScope() || latest.contextSnapshot?.supportSession === true ? { supportSession: true } : {};
+    const retryOrigin = originMarker(inSupportSessionScope() ? "support_session" : originOf(latest.contextSnapshot));
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,

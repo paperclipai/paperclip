@@ -4,7 +4,7 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
-import { runsThatUsedGoogleWorkspace } from "../tool-access/connections/google-content-retention.js";
+import { runsHoldingGoogleData } from "../cloud-support-session.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -145,7 +145,7 @@ export async function buildNativeSessionHandoff(input: {
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
   const hiddenRuns = input.withoutGoogleRuns
-    ? await runsThatUsedGoogleWorkspace(db, companyId, [...new Set([...allReplies.map(row => row.runId), ...allRunSummaries.map(row => row.id)])])
+    ? await runsHoldingGoogleData(db, companyId, [...allReplies.map(row => row.runId), ...allRunSummaries.map(row => row.id)])
     : new Set<string>();
   const replies = allReplies.filter(row => !hiddenRuns.has(row.runId));
   const runSummaries = allRunSummaries.filter(row => !hiddenRuns.has(row.id));

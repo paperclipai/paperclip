@@ -1,3 +1,4 @@
+import { canJoin, originOf } from "@paperclipai/db/work-origin";
 // Shared wake-reason and retry-reason constants, and the pure classifiers
 // that read them off a run's context snapshot. `heartbeat.ts` and this
 // module's own Postgres adapter both decide on the same context snapshot
@@ -158,15 +159,9 @@ export function wakeChatConversationsConflict(existing: unknown, incoming: unkno
   return existingId !== null && incomingId !== null && existingId !== incomingId;
 }
 
-/**
- * True when one wake came from a Paperclip support session and the other is a
- * person's own: they never share a run, in either order. A system wake
- * (`incomingFromPerson` false) carries no new instruction, so it may join a
- * support run, which keeps its origin.
- */
+/** True when the two wakes' work origins keep them in separate runs. */
 export function wakeOriginsConflict(existing: unknown, incoming: unknown, incomingFromPerson = true): boolean {
-  const incomingSupport = parseObject(incoming).supportSession === true;
-  return (parseObject(existing).supportSession === true) !== incomingSupport && (incomingSupport || incomingFromPerson);
+  return !canJoin(originOf(existing), originOf(incoming), incomingFromPerson);
 }
 
 /**
