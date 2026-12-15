@@ -462,49 +462,71 @@ describe("remote launch asset staging", () => {
     await releaseMaterializedNativeRuntimeSkills(join(f.root, "codex-home", "skills"));
     await prepareIsolatedCodexHome({ context: f.source, codexHome: join(f.root, "codex-home") });
 
-    let inFlightDirs = 0;
-    let maxInFlightDirs = 0;
+    let inFlightContextSkills = 0;
+    let maxInFlightContextSkills = 0;
+    let inFlightTotalDirs = 0;
+    let maxInFlightTotalDirs = 0;
+    let codexAndContextOverlapped = false;
+    let codexUploadInFlight = false;
     let clearedAt = 0;
     let configStagedAt = 0;
-    let lastSkillStagedAt = 0;
+    let lastContextSkillStagedAt = 0;
     let manifestStagedAt = 0;
     let caStagedAt = 0;
     let seq = 0;
+    const batchFull = deferred();
+    const releaseBatch = deferred();
 
     const realExecute = f.input.runner.execute;
     f.input.runner.execute = vi.fn(async (cmd) => {
-      await new Promise((r) => setTimeout(r, 15));
       const res = await realExecute(cmd);
       if (cmd.command === "node") clearedAt = ++seq;
       return res;
     });
-    f.input.stageDirectory = vi.fn(async () => {
-      inFlightDirs += 1;
-      maxInFlightDirs = Math.max(maxInFlightDirs, inFlightDirs);
-      await new Promise((r) => setTimeout(r, 20));
-      inFlightDirs -= 1;
-      lastSkillStagedAt = ++seq;
+    f.input.stageDirectory = vi.fn(async ({ targetPath }) => {
+      inFlightTotalDirs += 1;
+      maxInFlightTotalDirs = Math.max(maxInFlightTotalDirs, inFlightTotalDirs);
+      const isCodexSkills = targetPath === join(f.remote, "skills");
+      const isContextSkill = targetPath.startsWith("/session/filesystem/context/skills/");
+      if (isCodexSkills) {
+        codexUploadInFlight = true;
+        if (inFlightContextSkills > 0) codexAndContextOverlapped = true;
+      }
+      if (isContextSkill) {
+        inFlightContextSkills += 1;
+        maxInFlightContextSkills = Math.max(maxInFlightContextSkills, inFlightContextSkills);
+        if (codexUploadInFlight) codexAndContextOverlapped = true;
+      }
+      if (inFlightContextSkills === 8 && codexUploadInFlight) {
+        batchFull.resolve();
+      }
+      if (isContextSkill || isCodexSkills) {
+        await releaseBatch.promise;
+      }
+      if (isCodexSkills) codexUploadInFlight = false;
+      if (isContextSkill) {
+        inFlightContextSkills -= 1;
+        lastContextSkillStagedAt = ++seq;
+      }
+      inFlightTotalDirs -= 1;
     });
     f.input.stageFile = vi.fn(async ({ targetPath }) => {
-      await new Promise((r) => setTimeout(r, 5));
       if (targetPath.endsWith("/config.toml")) configStagedAt = ++seq;
       if (targetPath.endsWith("/runtime-context.json")) manifestStagedAt = ++seq;
       if (targetPath.endsWith("/ca.pem")) caStagedAt = ++seq;
     });
 
-    const t0 = performance.now();
-    await stageRemoteLaunchAssets(f.input);
-    const elapsedMs = performance.now() - t0;
+    const pending = stageRemoteLaunchAssets(f.input);
+    await batchFull.promise;
+    releaseBatch.resolve();
+    await pending;
 
-    // 25 skills + instructions + codex skills would take >= 540ms serially at 20ms each.
-    // With concurrency=8 and overlapped codex/runtimeContext, it completes far faster.
-    expect(maxInFlightDirs).toBeGreaterThanOrEqual(4);
-    expect(maxInFlightDirs).toBeLessThanOrEqual(9);
-    expect(elapsedMs).toBeLessThan(350);
-    // Security & atomicity ordering invariants preserved:
+    expect(maxInFlightContextSkills).toBe(8);
+    expect(maxInFlightTotalDirs).toBe(9);
+    expect(codexAndContextOverlapped).toBe(true);
     expect(clearedAt).toBeGreaterThan(0);
     expect(configStagedAt).toBeGreaterThan(clearedAt);
-    expect(manifestStagedAt).toBeGreaterThan(lastSkillStagedAt - 1);
+    expect(manifestStagedAt).toBeGreaterThan(lastContextSkillStagedAt);
     expect(caStagedAt).toBeGreaterThan(manifestStagedAt);
     expect(f.input.stageDirectory).toHaveBeenCalledTimes(27);
   });

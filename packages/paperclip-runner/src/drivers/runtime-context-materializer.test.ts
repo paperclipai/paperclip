@@ -594,7 +594,6 @@ requires_openai_auth = false
       expect(await readFile(join(skillPath, "references", "guide.md"), "utf8")).toBe(`Guide ${i}\n`);
     }
 
-    // Inject a symlink into skill #20 and verify clean failure + staging cleanup.
     await symlink(join(root, "instructions", "AGENTS.md"), join(skills[20]!.bundle.rootPath, "evil-link"));
     const failedHome = join(root, "codex-home-failed", "skills");
     await expect(materializeNativeRuntimeSkills(snapshot, failedHome)).rejects.toThrow(

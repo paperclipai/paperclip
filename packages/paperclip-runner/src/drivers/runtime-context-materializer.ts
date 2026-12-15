@@ -17,44 +17,50 @@ import { codexObservabilityToml } from "./agent-observability.js";
 
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 
-const SKILL_MATERIALIZATION_CONCURRENCY = 8;
-const TREE_WALK_CONCURRENCY = 8;
+const MAX_CONCURRENT_FILE_OPS = 16;
 const LARGE_FILE_COPY_THRESHOLD_BYTES = 2 * 1024 * 1024;
 const LARGE_FILE_COPY_CHUNK_BYTES = 256 * 1024;
 
-async function runWithConcurrency<T>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  const workerCount = Math.min(Math.max(1, limit), items.length);
-  let nextIndex = 0;
-  let firstError: unknown;
-  let failed = false;
-  const runWorker = async () => {
-    while (!failed) {
-      const current = nextIndex;
-      if (current >= items.length) return;
-      nextIndex = current + 1;
-      try {
-        await worker(items[current]!);
-      } catch (error) {
-        if (!failed) {
-          failed = true;
-          firstError = error;
-        }
-        return;
-      }
+type ConcurrencyLimiter = <T>(work: () => Promise<T>) => Promise<T>;
+
+function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
+  const maxActive = Math.max(1, limit);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    if (active >= maxActive) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    }
+    active += 1;
+    try {
+      return await work();
+    } finally {
+      active -= 1;
+      const next = waiters.shift();
+      if (next) next();
     }
   };
-  await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()));
-  if (failed) throw firstError;
 }
 
-async function assertSafeTree(root: string, child = ""): Promise<void> {
+async function settleAll<T>(
+  items: readonly T[],
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const outcomes = await Promise.allSettled(items.map((item) => worker(item)));
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") throw outcome.reason;
+  }
+}
+
+async function assertSafeTree(
+  root: string,
+  child = "",
+  limit: ConcurrencyLimiter = createConcurrencyLimiter(MAX_CONCURRENT_FILE_OPS),
+): Promise<void> {
   const directory = child ? join(root, child) : root;
-  const directoryStat = await lstat(directory);
+  const directoryStat = await limit(() => lstat(directory));
   if (directoryStat.isSymbolicLink()) {
     throw new Error(
       `runtime context asset contains a symlink: ${child || "."}`,
@@ -63,16 +69,16 @@ async function assertSafeTree(root: string, child = ""): Promise<void> {
   if (!directoryStat.isDirectory()) {
     throw new Error("runtime context asset root must be a directory");
   }
-  const entries = await readdir(directory, { withFileTypes: true });
-  await runWithConcurrency(entries, TREE_WALK_CONCURRENCY, async (entry) => {
+  const entries = await limit(() => readdir(directory, { withFileTypes: true }));
+  await settleAll(entries, async (entry) => {
     const childRelative = child ? `${child}/${entry.name}` : entry.name;
-    const stat = await lstat(join(root, childRelative));
+    const stat = await limit(() => lstat(join(root, childRelative)));
     if (stat.isSymbolicLink()) {
       throw new Error(
         `runtime context asset contains a symlink: ${childRelative}`,
       );
     }
-    if (stat.isDirectory()) await assertSafeTree(root, childRelative);
+    if (stat.isDirectory()) await assertSafeTree(root, childRelative, limit);
     else if (!stat.isFile()) {
       throw new Error(
         `runtime context asset contains an unsupported file: ${childRelative}`,
@@ -249,41 +255,42 @@ async function copyAndSealSafeTree(
   sourceRoot: string,
   targetRoot: string,
   runtimeName: string,
+  limit: ConcurrencyLimiter,
 ): Promise<void> {
-  const rootStat = await lstat(sourceRoot);
+  const rootStat = await limit(() => lstat(sourceRoot));
   if (rootStat.isSymbolicLink()) {
     throw new Error("runtime context asset contains a symlink: .");
   }
   if (!rootStat.isDirectory()) {
     throw new Error("runtime context asset root must be a directory");
   }
-  await mkdir(dirname(targetRoot), { recursive: true, mode: 0o700 });
-  await mkdir(targetRoot, { mode: 0o700 });
+  await limit(() => mkdir(dirname(targetRoot), { recursive: true, mode: 0o700 }));
+  await limit(() => mkdir(targetRoot, { mode: 0o700 }));
 
   async function visit(sourceDir: string, targetDir: string, childPrefix: string): Promise<void> {
-    const entries = await readdir(sourceDir, { withFileTypes: true });
-    await runWithConcurrency(entries, TREE_WALK_CONCURRENCY, async (entry) => {
+    const entries = await limit(() => readdir(sourceDir, { withFileTypes: true }));
+    await settleAll(entries, async (entry) => {
       const childRelative = childPrefix ? `${childPrefix}/${entry.name}` : entry.name;
       const sourceChild = join(sourceDir, entry.name);
       const targetChild = join(targetDir, entry.name);
-      const entryStat = await lstat(sourceChild);
+      const entryStat = await limit(() => lstat(sourceChild));
       if (entryStat.isSymbolicLink()) {
         throw new Error(
           `runtime context asset contains a symlink: ${childRelative}`,
         );
       }
       if (entryStat.isDirectory()) {
-        await mkdir(targetChild, { mode: 0o700 });
+        await limit(() => mkdir(targetChild, { mode: 0o700 }));
         await visit(sourceChild, targetChild, childRelative);
       } else if (entryStat.isFile()) {
-        await copyAndSealSafeFile(sourceChild, targetChild, childRelative, runtimeName);
+        await limit(() => copyAndSealSafeFile(sourceChild, targetChild, childRelative, runtimeName));
       } else {
         throw new Error(
           `runtime context asset contains an unsupported file: ${childRelative}`,
         );
       }
     });
-    await sealDirectory(targetDir);
+    await limit(() => sealDirectory(targetDir));
   }
 
   await visit(sourceRoot, targetRoot, "");
@@ -303,28 +310,35 @@ function portableRuntimeNameKey(runtimeName: string): string {
     .toLowerCase();
 }
 
-async function unprotectMaterializedTree(root: string): Promise<void> {
-  const rootHandle = await open(
-    root,
-    constants.O_RDONLY
-      | (constants.O_NOFOLLOW ?? 0)
-      | (constants.O_DIRECTORY ?? 0),
-  );
-  try {
-    const opened = await rootHandle.stat();
-    if (!opened.isDirectory()) {
-      throw new Error("materialized runtime context root must be a directory");
-    }
-    // Restore directory mutation before descending so every child can be
-    // unlinked. Handles plus O_NOFOLLOW keep cleanup inside the sealed tree.
-    await rootHandle.chmod(0o700);
-    const entries = await readdir(root, { withFileTypes: true });
-    await runWithConcurrency(entries, TREE_WALK_CONCURRENCY, async (entry) => {
-      const child = join(root, entry.name);
-      if (entry.isDirectory()) {
-        await unprotectMaterializedTree(child);
-        return;
+async function unprotectMaterializedTree(
+  root: string,
+  limit: ConcurrencyLimiter = createConcurrencyLimiter(MAX_CONCURRENT_FILE_OPS),
+): Promise<void> {
+  const entries = await limit(async () => {
+    const rootHandle = await open(
+      root,
+      constants.O_RDONLY
+        | (constants.O_NOFOLLOW ?? 0)
+        | (constants.O_DIRECTORY ?? 0),
+    );
+    try {
+      const opened = await rootHandle.stat();
+      if (!opened.isDirectory()) {
+        throw new Error("materialized runtime context root must be a directory");
       }
+      await rootHandle.chmod(0o700);
+      return await readdir(root, { withFileTypes: true });
+    } finally {
+      await rootHandle.close();
+    }
+  });
+  await settleAll(entries, async (entry) => {
+    const child = join(root, entry.name);
+    if (entry.isDirectory()) {
+      await unprotectMaterializedTree(child, limit);
+      return;
+    }
+    await limit(async () => {
       const childHandle = await open(
         child,
         constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -339,9 +353,7 @@ async function unprotectMaterializedTree(root: string): Promise<void> {
         await childHandle.close();
       }
     });
-  } finally {
-    await rootHandle.close();
-  }
+  });
 }
 
 async function removeMaterializedTree(
@@ -411,15 +423,12 @@ export async function materializeNativeRuntimeSkills(
       throw error;
     },
   );
+  const limit = createConcurrencyLimiter(MAX_CONCURRENT_FILE_OPS);
   if (skillsHomeExists) {
-    // Preserve error precedence: unsafe source trees still report before
-    // rejecting an existing destination, without paying an extra walk on
-    // the normal fresh-destination path.
     if (context) {
-      await runWithConcurrency(
+      await settleAll(
         context.skills,
-        SKILL_MATERIALIZATION_CONCURRENCY,
-        (skill) => assertSafeTree(skill.bundle.rootPath),
+        (skill) => assertSafeTree(skill.bundle.rootPath, "", limit),
       );
     }
     throw new Error(
@@ -434,14 +443,11 @@ export async function materializeNativeRuntimeSkills(
   await chmod(parent, 0o700);
   await mkdir(stagingHome, { mode: 0o700 });
   try {
-    // Single TOCTOU-safe pass per skill (validate + copy + align SKILL.md + seal)
-    // with bounded concurrency across skills and directory entries.
-    await runWithConcurrency(
+    await settleAll(
       context?.skills ?? [],
-      SKILL_MATERIALIZATION_CONCURRENCY,
       async (skill) => {
         const target = safeMaterializationTarget(stagingHome, skill.runtimeName);
-        await copyAndSealSafeTree(skill.bundle.rootPath, target, skill.runtimeName);
+        await copyAndSealSafeTree(skill.bundle.rootPath, target, skill.runtimeName, limit);
       },
     );
 

@@ -37,6 +37,27 @@ type LaunchAssetsInput = {
 const SKILLS_TREE_VERIFY_CONCURRENCY = 16;
 const RUNTIME_CONTEXT_STAGE_CONCURRENCY = 8;
 
+function createConcurrencyLimiter(limit: number) {
+  const maxActive = Math.max(1, limit);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    if (active >= maxActive) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    }
+    active += 1;
+    try {
+      return await work();
+    } finally {
+      active -= 1;
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+}
+
 async function runWithConcurrency<T>(
   items: readonly T[],
   limit: number,
@@ -78,23 +99,27 @@ async function assertSelectedSkillsTree(root: string, names: string[]): Promise<
   }
   const found = new Set<string>();
   const reject = (): never => { throw new Error("runner_remote_codex_skills_invalid"); };
+  const limit = createConcurrencyLimiter(SKILLS_TREE_VERIFY_CONCURRENCY);
   async function visit(relativePath: string, insideSkillName: string | null): Promise<void> {
     const path = relativePath ? resolve(root, relativePath) : root;
-    const stat = await lstat(path);
-    if (stat.isSymbolicLink()) reject();
+    const stat = await limit(() => lstat(path));
+    if (stat.isSymbolicLink()) return reject();
     if (stat.isDirectory()) {
       let nextSkillName = insideSkillName;
       if (relativePath && insideSkillName === null) {
         if (nameSet.has(relativePath)) {
           nextSkillName = relativePath;
         } else if (!ancestorDirs.has(relativePath)) {
-          reject();
+          return reject();
         }
       }
-      const entries = await readdir(path);
-      await runWithConcurrency(entries, SKILLS_TREE_VERIFY_CONCURRENCY, (entry) =>
-        visit(relativePath ? `${relativePath}/${entry}` : entry, nextSkillName),
+      const entries = await limit(() => readdir(path));
+      const outcomes = await Promise.allSettled(
+        entries.map((entry) => visit(relativePath ? `${relativePath}/${entry}` : entry, nextSkillName)),
       );
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") throw outcome.reason;
+      }
     } else {
       if (!stat.isFile() || (stat.mode & 0o222) !== 0 || insideSkillName === null) return reject();
       if (relativePath === `${insideSkillName}/SKILL.md`) found.add(insideSkillName);
@@ -272,12 +297,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       mode: 0o700,
     });
   };
-  // Always verify the local selected skills projection before touching the remote sandbox.
   await verifyCodexSkills();
   if (allowConcurrent) {
-    // Resolve the owned codex-home and remove obsolete assignments before any launch
-    // file (auth.json / config.toml) is written; runtimeContext targets a disjoint root
-    // and can overlap immediately.
     const stageCodexHome = async () => {
       if (!codexSkillsContext) {
         await materializeLaunchState();
