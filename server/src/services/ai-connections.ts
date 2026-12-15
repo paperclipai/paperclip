@@ -597,7 +597,7 @@ export function aiConnectionService(db: Db) {
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
-    if (metadata.routing?.auth === "none") return "";
+    if (metadata.routing?.auth === "none" || metadata.ambientLocalLogin) return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
     );
@@ -667,13 +667,14 @@ export function aiConnectionService(db: Db) {
   async function save(
     companyId: string,
     userId: string,
-    input: CreateAiConnection | AiConnectionLoginIntent,
+    input: (CreateAiConnection | AiConnectionLoginIntent) & { ambientLocalLogin?: boolean },
     verifiedCredential: string,
     loginSession?: { id: string; complete?: (tx: Db) => Promise<void> },
     attemptStartedAt = new Date(),
     managementContext?: ConnectionManagementContext,
     verifiedAccountLabel?: string,
   ) {
+    const ambientLocalLogin = input.ambientLocalLogin === true;
     await managementContext?.reauthorize();
     const routing = "routing" in input ? input.routing : undefined;
     if (!(await membership(companyId, userId)))
@@ -887,7 +888,14 @@ export function aiConnectionService(db: Db) {
           ),
         );
       if (!app) throw unprocessable("Could not find the provider application");
-      if (reconnect)
+      if (reconnect) {
+        const reconnectAi = {
+          ...(reconnect.connection.config.ai && typeof reconnect.connection.config.ai === "object"
+            ? (reconnect.connection.config.ai as Record<string, unknown>)
+            : { provider: input.provider, method: input.method }),
+        };
+        if (ambientLocalLogin) reconnectAi.ambientLocalLogin = true;
+        else delete reconnectAi.ambientLocalLogin;
         await tx
           .update(toolConnections)
           .set({
@@ -897,19 +905,18 @@ export function aiConnectionService(db: Db) {
             healthMessage: null,
             config: {
               ...reconnect.connection.config,
-              ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
-                ? {
-                    ai: {
-                      ...(reconnect.connection.config.ai as AiConnectionMetadata),
-                      usePaidCredits: effectiveUsePaidCredits,
-                    },
-                  }
-                : {}),
+              ai: {
+                ...reconnectAi,
+                ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                  ? { usePaidCredits: effectiveUsePaidCredits }
+                  : {}),
+              },
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
             },
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
+      }
       else
         await tx
           .insert(toolConnections)
@@ -933,6 +940,7 @@ export function aiConnectionService(db: Db) {
                 provider: input.provider,
                 method: input.method,
                 ...(routing ? { routing } : {}),
+                ...(ambientLocalLogin ? { ambientLocalLogin: true } : {}),
                 ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                   ? { usePaidCredits: effectiveUsePaidCredits }
                   : {}),

@@ -67,7 +67,7 @@ export const aiConnectionBindingSchema = z.discriminatedUnion("mode", [
     .strict(),
 ]);
 export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
-export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional() }).strict();
+export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional(), ambientLocalLogin: z.literal(true).optional(), usePaidCredits: z.boolean().optional() }).strict();
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
 /**
@@ -322,6 +322,7 @@ export interface LocalAiLoginStatus {
   code?: string;
   error?: string;
   accountLabel?: string;
+  canUseExistingLogin?: boolean;
 }
 export interface LocalAiLoginAttempt {
   sessionId: string;

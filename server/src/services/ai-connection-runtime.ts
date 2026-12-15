@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { supportsPaperclipRunnerPreconfiguredHome } from "./native-runtime/provider-profile.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
 import { secretService } from "./secrets.js";
@@ -241,6 +242,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    remoteExecutionTarget?: boolean;
     config: Record<string, unknown>;
   },
 ) {
@@ -295,8 +297,33 @@ export async function prepareManagedAiRuntime(
         "The selected default changed. Retry this execution.",
       );
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
-    const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
-    const noAuth = routing?.auth === "none";
+    const metadata = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+    const routing = metadata.routing;
+    const ambientLocalLogin = metadata.ambientLocalLogin === true;
+    let ambientRunnerHomeMode: "preconfigured" | undefined;
+    if (ambientLocalLogin) {
+      if (input.remoteExecutionTarget) {
+        throw unprocessable(
+          "This connection uses the local host's Claude Code login and cannot run in a remote environment. Connect an isolated Claude subscription or API key instead.",
+          { code: "ai_connection_incompatible" },
+        );
+      }
+      if (input.adapterType === "paperclip_runner") {
+        if (harness !== "claude_local" || !supportsPaperclipRunnerPreconfiguredHome(input.config, { companyId: input.companyId })) {
+          throw unprocessable(
+            "Using the existing local Claude Code login with Paperclip Runner requires a local ACPX Claude agent with approve-all permissions. Switch permission mode to approve-all or connect an isolated Claude subscription or API key.",
+            { code: "ai_connection_incompatible" },
+          );
+        }
+        ambientRunnerHomeMode = "preconfigured";
+      } else if (input.adapterType !== "claude_local") {
+        throw unprocessable(
+          "This connection uses the local host's Claude Code login and only supports Claude Code or Paperclip Runner Claude agents.",
+          { code: "ai_connection_incompatible" },
+        );
+      }
+    }
+    const noAuth = routing?.auth === "none" || ambientLocalLogin;
     if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
@@ -338,10 +365,17 @@ export async function prepareManagedAiRuntime(
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
+    const PRECONFIGURED_RUNNER_HOME_KEYS = ["HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] as const;
+    const blankedAuthEnv = ambientLocalLogin
+      ? ambientLocalBlankedEnv([
+          ...(input.binding.provider === "anthropic" ? ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] : []),
+          ...(ambientRunnerHomeMode === "preconfigured" ? PRECONFIGURED_RUNNER_HOME_KEYS : []),
+        ])
+      : Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""]));
     const env: Record<string, unknown> = {
       ...stripAiAuthBindings(input.config.env),
-      ...Object.fromEntries(AI_AUTH_ENV_KEYS.map((key) => [key, ""])),
-      ...managedAiHomeEnvironment(home),
+      ...blankedAuthEnv,
+      ...(ambientLocalLogin ? {} : managedAiHomeEnvironment(home)),
       ...(input.binding.provider === "github" ? { GH_TOKEN: "", GITHUB_TOKEN: "" } : {}),
     };
     const capability =
@@ -358,7 +392,7 @@ export async function prepareManagedAiRuntime(
         { mode: 0o600 },
       );
     if (!routing && subscriptionFile && !antigravitySubscription) await writeFile(authFile, value, { mode: 0o600 });
-    else if (!routing && !subscriptionFile) env[capability.envKey] = value;
+    else if (!routing && !subscriptionFile && !ambientLocalLogin) env[capability.envKey] = value;
     if (
       !routing && input.binding.provider === "openai" && harness === "codex_local" &&
       selection.attribution.method === "api_key"
@@ -418,7 +452,7 @@ export async function prepareManagedAiRuntime(
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
-    if (attribution.method === "subscription") {
+    if (attribution.method === "subscription" && !ambientLocalLogin) {
       const subscription = {
         companyId: input.companyId, connectionId: selection.connection.id, grantId: selection.grant.id,
         provider: selection.attribution.provider, name: selection.connection.name,
@@ -606,6 +640,7 @@ export async function prepareManagedAiRuntime(
     })().finally(() => { cleanupRunning = undefined; });
     return {
       sessionIdentity,
+      ...(ambientLocalLogin ? { ambientLocalLogin: true as const } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
@@ -619,6 +654,8 @@ export async function prepareManagedAiRuntime(
       config: {
         ...input.config,
         ...projected?.config,
+
+        ...(ambientRunnerHomeMode ? { homeMode: ambientRunnerHomeMode } : {}),
         ...(routing ? { managedAiRouting: routing } : {}),
         env,
         managedAiConnection: { ...attribution, identity, sessionIdentity },
@@ -671,4 +708,11 @@ export async function withManagedAiProbe<T>(
       }
     }
   }
+}
+
+export function ambientLocalBlankedEnv(keptKeys: readonly string[] = []): Record<string, string> {
+  const kept = new Set(keptKeys);
+  return Object.fromEntries(
+    AI_AUTH_ENV_KEYS.filter((key) => !kept.has(key)).map((key) => [key, ""]),
+  );
 }
