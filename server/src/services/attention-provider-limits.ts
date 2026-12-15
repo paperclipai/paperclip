@@ -113,7 +113,7 @@ export async function attachProviderRetryChains(db: Db, companyId: string, items
       from chain c
       left join ${agentWakeupRequests} wake on c.parent_id is null
         and wake.company_id = ${companyId} and wake.run_id = c.id and wake.agent_id = c.agent_id
-        and wake.id::text = c.retry_request_id and wake.reason = 'task_retry'
+        and wake.id = ${textAsUuid(sql`c.retry_request_id`)} and wake.reason = 'task_retry'
         and wake.payload->>'issueId' = c.task_id
         and wake.payload#>>'{taskRetry,schema}' = 'paperclip.task-retry.v1'
         and wake.payload#>>'{taskRetry,generationId}' = c.retry_request_id
