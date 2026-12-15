@@ -437,8 +437,10 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     expect(deps.getAgent).toHaveBeenCalledTimes(1);
     // 2. Invokability evaluated from the single listCompanyAgentOrgRows call, not a redundant getAgentInvokability call.
     expect(deps.getAgentInvokability).toHaveBeenCalledTimes(0);
-    // 3. Dependency readiness is checked fresh at claim time (once for batch ordering, once in claimQueuedRun).
-    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
+    // 3. Single-candidate fast path skips redundant batch-sorting dependency & dispatch-history queries,
+    //    keeping only the fresh authoritative claim-time dependency check inside claimQueuedRun.
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);
+    expect(queries.some((q) => /origin_chain/i.test(q.query))).toBe(false);
     // 4. Issue execution lock stamped once inside the claim transaction (no redundant post-claim UPDATE issues).
     const issueUpdates = queries.filter((q) => /^\s*update\s+"issues"\s+set/i.test(q.query));
     expect(issueUpdates.length).toBeLessThanOrEqual(1);
@@ -449,5 +451,111 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     expect(updatedIssue?.executionRunId).toBe(runId);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("preserves priority dispatch ordering when multiple runs are queued for the same agent", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = randomUUID();
+    const lowIssueId = randomUUID();
+    const highIssueId = randomUUID();
+    const lowRunId = randomUUID();
+    const highRunId = randomUUID();
+    const now = new Date();
+    const earlier = new Date(now.getTime() - 5_000);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Queue Multi Order Co",
+      issuePrefix: `QMO${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Queue Multi Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+    await db.insert(issues).values([
+      {
+        id: lowIssueId,
+        companyId,
+        title: "Low priority task",
+        status: "todo",
+        priority: "low",
+        assigneeAgentId: agentId,
+        responsibleUserId: userId,
+      },
+      {
+        id: highIssueId,
+        companyId,
+        title: "Critical priority task",
+        status: "todo",
+        priority: "critical",
+        assigneeAgentId: agentId,
+        responsibleUserId: userId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        id: lowRunId,
+        companyId,
+        agentId,
+        status: "queued",
+        invocationSource: "assignment",
+        createdAt: earlier,
+        responsibleUserId: userId,
+        contextSnapshot: { issueId: lowIssueId, taskKey: lowIssueId, wakeReason: "issue_assigned" },
+      },
+      {
+        id: highRunId,
+        companyId,
+        agentId,
+        status: "queued",
+        invocationSource: "assignment",
+        createdAt: now,
+        responsibleUserId: userId,
+        contextSnapshot: { issueId: highIssueId, taskKey: highIssueId, wakeReason: "issue_assigned" },
+      },
+    ]);
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent!);
+    deps.issuesSvc.listDependencyReadiness.mockResolvedValue(
+      new Map([
+        [lowIssueId, {
+          issueId: lowIssueId,
+          isDependencyReady: true,
+          blockerIssueIds: [],
+          unresolvedBlockerCount: 0,
+          unresolvedBlockerIssueIds: [],
+          pendingFinalizeBlockerIssueIds: [],
+          allBlockersDone: true,
+        }],
+        [highIssueId, {
+          issueId: highIssueId,
+          isDependencyReady: true,
+          blockerIssueIds: [],
+          unresolvedBlockerCount: 0,
+          unresolvedBlockerIssueIds: [],
+          pendingFinalizeBlockerIssueIds: [],
+          allBlockersDone: true,
+        }],
+      ]),
+    );
+    const queue = createHeartbeatQueue(db, deps);
+    const claimed = await queue.startNextQueuedRunForAgent(agentId);
+
+    // With maxConcurrentRuns=1 and 2 queued runs, the multi-candidate dispatcher must claim
+    // the critical-priority run first even though the low-priority run was queued earlier.
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.id).toBe(highRunId);
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });
