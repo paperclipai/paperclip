@@ -28,6 +28,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { errorHandler } from "../middleware/index.js";
 
 // Lets one test mark a run as having used Google Workspace; every other
@@ -614,8 +615,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       actorId: fixture.ownerUserId, entityId: fixture.issueId, details: expect.objectContaining({ status: "todo",
         previousStatus: "in_progress", reason: "stopped_while_waiting" }) });
 
-    // A scheduled_retry that never started also acknowledges Stop immediately,
-    // while a run that already started never claims cancelled_before_start.
     const [retryRun] = await db.insert(heartbeatRuns).values({
       companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "scheduled_retry",
       runtimeMode: "legacy", startedAt: null, finishedAt: null, resultJson: null,
@@ -631,16 +630,37 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       acknowledgedAt: expect.any(String),
     });
 
-    const [startedRun] = await db.insert(heartbeatRuns).values({
-      companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "running",
-      runtimeMode: "legacy", startedAt: new Date(), finishedAt: null, resultJson: null,
+    const [racedRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "queued",
+      runtimeMode: "legacy", startedAt: null, finishedAt: null, resultJson: null,
       contextSnapshot: { issueId: fixture.issueId },
     }).returning();
-    const stoppedStarted = await request(createBoardApp(fixture.companyId, fixture.ownerUserId))
-      .post(`/api/heartbeat-runs/${startedRun!.id}/cancel`).send({});
-    expect(stoppedStarted.status).toBe(200);
-    expect(stoppedStarted.body.status).toBe("cancelled");
-    expect(stoppedStarted.body.resultJson?.executionCancellation?.proof).not.toBe("cancelled_before_start");
+    let txCalls = 0;
+    const racingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof db.transaction>) => {
+            txCalls += 1;
+            if (txCalls === 3) {
+              await target.update(heartbeatRuns)
+                .set({ status: "running", startedAt: new Date() })
+                .where(eq(heartbeatRuns.id, racedRun!.id));
+            }
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const racedResult = await heartbeatService(racingDb).cancelRun(racedRun!.id, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: fixture.ownerUserId },
+    });
+    expect(racedResult?.status).toBe("running");
+    const [persistedRaced] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, racedRun!.id));
+    expect(persistedRaced?.status).toBe("running");
+    expect((persistedRaced?.resultJson as Record<string, any>)?.executionCancellation?.state).toBe("requested");
+    expect((persistedRaced?.resultJson as Record<string, any>)?.executionCancellation?.proof).not.toBe("cancelled_before_start");
   });
 
   it("conceals private runs from unauthorized cancellation and watchdog mutations", async () => {

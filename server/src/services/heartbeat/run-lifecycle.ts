@@ -1288,9 +1288,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // late spool replay must still be able to complete an unfinished receipt.
     if (patch?.usageJson && previousStatus?.usageJson) patch = { ...patch, usageJson: { ...previousStatus.usageJson, ...patch.usageJson } };
 
-    // Cancelling a queued or scheduled-retry run that never acquired provider
-    // execution is positive bootstrap evidence. It must not hold unrelated
-    // queued messages or leave an operator Stop stuck in "requested".
+    // Cancelling a queued run that never acquired provider execution is
+    // positive bootstrap evidence. It must not hold unrelated queued messages.
     const unstartedWaitingCancel =
       status === "cancelled" &&
       (previousStatus?.status === "queued" || previousStatus?.status === "scheduled_retry") &&
@@ -1307,8 +1306,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       const executionCancellation = parseObject(mergedResult.executionCancellation);
       const acknowledgeBeforeStart = executionCancellation.state === "requested";
       if (acknowledgeBeforeStart) {
-        // Fence the acknowledgement in SQL so a concurrent claim that started
-        // the run after previousStatus was read cannot be falsely acknowledged.
         unstartedCancelCondition = and(
           inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
           isNull(heartbeatRuns.startedAt),
