@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNull, ne, or, sql, type Placeholder } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -26,7 +25,6 @@ import { authorizationService } from "./authorization.js";
 import { logger } from "../middleware/logger.js";
 import { preparedStatement } from "./prepared-statements.js";
 import {
-  isDatabaseTransaction,
   readCachedActiveUserCompanyMemberships,
   readCachedInstanceAdmin,
 } from "./membership-read-cache.js";
@@ -35,8 +33,6 @@ export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CLI_AUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const BOARD_API_KEY_TOUCH_DEBOUNCE_MS = 60_000;
 const BOARD_API_KEY_TOUCH_CACHE_MAX = 1_000;
-const BOARD_KEY_AUTH_CACHE_DEFAULT_TTL_MS = 5_000;
-const BOARD_KEY_AUTH_CACHE_MAX = 2_000;
 
 type Bound<Value> = Value | Placeholder;
 
@@ -58,241 +54,52 @@ export type AuthenticatedBoardApiKey = {
   };
 };
 
-type BoardKeyAuthCacheEntry = {
-  value: AuthenticatedBoardApiKey;
-  expiresAt: number;
-};
+export function createDebouncedKeyToucher(
+  touch: (id: string) => Promise<unknown>,
+  debounceMs = BOARD_API_KEY_TOUCH_DEBOUNCE_MS,
+  maxEntries = BOARD_API_KEY_TOUCH_CACHE_MAX,
+) {
+  const touched = new Map<string, { completedAt: number | null; inFlight: Promise<void> | null }>();
 
-type BoardKeyAuthInFlightEntry = {
-  generation: number;
-  promise: Promise<AuthenticatedBoardApiKey | null>;
-};
-
-type BoardKeyAuthCacheStore = {
-  hooked: boolean;
-  generation: number;
-  entries: Map<string, BoardKeyAuthCacheEntry>;
-  inFlight: Map<string, BoardKeyAuthInFlightEntry>;
-};
-
-type BoardKeyMutationTarget = {
-  insert?: (table: unknown, ...rest: unknown[]) => unknown;
-  update?: (table: unknown, ...rest: unknown[]) => unknown;
-  delete?: (table: unknown, ...rest: unknown[]) => unknown;
-  transaction?: (callback: (tx: unknown) => unknown, ...rest: unknown[]) => unknown;
-};
-
-const boardKeyAuthCaches = new WeakMap<object, BoardKeyAuthCacheStore>();
-const boardKeyTouchInProgress = new AsyncLocalStorage<boolean>();
-
-function boardKeyAuthCacheTtlMs(): number {
-  const raw = process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS?.trim();
-  if (!raw) return BOARD_KEY_AUTH_CACHE_DEFAULT_TTL_MS;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : BOARD_KEY_AUTH_CACHE_DEFAULT_TTL_MS;
-}
-
-function isBoardKeyAuthInvalidatingTable(table: unknown): boolean {
-  return (
-    table === boardApiKeys ||
-    table === companyMemberships ||
-    table === instanceUserRoles ||
-    table === authUsers
-  );
-}
-
-function clearBoardKeyAuthCacheStore(store: BoardKeyAuthCacheStore): void {
-  store.generation += 1;
-  store.entries.clear();
-  store.inFlight.clear();
-}
-
-export function invalidateBoardKeyAuthCache(db: object): void {
-  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
-  const store = boardKeyAuthCaches.get(db);
-  if (!store) return;
-  clearBoardKeyAuthCacheStore(store);
-}
-
-function hookBoardKeyThenable(builder: unknown, onSettled: () => void): void {
-  if (!builder || typeof builder !== "object") return;
-  const target = builder as { then?: (...args: unknown[]) => unknown };
-  if (typeof target.then !== "function") return;
-  const origThen = target.then;
-  Object.defineProperty(target, "then", {
-    configurable: true,
-    writable: true,
-    value(this: unknown, onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) {
-      return origThen.call(
-        this,
-        (value: unknown) => {
-          onSettled();
-          return onFulfilled ? onFulfilled(value) : value;
-        },
-        (err: unknown) => {
-          onSettled();
-          if (onRejected) return onRejected(err);
-          throw err;
-        },
-      );
-    },
-  });
-}
-
-function hookBoardKeyBuilder(
-  method: "insert" | "update" | "delete",
-  builder: unknown,
-  onSettled: () => void,
-): unknown {
-  if (!builder || typeof builder !== "object") return builder;
-  if (method === "delete") {
-    hookBoardKeyThenable(builder, onSettled);
-    return builder;
-  }
-  const chainMethod = method === "insert" ? "values" : "set";
-  const target = builder as Record<string, ((...args: unknown[]) => unknown) | undefined>;
-  const origChain = target[chainMethod];
-  if (typeof origChain === "function") {
-    Object.defineProperty(target, chainMethod, {
-      configurable: true,
-      writable: true,
-      value(this: unknown, ...args: unknown[]) {
-        const next = origChain.apply(this, args);
-        hookBoardKeyThenable(next, onSettled);
-        return next;
-      },
-    });
-  } else {
-    hookBoardKeyThenable(builder, onSettled);
-  }
-  return builder;
-}
-
-function installBoardKeyMutationHooks(db: object, store: BoardKeyAuthCacheStore): void {
-  if (store.hooked || !Object.isExtensible(db)) return;
-  store.hooked = true;
-  const target = db as BoardKeyMutationTarget;
-
-  for (const method of ["insert", "update", "delete"] as const) {
-    const orig = target[method];
-    if (typeof orig !== "function") continue;
-    const bound = orig.bind(db);
-    try {
-      Object.defineProperty(target, method, {
-        configurable: true,
-        writable: true,
-        value(table: unknown, ...rest: unknown[]) {
-          const builder = bound(table, ...rest);
-          if (!isBoardKeyAuthInvalidatingTable(table)) return builder;
-          if (table === boardApiKeys && method === "update" && boardKeyTouchInProgress.getStore() === true) {
-            return builder;
-          }
-          clearBoardKeyAuthCacheStore(store);
-          return hookBoardKeyBuilder(method, builder, () => clearBoardKeyAuthCacheStore(store));
-        },
-      });
-    } catch {
-      return;
+  function prune(nowMs: number) {
+    for (const [id, entry] of touched) {
+      if (!entry.inFlight && entry.completedAt !== null && entry.completedAt <= nowMs - debounceMs) {
+        touched.delete(id);
+      }
+    }
+    while (touched.size > maxEntries) {
+      const oldestId = touched.keys().next().value;
+      if (!oldestId) break;
+      touched.delete(oldestId);
     }
   }
 
-  const origTransaction = target.transaction;
-  if (typeof origTransaction === "function") {
-    const boundTransaction = origTransaction.bind(db);
-    try {
-      Object.defineProperty(target, "transaction", {
-        configurable: true,
-        writable: true,
-        value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
-          let touched = false;
-          const wrapTx = (tx: unknown): unknown => {
-            if (!tx || typeof tx !== "object" || !Object.isExtensible(tx)) return tx;
-            const txTarget = tx as BoardKeyMutationTarget;
-            for (const method of ["insert", "update", "delete"] as const) {
-              const origTxMethod = txTarget[method];
-              if (typeof origTxMethod !== "function") continue;
-              const boundTxMethod = origTxMethod.bind(tx);
-              try {
-                Object.defineProperty(txTarget, method, {
-                  configurable: true,
-                  writable: true,
-                  value(table: unknown, ...args: unknown[]) {
-                    if (isBoardKeyAuthInvalidatingTable(table)) {
-                      touched = true;
-                    }
-                    return boundTxMethod(table, ...args);
-                  },
-                });
-              } catch {
-                break;
-              }
-            }
-            const origNestedTx = txTarget.transaction;
-            if (typeof origNestedTx === "function") {
-              const boundNestedTx = origNestedTx.bind(tx);
-              try {
-                Object.defineProperty(txTarget, "transaction", {
-                  configurable: true,
-                  writable: true,
-                  value(nestedCallback: (nestedTx: unknown) => unknown, ...nestedRest: unknown[]) {
-                    return boundNestedTx((nestedTx) => nestedCallback(wrapTx(nestedTx)), ...nestedRest);
-                  },
-                });
-              } catch {
-                return tx;
-              }
-            }
-            return tx;
-          };
-
-          const flush = () => {
-            if (touched) clearBoardKeyAuthCacheStore(store);
-          };
-
-          const result = boundTransaction((tx) => callback(wrapTx(tx)), ...rest);
-          return Promise.resolve(result).then(
-            (resolved) => {
-              flush();
-              return resolved;
-            },
-            (error) => {
-              flush();
-              throw error;
-            },
-          );
-        },
-      });
-    } catch {
-      return;
+  return function touchKey(id: string): Promise<void> {
+    const nowMs = Date.now();
+    prune(nowMs);
+    const cached = touched.get(id);
+    if (cached?.inFlight) return cached.inFlight;
+    if (
+      cached?.completedAt !== null &&
+      cached?.completedAt !== undefined &&
+      cached.completedAt > nowMs - debounceMs
+    ) {
+      return Promise.resolve();
     }
-  }
-}
 
-function getBoardKeyAuthCacheStore(db: object): BoardKeyAuthCacheStore {
-  let store = boardKeyAuthCaches.get(db);
-  if (!store) {
-    store = {
-      hooked: false,
-      generation: 0,
-      entries: new Map(),
-      inFlight: new Map(),
-    };
-    boardKeyAuthCaches.set(db, store);
-    installBoardKeyMutationHooks(db, store);
-  }
-  return store;
-}
-
-function pruneBoardKeyAuthCache(store: BoardKeyAuthCacheStore, now: number): void {
-  if (store.entries.size < BOARD_KEY_AUTH_CACHE_MAX) return;
-  for (const [key, entry] of store.entries) {
-    if (entry.expiresAt <= now) store.entries.delete(key);
-  }
-  while (store.entries.size >= BOARD_KEY_AUTH_CACHE_MAX) {
-    const oldestKey = store.entries.keys().next().value;
-    if (oldestKey === undefined) break;
-    store.entries.delete(oldestKey);
-  }
+    const inFlight = touch(id)
+      .then(() => {
+        touched.delete(id);
+        touched.set(id, { completedAt: Date.now(), inFlight: null });
+        prune(Date.now());
+      })
+      .catch((error) => {
+        if (touched.get(id)?.inFlight === inFlight) touched.delete(id);
+        throw error;
+      });
+    touched.set(id, { completedAt: null, inFlight });
+    return inFlight;
+  };
 }
 
 export function boardApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
@@ -333,6 +140,10 @@ export function createBoardApiToken() {
   return `pcp_board_${randomBytes(24).toString("hex")}`;
 }
 
+export function couldBeBoardApiToken(token: string) {
+  return !token.startsWith("pcp_") || token.startsWith("pcp_board_");
+}
+
 export function createAgentApiToken() {
   return `pcp_${randomBytes(24).toString("hex")}`;
 }
@@ -370,20 +181,12 @@ function challengeStatusForRow(row: typeof cliAuthChallenges.$inferSelect): CliA
 }
 
 export function boardAuthService(db: Db) {
-  const touchedBoardApiKeys = new Map<string, { completedAt: number | null; inFlight: Promise<void> | null }>();
-
-  function pruneTouchedBoardApiKeys(nowMs: number) {
-    for (const [id, entry] of touchedBoardApiKeys) {
-      if (!entry.inFlight && entry.completedAt !== null && entry.completedAt <= nowMs - BOARD_API_KEY_TOUCH_DEBOUNCE_MS) {
-        touchedBoardApiKeys.delete(id);
-      }
-    }
-    while (touchedBoardApiKeys.size > BOARD_API_KEY_TOUCH_CACHE_MAX) {
-      const oldestId = touchedBoardApiKeys.keys().next().value;
-      if (!oldestId) break;
-      touchedBoardApiKeys.delete(oldestId);
-    }
-  }
+  const touchBoardApiKey = createDebouncedKeyToucher((id) =>
+    db
+      .update(boardApiKeys)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(boardApiKeys.id, id)),
+  );
   async function resolveBoardAccess(userId: string, authorityDb: Pick<Db, "select"> = db) {
     const [user, memberships, isInstanceAdmin] = await Promise.all([
       authorityDb
@@ -467,145 +270,32 @@ export function boardAuthService(db: Db) {
       .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > now.getTime()) ?? null);
   }
 
-  async function loadAuthenticatedBoardApiKey(tokenHash: string): Promise<{
-    result: AuthenticatedBoardApiKey | null;
-    cacheable: boolean;
-  }> {
+  async function authenticateBoardApiKey(token: string): Promise<AuthenticatedBoardApiKey | null> {
+    if (!couldBeBoardApiToken(token)) return null;
+    const tokenHash = hashBearerToken(token);
     const nowMs = Date.now();
     const rows = await boardApiKeyAuthenticationStatement(db).execute({ keyHash: tokenHash });
     const row = rows.find((candidate) => !candidate.expiresAt || candidate.expiresAt.getTime() > nowMs) ?? null;
-    if (!row) return { result: null, cacheable: false };
+    if (!row || !row.user) return null;
 
-    if (row.user === undefined) {
-      const access = await resolveBoardAccess(row.userId);
-      if (!access.user) return { result: null, cacheable: false };
-      return {
-        result: {
-          key: {
-            id: row.id,
-            userId: row.userId,
-            companyId: row.companyId ?? null,
-            lockedProfile: row.lockedProfile ?? null,
-            scopes: row.scopes ?? null,
-            expiresAt: row.expiresAt ?? null,
-            revokedAt: row.revokedAt ?? null,
-          },
-          access: {
-            user: access.user,
-            companyIds: access.companyIds,
-            memberships: access.memberships,
-            isInstanceAdmin: access.isInstanceAdmin,
-          },
-        },
-        cacheable: false,
-      };
-    }
-
-    if (!row.user) return { result: null, cacheable: false };
     const memberships = Array.isArray(row.memberships) ? row.memberships : [];
     return {
-      result: {
-        key: {
-          id: row.id,
-          userId: row.userId,
-          companyId: row.companyId ?? null,
-          lockedProfile: row.lockedProfile ?? null,
-          scopes: row.scopes ?? null,
-          expiresAt: row.expiresAt ?? null,
-          revokedAt: row.revokedAt ?? null,
-        },
-        access: {
-          user: row.user,
-          companyIds: memberships.map((entry) => entry.companyId),
-          memberships,
-          isInstanceAdmin: Boolean(row.isInstanceAdmin),
-        },
+      key: {
+        id: row.id,
+        userId: row.userId,
+        companyId: row.companyId ?? null,
+        lockedProfile: row.lockedProfile ?? null,
+        scopes: row.scopes ?? null,
+        expiresAt: row.expiresAt ?? null,
+        revokedAt: row.revokedAt ?? null,
       },
-      cacheable: true,
+      access: {
+        user: row.user,
+        companyIds: memberships.map((entry) => entry.companyId),
+        memberships,
+        isInstanceAdmin: Boolean(row.isInstanceAdmin),
+      },
     };
-  }
-
-  async function authenticateBoardApiKey(token: string): Promise<AuthenticatedBoardApiKey | null> {
-    const tokenHash = hashBearerToken(token);
-    const ttlMs = boardKeyAuthCacheTtlMs();
-    if (!db || typeof db !== "object" || isDatabaseTransaction(db) || ttlMs <= 0) {
-      return (await loadAuthenticatedBoardApiKey(tokenHash)).result;
-    }
-
-    const store = getBoardKeyAuthCacheStore(db);
-    const now = Date.now();
-    const cached = store.entries.get(tokenHash);
-    if (cached) {
-      if (cached.expiresAt > now) {
-        const keyExpiry = cached.value.key.expiresAt;
-        if (!keyExpiry || keyExpiry.getTime() > now) {
-          return cached.value;
-        }
-        store.entries.delete(tokenHash);
-        return null;
-      }
-      store.entries.delete(tokenHash);
-    }
-
-    const pending = store.inFlight.get(tokenHash);
-    if (pending && pending.generation === store.generation) {
-      return pending.promise;
-    }
-
-    const startGeneration = store.generation;
-    const promise = loadAuthenticatedBoardApiKey(tokenHash).then(
-      ({ result, cacheable }) => {
-        if (store.inFlight.get(tokenHash)?.promise === promise) {
-          store.inFlight.delete(tokenHash);
-        }
-        if (result && cacheable && store.generation === startGeneration) {
-          const writeTime = Date.now();
-          const keyExpiry = result.key.expiresAt?.getTime();
-          const entryExpiresAt = keyExpiry !== undefined ? Math.min(writeTime + ttlMs, keyExpiry) : writeTime + ttlMs;
-          if (entryExpiresAt > writeTime) {
-            pruneBoardKeyAuthCache(store, writeTime);
-            store.entries.set(tokenHash, { value: result, expiresAt: entryExpiresAt });
-          }
-        }
-        return result;
-      },
-      (error) => {
-        if (store.inFlight.get(tokenHash)?.promise === promise) {
-          store.inFlight.delete(tokenHash);
-        }
-        throw error;
-      },
-    );
-
-    store.inFlight.set(tokenHash, { generation: startGeneration, promise });
-    return promise;
-  }
-
-  async function touchBoardApiKey(id: string) {
-    const nowMs = Date.now();
-    pruneTouchedBoardApiKeys(nowMs);
-    const cached = touchedBoardApiKeys.get(id);
-    if (cached?.inFlight) return cached.inFlight;
-    if (cached?.completedAt !== null && cached?.completedAt !== undefined
-      && cached.completedAt > nowMs - BOARD_API_KEY_TOUCH_DEBOUNCE_MS) return;
-
-    const inFlight = boardKeyTouchInProgress.run(true, () =>
-      db
-        .update(boardApiKeys)
-        .set({ lastUsedAt: new Date() })
-        .where(eq(boardApiKeys.id, id)),
-    )
-      .then(() => {
-        touchedBoardApiKeys.delete(id);
-        touchedBoardApiKeys.set(id, { completedAt: Date.now(), inFlight: null });
-        pruneTouchedBoardApiKeys(Date.now());
-      })
-      .catch((error) => {
-        if (touchedBoardApiKeys.get(id)?.inFlight === inFlight) touchedBoardApiKeys.delete(id);
-        throw error;
-      });
-    touchedBoardApiKeys.set(id, { completedAt: null, inFlight });
-    return inFlight;
   }
 
   async function revokeBoardApiKey(id: string, input: {
@@ -644,9 +334,6 @@ export function boardAuthService(db: Db) {
       }
       return revoked;
     });
-    if (result) {
-      invalidateBoardKeyAuthCache(db);
-    }
     for (const publication of publications) {
       try { publishActivity(publication); }
       catch (err) { logger.warn({ err }, "Failed to publish committed Board key revocation activity"); }

@@ -21,7 +21,7 @@ import {
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import { boardAuthService } from "../services/board-auth.js";
+import { boardApiKeyAuthenticationQuery, boardAuthService } from "../services/board-auth.js";
 import { healthRoutes } from "../routes/health.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 
@@ -121,7 +121,7 @@ describePostgres("auth middleware and health per-request floor", () => {
     };
   }
 
-  it("reduces board API key auth to 1 SQL cold and 0 SQL warm while preserving revocation, expiry, and role parity", async () => {
+  it("reduces board API key auth to 1 SQL and 1 RTT while preserving revocation, expiry, and role parity", async () => {
     const { companyId, userId } = await seedUserAndCompany();
     const service = boardAuthService(db);
     const created = await service.createNamedBoardApiKey({
@@ -150,22 +150,8 @@ describePostgres("auth middleware and health per-request floor", () => {
       request(app).get("/actor").set("Authorization", `Bearer ${created.token}`).expect(200),
     );
     expect(warm.result.body).toEqual(cold.result.body);
-    expect(warm.statementCount).toBe(0);
-    expect(warm.waits).toBe(0);
-
-    const originalCacheTtl = process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS;
-    process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS = "0";
-    try {
-      const uncached = await measure(() =>
-        request(app).get("/actor").set("Authorization", `Bearer ${created.token}`).expect(200),
-      );
-      expect(uncached.result.body).toEqual(cold.result.body);
-      expect(uncached.statementCount).toBe(1);
-      expect(uncached.waits).toBe(1);
-    } finally {
-      if (originalCacheTtl === undefined) delete process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS;
-      else process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS = originalCacheTtl;
-    }
+    expect(warm.statementCount).toBe(1);
+    expect(warm.waits).toBeLessThanOrEqual(1);
 
     await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
     const elevated = await request(app)
@@ -324,7 +310,7 @@ describePostgres("auth middleware and health per-request floor", () => {
       status: "ok",
       nativeRecovery: {},
     });
-    expect(warmHealth.waits).toBeLessThanOrEqual(1);
+    expect(warmHealth.waits).toBeLessThanOrEqual(2);
   });
 
   it("keeps board API key auth query on key_hash index under force_generic_plan", async () => {
@@ -333,29 +319,24 @@ describePostgres("auth middleware and health per-request floor", () => {
       userId,
       name: "Explain Board Key",
     });
+    const fillerRows = Array.from({ length: 500 }, (_, index) => ({
+      userId,
+      name: `Filler Key ${index}`,
+      keyHash: hashToken(`pcp_board_filler_${index}_${randomUUID()}`),
+    }));
+    await db.insert(boardApiKeys).values(fillerRows);
+    await db.execute(sql`analyze board_api_keys`);
+
     const keyHash = hashToken(created.token);
     const planLines = await db.transaction(async (tx) => {
       await tx.execute(sql`set local plan_cache_mode = 'force_generic_plan'`);
-      const rows = await tx.execute<{ "QUERY PLAN": string }>(sql`
-        explain (analyze, buffers)
-        select
-          id,
-          user_id,
-          company_id,
-          locked_profile,
-          scopes,
-          expires_at,
-          revoked_at,
-          (select jsonb_build_object('id', id, 'name', name, 'email', email) from "user" where id = board_api_keys.user_id) as user_record,
-          exists (select 1 from instance_user_roles where user_id = board_api_keys.user_id and role = 'instance_admin') as is_instance_admin,
-          (select coalesce(jsonb_agg(jsonb_build_object('companyId', company_id, 'membershipRole', membership_role, 'status', status)), '[]'::jsonb)
-           from company_memberships
-           where principal_type = 'user' and principal_id = board_api_keys.user_id and status = 'active') as memberships
-        from board_api_keys
-        where key_hash = ${keyHash} and revoked_at is null
-      `);
+      const productionQuery = boardApiKeyAuthenticationQuery(tx as unknown as typeof db, keyHash);
+      const rows = await tx.execute<{ "QUERY PLAN": string }>(
+        sql`explain (analyze, buffers) ${productionQuery.getSQL()}`,
+      );
       return rows.map((row) => row["QUERY PLAN"]).join("\n");
     });
-    expect(planLines).toMatch(/Index Scan|Bitmap Index Scan|Seq Scan/);
+    expect(planLines).toContain("board_api_keys_key_hash_idx");
+    expect(planLines).not.toMatch(/Seq Scan on board_api_keys/);
   });
 });

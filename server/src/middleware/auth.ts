@@ -33,7 +33,7 @@ import { logger } from "./logger.js";
 import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
 import { localOperatorCredential, type LocalOperatorCredential } from "./local-operator-credential.js";
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
-import { boardAuthService } from "../services/board-auth.js";
+import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
@@ -128,9 +128,6 @@ export function agentApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
 const agentApiKeyAuthenticationStatement = preparedStatement((db) =>
   agentApiKeyAuthenticationQuery(db, sql.placeholder("keyHash")).prepare("agent_api_key_authentication"),
 );
-
-const AGENT_API_KEY_TOUCH_DEBOUNCE_MS = 60_000;
-const AGENT_API_KEY_TOUCH_CACHE_MAX = 1_000;
 
 export function responsibleUserMembershipsQuery(db: Db, input: { companyId: Bound<string>; userId: Bound<string> }) {
   return db
@@ -316,47 +313,19 @@ const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
-  const touchedAgentApiKeys = new Map<string, { completedAt: number | null; inFlight: Promise<void> | null }>();
-  const pruneTouchedAgentApiKeys = (nowMs: number) => {
-    for (const [id, entry] of touchedAgentApiKeys) {
-      if (!entry.inFlight && entry.completedAt !== null && entry.completedAt <= nowMs - AGENT_API_KEY_TOUCH_DEBOUNCE_MS) {
-        touchedAgentApiKeys.delete(id);
-      }
-    }
-    while (touchedAgentApiKeys.size > AGENT_API_KEY_TOUCH_CACHE_MAX) {
-      const oldestId = touchedAgentApiKeys.keys().next().value;
-      if (!oldestId) break;
-      touchedAgentApiKeys.delete(oldestId);
-    }
-  };
-  const touchAgentApiKeyInBackground = (keyId: string) => {
-    const nowMs = Date.now();
-    pruneTouchedAgentApiKeys(nowMs);
-    const cached = touchedAgentApiKeys.get(keyId);
-    if (cached?.inFlight) return;
-    if (
-      cached?.completedAt !== null &&
-      cached?.completedAt !== undefined &&
-      cached.completedAt > nowMs - AGENT_API_KEY_TOUCH_DEBOUNCE_MS
-    ) {
-      return;
-    }
-    const finish = beginIdleTrackedWork();
-    const inFlight = db
+  const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
+    db
       .update(agentApiKeys)
       .set({ lastUsedAt: new Date() })
-      .where(eq(agentApiKeys.id, keyId))
-      .then(() => {
-        touchedAgentApiKeys.delete(keyId);
-        touchedAgentApiKeys.set(keyId, { completedAt: Date.now(), inFlight: null });
-        pruneTouchedAgentApiKeys(Date.now());
-      })
+      .where(eq(agentApiKeys.id, keyId)),
+  );
+  const touchAgentApiKeyInBackground = (keyId: string) => {
+    const finish = beginIdleTrackedWork();
+    void touchAgentApiKey(keyId)
       .catch((err) => {
-        if (touchedAgentApiKeys.get(keyId)?.inFlight === inFlight) touchedAgentApiKeys.delete(keyId);
         logger.warn({ err, keyId }, "Failed to update agent API key lastUsedAt");
       })
       .finally(finish);
-    touchedAgentApiKeys.set(keyId, { completedAt: null, inFlight });
   };
   const touchBoardApiKeyInBackground = (keyId: string) => {
     const finish = beginIdleTrackedWork();
@@ -478,8 +447,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     }
 
     const verifiedClaims = verifyLocalAgentJwt(token);
-    const skipBoardKeyLookup = Boolean(verifiedClaims) || (token.startsWith("pcp_") && !token.startsWith("pcp_board_"));
-    const authenticatedBoardKey = skipBoardKeyLookup ? null : await boardAuth.authenticateBoardApiKey(token);
+    const authenticatedBoardKey = verifiedClaims ? null : await boardAuth.authenticateBoardApiKey(token);
     if (authenticatedBoardKey) {
       const { key: boardKey, access } = authenticatedBoardKey;
       touchBoardApiKeyInBackground(boardKey.id);
@@ -646,9 +614,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const agentRecord = key.agentRecord === undefined
-      ? await loadAgentAuthentication(db, key.agentId)
-      : key.agentRecord;
+    const agentRecord = key.agentRecord;
     touchAgentApiKeyInBackground(key.id);
 
     if (!agentRecord || agentRecord.companyId !== key.companyId) {

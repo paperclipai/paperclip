@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 
-const DEBOUNCE_MS = 60_000;
+const DEBOUNCE_MS = 5_000;
 const MAX_COMPLETED_USERS = 1_000;
 
 type SyncState = {

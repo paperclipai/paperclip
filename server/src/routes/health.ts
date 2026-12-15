@@ -406,7 +406,17 @@ export function healthRoutes(
       await probePromise;
     } catch (error) {
       logger.warn({ err: error }, "Health check database probe failed");
-      const workspace = exposeWorkspaceReadiness ? await workspaceReadinessPromise : null;
+      const [, , settledWorkspace] = await Promise.allSettled([
+        bootstrapPromise,
+        devServerPromise,
+        workspaceReadinessPromise,
+        databaseBackupPromise,
+        nativeRecoveryPromise,
+      ]);
+      const workspace =
+        exposeWorkspaceReadiness && settledWorkspace.status === "fulfilled"
+          ? settledWorkspace.value
+          : null;
       res.status(503).json({
         status: "unhealthy",
         version: serverVersion,
@@ -420,14 +430,24 @@ export function healthRoutes(
       return;
     }
 
-    const [{ bootstrapStatus, bootstrapInviteActive }, devServer, workspaceReadiness, databaseBackup, nativeRecovery] =
-      await Promise.all([
+    const [settledBootstrap, settledDevServer, settledWorkspace, settledDatabaseBackup, settledNativeRecovery] =
+      await Promise.allSettled([
         bootstrapPromise,
         devServerPromise,
         workspaceReadinessPromise,
         databaseBackupPromise,
         nativeRecoveryPromise,
       ]);
+    if (settledBootstrap.status === "rejected") throw settledBootstrap.reason;
+    if (settledDevServer.status === "rejected") throw settledDevServer.reason;
+    if (settledWorkspace.status === "rejected") throw settledWorkspace.reason;
+    if (settledDatabaseBackup.status === "rejected") throw settledDatabaseBackup.reason;
+    if (settledNativeRecovery.status === "rejected") throw settledNativeRecovery.reason;
+    const { bootstrapStatus, bootstrapInviteActive } = settledBootstrap.value;
+    const devServer = settledDevServer.value;
+    const workspaceReadiness = settledWorkspace.value;
+    const databaseBackup = settledDatabaseBackup.value;
+    const nativeRecovery = settledNativeRecovery.value;
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
