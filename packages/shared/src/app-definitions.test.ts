@@ -289,6 +289,7 @@ describe("AppDefinition catalog", () => {
   });
 
   it("offers both SparkMaaS models and keeps saved official chat connections in its catalog", () => {
+    expect(getAppStoreDefinition("sparkmaas")?.branding?.logoUrl).toBe("/brands/apps/sparkmaas.svg");
     const preset = aiProviderSetupPreset("sparkmaas")!;
     expect(preset).toMatchObject({ provider: "gateway", protocol: "chat", label: "SparkMaaS" });
     expect(preset.models).toEqual([
