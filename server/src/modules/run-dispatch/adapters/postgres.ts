@@ -611,7 +611,7 @@ export function createPostgresRunDispatchAdapter(
 
   async function listDueRetries(input: ListDueRetriesInput): Promise<DueRetryRun[]> {
     const dueNow = and(
-      eq(heartbeatRuns.status, "scheduled_retry"),
+      sql`${heartbeatRuns.status} = 'scheduled_retry'`,
       sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
       lte(heartbeatRuns.scheduledRetryAt, input.now),
       input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,
