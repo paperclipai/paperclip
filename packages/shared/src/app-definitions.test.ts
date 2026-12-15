@@ -970,7 +970,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(183);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(216);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1600,20 +1600,28 @@ describe("AppDefinition catalog", () => {
       "aws:aws-access-key:endpointRegion",
       "aws:aws-role:accessLevel",
       "aws:aws-role:endpointRegion",
+      "checkly:rest-api-key:accountId",
       "clickhouse:mcp-oauth:serviceId",
       "convex:rest-api-key:deployment",
+      "descope:rest-api-key:projectId",
+      "fibery:rest-api-key:workspace",
       "grafana:rest-api-key:stack",
       "harvest:rest-api-key:accountId",
       "honcho:mcp-api-key:workspaceId",
       "make:mcp-api-token:zone",
+      "meilisearch:rest-api-key:projectHost",
       "mux:rest-api-key:tokenId",
+      "nhost:rest-api-key:region",
+      "nhost:rest-api-key:subdomain",
       "onesignal:rest-api-key:appId",
       "plausible:plausible-api-key:siteId",
       "shopify:storefront-mcp:storeDomain",
       "shopify:ucp-commerce:storeDomain",
+      "stytch:api-key:projectId",
       "supabase:management-api:projectRef",
       "trello:rest-api-key:consumerKey",
       "vercel:rest-api-key:teamId",
+      "weaviate:rest-api-key:clusterHost",
     ]);
   });
   it("limits Vercel Connect setup to the reviewed pilot methods", () => {
@@ -3969,5 +3977,573 @@ it("exposes You.com with reviewed read-only tools, Track D instructions, and All
       "you-search",
     ]),
   );
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Appwrite in the app store with 8 reviewed MCP tools, DCR, and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "appwrite");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/appwrite.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]!.oauthClientRegistration).toBe("dcr");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining([
+    "appwrite_get_context",
+    "appwrite_search_tools",
+    "appwrite_call_tool",
+    "appwrite_search_docs",
+    "appwrite_show",
+  ]));
+  expect(app!.reviewedTools?.write).toEqual(["appwrite_send_feedback"]);
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining([
+    "appwrite_call_write_tool",
+    "appwrite_view_write",
+  ]));
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Dub in the app store with hosted MCP API key, reviewed tools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "dub");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/dub.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-api-key"]);
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.methods[0]?.keyPlacement).toEqual({ location: "header", name: "Authorization", prefix: "Bearer " });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(27);
+  expect(app!.reviewedTools?.write).toHaveLength(14);
+  expect(app!.reviewedTools?.destructive).toHaveLength(31);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["get_links", "get_links_count", "list_domains", "retrieve_analytics"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["create_link", "create_tag", "create_folder"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["delete_link", "bulk_delete_links", "update_link", "ban_partner"]));
+  expect(app!.agentInstructions?.id).toBe("dub-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes GrowthBook in the app store with Bearer API key primary, OAuth DCR secondary, 4 reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "growthbook");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/growthbook.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    auth: "api_key",
+    transport: "mcp_remote",
+    defaults: { serverUrl: "https://mcp.growthbook.io/mcp" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    transport: "mcp_remote",
+    ownershipModes: ["dcr"],
+    defaults: {
+      serverUrl: "https://mcp.growthbook.io/mcp",
+      scopesHint: ["openid", "profile", "email", "offline_access"],
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["growthbook_api_read", "growthbook_list_skills", "growthbook_read_skill"]),
+  );
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toEqual(["growthbook_api_write"]);
+  expect(app!.agentInstructions?.id).toBe("growthbook-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+});
+
+it("exposes Featurebase in the app store with OAuth DCR, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "featurebase");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/featurebase.png");
+  expect(app!.agentInstructions?.id).toBe("featurebase-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: { serverUrl: "https://mcp.featurebase.app/mcp", scopesHint: ["mcp:read", "mcp:write"] },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(152);
+  expect(app!.reviewedTools?.write).toHaveLength(21);
+  expect(app!.reviewedTools?.destructive).toHaveLength(111);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["featurebase_whoami", "feedback_boards_list", "feedback_posts_list"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["feedback_posts_voters_add", "helpCenter_articles_create", "webhooks_create"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["feedback_posts_delete", "outbound_changelogs_publish", "webhooks_delete"]));
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Fillout in the app store with 45 reviewed MCP tools, Bearer API key + OAuth DCR, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "fillout");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/fillout.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[1]!.oauthClientRegistration).toBe("dcr");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(16);
+  expect(app!.reviewedTools?.write).toHaveLength(17);
+  expect(app!.reviewedTools?.destructive).toHaveLength(12);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining([
+    "list_workspaces",
+    "get_workspace",
+    "get_table_schema",
+    "query_records",
+    "execute_sql",
+  ]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining([
+    "create_workspace",
+    "create_table",
+    "create_record",
+    "bulk_create_records",
+  ]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining([
+    "delete_table",
+    "delete_field",
+    "delete_record",
+    "update_record",
+    "trash_app",
+  ]));
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Jam (jam-dev) in the app store with Bearer PAT primary, OAuth DCR secondary, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "jam-dev");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/jam-dev.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/jam-dev-dark.svg");
+  expect(app!.agentInstructions?.id).toBe("jam-dev-default-v1");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    defaults: { serverUrl: "https://mcp.jam.dev/mcp" },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    defaults: { serverUrl: "https://mcp.jam.dev/mcp", scopesHint: ["mcp:read", "mcp:write"] },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(22);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.destructive).toHaveLength(15);
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["listJams", "listFolders", "listMembers", "getDetails"]));
+  expect(app!.reviewedTools?.write).toEqual(expect.arrayContaining(["addResource", "markRelated", "submitFeedback"]));
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["deleteJam", "deleteFolder", "deleteComment"]));
+  expect(recommendedDefaultsForApp(app!, "mcp-api-key")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Fibery in the app store with reviewed REST tools and Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "fibery");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/fibery.svg");
+  expect(app!.agentInstructions?.id).toBe("fibery-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    keyPlacement: {
+      location: "header",
+      name: "Authorization",
+      prefix: "Bearer ",
+    },
+    defaults: {
+      serverUrl: "https://fibery.io/api",
+    },
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "fibery_list_databases",
+      "fibery_get_database_schema",
+      "fibery_query_entities",
+      "fibery_get_entity",
+    ]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining([
+      "fibery_create_entity",
+      "fibery_update_entity",
+    ]),
+  );
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes E2B in the app store as a vaulted X-API-Key REST connector with Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "e2b");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/e2b.png");
+  expect(app!.agentInstructions?.id).toBe("e2b-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.e2b.dev" },
+    keyPlacement: { location: "header", name: "X-API-Key", prefix: "" },
+    riskTier: "S4",
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Clockify in the app store as a vaulted X-Api-Key REST connector with Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "clockify");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/clockify.svg");
+  expect(app!.agentInstructions?.id).toBe("clockify-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.clockify.me/api/v1" },
+    keyPlacement: { location: "header", name: "X-Api-Key", prefix: "" },
+    riskTier: "S3",
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Checkly in the app store with Allowed read/write defaults and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "checkly");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/checkly.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("checkly-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes UptimeRobot in the app store with reviewed REST tools and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "uptimerobot");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/uptimerobot.png");
+  expect(app!.agentInstructions?.id).toBe("uptimerobot-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  const method = app!.methods[0]!;
+  expect(method.key).toBe("rest-api-key");
+  expect(method.transport).toBe("rest_api");
+  expect(method.auth).toBe("api_key");
+  expect(method.defaults?.serverUrl).toBe("https://api.uptimerobot.com/v2");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect([...(app!.reviewedTools?.read ?? [])].sort()).toEqual([
+    "uptimerobot_get_account_details",
+    "uptimerobot_list_alert_contacts",
+    "uptimerobot_list_monitors",
+    "uptimerobot_list_status_pages",
+  ]);
+  expect([...(app!.reviewedTools?.write ?? [])].sort()).toEqual([
+    "uptimerobot_create_monitor",
+    "uptimerobot_edit_monitor",
+  ]);
+  expect(app!.reviewedTools?.destructive).toEqual(["uptimerobot_delete_monitor"]);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Inngest in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "inngest");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/inngest.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Flagsmith in the app store as a vaulted Admin API key REST connector with Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "flagsmith");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/flagsmith.png");
+  expect(app!.agentInstructions?.id).toBe("flagsmith-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.flagsmith.com/api/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Api-Key " },
+    riskTier: "S3",
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Rollbar in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "rollbar");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/rollbar.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Bugsnag in the app store with reviewed REST defaults, quarantine, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "bugsnag");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/bugsnag.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("bugsnag-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Capsule CRM in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "capsule-crm");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/capsule-crm.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Buttondown in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "buttondown");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/buttondown.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.buttondown.com/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Token " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("buttondown-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes EmailOctopus in the app store with reviewed REST defaults, quarantine, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "emailoctopus");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/emailoctopus.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("emailoctopus-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Instatus in the app store with Allowed defaults, reviewed REST tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "instatus");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/instatus.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.agentInstructions?.id).toBe("instatus-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Weaviate Cloud REST API v1 in the app store with clusterHost and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "weaviate");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/weaviate.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.weaviate.cloud/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[0]!.tenantFields).toHaveLength(1);
+  expect(app!.methods[0]!.tenantFields![0]!.key).toBe("clusterHost");
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("weaviate-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Descope in the app store with reviewed REST Management API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "descope");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/descope.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("descope-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Knock in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "knock");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/knock.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/knock-dark.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.transport).toBe("mcp_remote");
+  expect(app!.methods[0]?.oauthClientRegistration).toBe("dcr");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://mcp.knock.app/mcp");
+  expect(app!.reviewedTools?.read).toHaveLength(10);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("knock-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Svix in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "svix");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/svix.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("svix-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Courier in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "courier");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/courier.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://api.courier.com");
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("courier-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Meilisearch in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "meilisearch");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/meilisearch.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Liveblocks in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "liveblocks");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/liveblocks.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Stytch in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "stytch");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/stytch.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://api.stytch.com");
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("stytch-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Novu in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "novu");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/novu.png");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Pusher in the app store with Allowed read/write defaults, reviewedTools, and agentInstructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "pusher");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/pusher.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["api-key"]);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools).toMatchObject({
+    read: ["pusher_list_channels", "pusher_get_channel", "pusher_get_channel_users"],
+    write: ["pusher_trigger_event", "pusher_trigger_batch"],
+    destructive: [],
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.agentInstructions?.id).toBe("pusher-default-v1");
+});
+
+it("exposes Bunny.net in the app store with Allowed defaults and reviewed tools", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "bunny-net");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/bunny-net.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.reviewedTools).toEqual({
+    reviewedAt: "2026-12-13",
+    quarantineNewEntries: true,
+    read: [
+      "bunny_net_list_pull_zones",
+      "bunny_net_list_storage_zones",
+      "bunny_net_get_storage_zone",
+      "bunny_net_list_dns_zones",
+      "bunny_net_list_regions",
+    ],
+    write: ["bunny_net_purge_pull_zone_cache", "bunny_net_purge_url"],
+    destructive: [],
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Nhost in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "nhost");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/nhost.svg");
+  expect(app!.methods.length).toBeGreaterThanOrEqual(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Salesflare in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "salesflare");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/salesflare.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.salesflare.com" },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes SavvyCal in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "savvycal");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/savvycal.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.key).toBe("api-key");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });

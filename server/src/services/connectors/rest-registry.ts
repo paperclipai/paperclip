@@ -51,6 +51,38 @@ import { TURSO_CATALOG_TOOLS, isTursoConnection, isCurrentTursoCatalogEntry, tur
 import { TRIGGER_DEV_TOOLS, isTriggerDevConnection, isCurrentTriggerDevCatalogEntry, triggerDevClient, triggerDevRisk } from "./trigger-dev/index.js";
 import { DATAFORSEO_TOOLS, isDataForSeoConnection, isCurrentDataForSeoCatalogEntry, dataForSeoClient, dataForSeoRisk } from "./dataforseo/index.js";
 import { SEC_EDGAR_TOOLS, isSecEdgarConnection, isCurrentSecEdgarCatalogEntry, secEdgarClient, secEdgarRisk } from "./sec-edgar/index.js";
+import { FIBERY_TOOLS, isFiberyConnection, isCurrentFiberyCatalogEntry, fiberyClient, fiberyRisk } from "./fibery/index.js";
+import { E2B_TOOLS, isE2bConnection, isCurrentE2bCatalogEntry, e2bClient, e2bRisk } from "./e2b/index.js";
+import { CLOCKIFY_TOOLS, isClockifyConnection, isCurrentClockifyCatalogEntry, clockifyClient, clockifyRisk } from "./clockify/index.js";
+import { CHECKLY_TOOLS, isChecklyConnection, isCurrentChecklyCatalogEntry, checklyClient, checklyRisk } from "./checkly/index.js";
+import { UPTIMEROBOT_TOOLS, isUptimerobotConnection, isCurrentUptimerobotCatalogEntry, uptimerobotClient, uptimerobotRisk } from "./uptimerobot/index.js";
+import { INNGEST_TOOLS, isInngestConnection, isCurrentInngestCatalogEntry, inngestClient, inngestRisk } from "./inngest/index.js";
+import { FLAGSMITH_CATALOG_TOOLS, isFlagsmithConnection, isCurrentFlagsmithCatalogEntry, flagsmithClient, flagsmithRisk } from "./flagsmith/index.js";
+import { ROLLBAR_TOOLS, isRollbarConnection, isCurrentRollbarCatalogEntry, rollbarClient, rollbarRisk } from "./rollbar/index.js";
+import { BUGSNAG_TOOLS, isBugsnagConnection, isCurrentBugsnagCatalogEntry, bugsnagClient, bugsnagRisk } from "./bugsnag/index.js";
+import { CAPSULE_CRM_TOOLS, isCapsuleCrmConnection, isCurrentCapsuleCrmCatalogEntry, capsuleCrmClient, capsuleCrmRisk } from "./capsule-crm/index.js";
+import { BUTTONDOWN_TOOLS, isButtondownConnection, isCurrentButtondownCatalogEntry, buttondownClient, buttondownRisk } from "./buttondown/index.js";
+import { EMAILOCTOPUS_TOOLS, isEmailoctopusConnection, isCurrentEmailoctopusCatalogEntry, emailoctopusClient, emailoctopusRisk } from "./emailoctopus/index.js";
+import { INSTATUS_TOOLS, isInstatusConnection, isCurrentInstatusCatalogEntry, instatusClient, instatusRisk } from "./instatus/index.js";
+import { WEAVIATE_TOOLS, isWeaviateConnection, isCurrentWeaviateCatalogEntry, weaviateClient, weaviateRisk } from "./weaviate/index.js";
+import { DESCOPE_TOOLS, isDescopeConnection, isCurrentDescopeCatalogEntry, descopeClient, descopeRisk } from "./descope/index.js";
+import { SVIX_TOOLS, isSvixConnection, isCurrentSvixCatalogEntry, svixClient, svixRisk } from "./svix/index.js";
+import { COURIER_TOOLS, isCourierConnection, isCurrentCourierCatalogEntry, courierClient, courierRisk } from "./courier/index.js";
+import { MEILISEARCH_TOOLS, isMeilisearchConnection, isCurrentMeilisearchCatalogEntry, meilisearchClient, meilisearchRisk } from "./meilisearch/index.js";
+import { LIVEBLOCKS_TOOLS, isLiveblocksConnection, isCurrentLiveblocksCatalogEntry, liveblocksClient, liveblocksRisk } from "./liveblocks/index.js";
+import { STYTCH_TOOLS, isStytchConnection, isCurrentStytchCatalogEntry, stytchClient, stytchRisk } from "./stytch/index.js";
+import { NOVU_TOOLS, isNovuConnection, isCurrentNovuCatalogEntry, novuClient, novuRisk } from "./novu/index.js";
+import {
+  PUSHER_TOOLS,
+  isPusherConnection,
+  isCurrentPusherCatalogEntry,
+  pusherClient,
+  pusherRisk,
+} from "./pusher/index.js";
+import { BUNNY_NET_TOOLS, isBunnyNetConnection, isCurrentBunnyNetCatalogEntry, bunnyNetClient, bunnyNetRisk } from "./bunny-net/index.js";
+import { NHOST_TOOLS, isNhostConnection, isCurrentNhostCatalogEntry, nhostClient, nhostRisk } from "./nhost/index.js";
+import { SALESFLARE_TOOLS, isSalesflareConnection, isCurrentSalesflareCatalogEntry, salesflareClient, salesflareRisk } from "./salesflare/index.js";
+import { SAVVYCAL_TOOLS, isSavvyCalConnection, isCurrentSavvyCalCatalogEntry, savvyCalClient, savvyCalRisk } from "./savvycal/index.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -397,6 +429,188 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: secEdgarRisk, isCurrent: isCurrentSecEdgarCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       secEdgarClient(headers, request, settings(connection).contactEmail, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "fibery", name: "Fibery",
+    matches: isFiberyConnection, tools: FIBERY_TOOLS,
+    risk: fiberyRisk, isCurrent: isCurrentFiberyCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      fiberyClient(headers, request, settings(connection).workspace, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "e2b", name: "E2B",
+    matches: isE2bConnection, tools: E2B_TOOLS,
+    risk: e2bRisk, isCurrent: isCurrentE2bCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      e2bClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "clockify", name: "Clockify",
+    matches: isClockifyConnection, tools: CLOCKIFY_TOOLS,
+    risk: clockifyRisk, isCurrent: isCurrentClockifyCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      clockifyClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "checkly", name: "Checkly",
+    matches: isChecklyConnection, tools: CHECKLY_TOOLS,
+    risk: checklyRisk, isCurrent: isCurrentChecklyCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      checklyClient(headers, request, settings(connection).accountId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "uptimerobot", name: "UptimeRobot",
+    matches: isUptimerobotConnection, tools: UPTIMEROBOT_TOOLS,
+    risk: uptimerobotRisk, isCurrent: isCurrentUptimerobotCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      uptimerobotClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "inngest", name: "Inngest",
+    matches: isInngestConnection, tools: INNGEST_TOOLS,
+    risk: inngestRisk, isCurrent: isCurrentInngestCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      inngestClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "flagsmith", name: "Flagsmith",
+    matches: isFlagsmithConnection, tools: FLAGSMITH_CATALOG_TOOLS,
+    risk: flagsmithRisk, isCurrent: isCurrentFlagsmithCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      flagsmithClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "rollbar", name: "Rollbar",
+    matches: isRollbarConnection, tools: ROLLBAR_TOOLS,
+    risk: rollbarRisk, isCurrent: isCurrentRollbarCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      rollbarClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "bugsnag", name: "Bugsnag",
+    matches: isBugsnagConnection, tools: BUGSNAG_TOOLS,
+    risk: bugsnagRisk, isCurrent: isCurrentBugsnagCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      bugsnagClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "capsule-crm", name: "Capsule CRM",
+    matches: isCapsuleCrmConnection, tools: CAPSULE_CRM_TOOLS,
+    risk: capsuleCrmRisk, isCurrent: isCurrentCapsuleCrmCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      capsuleCrmClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "buttondown", name: "Buttondown",
+    matches: isButtondownConnection, tools: BUTTONDOWN_TOOLS,
+    risk: buttondownRisk, isCurrent: isCurrentButtondownCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      buttondownClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "emailoctopus", name: "EmailOctopus",
+    matches: isEmailoctopusConnection, tools: EMAILOCTOPUS_TOOLS,
+    risk: emailoctopusRisk, isCurrent: isCurrentEmailoctopusCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      emailoctopusClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "instatus", name: "Instatus",
+    matches: isInstatusConnection, tools: INSTATUS_TOOLS,
+    risk: instatusRisk, isCurrent: isCurrentInstatusCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      instatusClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "weaviate", name: "Weaviate Cloud",
+    matches: isWeaviateConnection, tools: WEAVIATE_TOOLS,
+    risk: weaviateRisk, isCurrent: isCurrentWeaviateCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      weaviateClient(headers, request, settings(connection).clusterHost, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "descope", name: "Descope",
+    matches: isDescopeConnection, tools: DESCOPE_TOOLS,
+    risk: descopeRisk, isCurrent: isCurrentDescopeCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      descopeClient(headers, request, settings(connection).projectId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "svix", name: "Svix",
+    matches: isSvixConnection, tools: SVIX_TOOLS,
+    risk: svixRisk, isCurrent: isCurrentSvixCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      svixClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "courier", name: "Courier",
+    matches: isCourierConnection, tools: COURIER_TOOLS,
+    risk: courierRisk, isCurrent: isCurrentCourierCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      courierClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "meilisearch", name: "Meilisearch",
+    matches: isMeilisearchConnection, tools: MEILISEARCH_TOOLS,
+    risk: meilisearchRisk, isCurrent: isCurrentMeilisearchCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      meilisearchClient(headers, request, settings(connection).projectHost, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "liveblocks", name: "Liveblocks",
+    matches: isLiveblocksConnection, tools: LIVEBLOCKS_TOOLS,
+    risk: liveblocksRisk, isCurrent: isCurrentLiveblocksCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      liveblocksClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "stytch", name: "Stytch",
+    matches: isStytchConnection, tools: STYTCH_TOOLS,
+    risk: stytchRisk, isCurrent: isCurrentStytchCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      stytchClient(headers, request, settings(connection).projectId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "novu", name: "Novu",
+    matches: isNovuConnection, tools: NOVU_TOOLS,
+    risk: novuRisk, isCurrent: isCurrentNovuCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      novuClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "pusher", name: "Pusher",
+    matches: isPusherConnection, tools: PUSHER_TOOLS,
+    risk: pusherRisk, isCurrent: isCurrentPusherCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      pusherClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "bunny-net", name: "Bunny.net",
+    matches: isBunnyNetConnection, tools: BUNNY_NET_TOOLS,
+    risk: bunnyNetRisk, isCurrent: isCurrentBunnyNetCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      bunnyNetClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "nhost", name: "Nhost",
+    matches: isNhostConnection, tools: NHOST_TOOLS,
+    risk: nhostRisk, isCurrent: isCurrentNhostCatalogEntry,
+    client: (connection, headers, request, signal, deadlineAt) =>
+      nhostClient(headers, request, settings(connection).subdomain, settings(connection).region, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "salesflare", name: "Salesflare",
+    matches: isSalesflareConnection, tools: SALESFLARE_TOOLS,
+    risk: salesflareRisk, isCurrent: isCurrentSalesflareCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      salesflareClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "savvycal", name: "SavvyCal",
+    matches: isSavvyCalConnection, tools: SAVVYCAL_TOOLS,
+    risk: savvyCalRisk, isCurrent: isCurrentSavvyCalCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      savvyCalClient(headers, request, signal, deadlineAt),
   },
 ];
 
