@@ -516,25 +516,54 @@ async function awaitInFlightSnapshotDownload(
   if (signal?.aborted) throw createAbortError(signal);
   flight.waiters += 1;
   let decremented = false;
-  const releaseWaiter = (aborted: boolean) => {
-    if (decremented) return;
+  const releaseWaiter = (aborted: boolean): boolean => {
+    if (decremented) return false;
     decremented = true;
     flight.waiters = Math.max(0, flight.waiters - 1);
     if (aborted && flight.waiters === 0) {
       if (cache.inFlight.get(cacheKey) === flight) cache.inFlight.delete(cacheKey);
       flight.controller.abort(signal?.reason);
+      return true;
     }
+    return false;
   };
   if (!signal) {
     try { await flight.promise; } finally { releaseWaiter(false); }
     return;
   }
   return new Promise<void>((resolve, reject) => {
-    const onAbort = () => { releaseWaiter(true); reject(createAbortError(signal)); };
+    let settled = false;
+    let pendingAbortError: Error | null = null;
+    const settleResolve = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const settleReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const onAbort = () => {
+      const abortedFlight = releaseWaiter(true);
+      pendingAbortError = createAbortError(signal);
+      if (!abortedFlight) {
+        settleReject(pendingAbortError);
+      }
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     flight.promise.then(
-      () => { signal.removeEventListener("abort", onAbort); releaseWaiter(false); resolve(); },
-      (error) => { signal.removeEventListener("abort", onAbort); releaseWaiter(false); reject(error); },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        if (pendingAbortError) settleReject(pendingAbortError);
+        else settleResolve();
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        settleReject(pendingAbortError ?? error);
+      },
     );
   });
 }
@@ -798,6 +827,13 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
           throw error;
         } finally {
           if (cache.inFlight.get(cacheKey) === flight) cache.inFlight.delete(cacheKey);
+          if (cache.entries.size === 0 && cache.inFlight.size === 0 && cache.dirPath) {
+            const dir = cache.dirPath;
+            cache.dirPath = null;
+            cache.dirPromise = null;
+            activeSnapshotCacheDirs.delete(dir);
+            await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+          }
         }
       })();
       flight.promise.catch(() => undefined);
