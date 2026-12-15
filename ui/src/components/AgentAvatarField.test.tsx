@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { appearanceForPalette } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { queryKeys } from "../lib/queryKeys";
 import { AgentAvatarField } from "./AgentAvatarField";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,12 +31,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render(customAvatarAssetId?: string) {
+async function render(customAvatarAssetId?: string, id = "agent-1") {
   const onError = vi.fn();
   const appearance = { ...appearanceForPalette("deep-tide"), ...(customAvatarAssetId ? { customAvatarAssetId } : {}) };
   await act(async () => root.render(
     <QueryClientProvider client={client}>
-      <AgentAvatarField agent={{ id: "agent-1", companyId: "company-1", name: "Codex Coder", urlKey: "codex-coder", appearance }} onError={onError}>
+      <AgentAvatarField agent={{ id, companyId: "company-1", name: "Codex Coder", urlKey: `${id}-key`, appearance }} onError={onError}>
         <span>avatar</span>
       </AgentAvatarField>
     </QueryClientProvider>,
@@ -56,12 +57,27 @@ it("uploads the selected file as base64 through the avatar endpoint and refreshe
   const invalidate = vi.spyOn(client, "invalidateQueries");
   const onError = await render();
   await selectFile(new File([new Uint8Array([137, 80, 78, 71])], "face.png", { type: "image/png" }));
-  await vi.waitFor(() => expect(invalidate).toHaveBeenCalled());
+  await vi.waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.agents.detail("agent-1") }));
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.agents.detail("agent-1-key") });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.agents.list("company-1") });
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock.mock.calls[0]![0]).toBe(path);
   expect(fetchMock.mock.calls[0]![1]!.method).toBe("PUT");
   expect(sentBody()).toEqual({ imageBase64: btoa("\x89PNG") });
   expect(onError).toHaveBeenLastCalledWith(null);
+});
+
+it("refreshes the uploaded agent when the page switches agents mid-upload", async () => {
+  let respond!: (response: Response) => void;
+  fetchMock.mockReturnValue(new Promise<Response>(resolve => { respond = resolve; }));
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  await render();
+  await selectFile(new File([new Uint8Array([137, 80, 78, 71])], "face.png", { type: "image/png" }));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  await render(undefined, "agent-2");
+  await act(async () => respond(Response.json({ agentId: "agent-1" })));
+  await vi.waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.agents.detail("agent-1") }));
+  expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.agents.detail("agent-2") });
 });
 
 it("offers removal only when an image is set, and removal sends null", async () => {
