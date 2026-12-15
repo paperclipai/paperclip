@@ -731,19 +731,12 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const redactions = createRunSecretRedactionRegistry(ctx.db);
     const reviewerId = `reviewer-${randomUUID()}`;
     await ctx.db.insert(authUsers).values({
-      id: reviewerId,
-      name: "Jordan Lee",
-      email: `${reviewerId}@example.test`,
-      createdAt: new Date("2026-11-01T00:00:00.000Z"),
-      updatedAt: new Date("2026-11-01T00:00:00.000Z"),
+      id: reviewerId, name: "Jordan Lee", email: `${reviewerId}@example.test`,
+      createdAt: new Date("2026-11-01T00:00:00.000Z"), updatedAt: new Date("2026-11-01T00:00:00.000Z"),
     });
     const envId = randomUUID();
     await ctx.db.insert(environments).values({
-      id: envId,
-      name: `Sandbox ${envId.slice(0, 6)}`,
-      driver: "sandbox",
-      status: "active",
-      config: { provider: "fake" },
+      id: envId, name: `Sandbox ${envId.slice(0, 6)}`, driver: "sandbox", status: "active", config: { provider: "fake" },
     });
 
     const recordStatements = async <T>(work: () => Promise<T>) => {
@@ -758,267 +751,130 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       }
     };
 
-    // Seed 10 diverse tasks:
-    // - 0..7 have comments (ordinary + conversation), finished runs, activity from users & agents
-    // - 8..9 have 0 comments
     const tasks: Array<{ issueId: string; identifier: string; agentId: string; runId: string; commentIds: string[] }> = [];
     for (let i = 0; i < 10; i++) {
       if (i < 8) {
-        const seeded = await seedTask(f.companyId, {
-          userId: f.userId,
-          conversation: i % 2 === 1,
-          description: i === 0 ? null : `Description ${i}`,
-        });
-        tasks.push(seeded);
+        tasks.push(await seedTask(f.companyId, { userId: f.userId, conversation: i % 2 === 1, description: i === 0 ? null : `Description ${i}` }));
       } else {
         const [agent] = await ctx.db.insert(agents).values({
-          companyId: f.companyId,
-          name: `Quiet Agent ${i}`,
-          role: "engineer",
-          adapterType: "process",
+          companyId: f.companyId, name: `Quiet Agent ${i}`, role: "engineer", adapterType: "process",
         }).returning();
-        const issueId = randomUUID();
-        const number = ++issueCounter;
-        const identifier = `QUIET-${number}`;
+        const issueId = randomUUID(), number = ++issueCounter, identifier = `QUIET-${number}`;
         await ctx.db.insert(issues).values({
-          id: issueId,
-          companyId: f.companyId,
-          identifier,
-          issueNumber: number,
-          title: `Zero-comment task ${number}`,
-          description: "No comments yet",
-          status: "todo",
-          assigneeAgentId: agent!.id,
-          responsibleUserId: f.userId,
-          createdByUserId: f.userId,
+          id: issueId, companyId: f.companyId, identifier, issueNumber: number, title: `Zero-comment task ${number}`,
+          description: "No comments yet", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: f.userId, createdByUserId: f.userId,
         });
         tasks.push({ issueId, identifier, agentId: agent!.id, runId: "", commentIds: [] });
       }
     }
 
-    // 1. Historical run secret redactions (both contextSnapshot.issueId and legacy paperclipIssue.id)
-    //    plus newer runs with empty/non-array/absent registries to verify older secrets are never dropped.
-    const oldSecretA = `hist-secret-a-${randomUUID()}`;
-    const legacySecretB = `legacy-secret-b-${randomUUID()}`;
-    const oldRunA = randomUUID();
-    const legacyRunB = randomUUID();
+    const oldSecretA = `hist-secret-a-${randomUUID()}`, legacySecretB = `legacy-secret-b-${randomUUID()}`;
+    const oldRunA = randomUUID(), legacyRunB = randomUUID();
     await ctx.db.insert(heartbeatRuns).values([
       {
-        id: oldRunA,
-        companyId: f.companyId,
-        agentId: tasks[0]!.agentId,
-        issueId: tasks[0]!.issueId,
-        status: "succeeded",
-        runtimeMode: "native",
-        contextSnapshot: { issueId: tasks[0]!.issueId },
-        createdAt: new Date("2026-10-01T00:00:00.000Z"),
-        finishedAt: new Date("2026-10-01T00:05:00.000Z"),
+        id: oldRunA, companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
+        status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: tasks[0]!.issueId },
+        createdAt: new Date("2026-10-01T00:00:00.000Z"), finishedAt: new Date("2026-10-01T00:05:00.000Z"),
       },
       {
-        id: legacyRunB,
-        companyId: f.companyId,
-        agentId: tasks[1]!.agentId,
-        issueId: null,
-        status: "succeeded",
-        runtimeMode: "legacy",
-        contextSnapshot: { paperclipIssue: { id: tasks[1]!.issueId } },
-        createdAt: new Date("2026-10-02T00:00:00.000Z"),
-        finishedAt: new Date("2026-10-02T00:05:00.000Z"),
+        id: legacyRunB, companyId: f.companyId, agentId: tasks[1]!.agentId, issueId: null,
+        status: "succeeded", runtimeMode: "legacy", contextSnapshot: { paperclipIssue: { id: tasks[1]!.issueId } },
+        createdAt: new Date("2026-10-02T00:00:00.000Z"), finishedAt: new Date("2026-10-02T00:05:00.000Z"),
       },
-      // Newer runs with missing, empty-array, or scalar paperclipSecretRedactions
       ...Array.from({ length: 6 }, (_, idx) => ({
-        id: randomUUID(),
-        companyId: f.companyId,
-        agentId: tasks[0]!.agentId,
-        issueId: tasks[0]!.issueId,
-        status: "succeeded" as const,
-        runtimeMode: "native" as const,
-        contextSnapshot: idx === 0
-          ? { issueId: tasks[0]!.issueId, paperclipSecretRedactions: [] }
-          : { issueId: tasks[0]!.issueId },
-        createdAt: new Date(Date.UTC(2026, 10, 1, 0, idx)),
-        finishedAt: new Date(Date.UTC(2026, 10, 1, 0, idx, 30)),
+        id: randomUUID(), companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
+        status: "succeeded" as const, runtimeMode: "native" as const,
+        contextSnapshot: idx === 0 ? { issueId: tasks[0]!.issueId, paperclipSecretRedactions: [] } : { issueId: tasks[0]!.issueId },
+        createdAt: new Date(Date.UTC(2026, 10, 1, 0, idx)), finishedAt: new Date(Date.UTC(2026, 10, 1, 0, idx, 30)),
       })),
     ]);
     await redactions.register(f.companyId, oldRunA, oldSecretA);
     await redactions.register(f.companyId, legacyRunB, legacySecretB);
     await ctx.db.insert(issueComments).values([
       {
-        id: randomUUID(),
-        companyId: f.companyId,
-        issueId: tasks[0]!.issueId,
-        authorType: "agent",
-        authorAgentId: tasks[0]!.agentId,
-        body: `Output leaked ${oldSecretA} in recent comment`,
-        createdAt: new Date("2026-11-09T11:30:00.000Z"),
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[0]!.issueId, authorType: "agent",
+        authorAgentId: tasks[0]!.agentId, body: `Output leaked ${oldSecretA} in recent comment`, createdAt: new Date("2026-11-09T11:30:00.000Z"),
       },
       {
-        id: randomUUID(),
-        companyId: f.companyId,
-        issueId: tasks[1]!.issueId,
-        authorType: "agent",
-        authorAgentId: tasks[1]!.agentId,
-        body: `Legacy leaked ${legacySecretB} in conversation`,
-        createdAt: new Date("2026-11-09T11:31:00.000Z"),
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[1]!.issueId, authorType: "agent",
+        authorAgentId: tasks[1]!.agentId, body: `Legacy leaked ${legacySecretB} in conversation`, createdAt: new Date("2026-11-09T11:31:00.000Z"),
       },
     ]);
 
-    // 2. Derived activity rows (`project.created` and `company.skill_created` sourceIssueId),
-    //    agent + named user activity actors, /swarm markers, and steered comment input facts.
     await recordAntigravitySwarmRequest(ctx.db, {
-      companyId: f.companyId,
-      issueId: tasks[2]!.issueId,
-      commentId: tasks[2]!.commentIds[6]!,
-      userId: f.userId,
+      companyId: f.companyId, issueId: tasks[2]!.issueId, commentId: tasks[2]!.commentIds[6]!, userId: f.userId,
     });
     await ctx.db.insert(activityLog).values([
       {
-        companyId: f.companyId,
-        actorType: "agent",
-        actorId: tasks[2]!.agentId,
-        action: "project.created",
-        entityType: "project",
-        entityId: randomUUID(),
-        details: { sourceIssueId: tasks[2]!.issueId },
-        createdAt: new Date("2026-11-09T11:40:00.000Z"),
+        companyId: f.companyId, actorType: "agent", actorId: tasks[2]!.agentId, action: "project.created",
+        entityType: "project", entityId: randomUUID(), details: { sourceIssueId: tasks[2]!.issueId }, createdAt: new Date("2026-11-09T11:40:00.000Z"),
       },
       {
-        companyId: f.companyId,
-        actorType: "user",
-        actorId: reviewerId,
-        action: "company.skill_created",
-        entityType: "company_skill",
-        entityId: randomUUID(),
-        details: { sourceIssueId: tasks[3]!.issueId },
-        createdAt: new Date("2026-11-09T11:41:00.000Z"),
+        companyId: f.companyId, actorType: "user", actorId: reviewerId, action: "company.skill_created",
+        entityType: "company_skill", entityId: randomUUID(), details: { sourceIssueId: tasks[3]!.issueId }, createdAt: new Date("2026-11-09T11:41:00.000Z"),
       },
       {
-        companyId: f.companyId,
-        actorType: "user",
-        actorId: reviewerId,
-        action: "issue.queued_comment_steered",
-        entityType: "issue",
-        entityId: tasks[3]!.issueId,
-        details: { commentId: tasks[3]!.commentIds[6]! },
-        createdAt: new Date("2026-11-09T11:42:00.000Z"),
+        companyId: f.companyId, actorType: "user", actorId: reviewerId, action: "issue.queued_comment_steered",
+        entityType: "issue", entityId: tasks[3]!.issueId, details: { commentId: tasks[3]!.commentIds[6]! }, createdAt: new Date("2026-11-09T11:42:00.000Z"),
       },
     ]);
 
-    // 3. Finished recent runs across tasks 2..7 with retry exhaustion events, environment leases,
-    //    person Retry wake requests, and a workspaceRestoreFailure + saved plan revision on task 4.
     const [retryWake] = await ctx.db.insert(agentWakeupRequests).values({
-      companyId: f.companyId,
-      agentId: tasks[4]!.agentId,
-      source: "on_demand",
-      triggerDetail: "manual",
-      reason: "retry_failed_run",
-      requestedByActorType: "user",
-      requestedByActorId: reviewerId,
-      status: "completed",
-      payload: { issueId: tasks[4]!.issueId },
+      companyId: f.companyId, agentId: tasks[4]!.agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "retry_failed_run", requestedByActorType: "user", requestedByActorId: reviewerId,
+      status: "completed", payload: { issueId: tasks[4]!.issueId },
     }).returning();
 
     for (let i = 2; i < 8; i++) {
       const finishedRunId = randomUUID();
-      const isRestoreTask = i === 4;
-      if (isRestoreTask) {
-        const docId = randomUUID();
-        const revId = randomUUID();
+      if (i === 4) {
+        const docId = randomUUID(), revId = randomUUID();
         await ctx.db.insert(documents).values({
-          id: docId,
-          companyId: f.companyId,
-          title: "Plan",
-          format: "markdown",
-          latestBody: "# Plan",
-          latestRevisionNumber: 1,
+          id: docId, companyId: f.companyId, title: "Plan", format: "markdown", latestBody: "# Plan", latestRevisionNumber: 1,
         });
         await ctx.db.insert(heartbeatRuns).values({
-          id: finishedRunId,
-          companyId: f.companyId,
-          agentId: tasks[i]!.agentId,
-          issueId: tasks[i]!.issueId,
-          status: "failed",
-          runtimeMode: "native",
-          invocationSource: "on_demand",
-          retryOfRunId: tasks[i]!.runId,
-          wakeupRequestId: retryWake!.id,
-          errorCode: "workspace_restore_failed",
+          id: finishedRunId, companyId: f.companyId, agentId: tasks[i]!.agentId, issueId: tasks[i]!.issueId,
+          status: "failed", runtimeMode: "native", invocationSource: "on_demand", retryOfRunId: tasks[i]!.runId,
+          wakeupRequestId: retryWake!.id, errorCode: "workspace_restore_failed",
           resultJson: { workspaceRestoreFailure: "git_checkout_failed", workspaceRestorePath: "/workspace/repo" },
-          contextSnapshot: { issueId: tasks[i]!.issueId },
-          startedAt: new Date("2026-11-09T11:50:00.000Z"),
-          finishedAt: new Date("2026-11-09T11:52:00.000Z"),
-          createdAt: new Date("2026-11-09T11:58:00.000Z"),
+          contextSnapshot: { issueId: tasks[i]!.issueId }, startedAt: new Date("2026-11-09T11:50:00.000Z"),
+          finishedAt: new Date("2026-11-09T11:52:00.000Z"), createdAt: new Date("2026-11-09T11:58:00.000Z"),
         });
         await ctx.db.insert(documentRevisions).values({
-          id: revId,
-          companyId: f.companyId,
-          documentId: docId,
-          revisionNumber: 1,
-          body: "# Plan",
-          createdByRunId: finishedRunId,
+          id: revId, companyId: f.companyId, documentId: docId, revisionNumber: 1, body: "# Plan", createdByRunId: finishedRunId,
         });
         await ctx.db.update(documents).set({ latestRevisionId: revId }).where(eq(documents.id, docId));
-        await ctx.db.insert(issueDocuments).values({
-          companyId: f.companyId,
-          issueId: tasks[i]!.issueId,
-          documentId: docId,
-          key: "plan",
-        });
+        await ctx.db.insert(issueDocuments).values({ companyId: f.companyId, issueId: tasks[i]!.issueId, documentId: docId, key: "plan" });
       } else {
         await ctx.db.insert(heartbeatRuns).values({
-          id: finishedRunId,
-          companyId: f.companyId,
-          agentId: tasks[i]!.agentId,
-          issueId: tasks[i]!.issueId,
-          status: "failed",
-          runtimeMode: "native",
-          contextSnapshot: { issueId: tasks[i]!.issueId },
-          startedAt: new Date("2026-11-09T11:50:00.000Z"),
-          finishedAt: new Date("2026-11-09T11:52:00.000Z"),
+          id: finishedRunId, companyId: f.companyId, agentId: tasks[i]!.agentId, issueId: tasks[i]!.issueId,
+          status: "failed", runtimeMode: "native", contextSnapshot: { issueId: tasks[i]!.issueId },
+          startedAt: new Date("2026-11-09T11:50:00.000Z"), finishedAt: new Date("2026-11-09T11:52:00.000Z"),
           createdAt: new Date("2026-11-09T11:58:00.000Z"),
         });
       }
       await ctx.db.insert(heartbeatRunEvents).values({
-        companyId: f.companyId,
-        runId: finishedRunId,
-        agentId: tasks[i]!.agentId,
-        seq: 1,
-        eventType: "lifecycle",
-        message: `Bounded retry exhausted on task ${i}`,
+        companyId: f.companyId, runId: finishedRunId, agentId: tasks[i]!.agentId, seq: 1,
+        eventType: "lifecycle", message: `Bounded retry exhausted on task ${i}`,
       });
       await ctx.db.insert(environmentLeases).values({
-        companyId: f.companyId,
-        environmentId: envId,
-        issueId: tasks[i]!.issueId,
-        heartbeatRunId: finishedRunId,
-        provider: "fake",
-        providerLeaseId: `lease-${i}`,
-        status: "released",
-        leasePolicy: "ephemeral",
+        companyId: f.companyId, environmentId: envId, issueId: tasks[i]!.issueId, heartbeatRunId: finishedRunId,
+        provider: "fake", providerLeaseId: `lease-${i}`, status: "released", leasePolicy: "ephemeral",
         metadata: { remoteCwd: `/workspace/task-${i}` },
       });
     }
 
     const batch10 = await recordStatements(() =>
-      request(server)
-        .get(url(f.companyId))
-        .query({ ids: tasks.map((t) => t.issueId).join(",") })
-        .expect(200),
+      request(server).get(url(f.companyId)).query({ ids: tasks.map((t) => t.issueId).join(",") }).expect(200),
     );
     expect(batch10.result.body.items).toHaveLength(10);
 
-    // Security check: historical secrets from both issueId and legacy paperclipIssue.id are masked!
     const serialized = JSON.stringify(batch10.result.body);
     expect(serialized).not.toContain(oldSecretA);
     expect(serialized).not.toContain(legacySecretB);
-    expect(
-      batch10.result.body.items[0].recentComments.comments.some((c: { body: string }) => c.body.includes(REDACTED_EVENT_VALUE)),
-    ).toBe(true);
-    expect(
-      batch10.result.body.items[1].recentComments.comments.some((c: { body: string }) => c.body.includes(REDACTED_EVENT_VALUE)),
-    ).toBe(true);
+    expect(batch10.result.body.items[0].recentComments.comments.some((c: { body: string }) => c.body.includes(REDACTED_EVENT_VALUE))).toBe(true);
+    expect(batch10.result.body.items[1].recentComments.comments.some((c: { body: string }) => c.body.includes(REDACTED_EVENT_VALUE))).toBe(true);
 
-    // Exact field-by-field parity with both single-task chat-bootstrap and individual single endpoints!
     for (const [index, task] of tasks.entries()) {
       const item = batch10.result.body.items[index];
       const singleBootstrap = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
@@ -1027,26 +883,19 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       expect(item, `individual endpoints parity task ${index}`).toEqual({ ref: task.issueId, ...expected });
     }
 
-    // Batched query assertions across all 10 tasks:
     expect(batch10.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /antigravity\.swarm|swarm_requested/i.test(s) || (/from "activity_log"/i.test(s) && /"actor_id",\s*"details"\s*->>\s*'commentId'/i.test(s)))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /issue\.queued_comment_steered/i.test(s) || /select distinct on.*commentId/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /project\.created/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /Bounded retry exhausted/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /from "environment_leases"/i.test(s))).toHaveLength(1);
-    // Live-run presence + finished recent runs each execute at most 1 batched native_run_finalizations lookup.
     expect(batch10.statements.filter((s) => /from "native_run_finalizations"/i.test(s)).length).toBeLessThanOrEqual(2);
 
-    // Zero-comment batch: tasks 8 and 9 have 0 comments, so comment redaction, swarm markers,
-    // and comment input facts must execute ZERO database queries!
     const zeroCommentBatch = await recordStatements(() =>
-      request(server)
-        .get(url(f.companyId))
-        .query({ ids: `${tasks[8]!.issueId},${tasks[9]!.issueId}` })
-        .expect(200),
+      request(server).get(url(f.companyId)).query({ ids: `${tasks[8]!.issueId},${tasks[9]!.issueId}` }).expect(200),
     );
     expect(zeroCommentBatch.result.body.items).toHaveLength(2);
     expect(zeroCommentBatch.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(0);
-    expect(zeroCommentBatch.statements.filter((s) => /from "activity_log"/i.test(s) && /commentId/i.test(s))).toHaveLength(0);
+    expect(zeroCommentBatch.statements.filter((s) => /details"\s*->>\s*'commentId'/i.test(s))).toHaveLength(0);
   });
 });

@@ -430,8 +430,8 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
-  const runProjectionColumns = (viewerUserId: string | null) => ({
-    runId: heartbeatRuns.id, workPreview: runWorkPreview, runtimeMode: heartbeatRuns.runtimeMode,
+  const runProjectionRestColumns = (viewerUserId: string | null) => ({
+    workPreview: runWorkPreview, runtimeMode: heartbeatRuns.runtimeMode,
     wakeupRequestId: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
     adapterType: agents.adapterType, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
     createdAt: heartbeatRuns.createdAt, invocationSource: heartbeatRuns.invocationSource,
@@ -441,7 +441,6 @@ export function activityService(db: Db) {
       when ${heartbeatRuns.status} = 'failed' and ${heartbeatRuns.error} = 'This credential is not shared with the responsible user'
       then 'This credential is not shared with the responsible user' else null end`,
     usageJson: summarizedUsageJson, resultJson: summarizedResultJson(viewerUserId),
-    // Bounded cause of a generic failure code; validated below, legacy rows have none.
     failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'failureCause') = 'string'
       then left(${heartbeatRuns.resultJson} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,
     logBytes: heartbeatRuns.logBytes, retryOfRunId: heartbeatRuns.retryOfRunId,
@@ -450,7 +449,6 @@ export function activityService(db: Db) {
     livenessReason: heartbeatRuns.livenessReason, continuationAttempt: heartbeatRuns.continuationAttempt,
     lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt, nextAction: heartbeatRuns.nextAction,
     wakeCommentIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
-    // Queued messages this run's own accepted first turn took.
     firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
     queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`,
     triggeringChatInputId: sql<string | null>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = 'issue_commented'
@@ -459,31 +457,13 @@ export function activityService(db: Db) {
     wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
     contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
     contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-    // A person's Task Retry links its saved request here instead of retryOfRunId.
     taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
   });
 
-  type ProjectedRunRow = Awaited<ReturnType<typeof selectSingleIssueRuns>>[number];
-  function selectSingleIssueRuns(companyId: string, issueId: string, viewerUserId: string | null, limit?: number, selectedRunIds?: string[]) {
-    const runsQuery = db.select(runProjectionColumns(viewerUserId)).from(heartbeatRuns)
-      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
-      .where(and(
-        eq(heartbeatRuns.companyId, companyId),
-        sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-          and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
-          or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-            ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
-        ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
-        // The task's runs: linked directly, or through the task's activity.
-        sql`${heartbeatRuns.id} in (
-          select hr.id from ${heartbeatRuns} hr where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
-          union
-          select al.run_id from ${activityLog} al where al.company_id = ${companyId}
-            and al.entity_type = 'issue' and al.entity_id = ${issueId} and al.run_id is not null)`,
-      ))
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-    return limit === undefined ? runsQuery : runsQuery.limit(limit);
-  }
+  const sampleProjectedRunSelect = (viewerUserId: string | null) =>
+    db.select({ runId: heartbeatRuns.id, ...runProjectionRestColumns(viewerUserId) }).from(heartbeatRuns)
+      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
+  type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
 
   async function enrichRunsForIssues(
     companyId: string,
@@ -509,7 +489,6 @@ export function activityService(db: Db) {
       .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
       .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
 
-    // Only stored, current plan revisions can support a saved-plan link.
     const restoreFailureIssueIds = [...runsByIssue.entries()]
       .filter(([issueId, issueRuns]) => UUID_PATTERN.test(issueId) && issueRuns.some((run) => hasWorkspaceRestoreFailure(run.resultJson)))
       .map(([issueId]) => issueId);
@@ -845,7 +824,28 @@ export function activityService(db: Db) {
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
-      const runs = await selectSingleIssueRuns(companyId, issueId, viewerUserId, limit, selectedRunIds);
+      const runsQuery = db
+        .select({
+          runId: heartbeatRuns.id,
+          ...runProjectionRestColumns(viewerUserId),
+        })
+        .from(heartbeatRuns)
+        .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
+            and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
+            or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
+          ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
+          sql`${heartbeatRuns.id} in (
+            select hr.id from ${heartbeatRuns} hr where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+            union
+            select al.run_id from ${activityLog} al where al.company_id = ${companyId}
+              and al.entity_type = 'issue' and al.entity_id = ${issueId} and al.run_id is not null)`,
+        ))
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+      const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
       if (runs.length === 0) return [];
       const enriched = await enrichRunsForIssues(companyId, new Map([[issueId, runs]]), options.precomputedExecutionProjections);
       return enriched.get(issueId) ?? [];
@@ -908,7 +908,8 @@ export function activityService(db: Db) {
       ) as matched_runs`;
       const projectedRows = await db
         .select({
-          ...runProjectionColumns(viewerUserId),
+          runId: heartbeatRuns.id,
+          ...runProjectionRestColumns(viewerUserId),
           targetIssueId: sql<string>`matched_runs.target_issue_id`.as("target_issue_id"),
         })
         .from(heartbeatRuns)

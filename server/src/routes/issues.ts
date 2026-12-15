@@ -8966,10 +8966,8 @@ export function issueRoutes(
 
   /**
    * Batch shared per-issue tables (documents, work products, attachments,
-   * interactions, live run presence, channel paths, recent activity + actor
-   * names, recent runs + downstream enrichments, swarm comment markers,
-   * comment input facts, and registered secret redaction) across all readable
-   * tasks instead of repeating N per-task query waterfalls.
+   * interactions, live run presence, and channel paths) in one query per table
+   * across all readable tasks, then fan out the remaining per-task reads.
    */
   async function readChatBootstrapPayloads(
     req: Request,
@@ -9029,8 +9027,6 @@ export function issueRoutes(
         );
       }
 
-      // Run secret redaction strictly after the comment window reads complete so
-      // a secret registered before a newly written comment is always seen.
       const [swarmMarkersByIssue, redactForIssueInBatch, inputFactsByIssue] = await Promise.all([
         loadAntigravitySwarmCommentMarkersForIssues(db, companyId, swarmCandidateIssueIds),
         runRedactions.prepareRedactorForIssues(companyId, redactionIssueIds),
@@ -9158,7 +9154,6 @@ export function issueRoutes(
           })
         : readRecentComments(issue).then(async (recentComments) => ({
             recentComments,
-            // `/activity?view=comment-inputs` for the saved recent comments, as the chat requests them.
             commentInputFacts: await activitySvc.inputFactsForIssue(
               issue.companyId,
               issue.id,

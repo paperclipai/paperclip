@@ -182,7 +182,6 @@ describe("batched run secret redaction", () => {
 
     const redact = await registry.prepareRedactorForIssues("company-1", ["issue-a", "issue-b", "issue-c", "issue-a"]);
     expect(select).toHaveBeenCalledTimes(1);
-    // Shared secret fingerprint across issue-a and issue-b is decrypted only once.
     expect(resolveVersion).toHaveBeenCalledTimes(3);
 
     const dialect = new PgDialect();
