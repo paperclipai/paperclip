@@ -3203,7 +3203,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "This personal dashboard conversation is private.",
         });
       }
-      if (!issue || issue.readable) return intersectedDecision;
+      const readable = typeof issue?.readable === "boolean"
+        ? issue.readable
+        : issue
+          ? await canActorReadIssuePrivacy(db, input.actor, issue)
+          : true;
+      if (!issue || readable) return intersectedDecision;
 
       const denied = deny({
         action: input.action,
