@@ -11783,12 +11783,7 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
-  const shouldRestoreWarmController =
-    input.useRunnerd &&
-    canRecoverWarmOwner &&
-    input.runnerExecutionTarget?.kind === "remote" &&
-    input.execution.session.lifecyclePolicy.mode === "warm";
-  if (shouldRestoreWarmController) {
+  if (input.useRunnerd) {
     await timeController("warm_restore", () => restoreWarmRunnerdController(
       replayPortablePreparation
         ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }

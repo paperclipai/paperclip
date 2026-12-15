@@ -726,54 +726,65 @@ export class AcpxRuntimeHost {
       const extraStdioMcpServers = options.providerPolicy?.readOnly
         ? []
         : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
-      admissionStage = "command";
-      const [commandResult, toolBridgeResult] = await Promise.allSettled([
-        acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => installation.openCommand({ signal: options.signal }),
-          resource: "command",
-          releaseLate: (lateCommand) => lateCommand.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        }),
-        options.semanticTools
-          ? acquireAbortableAdmissionResource({
-              signal: options.signal,
-              acquire: () => startRunnerToolBridge({
-                ...options.semanticTools!,
-                ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
-                preserveToolNames: options.assignedMcpTransport === "prp",
-                preloadClaudeTaskTools: options.agent === "claude",
-                // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
-                // per-tool wrapper metadata, and packs MCP declarations smallest-first
-                // under a ~90 KB global cap across all MCP servers, silently dropping
-                // large tools like `paperclip_finish` / `paperclip_block` when combined
-                // catalogs overflow. Reserve headroom for any attached stdio MCP servers
-                // and keep the Runner bridge within the remaining safe budget.
-                ...(options.agent === "antigravity"
-                  ? {
-                      schemaPatternDialect: "re2" as const,
-                      compactToolSchemas: true,
-                      toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
-                    }
-                  : {}),
-              }),
-              resource: "tool_bridge",
-              releaseLate: (lateToolBridge) => lateToolBridge.close(),
-              reportFailure: (failure) =>
-                dependencies.reportRetainedCleanupFailure(failure),
-            })
-          : Promise.resolve(null),
-      ]);
-      if (commandResult.status === "fulfilled") command = commandResult.value;
-      if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
-      if (commandResult.status === "rejected") {
+      const startBridge = () => options.semanticTools
+        ? acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => startRunnerToolBridge({
+              ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
+              preserveToolNames: options.assignedMcpTransport === "prp",
+              preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap across all MCP servers, silently dropping
+              // large tools like `paperclip_finish` / `paperclip_block` when combined
+              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
+              // and keep the Runner bridge within the remaining safe budget.
+              ...(options.agent === "antigravity"
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
+                  }
+                : {}),
+            }),
+            resource: "tool_bridge",
+            releaseLate: (lateToolBridge) => lateToolBridge.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          })
+        : Promise.resolve(null);
+      const openProviderCommand = () => acquireAbortableAdmissionResource({
+        signal: options.signal,
+        acquire: () => installation.openCommand({ signal: options.signal }),
+        resource: "command",
+        releaseLate: (lateCommand) => lateCommand.close(),
+        reportFailure: (failure) =>
+          dependencies.reportRetainedCleanupFailure(failure),
+      });
+      // Pi verifies signed command bytes at the command boundary before opening
+      // any tool bridge; other agents can overlap command open with tool bridge setup.
+      if (options.agent === "pi") {
         admissionStage = "command";
-        throw commandResult.reason;
-      }
-      if (toolBridgeResult.status === "rejected") {
+        command = await openProviderCommand();
         admissionStage = "tool_bridge";
-        throw toolBridgeResult.reason;
+        toolBridge = await startBridge();
+      } else {
+        admissionStage = "command";
+        const [commandResult, toolBridgeResult] = await Promise.allSettled([
+          openProviderCommand(),
+          startBridge(),
+        ]);
+        if (commandResult.status === "fulfilled") command = commandResult.value;
+        if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
+        if (commandResult.status === "rejected") {
+          admissionStage = "command";
+          throw commandResult.reason;
+        }
+        if (toolBridgeResult.status === "rejected") {
+          admissionStage = "tool_bridge";
+          throw toolBridgeResult.reason;
+        }
       }
       const commandOwner = createAcpxCommandLeaseOwner(
         command!,

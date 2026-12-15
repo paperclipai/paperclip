@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -113,13 +113,20 @@ describe("backend setup speed optimizations", () => {
     vi.spyOn(assignedMcpToolsModule, "getAssignedMcpGateway").mockReturnValue({} as never);
     const dir = await mkdtemp(join(tmpdir(), "paperclip-backend-setup-speed-"));
     tempDirs.push(dir);
+    const fakeRunnerBinary = join(dir, "paperclip-runnerd");
+    await writeFile(fakeRunnerBinary, "#!/bin/sh\nexit 0\n");
+    await chmod(fakeRunnerBinary, 0o755);
     const prevStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    const prevRunnerBinary = process.env.PAPERCLIP_RUNNER_BINARY;
     process.env.PAPERCLIP_RUNNER_STATE_DIR = join(dir, "state");
+    process.env.PAPERCLIP_RUNNER_BINARY = fakeRunnerBinary;
     return {
       workspace: dir,
       restore: () => {
         if (prevStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
         else process.env.PAPERCLIP_RUNNER_STATE_DIR = prevStateDir;
+        if (prevRunnerBinary === undefined) delete process.env.PAPERCLIP_RUNNER_BINARY;
+        else process.env.PAPERCLIP_RUNNER_BINARY = prevRunnerBinary;
       },
     };
   }
