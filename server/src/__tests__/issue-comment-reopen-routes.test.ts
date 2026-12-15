@@ -498,9 +498,6 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
-      if (name === "case_handoffs") return { where: vi.fn(() => ({
-        orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-      })) };
       if (name === "heartbeat_runs") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
@@ -3509,6 +3506,7 @@ describe("issue comment reopen routes", () => {
         blockerIssueIds: [issue.id],
       },
     ]);
+    mockHeartbeatService.wakeup.mockResolvedValueOnce({ id: "run-dependent-1" } as never);
 
     const res = await request(
       await installActor(createApp(), {
@@ -3517,6 +3515,7 @@ describe("issue comment reopen routes", () => {
         companyId: "company-1",
         source: "agent_key",
         runId: "run-review-3",
+        keyId: "key-review-3",
       }),
     )
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
@@ -3538,7 +3537,100 @@ describe("issue comment reopen routes", () => {
           }),
         }),
       );
+      expect(mockLogActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          action: "issue.blockers_resolved_wake_emitted",
+          entityId: "dependent-1",
+          agentId: dependentAgentId,
+          runId: "run-dependent-1",
+          details: expect.objectContaining({
+            wakeupRunId: "run-dependent-1",
+            triggerRunId: "run-review-3",
+            resolvedBlockerIssueId: issue.id,
+          }),
+        }),
+      );
     });
+    const wakeLogCall = mockLogActivity.mock.calls
+      .map((call) => (call as unknown[])[1] as Record<string, unknown> | undefined)
+      .find((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");
+    expect(wakeLogCall?.agentApiKeyId).toBeUndefined();
+  });
+
+  it("does not log issue.blockers_resolved_wake_emitted on comment completion when wakeup returns null", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const dependentAgentId = "55555555-5555-4555-8555-555555555555";
+    const policy = await createAgentReviewPolicy(reviewerAgentId)!;
+    const issue = {
+      ...makeIssue("todo"),
+      status: "in_review",
+      assigneeAgentId: reviewerAgentId,
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: policy.stages[0].id,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: "22222222-2222-4222-8222-222222222222" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-null-wake",
+      issueId: issue.id,
+      companyId: issue.companyId,
+      authorAgentId: reviewerAgentId,
+      authorUserId: null,
+      body: reviewBody,
+      createdAt: new Date("2026-03-29T18:10:00.000Z"),
+    });
+    mockIssueService.update.mockImplementationOnce(
+      async (_id: string, patch: Record<string, unknown>, tx?: unknown) => ({
+        ...issue,
+        ...patch,
+        executionState: patch.executionState,
+        status: "done",
+        completedAt: new Date(),
+        updatedAt: new Date(),
+        _tx: tx,
+      }),
+    );
+    mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
+      {
+        id: "dependent-null-1",
+        assigneeAgentId: dependentAgentId,
+        blockerIssueIds: [issue.id],
+      },
+    ]);
+    mockHeartbeatService.wakeup.mockResolvedValueOnce(null as never);
+
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        source: "agent_key",
+        runId: "run-review-4",
+      }),
+    )
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: reviewBody });
+
+    expect(res.status).toBe(201);
+    await waitForWakeup(() => {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const wakeLogCalls = mockLogActivity.mock.calls
+      .map((call) => (call as unknown[])[1] as Record<string, unknown> | undefined)
+      .filter((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");
+    expect(wakeLogCalls).toHaveLength(0);
   });
 
   it("does not wake the returnAssignee with issue_commented when auto-approval reassigns the issue", async () => {

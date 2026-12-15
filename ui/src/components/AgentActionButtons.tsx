@@ -44,12 +44,20 @@ import {
   duplicateAgentName,
   type DuplicateInstructionsBundle,
 } from "../lib/duplicate-agent-payload";
-import type {
-  Agent,
-  AgentInstructionsBundle,
-  AgentInstructionsFileSummary,
-  HeartbeatRun,
+import {
+  agentHarnessType,
+  type Agent,
+  type AgentInstructionsBundle,
+  type AgentInstructionsFileSummary,
+  type HeartbeatRun,
 } from "@paperclipai/shared";
+
+const MODAL_AUTH_HARNESSES = new Set([
+  "claude_local",
+  "codex_local",
+  "grok_local",
+  "antigravity_runtime",
+]);
 
 export function RunButton({
   onClick,
@@ -377,6 +385,12 @@ export function AgentActionButtons({
 
   const finishSetup = () => {
     if (!confirmNavigationStart(agentActionStartedDirtyRef)) return;
+    const harness = agentHarnessType(agent.adapterType, agent.adapterConfig);
+    const pendingAdapter = agent.metadata?.setupAdapterPending === true;
+    if (!pendingAdapter && !MODAL_AUTH_HARNESSES.has(harness)) {
+      navigate(`/agents/${canonicalAgentRef}/runtime`);
+      return;
+    }
     navigate(`/agents/new?${new URLSearchParams({
       name: agent.name, adapterType: agent.adapterType, setupAgentId: agent.id,
       runnerProvider: String(agent.adapterConfig.provider === "acpx" ? agent.adapterConfig.acpxAgent : agent.adapterConfig.provider ?? "codex"),
@@ -597,15 +611,7 @@ export function AgentActionButtons({
         <span className="hidden sm:inline">{assignLabel}</span>
       </Button>
       {needsSetup ? (
-        <Button variant="outline" size={size} disabled={disabled} onClick={() => {
-          if (!confirmNavigationStart(agentActionStartedDirtyRef)) return;
-          navigate(`/agents/new?${new URLSearchParams({
-            name: agent.name, adapterType: agent.adapterType, setupAgentId: agent.id,
-            runnerProvider: String(agent.adapterConfig.provider === "acpx" ? agent.adapterConfig.acpxAgent : agent.adapterConfig.provider ?? "codex"),
-            ...(agent.adapterType === "paperclip_runner" ? { runner: "paperclip" } : ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(agent.adapterType) ? { runner: "legacy" } : {}),
-            ...pendingAgentSetupChoice(agent),
-          })}`);
-        }}>Finish setup</Button>
+        <Button variant="outline" size={size} disabled={disabled} onClick={finishSetup}>Finish setup</Button>
       ) : showRun && <RunButton
         onClick={() => {
           if (navigateToRunOnInvoke && !confirmNavigationStart(agentActionStartedDirtyRef)) return;

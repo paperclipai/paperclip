@@ -70,6 +70,7 @@ import {
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
+import { assertCompanyAiBillingPolicyAllowsRunEnv } from "../ai-billing-policy.js";
 import { ReviewedChatBindingNotReadyError, type ReviewedChatBindingDenialReason } from "../reviewed-chat-binding-diagnostics.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import type {
@@ -302,6 +303,7 @@ function assertLowTrustEnvConfigAllowed(envValue: unknown, source: string) {
 }
 
 export async function resolveExecutionRunAdapterConfig(input: {
+  db?: Db;
   managedAiCredentials?: boolean;
   companyId: string;
   agentId?: string | null;
@@ -588,6 +590,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     };
     for (const key of input.trustedEnvSecretKeys ?? []) secretKeys.add(key);
   }
+  if (!input.managedAiCredentials && input.db) {
+    // Only local-host execution targets inherit the server's process.env;
+    // remote targets (sandbox, ssh, plugin drivers) receive only configured env.
+    const inheritsHostEnv = !input.environmentDriver || input.environmentDriver === "local";
+    await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env), {
+      hostEnv: inheritsHostEnv ? process.env : undefined,
+      adapterType: input.adapterType,
+    });
+  }
   // Pre-dispatch credential gate for codex_local: a managed Codex home with no
   // usable auth.json and an empty OPENAI_API_KEY would dispatch a run that
   // immediately fails with "no Codex credentials provisioned" (adapter_failed),
@@ -779,8 +790,6 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 
 
 export interface WakeupOptions {
-  /** Internal durable case assignment receipt. Never accepted from public wake payloads. */
-  durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
@@ -2406,6 +2415,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
   const conversationMode = input.contextSnapshot.conversationMode === true;
+  const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
@@ -2477,10 +2487,10 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.min(
-      MAX_INLINE_WAKE_COMMENT_BODY_CHARS,
-      remainingBodyChars,
-    );
+    const newestBoardChatComment = boardChat && index === commentIds.length - 1;
+    const allowedBodyChars = newestBoardChatComment
+      ? remainingBodyChars
+      : Math.min(MAX_INLINE_WAKE_COMMENT_BODY_CHARS, remainingBodyChars);
     if (
       selectedComments.length >= MAX_INLINE_WAKE_COMMENTS ||
       allowedBodyChars <= 0

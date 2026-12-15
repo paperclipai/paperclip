@@ -3930,7 +3930,7 @@ impl CodexProvider {
         for request in pending.into_values() {
             if let Err(error) = self.send_courtesy_response(&json!({
                 "id": request.rpc_id,
-                "result": codex_tool_failure("Paperclip stopped the active provider turn"),
+                "result": stopped_tool_reply(&self.config.provider),
             })) {
                 first_error.get_or_insert(error);
             }
@@ -4420,6 +4420,14 @@ fn codex_tool_failure(message: &str) -> Value {
         "success": false,
         "contentItems": [{"type": "inputText", "text": message}],
     })
+}
+
+fn stopped_tool_reply(provider: &str) -> Value {
+    let mut reply = codex_tool_failure("Paperclip stopped the active provider turn");
+    if provider == "opencode" {
+        reply["outcome"] = json!("cancelled");
+    }
+    reply
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {
@@ -4954,7 +4962,10 @@ fn codex_question_set(
             "answerMode": if canonical_options.is_empty() { "text" } else { "single_select" },
             "options": canonical_options,
         });
-        if question.get("isOther").and_then(Value::as_bool) == Some(true) {
+        if !options.is_empty()
+            && question.get("isOther").and_then(Value::as_bool) != Some(false)
+            && question.get("allowOther").and_then(Value::as_bool) != Some(false)
+        {
             canonical_question
                 .as_object_mut()
                 .expect("canonical question is an object")
@@ -5071,7 +5082,10 @@ fn codex_question_response(
         let custom = answer.get("customText");
         let values = if question.get("answerMode").and_then(Value::as_str) == Some("single_select")
         {
-            if text.is_some() || (selected.is_some() && custom.is_some()) {
+            if text.is_some()
+                || (custom.is_some()
+                    && selected.is_some_and(|ids| ids.as_array().is_none_or(|ids| !ids.is_empty())))
+            {
                 return Err(LocalRunnerError::invalid(format!(
                     "{id} must contain one selected option or one custom answer"
                 )));
@@ -5165,6 +5179,18 @@ fn newest_turn_page_proves_no_new_turn(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
+        let expected = json!({
+            "success": false,
+            "contentItems": [{ "type": "inputText", "text": "Paperclip stopped the active provider turn" }],
+        });
+        assert_eq!(super::stopped_tool_reply("codex"), expected);
+        let mut opencode = expected;
+        opencode["outcome"] = json!("cancelled");
+        assert_eq!(super::stopped_tool_reply("opencode"), opencode);
+    }
 
     #[test]
     fn read_only_codex_turns_use_native_plan_collaboration_mode() {
@@ -6608,6 +6634,22 @@ done
         )
         .unwrap();
         assert_eq!(native["answers"]["environment"]["answers"][0], "Staging");
+        let written = codex_question_response(
+            &pending,
+            &json!({
+                "schema": "paperclip.question_response.v1",
+                "answers": {"environment": {"selectedOptionIds": [], "customText": "Preview only"}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            written["answers"]["environment"]["answers"],
+            json!(["Preview only"])
+        );
+        let (_, closed, _) = codex_question_set(&json!(42), &json!({"questions":[{
+            "id": "where", "question": "Where?", "isOther": false, "options": [{"label": "Staging"}]
+        }]})).unwrap();
+        assert!(closed["questions"][0].get("customAnswer").is_none());
         assert!(codex_question_response(
             &pending,
             &json!({

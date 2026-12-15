@@ -1,3 +1,5 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
@@ -47,6 +49,8 @@ import {
   finishToolAppSchema,
   finalizeOAuthAccessSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
+  parseManualOAuthCodeInput,
   reconnectToolAppSchema,
   replaceConnectionGrantMembersSchema,
   reviewToolProfileNewToolsSchema,
@@ -1075,6 +1079,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // a contradictory `grantKind: "user"` here could otherwise let a creator
     // replace the credential behind an existing organization grant.
     const retainedConnectionId = req.body.resumeConnectionId ?? req.body.reconnectConnectionId;
+    await assertSupportSessionMayUseConnections(db, req.actor, companyId, [{ connectionId: retainedConnectionId }]);
     const resumedConnection = retainedConnectionId
       ? await svc.getConnection(retainedConnectionId, companyId)
       : null;
@@ -1414,6 +1419,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
     } catch {
       throw badRequest("Invalid or expired Paperclip Cloud enrollment callback");
     }
+    // The enrollment file is already committed. Notify its existing owners
+    // independently of the activity write or the eventual HTTP response.
+    await db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatReceivers);
+    });
     if (pending?.companyId) {
       await logActivity(db, {
         companyId: pending.companyId,
@@ -1874,6 +1884,130 @@ function connectorEnrollmentPrincipal(req: Request): string {
   });
 
   router.post(
+    "/tools/oauth/:connectionId/complete-code",
+    validate(completeToolOAuthCodeSchema),
+    async (req, res) => {
+      assertBoard(req);
+      const existing = await getAccessibleResource(
+        req,
+        res,
+        svc.getConnection(req.params.connectionId as string),
+        "Tool connection not found",
+      );
+      if (!existing) return;
+      const parsed = parseManualOAuthCodeInput(req.body.input, req.body.state);
+      if (!parsed.ok) {
+        throw badRequest(parsed.message, {
+          code: "oauth_manual_code_invalid",
+          reason: parsed.reason,
+        });
+      }
+      const pendingState = await svc.peekOAuthState(parsed.state);
+      if (
+        !pendingState
+        || pendingState.connectionId !== existing.id
+        || !hasCompanyAccess(req, pendingState.companyId)
+      ) {
+        throw badRequest("Invalid or expired OAuth state", {
+          code: "oauth_state_missing",
+        });
+      }
+      const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
+      if (!pendingState.subjectUserId) {
+        if (!await isToolConnectionManagerQuiet(req, existing.companyId)) {
+          throw forbidden(ORGANIZATION_GRANT_DENIAL_REASON);
+        }
+      } else if (pendingState.subjectUserId === req.actor.userId) {
+        await assertToolConnectionAccess(req, existing);
+      } else {
+        await assertToolConnectionConfigureAccess(req, existing);
+      }
+      const savedOauth = existing.config && typeof existing.config.oauth === "object" && existing.config.oauth !== null && !Array.isArray(existing.config.oauth)
+        ? existing.config.oauth as Record<string, unknown>
+        : null;
+      if (savedOauth?.expectIssParameter === true && !parsed.iss && !parsed.error) {
+        throw badRequest(
+          "This server requires the full callback URL (including the iss parameter). Copy the full address from your browser and paste it here.",
+          { code: "oauth_issuer_missing" },
+        );
+      }
+      let result: Awaited<ReturnType<typeof svc.completeOAuthCallback>>;
+      try {
+        result = await svc.completeOAuthCallback({
+          state: parsed.state,
+          code: parsed.code,
+          error: parsed.error,
+          iss: parsed.iss,
+          redirectUri: parsed.error ? "" : oauthRedirectUri(req),
+          actor: getActorInfo(req),
+        });
+      } catch (callbackError) {
+        const details = callbackError instanceof HttpError
+          && callbackError.details
+          && typeof callbackError.details === "object"
+          && !Array.isArray(callbackError.details)
+          ? callbackError.details as Record<string, unknown>
+          : null;
+        const callbackErrorCode = typeof details?.code === "string" ? details.code : null;
+        const callbackProviderError = safeOAuthProviderErrorCode(details?.providerError);
+        const callbackFailureCode = callbackErrorCode
+          ?? (callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed");
+        await logActivity(db, {
+          companyId: pendingState.companyId,
+          actorType: "user",
+          actorId: req.actor.userId ?? "board",
+          action: "tool_app.oauth_failed",
+          entityType: "tool_connection",
+          entityId: pendingState.connectionId,
+          details: {
+            code: callbackFailureCode,
+            ...(callbackProviderError ? { providerError: callbackProviderError } : {}),
+            status: callbackError instanceof HttpError ? callbackError.status : 500,
+            message: callbackError instanceof HttpError
+              ? callbackError.message
+              : "OAuth callback failed unexpectedly.",
+          },
+        });
+        if (pendingConnectionIntent && pendingState.interactionId && req.actor.userId) {
+          const outcome = callbackErrorCode === "oauth_authorization_denied" ? "declined" : "failed";
+          await finishConnectionIntentOAuth({
+            interactionId: pendingState.interactionId,
+            userId: req.actor.userId,
+            outcome,
+            canManageOrganizationGrant: await isToolConnectionManager(req, existing.companyId),
+            bypassCurrentMembershipCheck: bypassCurrentMembershipCheck(req),
+          });
+        }
+        throw callbackError;
+      }
+      await logActivity(db, {
+        companyId: result.connection.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "tool_app.oauth_connected",
+        entityType: "tool_connection",
+        entityId: result.connection.id,
+        details: {
+          applicationId: result.application.id,
+          catalogEntryCount: result.catalog.length,
+          completionMode: "manual_code",
+        },
+      });
+      if (pendingConnectionIntent && pendingState.interactionId && req.actor.userId) {
+        await finishConnectionIntentOAuth({
+          interactionId: pendingState.interactionId,
+          connectionId: result.connection.id,
+          userId: req.actor.userId,
+          outcome: "connected",
+          canManageOrganizationGrant: await isToolConnectionManager(req, existing.companyId),
+          bypassCurrentMembershipCheck: bypassCurrentMembershipCheck(req),
+        });
+      }
+      res.json(result);
+    },
+  );
+
+  router.post(
     "/companies/:companyId/tools/apps/:connectionId/finalize-oauth-access", managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/:connectionId/finalize-oauth-access", { personal: true }),
     validate(finalizeOAuthAccessSchema),
     async (req, res) => {
@@ -2083,6 +2217,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
     if (req.actor.type !== "board") {
       res.json({ connections: visible });
       return;
+    }
+    if (isCloudSupportSession(req.actor)) {
+      // Support can see that Google is connected, never Google's own words
+      // about the owner's account.
+      const google = await googleConnectionIdsAmong(db, companyId, visible.map(connection => connection.id));
+      visible = visible.map(connection => google.has(connection.id) ? { ...connection, healthMessage: null, lastError: null } : connection);
     }
     // How many of the company's connections this response leaves out: another
     // person's draft, or a connector whose plugin is unavailable. A board

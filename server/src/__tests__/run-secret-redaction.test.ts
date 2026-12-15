@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import type { Db } from "@paperclipai/db";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
 
 const secret = "q2a-exact-secret-value";
 
@@ -92,8 +92,11 @@ describe("registered run secret redaction", () => {
   });
 });
 
-const { resolveVersion } = vi.hoisted(() => ({ resolveVersion: vi.fn(async ({ material }) => material.value as string) }));
-vi.mock("../secrets/provider-registry.js", () => ({ getSecretProvider: () => ({ resolveVersion }) }));
+const { resolveVersion, createSecret } = vi.hoisted(() => ({
+  resolveVersion: vi.fn(async ({ material }) => material.value as string),
+  createSecret: vi.fn(async ({ value }: { value: string }) => ({ material: { value } })),
+}));
+vi.mock("../secrets/provider-registry.js", () => ({ getSecretProvider: () => ({ resolveVersion, createSecret }) }));
 
 describe("batched run secret redaction", () => {
   beforeEach(() => { resolveVersion.mockClear(); });
@@ -193,5 +196,65 @@ describe("bounded task notification redaction", () => {
     expect(await registry.redactForIssueNotification("company", "task", { body: secret })).toEqual({ body: REDACTED_EVENT_VALUE });
     expect(limit).toHaveBeenCalledTimes(2);
     expect(resolveVersion).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("output secret store registerAndResolveAll", () => {
+  beforeEach(() => {
+    resolveVersion.mockClear();
+    createSecret.mockClear();
+  });
+
+  it("registers new secrets and resolves prior secrets in a single transaction without decrypting newly registered values", async () => {
+    const priorEntry = { fingerprintSha256: "prior-fp", material: { value: "prior-secret-val" } };
+    let storedSnapshot: Record<string, unknown> = {
+      paperclipOutputSecretRedactions: [priorEntry],
+    };
+    const topLevelSelect = vi.fn();
+    const txUpdateSet = vi.fn((patch: { contextSnapshot: Record<string, unknown> }) => {
+      storedSnapshot = patch.contextSnapshot;
+      return { where: async () => [] };
+    });
+    const tx = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            for: () => Promise.resolve([{ contextSnapshot: storedSnapshot }]),
+          }),
+        }),
+      }),
+      update: () => ({ set: txUpdateSet }),
+    };
+    const transaction = vi.fn(async (fn: (client: typeof tx) => Promise<void>) => fn(tx));
+    const db = { select: topLevelSelect, transaction };
+
+    const store = createRunOutputSecretStore(db as unknown as Db);
+    const resolved = await store.registerAndResolveAll("company-1", "run-1", ["fresh-secret-a", "fresh-secret-b"]);
+
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(topLevelSelect).not.toHaveBeenCalled();
+    expect(createSecret).toHaveBeenCalledTimes(2);
+    // Only the pre-existing entry needs decryption; newly provided values are already in memory.
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+    expect(resolved).toEqual(["prior-secret-val", "fresh-secret-a", "fresh-secret-b"]);
+    expect(Array.isArray(storedSnapshot.paperclipOutputSecretRedactions)).toBe(true);
+    expect((storedSnapshot.paperclipOutputSecretRedactions as unknown[]).length).toBe(3);
+  });
+
+  it("falls back to valuesForRun without opening a write transaction when given no new values", async () => {
+    const priorEntry = { fingerprintSha256: "prior-fp", material: { value: "prior-only-secret" } };
+    const transaction = vi.fn();
+    const where = vi.fn(async () => [{ contextSnapshot: { paperclipOutputSecretRedactions: [priorEntry] } }]);
+    const db = {
+      transaction,
+      select: () => ({ from: () => ({ where }) }),
+    };
+
+    const store = createRunOutputSecretStore(db as unknown as Db);
+    const resolved = await store.registerAndResolveAll("company-1", "run-1", []);
+
+    expect(transaction).not.toHaveBeenCalled();
+    expect(where).toHaveBeenCalledTimes(1);
+    expect(resolved).toEqual(["prior-only-secret"]);
   });
 });

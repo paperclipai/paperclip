@@ -84,13 +84,13 @@ const QUALIFIED_CLAUDE_DARWIN_RUNTIMES = {
 
 const QUALIFIED_CODEX_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@openai/codex",
-  runtimePackageVersion: "0.170.0",
+  runtimePackageVersion: "0.177.4",
   packageName: "@openai/codex-linux-x64",
-  packageVersion: "0.170.0-linux-x64",
-  dependencyDeclaration: "npm:@openai/codex@0.170.0-linux-x64",
+  packageVersion: "0.177.4-linux-x64",
+  dependencyDeclaration: "npm:@openai/codex@0.177.4-linux-x64",
   relativeExecutable: "vendor/x86_64-unknown-linux-musl/bin/codex",
   executableDigest:
-    "sha256:880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971",
+    "sha256:3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
   environmentVariable: "CODEX_PATH",
 });
 
@@ -116,7 +116,7 @@ const QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES = Object.freeze([
   }),
   Object.freeze({
     packageName: "zod",
-    packageVersion: "4.4.3",
+    packageVersion: "4.6.7",
     dependencyDeclaration: "^4.0.0",
   }),
 ]);

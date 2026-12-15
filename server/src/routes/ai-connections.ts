@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/db";
 import {
   createAiConnectionSchema,
+  updateAiConnectionSettingsSchema,
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
@@ -37,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -348,6 +350,11 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         throw unprocessable(
           "Use the existing provider sign-in flow to connect a subscription",
         );
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+        method: input.method,
+        provider: input.provider,
+        routing: input.routing,
+      });
       const attemptStartedAt = new Date();
       if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
@@ -412,6 +419,46 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         }).catch((err: unknown) => logger.warn({ err, companyId }, "failed to release usage waits after a default change"));
       }
       res.json({ ok: true });
+    },
+  );
+  router.patch(
+    "/companies/:companyId/ai-connections/:connectionId/settings",
+    managementGuard("connections:configure", "PATCH /companies/:companyId/ai-connections/:connectionId/settings", { personal: true }),
+    validate(updateAiConnectionSettingsSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const connectionId = req.params.connectionId as string;
+      assertBoardOrAgent(req);
+      assertCompanyAccess(req, companyId);
+      const userId = responsibleUserForAiRequest(req);
+      if (!userId) throw forbidden("A responsible user is required");
+      if (
+        (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.some(
+          (m) => m.companyId === companyId && m.membershipRole === "viewer",
+        )
+      ) {
+        throw forbidden("Viewers cannot update connection settings");
+      }
+      const input = updateAiConnectionSettingsSchema.parse(req.body);
+      const canManageShared = await canManageAiConnections(db, req, companyId);
+      const updated = await service.updateSettings(companyId, userId, connectionId, input, { canManageShared });
+      await logActivity(db, {
+        companyId,
+        ...connectionRequestActor(req),
+        action: "ai_connection.settings_updated",
+        entityType: "tool_connection",
+        entityId: connectionId,
+        details: { usePaidCredits: updated.usePaidCredits },
+      });
+      if (updated.usePaidCredits && updated.grantIds.length > 0) {
+        await releaseProviderLimitWaits(db, {
+          companyId,
+          reason: "ai_connection_changed",
+          grantIds: updated.grantIds,
+          actor: { actorType: "user", actorId: userId },
+        }).catch((err: unknown) => logger.warn({ err, companyId, connectionId }, "failed to release usage waits after enabling paid credits"));
+      }
+      res.json({ ok: true, usePaidCredits: updated.usePaidCredits });
     },
   );
   router.get("/companies/:companyId/ai-connections/login/:sessionId/setup", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/login/:sessionId/setup", { personal: true }), async (req, res) => {

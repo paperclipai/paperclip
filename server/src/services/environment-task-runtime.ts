@@ -7,7 +7,8 @@ import { releaseProviderRecoveryTransfers, stageProviderFreshWorkspace } from ".
 import { agentHarnessName, readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 import { canReadStoppedPluginTaskCredential, settlePluginTaskCredentialHandoff } from "./plugin-task-credential-writeback.js";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
@@ -23,7 +24,8 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
-import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission } from "./plugin-task-ownership.js";
+import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
+import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
 export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
@@ -147,6 +149,68 @@ export function isSettledReadyRunnerState(state: Record<string, unknown>): boole
       const status = command !== null && typeof command === "object" ? (command as { status?: unknown }).status : undefined;
       return typeof status === "string" && status !== "" && status !== "pending" && status !== "indeterminate";
     });
+}
+
+/** Resolve the latest retained owner along one verified reusable-lease chain on a physical task.
+ * When `describe` replaces the newest successor lease in place, that successor leaves
+ * `resumeFrom` and drops its handoff markers while earlier leases on `resumeFrom` keep theirs.
+ */
+async function resolveReusableLeaseChainLatest<T extends { id: string }>(
+  db: Db,
+  input: { companyId: string; provider: string; resumeFrom: string },
+  owned: T[],
+): Promise<T[] | null> {
+  const history = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.provider, input.provider),
+    eq(environmentLeases.providerLeaseId, input.resumeFrom),
+  ));
+  const historyIds = new Set(history.map(row => row.id));
+  const terminalTips = history.filter(row => !Object.hasOwn(row.metadata ?? {}, "reusableLeaseSuccessor"));
+  let tip: typeof environmentLeases.$inferSelect | undefined;
+  let predecessors: typeof environmentLeases.$inferSelect[] | null = null;
+  if (terminalTips.length === 1) {
+    tip = terminalTips[0]!;
+    predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
+  } else if (terminalTips.length === 0) {
+    const departed = history.filter(row => {
+      const outgoing = row.metadata?.reusableLeaseSuccessor as Record<string, unknown> | undefined;
+      return outgoing && typeof outgoing === "object" && !Array.isArray(outgoing)
+        && typeof outgoing.successorLeaseId === "string" && !historyIds.has(outgoing.successorLeaseId);
+    });
+    if (departed.length === 1) {
+      const candidate = departed[0]!;
+      const outgoing = candidate.metadata!.reusableLeaseSuccessor as Record<string, unknown>;
+      const [successor] = typeof outgoing.successorRunId === "string"
+        ? await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.id, String(outgoing.successorLeaseId)),
+        )).limit(1)
+        : [];
+      const matchesDepartedSuccessor = successor && successor.provider === input.provider
+        && successor.providerLeaseId !== input.resumeFrom
+        && successor.heartbeatRunId === outgoing.successorRunId
+        && candidate.status === "expired" && candidate.cleanupStatus === "success"
+        && candidate.leasePolicy === "reuse_by_environment"
+        && outgoing.schema === "paperclip.reusable-lease-handoff.v1"
+        && outgoing.previousLeaseId === candidate.id
+        && outgoing.previousRunId === candidate.heartbeatRunId
+        && outgoing.companyId === input.companyId
+        && outgoing.provider === input.provider
+        && outgoing.providerLeaseId === input.resumeFrom
+        && candidate.releasedAt?.getTime() === successor.acquiredAt.getTime()
+        && candidate.acquiredAt.getTime() <= successor.acquiredAt.getTime();
+      if (matchesDepartedSuccessor) {
+        const { reusableLeaseSuccessor: _outgoing, ...rest } = candidate.metadata ?? {};
+        tip = { ...candidate, metadata: rest };
+        predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip!.id));
+      }
+    }
+  }
+  if (!tip || !predecessors) return null;
+  const byId = new Map(owned.map(row => [row.id, row]));
+  const latest = [tip, ...predecessors].map(row => byId.get(row.id)).find(Boolean);
+  return latest ? [latest] : null;
 }
 
 export async function pluginEnvironmentSupportsTasks(db: Db, workers: PluginWorkerManager, lease: { companyId: string; metadata: Record<string, unknown> | null }) {
@@ -291,12 +355,33 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   let stoppedSourceCheckpoint = false;
   if (runner && resumeFrom) {
     const inspectCheckpoint = operation.kind === "read_state";
-    const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
+    const candidates = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, lease.provider!),
       eq(environmentLeases.providerLeaseId, resumeFrom),
       inspectCheckpoint ? undefined : sql`${environmentLeases.metadata}->>'runnerTaskSessionRetained' = 'true'`,
       checkpointIdentity ? eq(environmentLeases.heartbeatRunId, checkpointIdentity.runId) : undefined,
-    )).limit(2);
+    ));
+    let sources = candidates;
+    if (!checkpointIdentity && candidates.length > 1) {
+      // Narrow reusable-lease replacements on one physical task without changing single-row
+      // refusal semantics: drop leases whose own run never owned runnerTaskIdentity, then pick
+      // the latest retained owner along a verified predecessor/successor chain.
+      const owned = candidates.filter(row => {
+        const meta = row.metadata as Record<string, unknown> | null;
+        const identity = meta?.runnerTaskIdentity as Record<string, unknown> | undefined;
+        return row.id !== lease.id && meta?.portableTaskSuccessor === undefined &&
+          identity?.runnerId === runner.runnerId && identity?.leaseId === runner.leaseId &&
+          identity?.sessionId === runner.sessionId && typeof row.runId === "string" &&
+          identity?.runId === row.runId;
+      });
+      if (owned.length === 1) {
+        sources = owned;
+      } else if (owned.length > 1) {
+        sources = (await resolveReusableLeaseChainLatest(db, {
+          companyId: input.companyId, provider: lease.provider!, resumeFrom,
+        }, owned)) ?? owned;
+      }
+    }
     const priorRunId = sources.length === 1 ? sources[0]!.runId : null;
     const sourceIdentity = sources.length === 1 ? sources[0]!.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined : undefined;
     if (activeProbe || !priorRunId || (checkpointIdentity && (checkpointIdentity.runId !== priorRunId
@@ -484,10 +569,14 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (marked.length !== 1) throw new Error("Plugin warm task attachment lost authority");
   }
   async function recordTaskStop(result: Extract<ReturnType<typeof parseEnvironmentTaskResult>, {kind:"status" | "copilot_metadata"}>) {
+    const receipt = result.kind === "status" && result.executionStopped === true
+      ? remoteTerminationReceipt(lease, { providerLeaseId: taskId, state: "stopped" })
+      : undefined;
     await db.update(environmentLeases).set({
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskExecutionStopped: true,
         runnerTaskSessionRetained: result.kind === "status" && result.sessionStateAvailable === true,
-        ...(result.kind === "status" && result.preparationStopped === true ? { runnerTaskPreparationStopped: true } : {}) })}::jsonb`,
+        ...(result.kind === "status" && result.preparationStopped === true ? { runnerTaskPreparationStopped: true } : {}),
+        ...(receipt ? { remoteExecutionTermination: receipt } : {}) })}::jsonb`,
     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.providerLeaseId, taskId)));
   }
@@ -510,6 +599,17 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
             runnerTaskSessionRetained:state.sessionStateAvailable === true})}::jsonb`,
         }).where(and(eq(environmentLeases.id, metadata.runnerTaskPreviousLeaseId), eq(environmentLeases.companyId, input.companyId)));
+        if (typeof savedIdentity?.runId === "string") await db.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({runnerTaskExecutionStopped:true,
+            runnerTaskSessionRetained:state.sessionStateAvailable === true})}::jsonb`,
+        }).where(and(
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.provider, lease.provider!),
+          eq(environmentLeases.providerLeaseId, taskId),
+          eq(environmentLeases.heartbeatRunId, savedIdentity.runId),
+          ne(environmentLeases.id, lease.id),
+          sql`${environmentLeases.metadata}->'runnerTaskIdentity'->>'runId' = ${savedIdentity.runId}`,
+        ));
         const replacementDriverKey = metadata.driverKey;
         const creationWorker = context && driver.creationOperationVersion === 1
           ? workers.getWorker(plugin.id) : undefined;
@@ -560,7 +660,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         if (!fresh.providerLeaseId || fresh.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
         const {runnerTaskIdentity:_identity,runnerTaskPriorIdentity:_prior,runnerTaskCredentialHandoff:_handoff,
           runnerTaskResumeFrom:_resume,runnerTaskPreviousLeaseId:_previous,remoteExecutionTermination:_stopped,...rest}=metadata;
-        const replacementMetadata={...rest,providerMetadata:fresh.metadata ?? {},runnerTaskReused:false,runnerTaskDispatched:false,
+        const cleanRest = withoutReusableLeaseHandoff(withoutPortableTaskHandoff(rest)) ?? {};
+        const replacementMetadata={...cleanRest,providerMetadata:fresh.metadata ?? {},runnerTaskReused:false,runnerTaskDispatched:false,
           runnerTaskExecutionStopped:false,runnerTaskSessionRetained:false};
         try {
           context?.assertOpen();

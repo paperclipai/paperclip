@@ -179,9 +179,17 @@ function registerModuleMocks() {
 }
 
 function createDb(requireBoardApprovalForNewAgents = false) {
+  const emptyJoinChain = (): { innerJoin: ReturnType<typeof vi.fn>; where: ReturnType<typeof vi.fn> } => {
+    const chain = {
+      innerJoin: vi.fn(() => chain),
+      where: vi.fn(async () => []),
+    };
+    return chain;
+  };
   return {
     select: vi.fn(() => ({
       from: vi.fn(() => ({
+        innerJoin: vi.fn(() => emptyJoinChain()),
         where: vi.fn(async () => [
           {
             id: "company-1",

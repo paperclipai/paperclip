@@ -72,12 +72,15 @@ describe("retry policy", () => {
     expect(shouldReportQueryError(new ApiError("Not found", 404, null))).toBe(false);
   });
 
-  it("does not report a remote MCP app's own outage or rate limit, which Paperclip relays as a structured 502", () => {
+  it("does not report a remote MCP app's own failure answer, which Paperclip relays as a structured 502", () => {
     const remoteFailure = (status: number) => new ApiError(`Remote app returned HTTP ${status}`, 502, {
       error: `Remote app returned HTTP ${status}`,
       details: { code: "mcp_remote_http_error", status },
     });
     for (const status of [500, 502, 503, 504, 408, 425, 429]) {
+      expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
+    }
+    for (const status of [401, 403, 404, 405]) {
       expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
     }
     // A remote answer that suggests Paperclip sent a bad request still reports.

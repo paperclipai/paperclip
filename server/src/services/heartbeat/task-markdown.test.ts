@@ -140,7 +140,7 @@ describe("heartbeat task markdown rendering", () => {
   });
   it("gives a standing chat real company page paths instead of a /<prefix>/ placeholder it could copy into a link", () => {
     const chat = { id: "chat", identifier: "COM-12", title: "Chat", conversationAgentId: "ceo" };
-    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true, statusCardsEnabled: true, casesEnabled: true, coordinatorWorkspace: true })!;
+    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true, statusCardsEnabled: true, coordinatorWorkspace: true })!;
     expect(markdown).not.toContain("/<prefix>/");
     expect(markdown).toContain("profile settings at /COM/company/settings/instance/profile");
     expect(markdown).toContain("/COM/issues/<identifier>");
@@ -175,19 +175,6 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Status Cards:");
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, statusCardsEnabled: true }))
       .not.toContain("Status Cards:");
-  });
-  it("tells a standing chat to link a case's page by its identifier, only while the Cases experiment is enabled", () => {
-    const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
-    const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, casesEnabled: true })!;
-    expect(enabled).toContain("Cases:");
-    expect(enabled).toContain("/RUN/cases/<case identifier>");
-    expect(enabled).toContain("[RUN-C1](/RUN/cases/RUN-C1)");
-    // The named page is the board's real route.
-    const app = readFileSync(new URL("../../../../ui/src/App.tsx", import.meta.url), "utf8");
-    expect(app).toMatch(/path="cases\/:caseIdentifier"/);
-    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Cases:");
-    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, casesEnabled: true }))
-      .not.toContain("Cases:");
   });
   it("does not present another agent's issue as the addressee's assignment", () => {
     const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };

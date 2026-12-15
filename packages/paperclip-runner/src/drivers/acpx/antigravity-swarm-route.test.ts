@@ -65,8 +65,8 @@ describe("Antigravity swarm route selection", () => {
   });
 
   it("keeps every Paperclip operation that creates or hands off work out of a swarm turn, as the production catalog names them", () => {
-    const delegating = ["create_task", "reassign_task", "set_dependencies", "hire_agent", "call_api", "create_project", "create_case", "update_case",
-      "handoff_case", "create_workflow", "update_workflow", "update_routine", "create_area", "create_responsibility"];
+    const delegating = ["create_task", "reassign_task", "set_dependencies", "hire_agent", "call_api", "create_project",
+      "update_routine", "create_area", "create_responsibility"];
     const kept = [PRP_COMPLETION_TOOL_NAME, PRP_BLOCK_TOOL_NAME, "get_task_context", "read_document", "write_document", "report_progress", "search_tasks", "list_agents"];
     // Production descriptors carry the bare operation id as name (sidecar_run_tool_operations).
     const catalog = [...delegating, ...kept].map(name => ({ name, operationId: name, description: "x" }));

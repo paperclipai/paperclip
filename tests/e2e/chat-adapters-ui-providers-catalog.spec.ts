@@ -331,11 +331,18 @@ test.describe("native chat adapter UI catalog and management", () => {
           `/${seed.prefix}/apps/chat/endpoint-${provider.provider}/settings$`,
         ),
       );
+      const connectionHeader = page.locator("header").filter({
+        has: page.getByRole("heading", { name: "Maya", exact: true }),
+      });
       await expect(
-        page.getByRole("heading", { name: "Maya", exact: true }),
+        connectionHeader.getByRole("heading", { name: "Maya", exact: true }),
       ).toBeVisible();
+      // Scoped to the header: Telegram's setup instructions repeat the bot name.
       await expect(
-        page.getByText(provider.accountLabel, { exact: true }),
+        connectionHeader.getByText(provider.accountLabel, { exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        connectionHeader.getByText(provider.accountLabel, { exact: true }),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Continue setup" }),

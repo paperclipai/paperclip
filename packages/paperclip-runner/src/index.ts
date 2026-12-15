@@ -47,6 +47,8 @@ export {
   inspectStagedRunAttachment,
   inspectRetainedRunInstructions,
   inspectStagedRunAttachmentHeader,
+  inspectReconcilableSuspendReceiptState,
+  type ReconcilableSuspendReceipt,
   type StagedRunAttachment,
   type DurablePrpControlPlaneOptions,
   type DurablePrpCheckpoint,
@@ -72,6 +74,7 @@ export {
   interruptedToolCallbackOutcome,
   recoverToolCallback,
   toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
 } from "./control-plane/orphaned-tool-callback.js";
 export type { DurableRecoveryIdentity } from "./control-plane/prp-transport-types.js";
 export * from "./drivers/codex/app-server-transport.js";
