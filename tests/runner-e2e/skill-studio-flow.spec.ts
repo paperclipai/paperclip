@@ -1,5 +1,37 @@
 import { expect, test } from "@playwright/test";
+import { everydayTasks } from "./everyday-cases.js";
 import { editCreatedSkillThroughStudio } from "./skill-studio-flow.js";
+import { fillTaskPrompt } from "./user-actions.js";
+
+test("pastes the Skill Studio fixture as Markdown in the task composer", async ({ page }) => {
+  await page.setContent('<div role="textbox" contenteditable="true"></div>');
+  const editor = page.getByRole("textbox");
+  await editor.evaluate(element => {
+    element.addEventListener("paste", event => {
+      event.preventDefault();
+      element.textContent = event.clipboardData?.getData("text/plain") ?? "";
+      element.setAttribute("data-pasted", "true");
+    });
+  });
+
+  const fixture = everydayTasks.find(task => task.id === "create-skill-studio")!;
+  await fillTaskPrompt(editor, fixture.buildPrompt("fixture"));
+
+  expect(await editor.getAttribute("data-pasted")).toBe("true");
+  const prompt = await editor.textContent();
+  expect(prompt?.match(/^```markdown\n([\s\S]+?)\n```$/m)?.[1]).toBe([
+    "---",
+    "name: release-readiness-checklist",
+    "description: A bounded checklist for validating a release before handoff.",
+    "---",
+    "",
+    "# Release Readiness Checklist",
+    "",
+    "1. Verify checks.",
+    "2. Review evidence.",
+    "3. Record the handoff.",
+  ].join("\n"));
+});
 
 for (const hydrationMs of [0, 1500]) test(`Studio preserves the loaded file before editing (${hydrationMs}ms hydration)`, async ({ page }) => {
   const skillId = "owned-skill", skillName = "owned-qa-skill", marker = "Studio edit marker: owned-campaign";
