@@ -3824,6 +3824,16 @@ export function createToolGatewayService(
     }
   }
 
+  function preferPersonalToolCopies(
+    tools: ToolGatewayDescriptor[],
+    matches: ReadonlyMap<string, boolean | null>,
+  ): ToolGatewayDescriptor[] {
+    if (matches.size < 2) return tools;
+    const key = (tool: ToolGatewayDescriptor) => JSON.stringify([tool.applicationId, tool.providerType, tool.upstreamToolName]);
+    const owned = new Set(tools.filter((tool) => tool.connectionId && matches.get(tool.connectionId)).map(key));
+    return tools.filter((tool) => !tool.connectionId || matches.get(tool.connectionId) !== false || !owned.has(key(tool)));
+  }
+
   /** Shared connection descriptors and task restrictions; no provider calls. */
   async function connectionToolsForContext(
     session: ToolGatewaySession,
@@ -3842,16 +3852,22 @@ export function createToolGatewayService(
         .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
       const connectionIds = [...new Set(connectedTools.flatMap((tool) => tool.connectionId ? [tool.connectionId] : []))];
       if (connectionIds.length) {
-        const [signInRows, connections] = await Promise.all([
-          db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants)
+        const actingUserId = connectionIds.length > 1 ? (await connectionGrantActor(session)).actingUserId : null;
+        const [grantRows, connections] = await Promise.all([
+          db.select({
+            connectionId: connectionGrants.connectionId,
+            signInRequired: sql<boolean>`bool_or(${connectionGrants.status} = 'needs_reauthorization')
+              and not bool_or(${connectionGrants.status} = 'active')`,
+            matchesUser: sql<boolean | null>`bool_or(${connectionGrants.subjectUserId} = ${actingUserId})
+              filter (where ${connectionGrants.kind} = 'user' and ${connectionGrants.status} = 'active')`,
+          }).from(connectionGrants)
             .where(and(eq(connectionGrants.companyId, session.companyId), inArray(connectionGrants.connectionId, connectionIds)))
-            .groupBy(connectionGrants.connectionId)
-            .having(sql`bool_or(${connectionGrants.status} = 'needs_reauthorization') and not bool_or(${connectionGrants.status} = 'active')`),
+            .groupBy(connectionGrants.connectionId),
           db.select().from(toolConnections).where(and(
             eq(toolConnections.companyId, session.companyId), inArray(toolConnections.id, connectionIds),
           )),
         ]);
-        const signInRequired = new Set(signInRows.map((row) => row.connectionId));
+        const signInRequired = new Set(grantRows.filter((row) => row.signInRequired).map((row) => row.connectionId));
         connectedTools = connectedTools.filter((tool) => !tool.connectionId || !signInRequired.has(tool.connectionId));
         const googleWorkspaceConnections = connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey));
         if (googleWorkspaceConnections.length) {
@@ -3865,6 +3881,15 @@ export function createToolGatewayService(
             const scopes = tool.connectionId ? scopesByConnectionId.get(tool.connectionId) : undefined;
             return !scopes || isGoogleWorkspaceToolGranted(tool.upstreamToolName ?? "", scopes);
           });
+        }
+        if (actingUserId) {
+          const personalIds = new Set(connections.filter((connection) =>
+            connection.credentialPolicy === "per_user" &&
+            !(session.identityContextId && (connection.config.sourceTemplateKey === "github" || connection.transportConfig?.sourceTemplateKey === "github")),
+          ).map((connection) => connection.id));
+          const matches = new Map(grantRows.filter((row) => personalIds.has(row.connectionId))
+            .map((row) => [row.connectionId, row.matchesUser]));
+          connectedTools = preferPersonalToolCopies(connectedTools, matches);
         }
       }
       return connectedTools;
@@ -5478,18 +5503,7 @@ export function createToolGatewayService(
     return grant;
   }
 
-  async function resolveConnectionGrantForSession(
-    session: ToolGatewaySession,
-    connection: typeof toolConnections.$inferSelect,
-    allowInteraction: boolean,
-  ): Promise<typeof connectionGrants.$inferSelect> {
-    if (!(await pluginAppCatalogFor(db, [connection])).isAvailable(connectionSourceSlug(connection))) {
-      throw new ToolGatewayHttpError(
-        404,
-        "This connector is not available. Its plugin is disabled or no longer provides it.",
-        "connector_unavailable",
-      );
-    }
+  async function connectionGrantActor(session: ToolGatewaySession) {
     const [run] =
       session.runId && !session.identityContextId
         ? await db
@@ -5509,6 +5523,26 @@ export function createToolGatewayService(
     const actingUserId = session.createdByUserId ?? (session.identityContextId
       ? (session.responsibleUserId ?? null)
       : (run?.responsibleUserId ?? session.responsibleUserId ?? null));
+    const autonomous =
+      !session.identityContextId &&
+      (run?.invocationSource === "automation" ||
+        run?.invocationSource === "timer");
+    return { actingUserId, autonomous };
+  }
+
+  async function resolveConnectionGrantForSession(
+    session: ToolGatewaySession,
+    connection: typeof toolConnections.$inferSelect,
+    allowInteraction: boolean,
+  ): Promise<typeof connectionGrants.$inferSelect> {
+    if (!(await pluginAppCatalogFor(db, [connection])).isAvailable(connectionSourceSlug(connection))) {
+      throw new ToolGatewayHttpError(
+        404,
+        "This connector is not available. Its plugin is disabled or no longer provides it.",
+        "connector_unavailable",
+      );
+    }
+    const { actingUserId, autonomous } = await connectionGrantActor(session);
     if (
       session.identityContextId &&
       session.agentId &&
@@ -5556,10 +5590,6 @@ export function createToolGatewayService(
       // the captured person's grant with an organization or teammate's account.
       return selected.grant;
     }
-    const autonomous =
-      !session.identityContextId &&
-      (run?.invocationSource === "automation" ||
-        run?.invocationSource === "timer");
     const findUserGrant = async () => {
       if (!actingUserId) return undefined;
       const [membership] = await db

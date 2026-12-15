@@ -3742,6 +3742,64 @@ rl.on("line", (line) => {
     expect(updated!.healthStatus).toBe("degraded");
   });
 
+  it("lists personal copies of the same app tool for the acting user and keeps shared tools", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run, issue } = await createIssueAndRun(db, company.id, agent.id);
+    await createActiveMember(db, company.id, "alice");
+    await createActiveMember(db, company.id, "bob");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "alice" }).where(eq(heartbeatRuns.id, run.id));
+    const app = { applicationKey: "task-tracker", toolName: "lookup", riskLevel: "read" } as const;
+    const personal = async (userId: string, applicationKey: string) => {
+      const { connection } = await createRemoteMcpTool(db, company.id, { ...app, applicationKey });
+      await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, connection.id));
+      await db.delete(connectionGrants).where(eq(connectionGrants.connectionId, connection.id));
+      await db.insert(connectionGrants).values({
+        companyId: company.id, connectionId: connection.id, kind: "user", subjectUserId: userId,
+        status: "active", isDefault: false, credentialSecretRefs: [],
+      });
+      return connection.id;
+    };
+    const alice = await personal("alice", app.applicationKey);
+    const second = await personal("alice", app.applicationKey);
+    const bob = await personal("bob", app.applicationKey);
+    const otherApp = await personal("bob", "other-app");
+    const { connection: shared } = await createRemoteMcpTool(db, company.id, app);
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const gateway = createTestToolGatewayService(db);
+    const binding = { companyId: company.id, agentId: agent.id, runId: run.id };
+    const session = await gateway.createSession(binding);
+    const openedByBob = await gateway.createSession({ ...binding, createdByUserId: "bob" });
+    const listed = async (token: string) => (await gateway.listToolsForSession(token))
+      .filter((tool) => tool.upstreamToolName === app.toolName).map((tool) => tool.connectionId).sort();
+    expect(await listed(session.token)).toEqual([alice, second, shared.id, otherApp].sort());
+    expect(await listed(openedByBob.token)).toEqual([bob, shared.id, otherApp].sort());
+
+    await db.insert(toolConnectionInstalls).values([alice, second, bob, shared.id, otherApp].map((connectionId) => ({
+      companyId: company.id, connectionId, targetType: "agent" as const, targetId: agent.id,
+    })));
+    vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+    const [runtime] = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id })
+      .finally(() => vi.unstubAllEnvs());
+    const response = await request(createGatewayRouteApp(db, gateway))
+      .post(new URL(runtime!.url!).pathname).set("authorization", `Bearer ${runtime!.token}`)
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/list" }).expect(200);
+    const names = response.body.result.tools.map((tool: { name: string }) => tool.name);
+    const toolName = (connectionId: string) => expectedConnectedToolName({ ...app, connectionId });
+    expect(names).toContain(toolName(alice));
+    expect(names).not.toContain(toolName(bob));
+    await db.update(heartbeatRuns).set({ responsibleUserId: null }).where(eq(heartbeatRuns.id, run.id));
+    expect(await listed(session.token)).toEqual([alice, second, bob, shared.id, otherApp].sort());
+    await db.update(heartbeatRuns).set({ responsibleUserId: "alice" }).where(eq(heartbeatRuns.id, run.id));
+
+    await db.update(toolConnections).set({ config: { url: "https://mcp.example.test/mcp", onDemandTools: { enabled: true } } })
+      .where(eq(toolConnections.applicationId, shared.applicationId));
+    const search = await gateway.executeTool({ sessionToken: session.token, tool: "search_tools", parameters: { query: "lookup" } });
+    const { tools: matches } = (search.result as { data: { tools: { connectionId: string }[] } }).data;
+    expect(matches.map((tool) => tool.connectionId).sort()).toEqual([alice, second, shared.id].sort());
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id))).toEqual([]);
+  });
+
   it("uses the responsible user's identity directly and requires delegation only without one", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
