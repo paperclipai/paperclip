@@ -69,5 +69,13 @@ export const executionWorkspaces = pgTable(
       .on(table.companyId, table.id)
       .where(sql`${table.metadata} ? 'remoteWorkspaceAbandonedEpochs'`)
       .concurrently(),
+    cwdCIdx: index("execution_workspaces_cwd_c_idx")
+      .on(sql`${table.cwd} COLLATE "C"`)
+      .where(sql`${table.cwd} IS NOT NULL`)
+      .concurrently(),
+    providerRefCIdx: index("execution_workspaces_provider_ref_c_idx")
+      .on(sql`${table.providerRef} COLLATE "C"`)
+      .where(sql`${table.providerRef} IS NOT NULL`)
+      .concurrently(),
   }),
 );

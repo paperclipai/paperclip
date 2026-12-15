@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "execution_workspaces_cwd_c_idx" ON "execution_workspaces" USING btree ("cwd" COLLATE "C") WHERE "execution_workspaces"."cwd" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "execution_workspaces_provider_ref_c_idx" ON "execution_workspaces" USING btree ("provider_ref" COLLATE "C") WHERE "execution_workspaces"."provider_ref" IS NOT NULL;

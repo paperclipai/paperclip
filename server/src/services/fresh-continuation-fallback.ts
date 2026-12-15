@@ -832,17 +832,41 @@ export function freshContinuationCheckDue(now: Date) {
  * saved-work recoveries that finished or gave up. Exact recovery still under
  * way is excluded (it is checked again by its owner and here afterwards).
  */
-export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
-  return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
-    runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
-    .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
-      eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
-    // Newest interruption first: the most recent work is the work someone is waiting for.
-    .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
-      and source.id = ${sourceRunKey(heldRunIdSql())})`),
-      asc(issueRecoveryActions.id))
-    .limit(limit);
+export async function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
+  const { recent, personAsked } = interruptionEligibility({
+    now,
+    companyId: sql`held_candidates.company_id`,
+    issueId: sql`held_candidates.source_issue_id`,
+    sourceRunId: sql`held_candidates.run_id`,
+  });
+  const rows = await db.execute<{ id: string; companyId: string; runId: string }>(sql`
+    with held_candidates as materialized (
+      select
+        ${issueRecoveryActions.id} as id,
+        ${issueRecoveryActions.companyId} as company_id,
+        ${issueRecoveryActions.sourceIssueId} as source_issue_id,
+        ${heldRunIdSql()} as run_id
+      from ${issueRecoveryActions} inner join ${issues}
+        on ${issues.id} = ${issueRecoveryActions.sourceIssueId}
+        and ${issues.companyId} = ${issueRecoveryActions.companyId}
+      where ${and(heldExecutionWhere(), freshContinuationCheckDue(now))}
+    )
+    select
+      held_candidates.id as "id",
+      held_candidates.company_id as "companyId",
+      held_candidates.run_id as "runId"
+    from held_candidates
+    where (${recent} or ${personAsked})
+    -- Newest interruption first: the most recent work is the work someone is waiting for.
+    order by (
+      select source.finished_at
+      from ${heartbeatRuns} source
+      where source.company_id = held_candidates.company_id
+        and source.id = ${sourceRunKey(sql`held_candidates.run_id`)}
+    ) desc, held_candidates.id asc
+    limit ${limit}
+  `);
+  return rows.map((row) => ({ id: row.id, companyId: row.companyId, runId: row.runId }));
 }
 
 /** At most this many backlog continuations per server per rolling minute, and per pass. */
@@ -851,10 +875,28 @@ const BACKLOG_CONTINUATIONS_PER_PASS = 5;
 
 /** Held records the backlog pass leaves for a person (older, or not an interruption). */
 async function countHeldExecutionsLeftAlone(db: Db, now: Date): Promise<number> {
-  const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(issueRecoveryActions)
-    .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), sql`not ${recentInterruptionSourceSql(now)}`));
-  return Number(row?.count ?? 0);
+  const { recent, personAsked } = interruptionEligibility({
+    now,
+    companyId: sql`held_candidates.company_id`,
+    issueId: sql`held_candidates.source_issue_id`,
+    sourceRunId: sql`held_candidates.run_id`,
+  });
+  const rows = await db.execute<{ count: number }>(sql`
+    with held_candidates as materialized (
+      select
+        ${issueRecoveryActions.companyId} as company_id,
+        ${issueRecoveryActions.sourceIssueId} as source_issue_id,
+        ${heldRunIdSql()} as run_id
+      from ${issueRecoveryActions} inner join ${issues}
+        on ${issues.id} = ${issueRecoveryActions.sourceIssueId}
+        and ${issues.companyId} = ${issueRecoveryActions.companyId}
+      where ${heldExecutionWhere()}
+    )
+    select count(*)::int as count
+    from held_candidates
+    where not (${recent} or ${personAsked})
+  `);
+  return Number(rows[0]?.count ?? 0);
 }
 
 /** Per database client: one per server process in production, one per test database in tests. */
