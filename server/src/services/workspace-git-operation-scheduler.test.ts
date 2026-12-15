@@ -369,6 +369,50 @@ describe("WorkspaceGitOperationScheduler", () => {
     expect(await fs.readdir(permitDir)).toEqual([]);
   });
 
+  it("keeps permit release pending when slot mutex is contended past 250ms so finished scans never strand a slot", async () => {
+    const workspace = await makeWorkspace();
+    const permitDir = path.join(path.dirname(workspace), "permits-mutex-contention");
+    await fs.mkdir(permitDir, { recursive: true });
+    const entered = deferred<void>();
+    const finishScan = deferred<void>();
+
+    const scheduler = createWorkspaceGitOperationScheduler({
+      concurrency: 1,
+      containerConcurrencyCap: 1,
+      containerPermitDir: permitDir,
+      runner: async () => {
+        entered.resolve();
+        await finishScan.promise;
+        return { stdout: "done", stderr: "" };
+      },
+    });
+
+    const scanPromise = scheduler.run(scanInput(workspace, "contended-release"));
+    await entered.promise;
+
+    // Simulate another worker holding slot-0.lock.mu for 350ms (> old 250ms retry cap)
+    // right as the scan finishes and attempts to release its permit.
+    const muPath = path.join(permitDir, "slot-0.lock.mu");
+    await fs.writeFile(
+      muPath,
+      JSON.stringify({
+        pid: process.pid,
+        hostHash: currentProcessSpaceHash(),
+        token: "slow-fs-contender",
+        expiresAt: Date.now() + 5_000,
+      }),
+      { flag: "wx", encoding: "utf8" },
+    );
+
+    finishScan.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await fs.unlink(muPath);
+
+    await expect(scanPromise).resolves.toMatchObject({ stdout: "done" });
+    await vi.waitFor(() => expect(scheduler.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 }));
+    expect(await fs.readdir(permitDir)).toEqual([]);
+  });
+
   it.skipIf(process.platform === "win32")("tracks spawned child PGID, stops orphaned detached git groups before reclaiming, and never kills recycled PIDs", async () => {
     const workspace = await makeWorkspace();
     const permitDir = path.join(path.dirname(workspace), "permits-pgid");

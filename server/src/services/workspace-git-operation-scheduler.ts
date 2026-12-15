@@ -213,11 +213,12 @@ const WEB_GIT_CACHE_SHARE = 0.2;
 const CONTAINER_PERMIT_RETRY_MS = 20;
 const CONTAINER_PERMIT_MUTEX_STALE_MS = 5_000;
 const CONTAINER_PERMIT_REAP_STALE_MS = 10_000;
-const CONTAINER_PERMIT_RELEASE_RETRIES = 25;
+const CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS = 50;
 
 interface ContainerGitPermitLease {
   slotPath: string;
   token: string;
+  expiresAt: number;
 }
 
 interface ContainerGitPermitRecord {
@@ -917,15 +918,16 @@ export class WorkspaceGitOperationScheduler {
       await sleepAbortable(Math.min(CONTAINER_PERMIT_RETRY_MS, remainingMs), scan.controller.signal);
     }
     let leaseReleased = false;
+    const isLeaseReleased = () => leaseReleased;
     let pendingChildUpdate: Promise<void> = Promise.resolve();
     const onProcessGroupId = (pgid: number) => {
       pendingChildUpdate = pendingChildUpdate.then(async () => {
         if (leaseReleased) return;
-        await this.updateContainerPermitChild(lease!, pgid, null);
+        await this.updateContainerPermitChild(lease!, pgid, null, isLeaseReleased);
         if (leaseReleased) return;
         const startedAtMs = await observedProcessStartedAt(pgid);
         if (leaseReleased || startedAtMs === null) return;
-        await this.updateContainerPermitChild(lease!, pgid, new Date(startedAtMs).toISOString());
+        await this.updateContainerPermitChild(lease!, pgid, new Date(startedAtMs).toISOString(), isLeaseReleased);
       }).catch(() => {});
     };
     try {
@@ -972,7 +974,7 @@ export class WorkspaceGitOperationScheduler {
         return false;
       });
       if (outcome.acquired && outcome.value) {
-        return { slotPath, token };
+        return { slotPath, token, expiresAt: record.expiresAt };
       }
     }
     return null;
@@ -982,9 +984,12 @@ export class WorkspaceGitOperationScheduler {
     lease: ContainerGitPermitLease,
     childProcessGroupId: number,
     childStartedAt: string | null,
+    isReleased: () => boolean,
   ): Promise<void> {
-    for (let attempt = 0; attempt < CONTAINER_PERMIT_RELEASE_RETRIES; attempt += 1) {
+    let delayMs = 10;
+    while (!isReleased()) {
       const outcome = await this.withSlotMutex(lease.slotPath, async () => {
+        if (isReleased()) return;
         const existing = await this.readPermitRecord(lease.slotPath);
         if (existing === "missing" || !existing || existing.token !== lease.token) return;
         const updated: ContainerGitPermitRecord = {
@@ -994,20 +999,26 @@ export class WorkspaceGitOperationScheduler {
         };
         await writeFileAtomic(lease.slotPath, JSON.stringify(updated));
       });
-      if (outcome.acquired) return;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (outcome.acquired || this.now() > lease.expiresAt) return;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS, delayMs + 10);
     }
   }
 
   private async releaseContainerPermit(lease: ContainerGitPermitLease): Promise<void> {
-    for (let attempt = 0; attempt < CONTAINER_PERMIT_RELEASE_RETRIES; attempt += 1) {
+    let delayMs = 10;
+    while (true) {
       const outcome = await this.withSlotMutex(lease.slotPath, async () => {
         const existing = await this.readPermitRecord(lease.slotPath);
         if (existing === "missing" || !existing || existing.token !== lease.token) return;
         await fs.unlink(lease.slotPath).catch(() => {});
       });
       if (outcome.acquired) return;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      const existing = await this.readPermitRecord(lease.slotPath);
+      if (existing === "missing" || (existing && existing.token !== lease.token)) return;
+      if (this.now() > lease.expiresAt) return;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS, delayMs + 10);
     }
   }
 
