@@ -6,8 +6,8 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
-import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
-import { HttpError } from "../errors.js";
+import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
+import { HttpError, notFound } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
@@ -60,7 +60,7 @@ async function atomicPrivateWrite(filename: string, contents: string) {
  * already recorded (so persist returns at once). A false result asks the caller
  * to take the locked path, which adopts, restores or heals the head.
  */
-export async function agentFileProjectionCurrent(db: Db, owner: { companyId: string; id: string }, root: string): Promise<boolean> {
+export async function agentFileProjectionCurrent(db: Pick<Db, "select">, owner: { companyId: string; id: string }, root: string): Promise<boolean> {
   const [head] = await db.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(owner));
   const exists = (filename: string) => fs.stat(filename).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return false;
@@ -72,6 +72,42 @@ export async function agentFileProjectionCurrent(db: Db, owner: { companyId: str
     throw error;
   });
   return generation === head.generation && await fs.stat(root).then(info => info.isDirectory(), () => false);
+}
+
+const PROJECTION_NEEDS_EXCLUSIVE_LOCK = Symbol("projection_needs_exclusive_lock");
+
+/**
+ * Run a read-only operation against a managed agent's local file projection
+ * under a shared row lock (`FOR SHARE`) when the projection is already current.
+ * Concurrent readers run in parallel without serializing on `FOR UPDATE`, while
+ * writers (`FOR UPDATE`) remain mutually exclusive so reads never observe
+ * half-written trees or removed files. Falls back to `fallback()` (which takes
+ * the exclusive lock to adopt/restore) whenever the projection is not current.
+ */
+export async function withSharedAgentFileProjectionRead<T>(
+  db: Db,
+  owner: { companyId: string; id: string },
+  resolveRoot: (agent: typeof agents.$inferSelect) => string | null,
+  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string) => Promise<T>,
+  fallback: () => Promise<T>,
+): Promise<T> {
+  const result = await db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, owner.id), eq(agents.companyId, owner.companyId)))
+      .for("share");
+    if (!current) throw notFound("Agent not found");
+    const root = resolveRoot(current);
+    if (!root || !(await agentFileProjectionCurrent(tx, current, root))) {
+      return PROJECTION_NEEDS_EXCLUSIVE_LOCK;
+    }
+    return read(tx, current, root);
+  });
+  if (result === PROJECTION_NEEDS_EXCLUSIVE_LOCK) {
+    return fallback();
+  }
+  return result;
 }
 
 /** Under the agent row lock. A durable head remains authoritative even after

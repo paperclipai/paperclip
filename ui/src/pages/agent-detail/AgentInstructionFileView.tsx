@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -38,12 +38,15 @@ export function classifyInstructionFile(input: {
   path: string;
   binary?: boolean;
   markdown?: boolean;
+  allowMediaPreview?: boolean;
 }): InstructionFileViewKind {
   const ext = fileExtension(input.path);
-  if (IMAGE_EXTENSIONS.has(ext)) return "image";
-  if (VIDEO_EXTENSIONS.has(ext)) return "video";
-  if (AUDIO_EXTENSIONS.has(ext)) return "audio";
-  if (PDF_EXTENSIONS.has(ext)) return "pdf";
+  if (input.allowMediaPreview !== false) {
+    if (IMAGE_EXTENSIONS.has(ext)) return "image";
+    if (VIDEO_EXTENSIONS.has(ext)) return "video";
+    if (AUDIO_EXTENSIONS.has(ext)) return "audio";
+    if (PDF_EXTENSIONS.has(ext)) return "pdf";
+  }
   if (input.binary) return "binary";
   if (input.markdown ?? ext === ".md") return "markdown";
   return "text";
@@ -115,15 +118,23 @@ export function AgentInstructionFileView({
   onUploadImage,
   resolveRelativeAssetUrl,
 }: AgentInstructionFileViewProps) {
-  const resolveImageSrc = resolveRelativeAssetUrl
-    ? (src: string) => {
-        const relativePath = resolveBundleRelativePath(filePath, src);
-        return relativePath ? resolveRelativeAssetUrl(relativePath) : null;
-      }
-    : undefined;
-  const imagePreviewHandler = resolveImageSrc
-    ? async (src: string) => resolveImageSrc(src) ?? src
-    : undefined;
+  const resolveImageSrc = useMemo(
+    () =>
+      resolveRelativeAssetUrl
+        ? (src: string) => {
+            const relativePath = resolveBundleRelativePath(filePath, src);
+            return relativePath ? resolveRelativeAssetUrl(relativePath) : null;
+          }
+        : undefined,
+    [filePath, resolveRelativeAssetUrl],
+  );
+  const imagePreviewHandler = useMemo(
+    () =>
+      resolveImageSrc
+        ? async (src: string) => resolveImageSrc(src) ?? src
+        : undefined,
+    [resolveImageSrc],
+  );
   const [imageError, setImageError] = useState(false);
   useEffect(() => {
     setImageError(false);

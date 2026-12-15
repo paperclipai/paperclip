@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { agentFileProjectionCurrent, withAgentFilesRestoredBeforeLock } from "./agent-file-durability.js";
+import { withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -241,34 +241,32 @@ export function agentInstructionRevisionService(db: Db) {
     if (actor.type === "agent" && actor.companyId !== target.companyId) {
       throw notFound("Agent not found");
     }
-    const [agent] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.id, target.agentId), eq(agents.companyId, target.companyId)));
-    if (!agent) throw notFound("Agent not found");
-    if (agentInstructionsBundleMode(agent) === "external") {
-      throw unprocessable(
-        "External host instructions do not support revision write-back. Ask an instance administrator to migrate this bundle to managed storage.",
-        { code: "INSTRUCTION_MANAGED_BUNDLE_REQUIRED" },
-      );
-    }
-    const state = deriveBundleState(agent);
-    const entryFile = instructionPath(state.entryFile);
-    const root = resolveManagedInstructionsRoot(agent);
-    if (await agentFileProjectionCurrent(db, { companyId: agent.companyId, id: agent.id }, root)) {
-      return db.transaction(async (tx) => {
+    return withSharedAgentFileProjectionRead(
+      db,
+      { companyId: target.companyId, id: target.agentId },
+      (agent) => {
+        if (agentInstructionsBundleMode(agent) === "external") {
+          throw unprocessable(
+            "External host instructions do not support revision write-back. Ask an instance administrator to migrate this bundle to managed storage.",
+            { code: "INSTRUCTION_MANAGED_BUNDLE_REQUIRED" },
+          );
+        }
+        return resolveManagedInstructionsRoot(agent);
+      },
+      async (tx, agent, root) => {
         await authorizeRead(tx, actor, target);
+        const entryFile = instructionPath(deriveBundleState(agent).entryFile);
         const bytes = await readInstructionBytes(root, entryFile);
         if (bytes === null) return null;
         return snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes)));
-      });
-    }
-    return withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
-      const lockedState = await lockTarget(tx, target, actor);
-      await authorizeRead(tx, actor, target);
-      const row = await currentFile(tx, target, lockedState);
-      return row ? snapshot(await withSaveRecord(tx, row)) : null;
-    }));
+      },
+      () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
+        const lockedState = await lockTarget(tx, target, actor);
+        await authorizeRead(tx, actor, target);
+        const row = await currentFile(tx, target, lockedState);
+        return row ? snapshot(await withSaveRecord(tx, row)) : null;
+      })),
+    );
   }
   /** Trusted orchestration read for the already authorized run target. This
    * never seeds or writes, and is not exposed through HTTP or model tools. */

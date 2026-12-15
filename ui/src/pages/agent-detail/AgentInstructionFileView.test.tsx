@@ -97,6 +97,8 @@ describe("classifyInstructionFile", () => {
     expect(classifyInstructionFile({ path: "config.json" })).toBe("text");
     expect(classifyInstructionFile({ path: "assets/diagram.png", binary: true })).toBe("image");
     expect(classifyInstructionFile({ path: "assets/logo.svg", binary: false })).toBe("image");
+    expect(classifyInstructionFile({ path: "assets/diagram.png", binary: true, allowMediaPreview: false })).toBe("binary");
+    expect(classifyInstructionFile({ path: "assets/logo.svg", binary: false, allowMediaPreview: false })).toBe("text");
     expect(classifyInstructionFile({ path: "demo.mp4", binary: true })).toBe("video");
     expect(classifyInstructionFile({ path: "voice.mp3", binary: true })).toBe("audio");
     expect(classifyInstructionFile({ path: "spec.pdf", binary: true })).toBe("pdf");

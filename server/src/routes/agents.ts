@@ -5545,19 +5545,23 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (req.query.raw === "true" && req.query.download !== "true") {
         const inlineMime = inlineAgentFileMimeType(filename);
         if (inlineMime) {
+          res.attachment(filename);
+          res.setHeader(
+            "Content-Disposition",
+            String(res.getHeader("Content-Disposition")).replace(/^attachment;/, "inline;"),
+          );
           res.setHeader("Content-Type", inlineMime);
           if (inlineMime === "image/svg+xml") {
             res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
           }
           res.setHeader("Cache-Control", "private, max-age=60");
-          res.setHeader("Content-Disposition", `inline; filename="${filename.replace(/["\\\r\n]/g, "_")}"`);
         } else {
-          res.setHeader("Content-Type", "application/octet-stream");
           res.attachment(filename);
+          res.setHeader("Content-Type", "application/octet-stream");
         }
       } else {
-        res.setHeader("Content-Type", "application/octet-stream");
         res.attachment(filename);
+        res.setHeader("Content-Type", "application/octet-stream");
       }
       res.setHeader("Content-Length", download.size);
       await pipelineToResponse(download.stream, res); return;

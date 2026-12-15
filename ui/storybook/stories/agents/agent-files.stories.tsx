@@ -290,12 +290,14 @@ export const HistoricalFailuresAfterSuccessfulSave: Story = {
 export const StaleEditor: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByText("context.txt"));
-    await userEvent.click(await canvas.findByRole("button", { name: "Edit notes/context.txt" }));
-    await userEvent.type(await canvas.findByTestId("instructions-text-editor"), "Keep this unsaved draft. ");
+    await userEvent.click(await canvas.findByRole("button", { name: "Edit AGENTS.md" }));
+    const editor = await canvas.findByRole("textbox");
+    await userEvent.click(editor);
+    await userEvent.type(editor, "Keep this unsaved draft. ");
     await userEvent.click(canvas.getByRole("button", { name: "Simulate agent edit" }));
     await userEvent.click(canvas.getByRole("button", { name: "Save changes" }));
-    await expect(await canvas.findByText("1 file save completed in this story.")).toBeVisible();
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Your unsaved edits are retained.");
+    await expect(canvas.getByRole("textbox")).toHaveTextContent("Keep this unsaved draft.");
   },
 };
 

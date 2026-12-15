@@ -16,7 +16,7 @@ import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-in
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
+import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Agent = typeof agents.$inferSelect;
@@ -267,21 +267,20 @@ export function agentFileStore(db: Db) {
       const opened: { file: Awaited<ReturnType<typeof openAgentFile>> } = { file: null };
       try {
         const normalizedRelative = instructionPath(relative);
-        const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
-        const managedRoot = agent && agentInstructionsBundleMode(agent) !== "external"
-          ? resolveManagedInstructionsRoot(agent)
-          : null;
-        let file: Awaited<ReturnType<typeof openAgentFile>>;
-        if (agent && managedRoot && await agentFileProjectionCurrent(db, agent, managedRoot)) {
-          await db.transaction((tx) => authorizeInstructionRead(tx, actor, agent));
-          opened.file = await openAgentFile(managedRoot, normalizedRelative);
-          file = opened.file;
-        } else {
-          file = await locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
+        const file = await withSharedAgentFileProjectionRead(
+          db,
+          { companyId, id: agentId },
+          (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
+          async (tx, agent, root) => {
+            await authorizeInstructionRead(tx, actor, agent);
             opened.file = await openAgentFile(root, normalizedRelative);
             return opened.file;
-          });
-        }
+          },
+          () => locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          }),
+        );
         // Transfer outside the database lock. The open descriptor pins the file
         // across concurrent atomic replacements; end bounds concurrent growth.
         if (!file) return null;

@@ -1994,9 +1994,12 @@ export function PromptsTab({
     setSelectedFileState(filePath);
   }, []);
 
+  const initialEntryFileRef = useRef(initialEntryFile);
+  initialEntryFileRef.current = initialEntryFile;
+
   useEffect(() => {
     editorInteractedRef.current = false;
-    setSelectedFile(initialEntryFile);
+    setSelectedFile(initialEntryFileRef.current);
     setInstructionMode("raw");
     setShowFilePanel(false);
     setDraft(null);
@@ -2010,7 +2013,7 @@ export function PromptsTab({
     setAwaitingRefresh(false);
     lastFileVersionRef.current = null;
     externalBundleRef.current = null;
-  }, [agent.id, initialEntryFile, setSelectedFile]);
+  }, [agent.id, setSelectedFile]);
 
   const getCapabilities = useAdapterCapabilities();
   const isLocal = getCapabilities(agent.adapterType).supportsInstructionsBundle;
@@ -2058,18 +2061,21 @@ export function PromptsTab({
   useEffect(() => {
     if (editingFileName) fileNameInputRef.current?.focus();
   }, [editingFileName]);
+  const supportsInlineMediaPreview = persistedMode === "managed";
   const selectedFileExists = bundleMatchesDraft && fileOptions.includes(selectedOrEntryFile);
   const selectedFileSummary = bundle?.files.find((file) => file.path === selectedOrEntryFile) ?? null;
   const preliminaryFileKind = classifyInstructionFile({
     path: selectedOrEntryFile,
     binary: selectedFileSummary?.binary,
     markdown: selectedFileSummary?.markdown,
+    allowMediaPreview: supportsInlineMediaPreview,
   });
   const isDirectMediaFile =
-    (preliminaryFileKind === "image" && !isSvgInstructionFile(selectedOrEntryFile)) ||
-    preliminaryFileKind === "video" ||
-    preliminaryFileKind === "audio" ||
-    preliminaryFileKind === "pdf";
+    supportsInlineMediaPreview &&
+    ((preliminaryFileKind === "image" && !isSvgInstructionFile(selectedOrEntryFile)) ||
+      preliminaryFileKind === "video" ||
+      preliminaryFileKind === "audio" ||
+      preliminaryFileKind === "pdf");
   const optimisticInitialEntryFetch =
     !bundle &&
     selectedOrEntryFile === initialEntryFile &&
@@ -2309,15 +2315,24 @@ export function PromptsTab({
 
   const currentContent = selectedFileExists ? (selectedFileDetail?.content ?? "") : "";
   const displayValue = draft ?? currentContent;
+  const selectedFileBinary = selectedFileDetail?.binary ?? selectedFileSummary?.binary ?? false;
   const selectedFileKind = classifyInstructionFile({
     path: selectedOrEntryFile,
-    binary: selectedFileDetail?.binary ?? selectedFileSummary?.binary,
+    binary: selectedFileBinary,
     markdown: selectedFileDetail?.markdown ?? selectedFileSummary?.markdown,
+    allowMediaPreview: supportsInlineMediaPreview,
   });
   const canEditSelectedFile =
     selectedFileKind === "markdown" ||
     selectedFileKind === "text" ||
-    (selectedFileKind === "image" && isSvgInstructionFile(selectedOrEntryFile));
+    (selectedFileKind === "image" &&
+      isSvgInstructionFile(selectedOrEntryFile) &&
+      !selectedFileBinary &&
+      (selectedFileDetail !== undefined || !selectedFileExists));
+  const resolveRelativeAssetUrl = useCallback(
+    (relativePath: string) => agentsApi.rawInstructionsFile(agent.id, relativePath, companyId),
+    [agent.id, companyId],
+  );
   const bundleDirty = Boolean(
     bundleDraft &&
       (
@@ -2825,7 +2840,7 @@ export function PromptsTab({
             <AgentInstructionFileView
               filePath={selectedOrEntryFile}
               kind={selectedFileKind}
-              mode={instructionMode}
+              mode={canEditSelectedFile ? instructionMode : "raw"}
               value={displayValue}
               size={selectedFileDetail?.size ?? selectedFileSummary?.size}
               rawUrl={agentsApi.rawInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
@@ -2855,9 +2870,7 @@ export function PromptsTab({
                 const asset = await uploadMarkdownImage.mutateAsync({ file, namespace });
                 return asset.contentPath;
               }}
-              resolveRelativeAssetUrl={(relativePath) =>
-                agentsApi.rawInstructionsFile(agent.id, relativePath, companyId)
-              }
+              resolveRelativeAssetUrl={supportsInlineMediaPreview ? resolveRelativeAssetUrl : undefined}
             />
           )}
         </div>

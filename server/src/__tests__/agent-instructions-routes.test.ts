@@ -672,6 +672,25 @@ describe("agent instructions bundle routes", () => {
     expect(binRes.status).toBe(200);
     expect(binRes.headers["content-type"]).toContain("application/octet-stream");
     expect(binRes.headers["content-disposition"]).toContain("attachment");
+
+    // Non-Latin-1 / Unicode filenames are RFC 5987 encoded in inline Content-Disposition.
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const unicodeRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/图.png", raw: "true" }));
+    expect(unicodeRes.status).toBe(200);
+    expect(unicodeRes.headers["content-type"]).toContain("image/png");
+    expect(unicodeRes.headers["content-disposition"]).toMatch(/^inline;/);
+    expect(unicodeRes.headers["content-disposition"]).toContain("filename*=UTF-8''%E5%9B%BE.png");
+
+    // download=true takes precedence over raw=true.
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const dlRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/diagram.png", raw: "true", download: "true" }));
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers["content-type"]).toContain("application/octet-stream");
+    expect(dlRes.headers["content-disposition"]).toMatch(/^attachment;/);
   });
 
   it("lists and resolves preserved edits with server scope, actor, and explicit revision", async () => {
