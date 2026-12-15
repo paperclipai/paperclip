@@ -1,8 +1,8 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { memo, useMemo } from "react";
 import { Link } from "@/lib/router";
-import { useQueries, useQuery } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { ISSUE_SUMMARIES_MAX_IDS, type Issue, type IssueSummary } from "@paperclipai/shared";
 import { heartbeatsApi, type LiveRunForIssue } from "../api/heartbeats";
 import type { TranscriptEntry } from "../adapters";
 import { issuesApi } from "../api/issues";
@@ -21,6 +21,9 @@ const DASHBOARD_LOG_READ_LIMIT_BYTES = 64_000;
 const DASHBOARD_MAX_CHUNKS_PER_RUN = 40;
 const EMPTY_TRANSCRIPT: TranscriptEntry[] = [];
 const EMPTY_RUNS: LiveRunForIssue[] = [];
+const EMPTY_ISSUE_SUMMARIES: IssueSummary[] = [];
+
+export type RunCardIssue = Pick<Issue, "id" | "identifier" | "title" | "status" | "externalConversationState">;
 
 const runStatusLabels: Record<string, string> = {
   running: "Running",
@@ -31,6 +34,90 @@ const runStatusLabels: Record<string, string> = {
   cancelled: "Cancelled",
   interrupted: "Interrupted",
 };
+
+export function collectCachedIssuesById(
+  queryClient: QueryClient,
+  companyId: string,
+  issueIds: readonly string[],
+): Map<string, RunCardIssue> {
+  const found = new Map<string, RunCardIssue>();
+  if (!companyId || issueIds.length === 0) return found;
+
+  const wanted = new Set(issueIds);
+  const needsConversationState = new Set(issueIds);
+
+  const mergeCandidate = (value: unknown) => {
+    if (!value || typeof value !== "object") return;
+    const row = value as Record<string, unknown>;
+    const id = row.id;
+    if (typeof id !== "string" || !wanted.has(id)) return;
+    const title = row.title;
+    if (typeof title !== "string") return;
+    const existing = found.get(id);
+    const hasConversationState = row.externalConversationState !== undefined;
+    found.set(id, {
+      id,
+      identifier: (typeof row.identifier === "string" ? row.identifier : null) ?? existing?.identifier ?? null,
+      title,
+      status: ((typeof row.status === "string" ? row.status : null) ?? existing?.status ?? "backlog") as Issue["status"],
+      externalConversationState: hasConversationState
+        ? (row.externalConversationState as RunCardIssue["externalConversationState"])
+        : existing?.externalConversationState,
+    });
+    if (hasConversationState) {
+      needsConversationState.delete(id);
+    }
+  };
+
+  for (const id of wanted) {
+    mergeCandidate(queryClient.getQueryData<unknown>(queryKeys.issues.detail(id)));
+  }
+  if (needsConversationState.size === 0) return found;
+
+  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.summaries(companyId) })) {
+    if (!Array.isArray(cached)) continue;
+    for (const entry of cached) {
+      mergeCandidate(entry);
+      if (needsConversationState.size === 0) return found;
+    }
+  }
+
+  if (found.size === wanted.size) return found;
+
+  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.list(companyId) })) {
+    const rows = Array.isArray(cached)
+      ? cached
+      : Array.isArray((cached as { issues?: unknown } | null)?.issues)
+        ? (cached as { issues: unknown[] }).issues
+        : null;
+    if (!rows) continue;
+    for (const entry of rows) {
+      mergeCandidate(entry);
+      if (found.size === wanted.size) return found;
+    }
+  }
+
+  return found;
+}
+
+async function fetchIssueSummariesInChunks(
+  companyId: string,
+  sortedIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<IssueSummary[]> {
+  if (sortedIds.length === 0) return [];
+  if (sortedIds.length <= ISSUE_SUMMARIES_MAX_IDS) {
+    return issuesApi.summaries(companyId, sortedIds, { signal });
+  }
+  const chunks: string[][] = [];
+  for (let index = 0; index < sortedIds.length; index += ISSUE_SUMMARIES_MAX_IDS) {
+    chunks.push(sortedIds.slice(index, index + ISSUE_SUMMARIES_MAX_IDS));
+  }
+  const pages = await Promise.all(
+    chunks.map((chunk) => issuesApi.summaries(companyId, chunk, { signal })),
+  );
+  return pages.flat();
+}
 
 interface ActiveAgentsPanelProps {
   companyId: string;
@@ -61,27 +148,35 @@ export function ActiveAgentsPanel({
   showTranscripts = false,
   dedupeLinkedTasks = false,
 }: ActiveAgentsPanelProps) {
+  const queryClient = useQueryClient();
   const effectiveFetchLimit = fetchLimit;
-  const liveRunsQueryKey = [...queryKeys.liveRuns(companyId), queryScope, { minRunCount, fetchLimit: effectiveFetchLimit, dedupeLinkedTasks }] as const;
+  const active = Boolean(companyId);
+  const liveRunsQueryKey = [
+    ...queryKeys.liveRuns(companyId),
+    queryScope,
+    { minRunCount, fetchLimit: effectiveFetchLimit, dedupeLinkedTasks },
+  ] as const;
   const sharedLiveRuns = useSharedPollingQuery({
-    companyId,
+    companyId: active ? companyId : null,
     resourceKey: `live-runs:${queryScope}:${minRunCount}:${effectiveFetchLimit ?? "default"}:${dedupeLinkedTasks}`,
     queryKey: liveRunsQueryKey,
-    enabled: !!companyId,
+    enabled: active,
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
     queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId, {
-      minCount: minRunCount,
-      limit: effectiveFetchLimit,
-      distinctTasks: dedupeLinkedTasks,
-    }),
-    enabled: sharedLiveRuns.enabled,
+    queryFn: () =>
+      heartbeatsApi.liveRunsForCompany(companyId, {
+        minCount: minRunCount,
+        limit: effectiveFetchLimit,
+        distinctTasks: dedupeLinkedTasks,
+      }),
+    enabled: active && sharedLiveRuns.enabled,
+    staleTime: 5_000,
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
-  const runs = liveRuns ?? [];
+  const runs = liveRuns ?? EMPTY_RUNS;
   const cardRuns = useMemo(() => {
     if (!dedupeLinkedTasks) return runs;
 
@@ -97,27 +192,54 @@ export function ActiveAgentsPanel({
   }, [dedupeLinkedTasks, runs]);
   const visibleRuns = useMemo(() => cardRuns.slice(0, cardLimit), [cardLimit, cardRuns]);
   const hiddenRunCount = Math.max(0, cardRuns.length - visibleRuns.length);
-  const visibleIssueIds = useMemo(
-    () => [...new Set(visibleRuns.map((run) => run.issueId).filter((issueId): issueId is string => Boolean(issueId)))],
-    [visibleRuns],
+  const visibleIssueIdsKey = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of visibleRuns) {
+      if (run.issueId) ids.add(run.issueId);
+    }
+    return [...ids].sort().join(",");
+  }, [visibleRuns]);
+  const sortedVisibleIssueIds = useMemo(
+    () => (visibleIssueIdsKey ? visibleIssueIdsKey.split(",") : []),
+    [visibleIssueIdsKey],
   );
 
-  const issueQueries = useQueries({
-    queries: visibleIssueIds.map((issueId) => ({
-      queryKey: queryKeys.issues.detail(issueId),
-      queryFn: () => issuesApi.get(issueId),
-      staleTime: 30_000,
-    })),
+  // Observe auth.session passively so standalone tests/stories without an auth
+  // provider still run while authenticated views scope cache keys by userId.
+  const { data: session } = useQuery<{ user?: { id?: string | null } } | null>({
+    queryKey: queryKeys.auth.session,
+    queryFn: async () => null,
+    enabled: false,
   });
+  const sessionState = queryClient.getQueryState(queryKeys.auth.session);
+  const sessionInitialFetchInFlight =
+    sessionState?.status === "pending" && sessionState.fetchStatus === "fetching";
+  const accountUserId = session?.user?.id ?? null;
+
+  const issueSummariesQuery = useQuery({
+    queryKey: queryKeys.issues.summaryBatch(companyId, accountUserId, sortedVisibleIssueIds),
+    queryFn: ({ signal }) => fetchIssueSummariesInChunks(companyId, sortedVisibleIssueIds, signal),
+    enabled: active && !sessionInitialFetchInFlight && sortedVisibleIssueIds.length > 0,
+    staleTime: 30_000,
+  });
+  const freshSummaries = issueSummariesQuery.data ?? EMPTY_ISSUE_SUMMARIES;
+  const hasAuthoritativeSummaries =
+    issueSummariesQuery.isSuccess && !issueSummariesQuery.isPlaceholderData;
+  const issueSummariesSettled = issueSummariesQuery.isError || hasAuthoritativeSummaries;
 
   const issueById = useMemo(() => {
-    const map = new Map<string, Issue>();
-    for (const query of issueQueries) {
-      const issue = query.data;
-      if (issue) map.set(issue.id, issue);
+    if (hasAuthoritativeSummaries) {
+      const freshById = new Map<string, RunCardIssue>();
+      for (const summary of freshSummaries) {
+        freshById.set(summary.id, summary);
+      }
+      return freshById;
     }
-    return map;
-  }, [issueQueries]);
+    if (issueSummariesSettled) {
+      return new Map<string, RunCardIssue>();
+    }
+    return collectCachedIssuesById(queryClient, companyId, sortedVisibleIssueIds);
+  }, [companyId, freshSummaries, hasAuthoritativeSummaries, issueSummariesSettled, queryClient, sortedVisibleIssueIds]);
 
   const { transcriptByRun, hasOutputForRun } = useLiveRunTranscripts({
     runs: showTranscripts ? visibleRuns : EMPTY_RUNS,
@@ -139,19 +261,22 @@ export function ActiveAgentsPanel({
         </div>
       ) : (
         <div className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}>
-          {visibleRuns.map((run) => (
-            <AgentRunCard
-              key={run.id}
-              companyId={companyId}
-              run={run}
-              issue={run.issueId ? issueById.get(run.issueId) : undefined}
-              transcript={transcriptByRun.get(run.id) ?? EMPTY_TRANSCRIPT}
-              hasOutput={hasOutputForRun(run.id)}
-              showTranscript={showTranscripts}
-              issueLoadFailed={issueQueries.some((query, index) => visibleIssueIds[index] === run.issueId && query.isError)}
-              className={cardClassName}
-            />
-          ))}
+          {visibleRuns.map((run) => {
+            const issue = run.issueId ? issueById.get(run.issueId) : undefined;
+            return (
+              <AgentRunCard
+                key={run.id}
+                companyId={companyId}
+                run={run}
+                issue={issue}
+                transcript={transcriptByRun.get(run.id) ?? EMPTY_TRANSCRIPT}
+                hasOutput={hasOutputForRun(run.id)}
+                showTranscript={showTranscripts}
+                issueLoadFailed={Boolean(run.issueId && !issue && issueSummariesSettled)}
+                className={cardClassName}
+              />
+            );
+          })}
         </div>
       )}
       {showMoreLink && runs.length > 0 && (
