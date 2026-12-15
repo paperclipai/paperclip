@@ -2,7 +2,11 @@ import { sql, type SQL } from "drizzle-orm";
 import { controllerLeaseDb, type Db } from "@paperclipai/db";
 import { notifyDatabaseWorkOnCommit } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
-import { currentControllerBootId, currentProcessSpaceHash } from "./controller-process-identity.js";
+import {
+  currentControllerBootId,
+  currentProcessSpaceHash,
+  UNKNOWN_PROCESS_SPACE,
+} from "./controller-process-identity.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { subscribeTaskDrainChanges, subscribeTaskDrainExpiry } from "./task-admission.js";
@@ -66,6 +70,49 @@ const DEFAULT_TIMING = {
 };
 
 const interval = (ms: number) => sql`${`${ms} milliseconds`}::interval`;
+const COHORT_PROCESS_SPACE_DELIMITER = "|cohort:";
+
+export type RunStartHandoverCohort = {
+  /** Explicit deployment/cluster cohort id (`PAPERCLIP_CONTROLLER_COHORT_ID` or `RAILWAY_DEPLOYMENT_ID`), or null. */
+  cohortId: string | null;
+  /** When true (and no explicit cohort id is set), boots sharing a readable `process_space` are siblings. */
+  sameHostMultiWorker: boolean;
+};
+
+/**
+ * Resolves sibling cohort settings for run-start hand-over.
+ *
+ * - Default single-worker mode returns `{ cohortId: null, sameHostMultiWorker: false }`,
+ *   matching legacy behavior where any higher-epoch boot triggers hand-over.
+ * - Explicit `cohortId` (`PAPERCLIP_CONTROLLER_COHORT_ID`, falling back to `RAILWAY_DEPLOYMENT_ID`)
+ *   treats boots sharing that cohort ID as siblings that never yield to each other, while any
+ *   different cohort ID (or pre-cohort row) still triggers rolling-deploy hand-over.
+ * - `sameHostMultiWorker` (`PAPERCLIP_MULTI_WORKER_SAME_HOST=1|true`) treats boots sharing the
+ *   same readable `process_space` (and no explicit cohort ID) as siblings.
+ */
+export function resolveRunStartHandoverCohort(options: {
+  cohortId?: string | null;
+  sameHostMultiWorker?: boolean;
+  env?: NodeJS.ProcessEnv;
+} = {}): RunStartHandoverCohort {
+  const env = options.env ?? process.env;
+  const rawCohortId = options.cohortId !== undefined
+    ? options.cohortId
+    : (env.PAPERCLIP_CONTROLLER_COHORT_ID?.trim() ? env.PAPERCLIP_CONTROLLER_COHORT_ID : env.RAILWAY_DEPLOYMENT_ID ?? null);
+  const cohortId = typeof rawCohortId === "string" && rawCohortId.trim().length > 0
+    ? rawCohortId.trim()
+    : null;
+  const envSameHost = env.PAPERCLIP_MULTI_WORKER_SAME_HOST?.trim().toLowerCase();
+  const sameHostMultiWorker = options.sameHostMultiWorker !== undefined
+    ? options.sameHostMultiWorker
+    : (envSameHost === "1" || envSameHost === "true");
+  return { cohortId, sameHostMultiWorker };
+}
+
+function stripCohortSuffix(processSpace: string): string {
+  const index = processSpace.indexOf(COHORT_PROCESS_SPACE_DELIMITER);
+  return index >= 0 ? processSpace.slice(0, index) : processSpace;
+}
 
 export type RunStartHandover = ReturnType<typeof createRunStartHandover>;
 
@@ -80,11 +127,24 @@ export function createRunStartHandover(input: {
   bootId?: string;
   processSpace?: string;
   pid?: number;
+  /** Explicit cohort id override; defaults to PAPERCLIP_CONTROLLER_COHORT_ID / RAILWAY_DEPLOYMENT_ID. */
+  cohortId?: string | null;
+  /** Treat boots sharing a readable `process_space` as siblings when no explicit cohort id is set. */
+  sameHostMultiWorker?: boolean;
   timing?: Partial<typeof DEFAULT_TIMING>;
 }) {
   const { db } = input;
   const t = { ...DEFAULT_TIMING, ...input.timing };
   const bootId = input.bootId ?? currentControllerBootId();
+  const rawProcessSpace = stripCohortSuffix(input.processSpace ?? currentProcessSpaceHash());
+  const cohort = resolveRunStartHandoverCohort({
+    cohortId: input.cohortId,
+    sameHostMultiWorker: input.sameHostMultiWorker,
+  });
+  const cohortActive = cohort.cohortId !== null || cohort.sameHostMultiWorker;
+  const encodedCohort = cohort.cohortId !== null ? encodeURIComponent(cohort.cohortId) : null;
+  let cohortColumnSupported: boolean | null = null;
+  let cohortColumnCheck: Promise<boolean> | null = null;
   let stopped = false;
   const listeners = new Set<() => void>();
   const changed = () => { for (const listener of listeners) { try { listener(); } catch { /* never blocks */ } } };
@@ -139,19 +199,131 @@ export function createRunStartHandover(input: {
     return writes;
   };
 
+  /**
+   * Detects once per handover instance whether `controller_instances.cohort_id`
+   * exists in the database schema. Never runs in default single-worker mode and
+   * issues zero recurring queries once resolved.
+   */
+  async function supportsCohortIdColumn(): Promise<boolean> {
+    if (!cohortActive) return false;
+    if (cohortColumnSupported !== null) return cohortColumnSupported;
+    cohortColumnCheck ??= bounded<{ hasCohortId: boolean }>(sql`
+      select exists (
+        select 1 from information_schema.columns
+        where table_schema = current_schema()
+          and table_name = 'controller_instances'
+          and column_name = 'cohort_id'
+      ) as "hasCohortId"`, t.readStatementTimeoutMs).then(
+      ([row]) => {
+        cohortColumnSupported = Boolean(row?.hasCohortId);
+        return cohortColumnSupported;
+      },
+    ).finally(() => {
+      cohortColumnCheck = null;
+    });
+    return cohortColumnCheck;
+  }
+
+  /**
+   * SQL predicate returning TRUE when `otherAlias` belongs to a DIFFERENT cohort
+   * than this boot (i.e. is eligible for rolling-deploy hand-over). Uses
+   * `not coalesce(..., false)` so NULL cohort values from legacy rows are never
+   * misclassified as same-cohort siblings under SQL three-valued logic.
+   */
+  function notSameCohortSql(otherAlias: "older" | "newer", selfAlias: "controller_instances" | "me", hasCohortCol: boolean): SQL {
+    const other = sql.raw(otherAlias);
+    const self = sql.raw(selfAlias);
+    if (cohort.cohortId !== null && encodedCohort !== null) {
+      if (hasCohortCol) {
+        return sql`not coalesce(
+          ${other}.cohort_id = ${cohort.cohortId}
+          or (${other}.cohort_id is null and split_part(${other}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 2) = ${encodedCohort}),
+          false
+        )`;
+      }
+      return sql`split_part(${other}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 2) <> ${encodedCohort}`;
+    }
+    if (cohort.sameHostMultiWorker) {
+      if (hasCohortCol) {
+        return sql`not coalesce(
+          ${other}.cohort_id is null
+          and split_part(${other}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 2) = ''
+          and split_part(${self}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1) <> ${UNKNOWN_PROCESS_SPACE}
+          and split_part(${other}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1)
+            = split_part(${self}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1),
+          false
+        )`;
+      }
+      return sql`not coalesce(
+        split_part(${other}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 2) = ''
+        and split_part(${self}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1) <> ${UNKNOWN_PROCESS_SPACE}
+        and split_part(${other}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1)
+          = split_part(${self}.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1),
+        false
+      )`;
+    }
+    return sql`true`;
+  }
+
   async function writeLease(announce: boolean) {
+    if (!cohortActive) {
+      const [row] = await bounded<{ olderMayServe: boolean }>(sql`
+        insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at)
+        values (${bootId}, ${rawProcessSpace}, ${input.pid ?? process.pid}, now(), now(),
+          now() + ${interval(t.ttlMs)})
+        on conflict (boot_id) do update set
+          dispatching_at = coalesce(controller_instances.dispatching_at, now()),
+          dispatch_lease_expires_at = now() + ${interval(t.ttlMs)}
+        where controller_instances.fenced_at is null and controller_instances.stopped_at is null
+        returning exists (select 1 from controller_instances older
+          where older.epoch < controller_instances.epoch and older.boot_id <> ${bootId}
+            and older.stopped_at is null and older.fenced_at is null
+            and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}) as "olderMayServe"`, t.writeStatementTimeoutMs,
+        announce);
+      return row ?? null;
+    }
+
+    const hasCohortCol = await supportsCohortIdColumn();
+    const olderFilter = notSameCohortSql("older", "controller_instances", hasCohortCol);
+
+    if (hasCohortCol) {
+      const [row] = await bounded<{ olderMayServe: boolean }>(sql`
+        insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at, cohort_id)
+        values (${bootId}, ${rawProcessSpace}, ${input.pid ?? process.pid}, now(), now(),
+          now() + ${interval(t.ttlMs)}, ${cohort.cohortId})
+        on conflict (boot_id) do update set
+          dispatching_at = coalesce(controller_instances.dispatching_at, now()),
+          dispatch_lease_expires_at = now() + ${interval(t.ttlMs)},
+          cohort_id = coalesce(${cohort.cohortId}, controller_instances.cohort_id)
+        where controller_instances.fenced_at is null and controller_instances.stopped_at is null
+        returning exists (select 1 from controller_instances older
+          where older.epoch < controller_instances.epoch and older.boot_id <> ${bootId}
+            and older.stopped_at is null and older.fenced_at is null
+            and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}
+            and ${olderFilter}) as "olderMayServe"`, t.writeStatementTimeoutMs,
+        announce);
+      return row ?? null;
+    }
+
+    const storedProcessSpace = encodedCohort !== null
+      ? `${rawProcessSpace}${COHORT_PROCESS_SPACE_DELIMITER}${encodedCohort}`
+      : rawProcessSpace;
+    const processSpaceUpdate = encodedCohort !== null
+      ? sql`, process_space = split_part(controller_instances.process_space, ${COHORT_PROCESS_SPACE_DELIMITER}, 1) || ${COHORT_PROCESS_SPACE_DELIMITER} || ${encodedCohort}`
+      : sql``;
     const [row] = await bounded<{ olderMayServe: boolean }>(sql`
       insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at)
-      values (${bootId}, ${input.processSpace ?? currentProcessSpaceHash()}, ${input.pid ?? process.pid}, now(), now(),
+      values (${bootId}, ${storedProcessSpace}, ${input.pid ?? process.pid}, now(), now(),
         now() + ${interval(t.ttlMs)})
       on conflict (boot_id) do update set
         dispatching_at = coalesce(controller_instances.dispatching_at, now()),
-        dispatch_lease_expires_at = now() + ${interval(t.ttlMs)}
+        dispatch_lease_expires_at = now() + ${interval(t.ttlMs)}${processSpaceUpdate}
       where controller_instances.fenced_at is null and controller_instances.stopped_at is null
       returning exists (select 1 from controller_instances older
         where older.epoch < controller_instances.epoch and older.boot_id <> ${bootId}
           and older.stopped_at is null and older.fenced_at is null
-          and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}) as "olderMayServe"`, t.writeStatementTimeoutMs,
+          and older.lease_expires_at > now() - ${interval(t.olderBootWindowMs)}
+          and ${olderFilter}) as "olderMayServe"`, t.writeStatementTimeoutMs,
       announce);
     return row ?? null;
   }
@@ -204,11 +376,13 @@ export function createRunStartHandover(input: {
     let until = Number.NEGATIVE_INFINITY;
     const askedAt = Date.now();
     try {
+      const hasCohortCol = cohortActive ? await supportsCohortIdColumn() : false;
+      const newerFilter = cohortActive ? sql` and ${notSameCohortSql("newer", "me", hasCohortCol)}` : sql``;
       const [row] = await bounded<{ bootId: string; remainingMs: number }>(sql`
         select newer.boot_id as "bootId",
           extract(epoch from newer.dispatch_lease_expires_at - now()) * 1000 as "remainingMs"
         from controller_instances me
-        join controller_instances newer on newer.epoch > me.epoch and newer.boot_id <> me.boot_id
+        join controller_instances newer on newer.epoch > me.epoch and newer.boot_id <> me.boot_id${newerFilter}
         where me.boot_id = ${bootId} and newer.dispatching_at is not null
           and newer.dispatch_lease_expires_at > now()
           and newer.stopped_at is null and newer.fenced_at is null
