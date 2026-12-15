@@ -13,6 +13,20 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 
 type Workspace = typeof executionWorkspaces.$inferSelect;
 
+export async function pluginWorkspaceReservationHasUsers(db: Db, workspace: Workspace, exceptIssueId?: string): Promise<boolean> {
+  const [task] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, workspace.companyId),
+    eq(issues.executionWorkspaceId, workspace.id), exceptIssueId ? ne(issues.id, exceptIssueId) : undefined)).limit(1);
+  const [lease] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, workspace.companyId), eq(environmentLeases.executionWorkspaceId, workspace.id),
+    sql`(${environmentLeases.releasedAt} is null or ${environmentLeases.status} in ('active', 'pending_cleanup') or ${environmentLeases.cleanupStatus} = 'failed')`,
+  )).limit(1);
+  const [operation] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+    eq(workspaceOperations.status, "running"),
+  )).limit(1);
+  return Boolean(task || lease || operation);
+}
+
 export function disambiguatePluginWorkspaceBranchName(base: string, workspaceId: string): string {
   const suffix = `-${workspaceId.slice(0, 8)}`;
   const maxBaseLength = Math.max(1, 120 - suffix.length);
@@ -60,17 +74,7 @@ export async function replaceCollidingPluginWorkspaceReservation(db: Db, workspa
       || task.executionWorkspaceId !== current.id || task.assigneeAgentId !== input.agentId || !run
       || (task.executionRunId && task.executionRunId !== input.runId) || (task.checkoutRunId && task.checkoutRunId !== input.runId))
       throw conflict("Task workspace binding changed; retry preparation");
-    const [otherTask] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, current.companyId),
-      eq(issues.executionWorkspaceId, current.id), ne(issues.id, input.issueId))).limit(1);
-    const [lease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, current.companyId), eq(environmentLeases.executionWorkspaceId, current.id),
-      sql`(${environmentLeases.releasedAt} is null or ${environmentLeases.status} in ('active', 'pending_cleanup') or ${environmentLeases.cleanupStatus} = 'failed')`,
-    )).limit(1);
-    const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
-      eq(workspaceOperations.companyId, current.companyId), eq(workspaceOperations.executionWorkspaceId, current.id),
-      eq(workspaceOperations.status, "running"),
-    )).limit(1);
-    if (otherTask || lease || operation) return current;
+    if (await pluginWorkspaceReservationHasUsers(tx as unknown as Db, current, input.issueId)) return current;
     input.assertOwned?.();
     const id = randomUUID(), branchName = disambiguatePluginWorkspaceBranchName(current.branchName!, id);
     const generation = ((current.metadata?.lifecycleGeneration as number) ?? 0) + 1;

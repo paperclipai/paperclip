@@ -747,9 +747,76 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(f.calls.some(call => call.executionWorkspaceId === stuck.id)).toBe(false);
       const [kept] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, original.id));
       expect(kept).toEqual(original);
-      await inspectPluginWorkspace(db, f.workers, retired);
+      await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+      const cleanup = executionWorkspaceService(db, { pluginWorkerManager: f.workers });
+      await cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+        targets: { workspaceIds: [stuck.id], issueIds: [] } });
       expect(f.calls.at(-1)).toMatchObject({ executionWorkspaceId: stuck.id,
         operation: { kind: "remove", binding: null, expectedHeadSha: null } });
+      const [removed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      expect(removed.metadata).toMatchObject({ workspaceProviderRemoved: true, workspaceProviderRemoval: null });
+      const [running] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(running).toMatchObject({ status: "in_progress", executionRunId: f.runId, executionWorkspaceId: replacement.id });
+      const calls = f.calls.length;
+      await cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+        targets: { workspaceIds: [stuck.id], issueIds: [] } });
+      expect(f.calls).toHaveLength(calls);
+    });
+    it.each(["task_binding", "live_lease", "running_operation"] as const)(
+      "keeps a committed reservation removal while storage is in use (%s)", async state => {
+        const { f, stuck } = await collidingReservation();
+        const replacement = (await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id }))!;
+        let release: () => Promise<unknown>;
+        if (state === "task_binding") {
+          await db.update(issues).set({ executionWorkspaceId: stuck.id }).where(eq(issues.id, f.issueId));
+          release = () => db.update(issues).set({ executionWorkspaceId: replacement.id }).where(eq(issues.id, f.issueId));
+        } else if (state === "live_lease") {
+          const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+            heartbeatRunId: f.runId, provider: "plugin:test:tasks", executionWorkspaceId: stuck.id,
+            leasePolicy: "ephemeral", status: "active",
+          }).returning();
+          release = () => db.update(environmentLeases).set({ status: "released", releasedAt: new Date() })
+            .where(eq(environmentLeases.id, lease.id));
+        } else {
+          const [operation] = await db.insert(workspaceOperations).values({ companyId: f.companyId,
+            executionWorkspaceId: stuck.id, heartbeatRunId: f.runId, phase: "prepare", status: "running",
+          }).returning();
+          release = () => db.update(workspaceOperations).set({ status: "succeeded", finishedAt: new Date() })
+            .where(eq(workspaceOperations.id, operation.id));
+        }
+        const calls = f.calls.length;
+        const cleanup = executionWorkspaceService(db, { pluginWorkerManager: f.workers });
+        const sweep = () => cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+          targets: { workspaceIds: [stuck.id], issueIds: [] } });
+        await sweep();
+        expect(f.calls).toHaveLength(calls);
+        const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+        expect(pending.metadata!.workspaceProviderRemoval).toBeTruthy();
+        await release();
+        await sweep();
+        expect(f.calls.at(-1)).toMatchObject({ executionWorkspaceId: stuck.id, operation: { kind: "remove", binding: null } });
+      });
+    it("replays a failed reservation removal with the same identity after backoff", async () => {
+      const { f, stuck } = await collidingReservation();
+      await preparePluginWorkspace(db, f.workers, { ...f.input, existingWorkspaceId: stuck.id });
+      let nowMs = Date.now();
+      const cleanup = executionWorkspaceService(db, { pluginWorkerManager: f.workers, now: () => new Date(nowMs) });
+      const sweep = () => cleanup.sweepTerminalWorkspaces(100, undefined, { compact: false,
+        targets: { workspaceIds: [stuck.id], issueIds: [] } });
+      f.loseRemoval();
+      expect((await sweep()).cleanupFailed).toBe(1);
+      const lost = f.calls.at(-1), calls = f.calls.length;
+      const [pending] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      const retry = pending.metadata!.terminalCleanupRetry as { retryAt: string };
+      expect(pending.metadata!.workspaceProviderRemoval).toBeTruthy();
+      expect((await sweep()).skippedBackoff).toBe(1);
+      expect(f.calls).toHaveLength(calls);
+      nowMs = Date.parse(retry.retryAt) + 1;
+      expect((await sweep()).archived).toBe(1);
+      expect(f.calls.at(-1)).toMatchObject({ operationId: lost.operationId, operation: lost.operation });
+      const [removed] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, stuck.id));
+      expect(removed.metadata).toMatchObject({ workspaceProviderRemoved: true, workspaceProviderRemoval: null });
+      expect(removed.metadata).not.toHaveProperty("terminalCleanupRetry");
     });
     it.each(["prepared", "existing_branch", "live_lease", "cleanup_failed", "running_operation", "other_task", "detached_review", "verification", "other_project"] as const)(
       "retains a colliding reservation when replacement is unsafe or inapplicable (%s)", async state => {

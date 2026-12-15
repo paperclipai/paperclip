@@ -58,7 +58,10 @@ An older unfinished reservation can still have the same branch name as an
 earlier workspace. At preparation, Core replaces that task-owned reservation
 with a new workspace and a unique branch. It changes the task binding and records
 the old reservation's removal in one transaction. The provider settles any
-unfinished preparation before cleanup removes that reservation. The earlier
+unfinished preparation before cleanup removes that reservation. The worker
+replays the committed removal while the task continues in its replacement
+workspace, after rechecking that no task, lease, or running operation uses the
+old reservation. Failed removals keep their existing identity and backoff. The earlier
 checkout stays intact. Prepared workspaces, explicit existing branches, borrowed
 workspaces, and reservations with live leases or running operations keep their
 existing recovery path.
