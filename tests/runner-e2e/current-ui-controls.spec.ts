@@ -45,7 +45,7 @@ test("Inbox triage verifies the owned task without reading the full Mine collect
     },
   } as unknown as JourneyContext;
   const evidence: JourneyEvidence = { checks: [], outcome: "passed", startingState: "recipe", phases: [], resourceDisposition: "released", privacy: "private" };
-  await inboxTriage(context, { own: async () => {} } as TargetSession, "owned-campaign", evidence);
+  await inboxTriage(context, { own: async () => {} }, "owned-campaign", evidence);
   expect(evidence.checks.slice(-2)).toEqual([
     { id: "inbox-relevant-activity-resurfaced", passed: true },
     { id: "no-agent-work", passed: true },

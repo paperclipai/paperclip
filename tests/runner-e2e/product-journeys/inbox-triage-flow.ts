@@ -33,7 +33,7 @@ export async function openPersonalInbox(context: Pick<JourneyContext, "page" | "
   });
 }
 
-export async function inboxTriage(context: JourneyContext, session: TargetSession, campaignId: string, evidence: JourneyEvidence) {
+export async function inboxTriage(context: JourneyContext, session: Pick<TargetSession, "own">, campaignId: string, evidence: JourneyEvidence) {
   const { api, page, company, user } = context;
   const author = context.fixtures?.inboxAuthor;
   if (!author?.userId || author.userId === user.id) throw new JourneyError("unsupported", "inbox_human_author_required");
