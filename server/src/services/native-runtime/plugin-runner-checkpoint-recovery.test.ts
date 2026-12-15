@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 
 const identity = { runId: "previous-run", normalizedSessionId: "session", runnerInstanceId: "runner",
   environmentLeaseId: "previous-lease", turnId: "previous-turn", itemId: "previous-item" };
@@ -25,7 +25,7 @@ describe("plugin Runner suspension checkpoint recovery", () => {
     if (!retainedFence) runnerState.pendingTerminalDelivery = null;
     const before = structuredClone(control);
     expect(pendingPluginRunnerSuspend(control, identity)).toBe(suspend);
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(true);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
     expect(control).toEqual(before);
     expect(suspend.status).toBe("pending");
   });
@@ -33,15 +33,21 @@ describe("plugin Runner suspension checkpoint recovery", () => {
   it("requires a matching completed receipt after a shutdown result became indeterminate", () => {
     const { control, runnerState, suspend, receipt } = fixture();
     suspend.status = "indeterminate";
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(true);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
     receipt.status = "indeterminate";
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
   });
 
   it.each(Object.keys(identity))("refuses another %s in the retained Runner", field => {
     const { control, runnerState } = fixture();
     runnerState[field] = "different";
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("identity_mismatch");
+  });
+
+  it("prefers identity_mismatch over not_settled when a checkpoint is both foreign and unsettled", () => {
+    const { control, runnerState } = fixture();
+    Object.assign(runnerState, { turnId: "different", lifecycle: "ready", outbox: [{ sourceSeq: 1 }] });
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("identity_mismatch");
   });
 
   it.each([
@@ -55,7 +61,7 @@ describe("plugin Runner suspension checkpoint recovery", () => {
   ] as const)("refuses %s", (_label, patch) => {
     const { control, runnerState } = fixture();
     Object.assign(runnerState, patch);
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
   });
 
   it.each([
@@ -63,13 +69,13 @@ describe("plugin Runner suspension checkpoint recovery", () => {
   ])("refuses a contradictory completed command: %j", patch => {
     const { control, runnerState, receipt } = fixture();
     Object.assign(receipt, patch);
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
   });
 
   it.each([2, 3])("refuses a second Runner receipt at controller sequence %s", controllerSeq => {
     const { control, runnerState, receipt } = fixture();
     runnerState.processedCommands = { [receipt.commandId]: receipt, other: { ...receipt, commandId: "other", controllerSeq } };
-    expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
   });
 
   it.each(["turn.start", "runner.drain", "session.snapshot"])("leaves an unresolved %s to its existing recovery", type => {

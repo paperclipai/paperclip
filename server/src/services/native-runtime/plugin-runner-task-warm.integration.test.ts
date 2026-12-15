@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { createRunnerdCodexTransport, createRunnerProviderLaunch, defaultCapabilityRunnerdBinary,
   runnerLaunchRequirementsDigest, readRunnerdArtifactBinding, type RunnerProcessLaunchSpec, type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
-import { isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 
 const fakeCodex = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/runner/target/debug/fake-codex-app-server");
 
@@ -193,7 +193,7 @@ it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex
         await writeFile(controlPath, JSON.stringify(control));
         await writeFile(runnerPath, JSON.stringify(runnerState));
       }
-      expect(isPluginRunnerCheckpointSettled(control, identity, runnerState), journalSummary).toBe(true);
+      expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState), journalSummary).toBe("settled");
 
       // Resume the retained per-turn session on a second run and verify thread continuity.
       const nextIdentity = { ...identity, runId: "per-turn-run-2", turnId: "per-turn-turn-2", itemId: "per-turn-item-2" };

@@ -35,21 +35,29 @@ export function pendingPluginRunnerSuspend(control: Record<string, unknown>, ide
     ? suspend as PendingSuspend : null;
 }
 
-export function isPluginRunnerCheckpointSettled(control: Record<string, unknown>, identity: Record<string, unknown>,
-  runnerState: Record<string, unknown>): boolean {
-  if (!completeIdentity(identity)) return false;
-  if (!inspectReconcilableSuspendReceiptState({ runnerState, controlPlaneState: control,
-    expectedIdentity: identity }).ok) return false;
-  if (isSettledRemoteWarmControlState(control, identity)) return true;
+export type PluginRunnerCheckpointSettlement = "settled" | "identity_mismatch" | "not_settled";
+
+/**
+ * Classifies whether a remote plugin Runner checkpoint settles the controller
+ * journal under `identity`, separating foreign/invalid Runner state identity
+ * (`identity_mismatch`) from unsettled Runner or journal state (`not_settled`).
+ */
+export function inspectPluginRunnerCheckpointSettlement(control: Record<string, unknown>,
+  identity: Record<string, unknown>, runnerState: Record<string, unknown>): PluginRunnerCheckpointSettlement {
+  if (!completeIdentity(identity)) return "not_settled";
+  const inspection = inspectReconcilableSuspendReceiptState({ runnerState, controlPlaneState: control,
+    expectedIdentity: identity });
+  if (!inspection.ok) return inspection.reason === "identity_mismatch" ? "identity_mismatch" : "not_settled";
+  if (isSettledRemoteWarmControlState(control, identity)) return "settled";
   const suspend = pendingPluginRunnerSuspend(control, identity);
-  if (!suspend || runnerState.lastControllerCommandSeq !== suspend.controllerSeq) return false;
+  if (!suspend || runnerState.lastControllerCommandSeq !== suspend.controllerSeq) return "not_settled";
   const processed = record(runnerState.processedCommands);
   const receipt = record(processed[suspend.commandId]);
   if (receipt.commandId !== suspend.commandId || receipt.controllerSeq !== suspend.controllerSeq
-    || receipt.commandType !== "runner.suspend" || receipt.status !== "completed") return false;
+    || receipt.commandType !== "runner.suspend" || receipt.status !== "completed") return "not_settled";
   return Object.entries(processed).every(([commandId, value]) => {
     const command = record(value);
     return Number.isSafeInteger(command.controllerSeq) && Number(command.controllerSeq) <= suspend.controllerSeq
       && (command.controllerSeq !== suspend.controllerSeq || commandId === suspend.commandId);
-  });
+  }) ? "settled" : "not_settled";
 }
