@@ -30,6 +30,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { isAcceptClaimLost, issueThreadInteractionService, type AcceptClaim } from "./issue-thread-interactions.js";
 import { responsibilityService } from "./responsibilities.js";
@@ -316,6 +317,8 @@ export function routineSuggestionService(
     /** Called once the routine exists, before its trigger; a throw archives it. */
     onRoutineCreated?: (routineId: string) => Promise<void>,
   ): Promise<AutomationFromTask> {
+    // Before the routine is saved: the trigger's own check would leave an archived routine behind.
+    if (spec.trigger.kind === "webhook") assertSupportSessionMayMintCredentials(actor.requester);
     let routine: Routine | null = null;
     let created: Awaited<ReturnType<typeof routines.createTrigger>>;
     try {
