@@ -11,30 +11,43 @@ vi.mock("node:child_process", async () => {
   return { ...actual, spawn: spawnMock };
 });
 
-import plugin, { buildLoginShellScript, buildPcName, normalizeNamePrefix, parseDriverConfig } from "./plugin.js";
+import plugin, {
+  buildLoginShellScript,
+  buildPcName,
+  normalizeNamePrefix,
+  parseDriverConfig,
+  remoteTimeoutCommand,
+} from "./plugin.js";
 import manifest from "./manifest.js";
 
 const PRIVATE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
 const PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0wmN/Cr3JXqmLW7u+g9pTh+wyqDHpSQEIQczXkVx9q paperclip";
 
+class MockStdin extends EventEmitter {
+  written = "";
+  ended = false;
+  failWith: Error | null = null;
+  write(chunk: string) {
+    this.written += chunk;
+    return true;
+  }
+  end(chunk?: string) {
+    if (chunk) this.written += chunk;
+    this.ended = true;
+    // A real pipe reports EPIPE as an "error" event when the reader has exited.
+    if (this.failWith) this.emit("error", this.failWith);
+  }
+}
+
 class MockChildProcess extends EventEmitter {
   stdout = new EventEmitter();
   stderr = new EventEmitter();
-  stdin = {
-    written: "" as string,
-    ended: false,
-    write: (chunk: string) => {
-      this.stdin.written += chunk;
-      return true;
-    },
-    end: () => {
-      this.stdin.ended = true;
-    },
-  };
+  stdin = new MockStdin();
   kill = vi.fn();
 
-  constructor(input: { code?: number; stdout?: string; stderr?: string }) {
+  constructor(input: { code?: number; stdout?: string; stderr?: string; stdinError?: Error }) {
     super();
+    if (input.stdinError) this.stdin.failWith = input.stdinError;
     queueMicrotask(() => {
       if (input.stdout) this.stdout.emit("data", input.stdout);
       if (input.stderr) this.stderr.emit("data", input.stderr);
@@ -44,7 +57,7 @@ class MockChildProcess extends EventEmitter {
 }
 
 const children: MockChildProcess[] = [];
-function queueSpawn(input: { code?: number; stdout?: string; stderr?: string } = {}) {
+function queueSpawn(input: { code?: number; stdout?: string; stderr?: string; stdinError?: Error } = {}) {
   spawnMock.mockImplementationOnce(() => {
     const child = new MockChildProcess(input);
     children.push(child);
@@ -154,7 +167,9 @@ describe("PC Place sandbox provider plugin", () => {
     expect(spawnMock.mock.calls[1][0]).toBe("ssh");
     expect(sshArgs).toEqual(expect.arrayContaining(["-p", "22007", "pc@paperclip-abc123.on.pc.place", "BatchMode=yes"]));
     expect((spawnMock.mock.calls[2][1] as string[]).at(-1)).toContain("nodesource");
-    expect((spawnMock.mock.calls[3][1] as string[]).at(-1)).toBe("mkdir -p '/home/pc/paperclip-workspace'");
+    expect((spawnMock.mock.calls[3][1] as string[]).at(-1)).toMatch(
+      /^timeout -k 5 \d+ mkdir -p '\/home\/pc\/paperclip-workspace'$/,
+    );
 
     expect(lease).toMatchObject({
       providerLeaseId: "paperclip-abc123",
@@ -275,6 +290,51 @@ describe("PC Place sandbox provider plugin", () => {
     expect(args.at(-1)).toContain("FOO=");
     expect(children[0].stdin.written).toBe("hello");
   });
+
+  it("returns a failed result, not a crash, when SSH exits before it reads stdin", async () => {
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    queueSpawn({ code: 255, stderr: "Connection closed", stdinError: epipe });
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: baseConfig,
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "cat",
+      args: [],
+      stdin: "x".repeat(1024),
+    } as never);
+    expect(result).toMatchObject({ exitCode: 255, timedOut: false, stderr: "Connection closed" });
+  });
+
+  it("stops the remote command at the deadline with timeout on the PC", async () => {
+    expect(remoteTimeoutCommand("sh -c 'sleep 99'", 2500)).toBe("timeout -k 5 3 sh -c 'sleep 99'");
+    queueSpawn({ code: 124 });
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: baseConfig,
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "sleep",
+      args: ["99"],
+      timeoutMs: 2000,
+    } as never);
+    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toMatch(/^timeout -k 5 2 sh -c /);
+    expect(result).toMatchObject({ exitCode: null, timedOut: true });
+  });
+
+  it("fails the probe and names the PC when the probe PC cannot be deleted", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(202, { name: "paperclip-bbb222", state: "creating" }))
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-bbb222")))
+      .mockResolvedValue(jsonResponse(500, { error: "server busy" }));
+    queueSpawn({ stdout: PUBLIC_KEY });
+    queueSpawn();
+    queueSpawn();
+    queueSpawn();
+    const result = await plugin.definition.onEnvironmentProbe?.({ driverKey: "pcplace", config: baseConfig } as never);
+    expect(result).toMatchObject({ ok: false, metadata: { cleanupPcName: "paperclip-bbb222" } });
+    expect(result?.summary).toContain("paperclip-bbb222");
+    expect(String(result?.metadata?.cleanupError)).toContain("server busy");
+    expect(fetchCalls().filter((call) => call.method === "DELETE")).toHaveLength(3);
+  }, 15_000);
 
   it("refuses env keys that are not shell names", () => {
     expect(() => buildLoginShellScript({ command: "true", args: [], env: { "BAD-KEY": "x" } })).toThrow(

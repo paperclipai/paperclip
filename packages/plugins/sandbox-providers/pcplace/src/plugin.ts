@@ -60,6 +60,13 @@ const API_REQUEST_TIMEOUT_MS = 60_000;
 const POLL_INTERVAL_MS = 3_000;
 const SSH_READY_TIMEOUT_MS = 180_000;
 const SSH_SIGKILL_GRACE_MS = 250;
+const DELETE_ATTEMPTS = 3;
+const DELETE_RETRY_DELAY_MS = 1_000;
+// GNU timeout exits 124 when the deadline stops the command, and 137 when the -k grace period kills it.
+const REMOTE_TIMEOUT_EXIT_CODE = 124;
+const REMOTE_TIMEOUT_KILLED_EXIT_CODE = 137;
+const REMOTE_TIMEOUT_KILL_AFTER_S = 5;
+const REMOTE_TIMEOUT_BACKSTOP_MS = 15_000;
 const SSH_USER = "pc";
 const NAME_MAX = 32;
 const UUID_SECRET_REF_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -347,8 +354,10 @@ function runProcess(
       resolve({ exitCode: timedOut ? null : code, signal, timedOut, stdout, stderr });
     });
     if (options.stdin != null && child.stdin) {
-      child.stdin.write(options.stdin);
-      child.stdin.end();
+      // SSH can exit before it reads all of stdin (EPIPE). The exit code on "close" reports that failure,
+      // so a stream error here must not stop the worker.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(options.stdin);
     }
   });
 }
@@ -403,15 +412,34 @@ async function runSshCommand(
   remoteCommand: string,
   options: { stdin?: string; timeoutMs?: number } = {},
 ): Promise<SshExecutionResult> {
+  const timeoutMs = options.timeoutMs ?? config.timeoutMs;
   const identity = await prepareSshIdentity(config);
   try {
-    return await runProcess("ssh", buildSshArgs(config, pc, remoteCommand, identity.sshIdentityFile), {
-      stdin: options.stdin,
-      timeoutMs: options.timeoutMs ?? config.timeoutMs,
-    });
+    if (!(timeoutMs > 0)) {
+      return await runProcess("ssh", buildSshArgs(config, pc, remoteCommand, identity.sshIdentityFile), {
+        stdin: options.stdin,
+      });
+    }
+    // Closing the SSH connection does not stop a remote command that runs without a TTY. GNU timeout on
+    // the PC stops the command and its process group at the deadline. The local timer is a backstop
+    // for a connection that stops responding.
+    const result = await runProcess(
+      "ssh",
+      buildSshArgs(config, pc, remoteTimeoutCommand(remoteCommand, timeoutMs), identity.sshIdentityFile),
+      { stdin: options.stdin, timeoutMs: timeoutMs + REMOTE_TIMEOUT_BACKSTOP_MS },
+    );
+    if (result.exitCode === REMOTE_TIMEOUT_EXIT_CODE || result.exitCode === REMOTE_TIMEOUT_KILLED_EXIT_CODE) {
+      return { ...result, exitCode: null, timedOut: true };
+    }
+    return result;
   } finally {
     await identity.cleanup();
   }
+}
+
+export function remoteTimeoutCommand(remoteCommand: string, timeoutMs: number): string {
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  return `timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} ${seconds} ${remoteCommand}`;
 }
 
 function formatSshFailure(action: string, name: string, result: Pick<SshExecutionResult, "stdout" | "stderr">): string {
@@ -504,9 +532,34 @@ async function acquireNewPc(config: PcPlaceDriverConfig, requestedCwd: string | 
     await runSetup(config, pc);
     return await buildLease(config, pc, requestedCwd, false);
   } catch (error) {
-    await deletePc(config, pc.name).catch(() => undefined);
+    const cleanupError = await deletePcWithRetry(config, pc.name);
+    if (cleanupError) {
+      throw new Error(
+        `${formatErrorMessage(error)} Also, PC ${pc.name} could not be deleted and is still billed: ${cleanupError}. ` +
+          "Delete it at https://pc.place or with DELETE /v1/pcs/" + pc.name + ".",
+      );
+    }
     throw error;
   }
+}
+
+// Deletes a PC, with retries. Returns null on success, or the last error message.
+export async function deletePcWithRetry(
+  config: PcPlaceDriverConfig,
+  name: string,
+  attempts = DELETE_ATTEMPTS,
+): Promise<string | null> {
+  let last = "";
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await deletePc(config, name);
+      return null;
+    } catch (error) {
+      last = formatErrorMessage(error);
+      if (attempt < attempts) await sleep(DELETE_RETRY_DELAY_MS * attempt);
+    }
+  }
+  return last;
 }
 
 function leasePc(params: {
@@ -575,10 +628,11 @@ const plugin = definePlugin({
   async onEnvironmentProbe(params: PluginEnvironmentProbeParams): Promise<PluginEnvironmentProbeResult> {
     const config = parseDriverConfig(params.config);
     let pcName: string | null = null;
+    let result: PluginEnvironmentProbeResult;
     try {
       const lease = await acquireNewPc(config, undefined);
       pcName = lease.providerLeaseId;
-      return {
+      result = {
         ok: true,
         summary: `Connected to PC Place PC ${pcName}.`,
         metadata: {
@@ -603,9 +657,17 @@ const plugin = definePlugin({
           error: formatErrorMessage(error),
         },
       };
-    } finally {
-      if (pcName) await deletePc(config, pcName).catch(() => undefined);
     }
+    // The probe PC is billed while it exists. A failed delete makes the probe fail and names the PC.
+    const cleanupError = pcName ? await deletePcWithRetry(config, pcName) : null;
+    if (cleanupError) {
+      return {
+        ok: false,
+        summary: `PC Place probe connected, but probe PC ${pcName} could not be deleted and is still billed. Delete it at https://pc.place.`,
+        metadata: { ...result.metadata, cleanupError, cleanupPcName: pcName },
+      };
+    }
+    return result;
   },
 
   async onEnvironmentAcquireLease(params: PluginEnvironmentAcquireLeaseParams): Promise<PluginEnvironmentLease> {
