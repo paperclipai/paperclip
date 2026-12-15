@@ -8462,19 +8462,18 @@ export async function resolveResumedIncompleteHarnessRecovery(input: {
   }
   const provenRestart = input.restartableBootstrap && !resumedBackupAvailable
     && await input.takeProvenBootstrapRestart();
-  if (provenRestart) return "proven_restart";
   // A resumed allocation that never held this session (for example the created
   // lease of a run that failed before restoring) takes the backup under the
   // same retired-or-idle source proof.
-  if (input.incompleteReason === "unavailable" && resumedBackupAvailable
-    && input.reusableLeaseConfigured === true && await input.retiredSourceBackupAuthorized()) {
-    return "restore_retired_source";
+  const restoresRetiredSource = !provenRestart && input.incompleteReason === "unavailable"
+    && resumedBackupAvailable && input.reusableLeaseConfigured === true
+    && await input.retiredSourceBackupAuthorized();
+  if (restoresRetiredSource) return "restore_retired_source";
+  if ((input.incompleteReason !== "unavailable" && !provenRestart) || resumedBackupAvailable
+    || !(await input.claimUntouchedRemoteSession())) {
+    return "fail_closed";
   }
-  if (input.incompleteReason === "unavailable" && !resumedBackupAvailable
-    && await input.claimUntouchedRemoteSession()) {
-    return "untouched_session";
-  }
-  return "fail_closed";
+  return provenRestart ? "proven_restart" : "untouched_session";
 }
 
 export function shouldFastPathWarmControllerRestore(input: {

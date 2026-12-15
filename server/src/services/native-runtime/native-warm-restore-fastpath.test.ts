@@ -224,4 +224,39 @@ describe("resolveResumedIncompleteHarnessRecovery", () => {
     expect(restoreBackup).not.toHaveBeenCalled();
     expect(decision).toBe("restore_retired_source");
   });
+
+  it("still requires claimUntouchedRemoteSession to succeed for a proven bootstrap restart", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-warm-late-restart-"));
+    tempDirs.push(root);
+
+    const claimGranted = vi.fn(async () => true);
+    const okDecision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: false,
+      incompleteReason: "provider_unopened",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: true,
+      restoreDurableBackup: vi.fn(async () => undefined),
+      takeProvenBootstrapRestart: vi.fn(async () => true),
+      retiredSourceBackupAuthorized: vi.fn(async () => false),
+      claimUntouchedRemoteSession: claimGranted,
+    });
+    expect(claimGranted).toHaveBeenCalledTimes(1);
+    expect(okDecision).toBe("proven_restart");
+
+    const claimRejected = vi.fn(async () => false);
+    const failedDecision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: false,
+      incompleteReason: "provider_unopened",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: true,
+      restoreDurableBackup: vi.fn(async () => undefined),
+      takeProvenBootstrapRestart: vi.fn(async () => true),
+      retiredSourceBackupAuthorized: vi.fn(async () => false),
+      claimUntouchedRemoteSession: claimRejected,
+    });
+    expect(claimRejected).toHaveBeenCalledTimes(1);
+    expect(failedDecision).toBe("fail_closed");
+  });
 });
