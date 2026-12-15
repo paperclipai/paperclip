@@ -250,3 +250,36 @@ for (const delayWorkspacePreference of [false, true]) test(delayWorkspacePrefere
     await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
   }
 });
+
+test("a reload right after a title is saved does not save it again or reopen it", async ({ page, request }) => {
+  const company = await json(await request.post("/api/companies", { data: { name: `Saved title reload ${Date.now()}` } }));
+  try {
+    const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Title before the edit", status: "backlog" } }));
+    await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+    await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
+    const header = page.getByTestId("issue-detail-header");
+
+    // The server saves the title, but the page reloads before it hears back.
+    let saves = 0;
+    await page.route("**/api/issues/*", async (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      saves += 1;
+      const response = await route.fetch();
+      if (saves === 1) return;
+      await route.fulfill({ response });
+    });
+    await header.getByRole("heading", { name: issue.title, exact: true }).click();
+    await header.locator("textarea").fill("Title after the edit");
+    await header.locator("textarea").press("Enter");
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}`))).title).toBe("Title after the edit");
+    await page.reload();
+
+    await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
+    await expect(header.getByRole("heading", { name: "Title after the edit", exact: true })).toBeVisible();
+    await expect(header.locator("textarea")).toHaveCount(0);
+    expect(saves).toBe(1);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
+  }
+});

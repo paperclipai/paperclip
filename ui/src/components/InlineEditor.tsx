@@ -120,6 +120,7 @@ function OwnedInlineEditor({
   const restoredBaseRef = useRef<StoredInlineDraft | null>(null);
   const readCurrentValueRef = useRef(readCurrentValue);
   readCurrentValueRef.current = readCurrentValue;
+  const clearStoredDraftRef = useRef(() => {});
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const markdownRef = useRef<MarkdownEditorRef>(null);
   const autosaveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -138,15 +139,25 @@ function OwnedInlineEditor({
   const runInlineAutosave = useCallback((next: string) => {
     const restored = restoredBaseRef.current;
     const readCurrent = readCurrentValueRef.current;
+    if (!restored || restored.draft.trim() !== next || !readCurrent) return runAutosave(next);
+    // The page can reload after the server saved the draft but before this
+    // browser heard back. That draft is done; only an unsaved one is sent.
+    let alreadySaved = false;
     return runAutosave(next, {
-      beforeSave: restored && restored.draft.trim() === next && readCurrent ? async () => {
+      beforeSave: async () => {
         const current = await readCurrent();
-        if (current !== restored.base && current.trim() !== next) {
+        alreadySaved = current.trim() === next;
+        if (!alreadySaved && current !== restored.base) {
           throw new ApiError("This changed since you loaded it. Your draft is kept for review.", 409, {});
         }
-      } : undefined,
+      },
+      save: async () => {
+        if (!alreadySaved) await onSave(next);
+        // Text typed since then has its own stored copy; keep that one.
+        else if (restoredBaseRef.current === restored) clearStoredDraftRef.current();
+      },
     });
-  }, [runAutosave]);
+  }, [onSave, runAutosave]);
   const autosaveState = autosave.status;
   const autosaveStateRef = useRef(autosaveState);
   autosaveStateRef.current = autosaveState;
@@ -163,6 +174,8 @@ function OwnedInlineEditor({
       // Unavailable storage holds nothing to clear.
     }
   }, [storageKey]);
+
+  clearStoredDraftRef.current = clearStoredDraft;
 
   // Any path that lands the edit (blur, autosave, a resend after an outage)
   // updates `value`; the stored copy is then no longer needed.
@@ -294,10 +307,12 @@ function OwnedInlineEditor({
   }, [multiline, multilineEditing, multilineFocused, autosaveState, onEditingChange]);
 
 
-  // A single-line edit that waited for the connection closes once it saves.
+  // A single-line edit that waited for the connection closes once it saves. One
+  // restored after a reload took focus by itself, so focus does not keep it open.
   useEffect(() => {
     if (multiline || !editing || autosaveState !== "saved") return;
-    if (document.activeElement === inputRef.current) return;
+    if (document.activeElement === inputRef.current && !restoredBaseRef.current) return;
+    restoredBaseRef.current = null;
     setEditing(false);
   }, [autosaveState, editing, multiline]);
 
