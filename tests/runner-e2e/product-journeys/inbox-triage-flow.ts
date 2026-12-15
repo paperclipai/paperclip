@@ -16,19 +16,22 @@ export async function inboxStep<T>(code: string, operation: () => Promise<T>): P
 
 export async function openPersonalInbox(context: Pick<JourneyContext, "page" | "api" | "company">, view: "mine" | "unread") {
   const { page, api, company } = context;
+  // Playwright's default five-second assertion timeout is separate from the
+  // campaign's browser action timeout. Allow the same time for readiness.
+  const readiness = { timeout: 30_000 };
   await inboxStep(`inbox_${view}_view_unavailable`, async () => {
     await page.goto(`${api.origin}/${company.issuePrefix}/inbox/${view}`, { waitUntil: "domcontentloaded" });
     const search = page.getByPlaceholder(/^Search (?:inbox|tasks)(?:…|\.\.\.)$/i);
-    await expect(search).toBeVisible();
+    await expect(search).toBeVisible(readiness);
     // Global search supplements the inbox with other results whose read and
     // archive controls differ. Act on the real personal view, scoped by row ID.
     await search.fill("");
-    await expect(search).toHaveValue("");
+    await expect(search).toHaveValue("", readiness);
     // An absent row is meaningful only after this actual view has loaded its
     // list or the correct empty state; a skeleton cannot prove exclusion.
-    await expect(page.getByRole("status", { name: "Loading tasks", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("status", { name: "Loading tasks", exact: true })).toHaveCount(0, readiness);
     const empty = page.getByText(view === "mine" ? "Inbox zero." : "No new inbox items.", { exact: true });
-    await expect(page.locator("#main-content [data-inbox-item]").or(empty).first()).toBeVisible();
+    await expect(page.locator("#main-content [data-inbox-item]").or(empty).first()).toBeVisible(readiness);
   });
 }
 
