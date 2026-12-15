@@ -34,30 +34,24 @@ function makeInstanceSettings(overrides?: {
   defaultEnvironmentId?: string | null;
   executionMode?: InstanceSettings["general"]["executionMode"];
   enableManagedSandboxOnly?: boolean;
-  omitExperimental?: boolean;
 }): InstanceSettings {
   const now = new Date("2026-01-01T00:00:00.000Z");
-  const base = {
+  return {
     id: "settings-1",
     defaultEnvironmentId: overrides?.defaultEnvironmentId ?? null,
     general: {
       censorUsernameInLogs: false,
-      feedbackDataSharingPreference: "unset",
-      backupRetention: { daily: 7, weekly: 4, monthly: 3 },
+      feedbackDataSharingPreference: "prompt",
+      backupRetention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 3 },
       executionMode: overrides?.executionMode ?? "any",
     },
-    ...(overrides?.omitExperimental
-      ? {}
-      : {
-          experimental: {
-            enableIsolatedWorkspaces: true,
-            enableManagedSandboxOnly: overrides?.enableManagedSandboxOnly ?? false,
-          },
-        }),
+    experimental: {
+      enableIsolatedWorkspaces: true,
+      enableManagedSandboxOnly: overrides?.enableManagedSandboxOnly ?? false,
+    },
     createdAt: now,
     updatedAt: now,
-  };
-  return base as unknown as InstanceSettings;
+  } as InstanceSettings;
 }
 
 function makeExecutionWorkspace(id: string, companyId: string): ExecutionWorkspace {
@@ -329,38 +323,6 @@ describe("selectHeartbeatEnvironment", () => {
         }),
       ),
     ).rejects.toBeInstanceOf(ManagedSandboxUnavailableError);
-  });
-
-  it("falls back to getExperimental() fail-closed when instanceSettings.get() omits experimental", async () => {
-    const db = makeFakeDb();
-    const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
-    const legacySettings = makeInstanceSettings({ omitExperimental: true });
-    const getExperimental = vi.fn(async () => ({ enableManagedSandboxOnly: true }) as never);
-
-    await expect(
-      selectHeartbeatEnvironment(
-        db,
-        makeBaseInput({
-          agent: { defaultEnvironmentId: null },
-          task: { issueRef: { id: "issue-1", projectWorkspaceId: null, executionWorkspaceId: null, executionWorkspacePreference: null } },
-          services: {
-            environmentsSvc: {
-              ensureLocalEnvironment: vi.fn(async () => localEnv),
-              findManagedSandboxEnvironment: vi.fn(async () => null),
-              findKubernetesEnvironment: vi.fn(async () => null),
-              ensureKubernetesEnvironment: vi.fn(async () => localEnv),
-              getById: vi.fn(async () => null),
-              getLeaseById: vi.fn(async () => null),
-            },
-            instanceSettings: {
-              get: vi.fn(async () => legacySettings),
-              getExperimental,
-            },
-          },
-        }),
-      ),
-    ).rejects.toBeInstanceOf(ManagedSandboxUnavailableError);
-    expect(getExperimental).toHaveBeenCalledTimes(1);
   });
 
   it("reuses forced kubernetes environment directly without a duplicate getById and ignores speculative candidate failure", async () => {

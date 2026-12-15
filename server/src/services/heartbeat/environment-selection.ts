@@ -3,7 +3,7 @@ import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./e
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { readGitCacheExpiration } from "../git-workspace-restoration.js";
-import { readRemoteWorkspaceAuthority, type ExecutionWorkspace, type InstanceSettings, type IssueExecutionWorkspaceSettings, type ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace, type InstanceSettings, type IssueExecutionWorkspaceSettings, type ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -188,9 +188,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
   const managedSandboxOnly =
-    resolvedInstanceSettings.experimental !== undefined
-      ? resolvedInstanceSettings.experimental.enableManagedSandboxOnly === true
-      : (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+    resolvedInstanceSettings.experimental.enableManagedSandboxOnly === true;
   if (admittedLeaseResult.status === "rejected") throw admittedLeaseResult.reason;
   const admittedLease = admittedLeaseResult.value;
   if (admittedLeaseId && (!admittedLease?.environmentId || admittedLease.companyId !== agent.companyId
@@ -200,30 +198,36 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       configurationIncomplete: { reason: "native_recovery_environment_binding_mismatch" },
     });
   }
-  const preliminaryEnvironmentId =
-    lowTrustIssueEnvironmentId ||
-    agent.defaultEnvironmentId ||
-    resolvedInstanceSettings.defaultEnvironmentId ||
-    localEnvironment.id;
-  const managedSandboxEnvironment =
+  const baseEnvironmentResolution = providerApiPlacement
+    ? { environmentId: null, source: "default" as const }
+    : admittedLease?.environmentId
+      ? { environmentId: admittedLease.environmentId, source: "run" as const }
+      : resolveExecutionWorkspaceEnvironmentId({
+          lowTrustIssueEnvironmentId,
+          agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+          instanceDefaultEnvironmentId:
+            resolvedInstanceSettings.defaultEnvironmentId ?? null,
+          localDefaultEnvironmentId: localEnvironment.id,
+        });
+  const needsManagedSandboxRedirect =
     managedSandboxOnly &&
     !providerApiPlacement &&
     !admittedLease?.environmentId &&
-    preliminaryEnvironmentId === localEnvironment.id
-      ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
-      : null;
-  const environmentResolution = providerApiPlacement
-    ? { environmentId: null, source: "default" as const }
-    : admittedLease?.environmentId ? { environmentId: admittedLease.environmentId, source: "run" as const }
-    : resolveExecutionWorkspaceEnvironmentId({
-    lowTrustIssueEnvironmentId,
-    agentDefaultEnvironmentId: agent.defaultEnvironmentId,
-    instanceDefaultEnvironmentId:
-      resolvedInstanceSettings.defaultEnvironmentId ?? null,
-    localDefaultEnvironmentId: localEnvironment.id,
-    managedSandboxOnly,
-    managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
-  });
+    baseEnvironmentResolution.environmentId === localEnvironment.id;
+  const managedSandboxEnvironment = needsManagedSandboxRedirect
+    ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
+    : null;
+  const environmentResolution = needsManagedSandboxRedirect
+    ? resolveExecutionWorkspaceEnvironmentId({
+        lowTrustIssueEnvironmentId,
+        agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+        instanceDefaultEnvironmentId:
+          resolvedInstanceSettings.defaultEnvironmentId ?? null,
+        localDefaultEnvironmentId: localEnvironment.id,
+        managedSandboxOnly,
+        managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
+      })
+    : baseEnvironmentResolution;
   let effectiveExecutionWorkspaceMode: ReturnType<
     typeof resolveExecutionWorkspaceMode
   > = requestedExecutionWorkspaceMode;
@@ -308,22 +312,22 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     }
     selectedEnvironmentId = kubernetesEnvironment.id;
   }
-  let selectedEnvironmentForConfig;
-  if (selectedEnvironmentId === localEnvironment.id) {
-    selectedEnvironmentForConfig = localEnvironment;
-  } else if (selectedEnvironmentId && selectedEnvironmentId === kubernetesEnvironment?.id) {
-    selectedEnvironmentForConfig = kubernetesEnvironment;
-  } else if (selectedEnvironmentId && selectedEnvironmentId === managedSandboxEnvironment?.id) {
-    selectedEnvironmentForConfig = managedSandboxEnvironment;
-  } else if (selectedEnvironmentId && selectedEnvironmentId === candidateEnvironmentId) {
-    if (prefetchedCandidateEnvironmentResult.status === "rejected") {
+  const knownEnvironments = new Map<string, Environment>([[localEnvironment.id, localEnvironment]]);
+  if (kubernetesEnvironment) knownEnvironments.set(kubernetesEnvironment.id, kubernetesEnvironment);
+  if (managedSandboxEnvironment) knownEnvironments.set(managedSandboxEnvironment.id, managedSandboxEnvironment);
+  if (prefetchedCandidateEnvironmentResult.status === "fulfilled" && prefetchedCandidateEnvironmentResult.value) {
+    knownEnvironments.set(prefetchedCandidateEnvironmentResult.value.id, prefetchedCandidateEnvironmentResult.value);
+  }
+  let selectedEnvironmentForConfig: Environment | null = null;
+  if (selectedEnvironmentId) {
+    const known = knownEnvironments.get(selectedEnvironmentId);
+    if (known) {
+      selectedEnvironmentForConfig = known;
+    } else if (selectedEnvironmentId === candidateEnvironmentId && prefetchedCandidateEnvironmentResult.status === "rejected") {
       throw prefetchedCandidateEnvironmentResult.reason;
+    } else {
+      selectedEnvironmentForConfig = await environmentsSvc.getById(selectedEnvironmentId);
     }
-    selectedEnvironmentForConfig = prefetchedCandidateEnvironmentResult.value;
-  } else {
-    selectedEnvironmentForConfig = selectedEnvironmentId
-      ? await environmentsSvc.getById(selectedEnvironmentId)
-      : null;
   }
   const isNativeCompletionReview =
     !controllerOnly && readNativeReviewAssignmentContext(context) !== null;
