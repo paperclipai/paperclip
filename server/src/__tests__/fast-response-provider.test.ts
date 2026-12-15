@@ -134,8 +134,9 @@ describe("fast response provider", () => {
       queued,
     });
     const [instructions, context] = prompt.split("\n\n");
-    expect(instructions).toContain("Start with the user's specific request");
-    expect(instructions).toContain("do not replace them with another canned phrase");
+    expect(instructions).toContain("saying the concrete next action");
+    expect(instructions).toContain("return exactly NO_ACK");
+    expect(instructions).toContain("is work, not a direct-answer turn");
     expect(instructions).toContain("queued means received, not executing");
     expect(instructions).toContain("accepted means describe intent");
     expect(JSON.parse(context)).toMatchObject({
@@ -143,6 +144,34 @@ describe("fast response provider", () => {
       message: "What about mobile?",
       recent: ["Let's review the Inbox layout."],
     });
+  });
+  it("suppresses a direct-answer turn without losing provider accounting", async () => {
+    const body = chatResponse();
+    body.choices[0].message.content = "NO_ACK";
+    const result = await runFastResponseProvider(
+      {...input({ provider: "openrouter", method: "api_key" }),
+       prompt: fastResponsePrompt({ agentName: "Alex", message: "What is your name?" }) },
+      { fetch: vi.fn(async () => response(body)) },
+    );
+    expect(result).toMatchObject({
+      suppressed: true,
+      errorCode: "ack_not_needed",
+      receipt: { inputTokens: 100, outputTokens: 15, costStatus: "reported" },
+    });
+    expect(result.text).toBeUndefined();
+    expect(result.noProviderWork).toBeUndefined();
+  });
+
+  it("does not publish the suppression signal mixed with visible text", async () => {
+    const body = chatResponse();
+    body.choices[0].message.content = "NO_ACK. I’ll check the border.";
+    const result = await runFastResponseProvider(
+      input({ provider: "openrouter", method: "api_key" }),
+      { fetch: vi.fn(async () => response(body)) },
+    );
+    expect(result.errorCode).toBe("invalid_output");
+    expect(result.text).toBeUndefined();
+    expect(result.receipt.costStatus).toBe("reported");
   });
   it("calls OpenRouter through the SDK with latency routing and records the charge", async () => {
     const fetch = vi.fn(async () => response(chatResponse()));
