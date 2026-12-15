@@ -1,5 +1,8 @@
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { originOf, runInOriginScope } from "@paperclipai/db/work-origin";
+import { sessionHoldsGoogleData } from "./cloud-support-session.js";
+import { recordSupportSessionInput } from "./run-identity.js";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -1003,6 +1006,16 @@ export function questionResponseDeliveryService(
       hasExternalChatOrigin(sourceRun) ||
       issueRuns.some(hasExternalChatOrigin) ||
       externallyDerivedRunIds.size > 0;
+    // A support session's answer makes the waiting run support work. The mark
+    // comes first, so the run cannot read Google data after the check below. A
+    // run that cannot take the mark, or whose session already holds Google data,
+    // stops here, and the answer continues in its own run.
+    const supportBoundary = interaction.supportSession && sourceRun !== null
+      && ["queued", "scheduled_retry", "running"].includes(sourceRun.status)
+      && (!await recordSupportSessionInput(db, { companyId: interaction.companyId, runId: sourceRun.id, inputId: interaction.id })
+        || await sessionHoldsGoogleData(db, { companyId: interaction.companyId, agentId: sourceRun.agentId, runId: sourceRun.id,
+          sessionIds: [sourceRun.sessionIdBefore, sourceRun.sessionIdAfter] }));
+    const ownContinuation = externalChatBoundary || supportBoundary;
     // `executionRunId` is the issue's authoritative active-run pointer. Fall
     // back to the newest matching running row only for legacy/racy rows where
     // the pointer has not been populated yet; choosing the oldest stale row
@@ -1051,7 +1064,7 @@ export function questionResponseDeliveryService(
     // is enqueued. In particular, ACPX-backed local adapters may still persist
     // as `legacy` runs even though their interaction is provider-native.
     if (
-      externalChatBoundary &&
+      ownContinuation &&
       sourceRun?.id === interaction.sourceRunId &&
       (sourceRun.status === "queued" || sourceRun.status === "running")
     ) {
@@ -1059,15 +1072,20 @@ export function questionResponseDeliveryService(
         await withClaimLease(claimed, () =>
           options.heartbeat.cancelRun(
             sourceRun.id,
-            "Superseded by a dedicated external-chat answer continuation",
+            externalChatBoundary
+              ? "Superseded by a dedicated external-chat answer continuation"
+              : "The answer continues in a new turn",
             {
+              // Recovery reads this code: the answer's wake owns what comes next.
               errorCode: "external_chat_continuation",
               resultJson: {
                 interactionId: interaction.id,
                 externalChatContinuation: true,
               },
               eventMessage:
-                "source run cancelled for isolated external-chat answer continuation",
+                externalChatBoundary
+                  ? "source run cancelled for isolated external-chat answer continuation"
+                  : "source run cancelled because the answer continues in a new turn",
               eventPayload: { interactionId: interaction.id },
               terminationGraceMs: 2_000,
               suppressImmediateRecovery: true,
@@ -1092,7 +1110,7 @@ export function questionResponseDeliveryService(
             errorCount: claimed.errorCount + 1,
             exhausted,
           },
-          "external-chat answer continuation will retry after source run cancellation failure",
+          "answer continuation will retry after source run cancellation failure",
         );
         if (!exhausted) return null;
         return recordTerminal({
@@ -1107,7 +1125,7 @@ export function questionResponseDeliveryService(
       }
     }
 
-    if (resolveNativeQuestion && !externalChatBoundary) {
+    if (resolveNativeQuestion && !ownContinuation) {
       try {
         const nativeDisposition = await withClaimLease(claimed, () =>
           resolveNativeQuestion(hydratedInteraction),
@@ -1182,7 +1200,8 @@ export function questionResponseDeliveryService(
         (existingWake
           ? null
           : await withClaimLease(claimed, () =>
-              options.heartbeat.wakeup(assigneeAgentId, {
+              // A recovery sweep can deliver the answer, so its origin comes from the saved row.
+              runInOriginScope(originOf(interaction), () => options.heartbeat.wakeup(assigneeAgentId, {
                 source: "automation",
                 triggerDetail: "system",
                 reason: "issue_commented",
@@ -1203,7 +1222,7 @@ export function questionResponseDeliveryService(
                   mutation: "interaction",
                 },
                 idempotencyKey: wakeIdempotencyKey,
-                allowRunCoalescing: !externalChatBoundary,
+                allowRunCoalescing: !ownContinuation,
                 requestedByActorType: actor.actorType,
                 requestedByActorId: actor.actorId,
                 contextSnapshot: {
@@ -1225,7 +1244,7 @@ export function questionResponseDeliveryService(
                   wakeReason: "issue_commented",
                   source: "issue.interaction.respond",
                 },
-              }),
+              })),
             ));
       const durableWake =
         existingWake ??
@@ -1243,7 +1262,7 @@ export function questionResponseDeliveryService(
         await releaseForRetry(claimed, errorCode, { bounded: false });
         return null;
       }
-      const eligibleQueuedSuccessor = externalChatBoundary
+      const eligibleQueuedSuccessor = ownContinuation
         ? null
         : queuedSuccessor;
       const targetRun =
@@ -1274,7 +1293,7 @@ export function questionResponseDeliveryService(
           idempotencyKey: wakeIdempotencyKey,
         });
         if (durableWake) {
-          const eligibleQueuedSuccessor = externalChatBoundary
+          const eligibleQueuedSuccessor = ownContinuation
             ? null
             : queuedSuccessor;
           const targetRun = durableWake.run ?? eligibleQueuedSuccessor ?? null;

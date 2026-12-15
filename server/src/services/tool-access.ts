@@ -1,3 +1,4 @@
+import { runMayUseConnection, supportRunGoogleDataRestricted } from "./cloud-support-session.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
@@ -4343,6 +4344,7 @@ export function toolAccessService(
         input.connectionId,
         input.companyId,
       );
+      if (!(await runMayUseConnection(db, input, connection))) throw supportRunGoogleDataRestricted();
       if (
         !runContext.responsibleUserId ||
         runContext.responsibleUserId !== input.subjectUserId

@@ -20,6 +20,7 @@ import {
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
+import { sessionHoldsGoogleData } from "../cloud-support-session.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -203,7 +204,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
-  const resetTaskSession =
+  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  // A provider session remembers what its earlier turns read. Support work
+  // never continues one that used the workspace's Google data.
+  const supportSession = context.supportSession === true;
+  const hiddenSession = supportSession && (taskSession != null || explicitResumeSessionParams != null || explicitResumeSessionDisplayId != null)
+    && await sessionHoldsGoogleData(db, { companyId: agent.companyId, agentId: agent.id, runId: taskSession?.lastRunId ?? run.id,
+      sessionIds: [taskSessionId, taskSession?.sessionDisplayId ?? null, explicitResumeSessionDisplayId ?? null,
+        readNonEmptyString(explicitResumeSessionParams?.sessionId)] });
+  const resetTaskSession = hiddenSession ||
     context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset
     || await runContentDeleted(db, agent.companyId, taskSession?.lastRunId);
   const sessionResetReason =
@@ -214,14 +223,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     managedAiRuntime.sessionIdentity,
     managedAiRuntime.identity,
   );
-  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
+    withoutGoogleRuns: supportSession,
   }) : undefined;
-  const previousSessionParams =
+  const previousSessionParams = hiddenSession ? null :
     explicitResumeSessionParams ??
     (isCanonicalSessionIdForAdapter(
       agent.adapterType,

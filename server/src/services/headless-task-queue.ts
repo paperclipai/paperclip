@@ -1,3 +1,4 @@
+import { savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1056,6 +1057,7 @@ export async function releaseTaskClaim(
     const [updated] = await tx
       .update(issues)
       .set({
+        ...savedInstructionOrigin(actor.agentId ? null : actor.userId),
         status: nextStatus,
         ...(finalChannel ? { channelId: finalChannel.id } : {}),
         ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
@@ -1097,6 +1099,7 @@ export async function releaseTaskClaim(
       entityId: updated!.id,
       details: {
         claimEpoch: Number(updated!.claimEpoch ?? 0),
+        ...savedInstructionOrigin(actor.agentId ? null : actor.userId),
         status: nextStatus,
         ...(finalChannel ? { channel: finalChannel.path } : {}),
       },

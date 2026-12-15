@@ -461,7 +461,7 @@ export async function filterConnectionManagementRows<T>(db: Db, req: Request, ac
   rows: T[], resource: (row: T) => Partial<ConnectionManagementResource>): Promise<T[]> {
   if (isCloudSupportSession(req.actor)) {
     const companyId = connectionRequestContext(req)?.resource.companyId || (typeof req.params.companyId === "string" ? req.params.companyId : "");
-    return companyId ? withoutGoogleRowsForSupportSession(db, req.actor, companyId, rows, row => resource(row).connectionId) : rows;
+    if (companyId) rows = await withoutGoogleRowsForSupportSession(db, req.actor, companyId, rows, row => resource(row).connectionId);
   }
   if (req.actor.type !== "agent") return rows;
   const context = connectionRequestContext(req);

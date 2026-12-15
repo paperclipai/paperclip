@@ -420,6 +420,8 @@ export interface WakeAdmissionReader {
       issueId: string;
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
+      /** Matches only deferred wakes of the same origin: a support session's, or everyone else's. */
+      supportSession: boolean;
       durableActor?: { type: string | null; id: string | null };
     },
   ): Promise<ExistingDeferredWake | null>;

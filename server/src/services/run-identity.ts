@@ -1,3 +1,4 @@
+import { canJoin, originMarker, originOf, resolveWorkOrigin, type WorkOrigin } from "@paperclipai/db/work-origin";
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -129,12 +130,12 @@ async function lockIdentityTask(
       and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)),
     );
   const issueId = assertRunTaskIdentity(run);
-  if (typeof issueId === "string")
-    await executor
-      .select({ id: issues.id })
+  if (typeof issueId !== "string") return null;
+  return executor
+      .select({ supportSession: issues.supportSession, continuationIdentityContextId: issues.continuationIdentityContextId })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
-      .for("no key update");
+      .for("no key update").then(rows => rows[0] ?? null);
 }
 
 async function append(
@@ -147,6 +148,7 @@ async function append(
     parentContextId?: string | null;
     cause: string;
     correlationId: string;
+    supportSession?: boolean;
     status?: "accepted" | "pending";
   },
   options?: {
@@ -232,6 +234,10 @@ async function activate(
     .set({
       responsibleUserId: context.responsibleUserId,
       activeIdentityContextId: context.id,
+      // Retries, continuations and joining wakes read the saved context.
+      ...(context.supportSession ? {
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(originMarker("support_session"))}::jsonb`,
+      } : {}),
       updatedAt: new Date(),
     })
     .where(
@@ -253,10 +259,18 @@ async function activate(
   if (typeof issueId === "string")
     await executor
       .update(issues)
-      .set({ continuationIdentityContextId: context.id })
+      .set({ continuationIdentityContextId: context.id, supportSession: context.supportSession })
       .where(
         and(eq(issues.id, issueId), eq(issues.companyId, context.companyId)),
       );
+}
+
+/** The origin of a live run now. A support session's input can change it after the run starts. */
+export async function runOrigin(db: Pick<Db, "select">, run: { companyId: string; runId: string }): Promise<WorkOrigin> {
+  const [active] = await db.select({ supportSession: runIdentityContexts.supportSession }).from(heartbeatRuns)
+    .innerJoin(runIdentityContexts, eq(runIdentityContexts.id, heartbeatRuns.activeIdentityContextId))
+    .where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId)));
+  return originOf(active);
 }
 
 /** Called only for newly dispatched runs. Historical rows are never backfilled. */
@@ -275,7 +289,7 @@ export async function initializeRunIdentity(
   },
 ) {
   return db.transaction(async (tx) => {
-    await lockIdentityTask(tx, input.companyId, input.runId);
+    const task = await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
       .select()
       .from(heartbeatRuns)
@@ -396,6 +410,22 @@ export async function initializeRunIdentity(
           responsibleUserId: origin ? origin.responsibleUserId : uninitializedRetryUserId ?? input.responsibleUserId,
           cause: origin?.cause === "company_default" ? "company_default" : input.cause,
         };
+    const ids = [...new Set(input.messageIds ?? [])];
+    const comments =
+      ids.length && input.issueId
+        ? await tx
+            .select()
+            .from(issueComments)
+            .where(
+              and(
+                eq(issueComments.companyId, input.companyId),
+                eq(issueComments.issueId, input.issueId),
+                inArray(issueComments.id, ids),
+              ),
+            )
+        : [];
+    const supportSession = resolveWorkOrigin({ run: run.contextSnapshot, comments, interaction, operatorStarted: operatorIdentity !== null,
+      isRetry, retriedRun: parent?.contextSnapshot, continues: origin, task }) === "support_session";
     const existingContexts = await tx
       .select()
       .from(runIdentityContexts)
@@ -413,6 +443,7 @@ export async function initializeRunIdentity(
         companyId: input.companyId,
         runId: input.runId,
         ...identity,
+        supportSession,
         parentContextId: origin?.id ?? null,
         correlationId: "dispatch",
       },
@@ -427,20 +458,6 @@ export async function initializeRunIdentity(
       nextRevision = current.revision + 1;
       latestCreated = current;
     }
-    const ids = [...new Set(input.messageIds ?? [])];
-    const comments =
-      ids.length && input.issueId
-        ? await tx
-            .select()
-            .from(issueComments)
-            .where(
-              and(
-                eq(issueComments.companyId, input.companyId),
-                eq(issueComments.issueId, input.issueId),
-                inArray(issueComments.id, ids),
-              ),
-            )
-        : [];
     for (const id of ids) {
       const comment = comments.find((c) => c.id === id);
       if (!comment?.authorUserId) continue;
@@ -453,6 +470,7 @@ export async function initializeRunIdentity(
           messageId: id,
           parentContextId: current.id,
           cause: operatorIdentity?.cause ?? "instruction",
+          supportSession,
           correlationId: `message:${id}`,
         },
         {
@@ -473,6 +491,9 @@ export async function initializeRunIdentity(
     return current;
   });
 }
+
+const steeringOriginMismatch = () =>
+  conflict("This message starts its own turn after the current one finishes.", { code: "steering_origin_mismatch" });
 
 /** Caller holds the task and run row locks, in that order. Reserve before delivery so acquisitions cannot guess. */
 export async function prepareSteeredIdentity(
@@ -519,6 +540,13 @@ export async function prepareSteeredIdentity(
   ) {
     throw conflict("Steering targets a different or inactive execution");
   }
+  const [active] = run.activeIdentityContextId ? await executor.select({ supportSession: runIdentityContexts.supportSession })
+    .from(runIdentityContexts).where(eq(runIdentityContexts.id, run.activeIdentityContextId)) : [];
+  // A person's live work never takes a support session's message, and support
+  // work never takes a person's. The message stays queued and gets its own run.
+  if (comment && !canJoin(originOf(active), originOf(comment))) {
+    throw steeringOriginMismatch();
+  }
   return (await append(executor, {
     companyId: input.companyId,
     runId: input.runId,
@@ -526,9 +554,42 @@ export async function prepareSteeredIdentity(
     messageId: input.messageId,
     parentContextId: run.activeIdentityContextId,
     cause: "steering",
+    supportSession: Boolean(active?.supportSession || interaction?.supportSession),
     correlationId: `${input.source === "interaction" ? "interaction" : "message"}:${input.messageId}`,
     status: "pending",
   })).context;
+}
+
+/**
+ * A support session answered the question that a run waits for. Everything the
+ * run does after that is support work. False when the run cannot carry that: it
+ * has ended, or it has no identity yet. Then the answer must not reach it.
+ */
+export async function recordSupportSessionInput(
+  db: Db,
+  input: { companyId: string; runId: string; inputId: string },
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    await lockIdentityTask(tx, input.companyId, input.runId);
+    const [run] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, activeIdentityContextId: heartbeatRuns.activeIdentityContextId })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+      .for("no key update");
+    // A run that waits for a restart takes the answer when it is back.
+    if (!run?.activeIdentityContextId || !["queued", "scheduled_retry", "running"].includes(run.status)) return false;
+    const [active] = await tx.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, run.activeIdentityContextId));
+    if (!active) return false;
+    if (active.supportSession) return true;
+    await append(tx, {
+      companyId: input.companyId,
+      runId: run.id,
+      responsibleUserId: active.responsibleUserId,
+      parentContextId: active.id,
+      cause: active.cause === "company_default" ? "company_default" : "steering",
+      supportSession: true,
+      correlationId: `support-input:${input.inputId}`,
+    });
+    return true;
+  });
 }
 
 export async function reserveSteeredIdentity(
@@ -548,7 +609,12 @@ export async function reserveSteeredIdentity(
       )
       .for("no key update");
     // Processes started before the broker rollout keep their original environment.
-    if (!run?.activeIdentityContextId) return null;
+    if (!run?.activeIdentityContextId) {
+      const [comment] = input.source === "interaction" ? [] : await tx.select({ supportSession: issueComments.supportSession })
+        .from(issueComments).where(and(eq(issueComments.id, input.messageId), eq(issueComments.companyId, input.companyId)));
+      if (originOf(comment) === "support_session") throw steeringOriginMismatch();
+      return null;
+    }
     const [pending] = await tx
       .select()
       .from(runIdentityContexts)
@@ -769,8 +835,9 @@ export const requestRunIdentityFields = {
   taskContext: runTaskContextColumn,
   pendingIdentityContext: sql<boolean>`exists (select 1 from run_identity_contexts pending_context
     where pending_context.run_id = "heartbeat_runs"."id" and pending_context.status = 'pending')`,
-  identityContext: sql<{ id: string; responsibleUserId: string | null } | null>`(select
-    jsonb_build_object('id', active_context.id, 'responsibleUserId', active_context.responsible_user_id)
+  identityContext: sql<{ id: string; responsibleUserId: string | null; supportSession: boolean } | null>`(select
+    jsonb_build_object('id', active_context.id, 'responsibleUserId', active_context.responsible_user_id,
+      'supportSession', active_context.support_session)
     from run_identity_contexts active_context
     where active_context.id = "heartbeat_runs"."active_identity_context_id"
       and active_context.run_id = "heartbeat_runs"."id")`,
@@ -781,23 +848,26 @@ type RequestRunIdentityRow = Pick<FullIdentityRun, "status" | "activeIdentityCon
   issueId?: string | null;
   taskContext?: Record<string, unknown> | null;
   pendingIdentityContext?: boolean | null;
-  identityContext?: { id: string; responsibleUserId: string | null } | null;
+  identityContext?: { id: string; responsibleUserId: string | null; supportSession?: boolean } | null;
 };
 
 export async function resolveRequestRunIdentity(
   db: Db,
   input: { companyId: string; runId: string; agentId: string },
   run: RequestRunIdentityRow,
-): Promise<{ activeIdentityContextId: string | null; responsibleUserId: string | null }> {
+): Promise<{ activeIdentityContextId: string | null; responsibleUserId: string | null; supportSession: boolean }> {
   if (!run.activeIdentityContextId || run.status !== "running") {
-    return { activeIdentityContextId: run.activeIdentityContextId, responsibleUserId: run.responsibleUserId };
+    return { activeIdentityContextId: run.activeIdentityContextId, responsibleUserId: run.responsibleUserId,
+      supportSession: run.identityContext?.supportSession === true };
   }
   if (run.pendingIdentityContext) {
     const captured = await captureRunIdentity(db, input, { readScope: "request_authentication" });
-    return { activeIdentityContextId: captured.context?.id ?? null, responsibleUserId: captured.context?.responsibleUserId ?? null };
+    return { activeIdentityContextId: captured.context?.id ?? null, responsibleUserId: captured.context?.responsibleUserId ?? null,
+      supportSession: captured.context?.supportSession === true };
   }
   assertRunTaskIdentity({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: run.taskContext });
-  return { activeIdentityContextId: run.identityContext?.id ?? null, responsibleUserId: run.identityContext?.responsibleUserId ?? null };
+  return { activeIdentityContextId: run.identityContext?.id ?? null, responsibleUserId: run.identityContext?.responsibleUserId ?? null,
+    supportSession: run.identityContext?.supportSession === true };
 }
 
 export async function listRunIdentityContexts(

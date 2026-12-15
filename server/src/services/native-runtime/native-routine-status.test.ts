@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, pluginManagedResources, plugins, routineRuns, routines, statusDecisionEffects, statusDecisions, workAssessments } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, pluginManagedResources, plugins, routineRuns, runIdentityContexts, routines, statusDecisionEffects, statusDecisions, workAssessments } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { routineService } from "../routines.js";
@@ -96,6 +96,19 @@ if (!support.supported) console.warn(`Skipping native routine status tests: ${su
     await db.update(agents).set({ permissions: {} }).where(eq(agents.id, reviewer));
     await expect(requestReview()).rejects.toMatchObject({ status: 403,
       details: expect.objectContaining({ permission: "canReceiveAssignmentsFromAgents" }) });
+  });
+  it.each([true, false])("wakes the parent with the origin of the run that finished its child (support session: %s)", async support => {
+    const f = await seed(), parentId = randomUUID(), parentAgentId = randomUUID();
+    await db.insert(agents).values({ id: parentAgentId, companyId, name: "Parent", adapterType: "process", status: "active" });
+    await db.insert(issues).values({ id: parentId, companyId, title: "Parent task", status: "in_progress", assigneeAgentId: parentAgentId });
+    await db.update(issues).set({ parentId }).where(eq(issues.id, f.issueId));
+    const [identity] = await db.insert(runIdentityContexts).values({ companyId, runId: f.runId, revision: 1, cause: "dispatch", correlationId: "dispatch",
+      acceptedAt: new Date(), supportSession: support }).returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: identity!.id }).where(eq(heartbeatRuns.id, f.runId));
+    await commit(f, "done");
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, parentAgentId));
+    expect(wake).toMatchObject({ reason: "issue_children_completed" });
+    expect((wake!.payload!._paperclipWakeContext as Record<string, unknown>).supportSession).toBe(support ? true : undefined);
   });
   it.each([false, true])("commits child completion while permanently refusing its protected parent report (dependency: %s)", async dependency => {
     const f = await seed(), parentId = randomUUID(), parentAgentId = randomUUID();

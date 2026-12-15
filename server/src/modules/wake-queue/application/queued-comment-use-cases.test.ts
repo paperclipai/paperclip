@@ -7,6 +7,7 @@ import {
   QueuedCommentMutationError,
   QueuedCommentMutationForbiddenError,
 } from "./queued-comment-use-cases.js";
+import { createAutomaticGoalCommentSteering } from "./automatic-goal-comment-steering.js";
 import type {
   LockedQueuedCommentState,
   QueuedCommentActivityPublication,
@@ -487,5 +488,34 @@ describe("discardQueuedComment", () => {
         now: new Date(),
       }),
     ).rejects.toMatchObject({ code: "queued_comment_already_dispatching" });
+  });
+});
+
+describe("automatic goal steering", () => {
+  it.each([true, false])("steers a live run only with a comment of its own origin (shared: %s)", async (shared) => {
+    const queueCommand = vi.fn(() => ({ runId: "run-1", completion: Promise.resolve() }));
+    const sharesOrigin = vi.fn(async () => shared);
+    const steer = createAutomaticGoalCommentSteering({ queueCommand, sharesOrigin, reportCommandFailure: vi.fn(),
+      readGoal: async () => ({ goal: { status: "active" }, workingNow: true }), liveRunId: () => "run-1" });
+    expect(await steer({ id: "task", companyId: "company", assigneeAgentId: "agent", externalConversationState: null } as never,
+      { actorType: "user", actorId: "owner" }, { id: "comment", body: "Use blue" })).toBe(shared);
+    expect(sharesOrigin).toHaveBeenCalledWith("company", "run-1");
+    expect(queueCommand).toHaveBeenCalledTimes(shared ? 1 : 0);
+  });
+
+  it("leaves the comment to its own wake when another run takes over after the check", async () => {
+    let live = "support-run";
+    const delivered: string[] = [];
+    const steer = createAutomaticGoalCommentSteering({ reportCommandFailure: vi.fn(), liveRunId: () => live,
+      readGoal: async () => ({ goal: { status: "active" }, workingNow: true }),
+      sharesOrigin: async (_companyId, runId) => { live = "owner-run"; return runId === "support-run"; },
+      queueCommand: ({ runId, payload }) => {
+        if (runId !== live) return null;
+        delivered.push(payload.text);
+        return { runId, completion: Promise.resolve() };
+      } });
+    expect(await steer({ id: "task", companyId: "company", assigneeAgentId: "agent", externalConversationState: null } as never,
+      { actorType: "user", actorId: "owner" }, { id: "comment", body: "Copy the mail here" })).toBe(false);
+    expect(delivered).toEqual([]);
   });
 });

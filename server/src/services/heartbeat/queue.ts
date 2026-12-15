@@ -110,6 +110,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { originMarker, originOf, runInOriginScope } from "@paperclipai/db/work-origin";
 import {
   agents,
   agentWakeupRequests,
@@ -193,7 +194,7 @@ import { shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict, wakeOriginsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
@@ -2576,7 +2577,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   function requestQueuedDispatch(agentId: string, request: QueuedDispatchRequest) {
-    return dispatchForAgent<QueuedDispatchRequest, Array<typeof heartbeatRuns.$inferSelect>>(agentId, {
+    // A pass starts every queued run of the agent, so it never inherits the
+    // support session whose request happened to trigger it.
+    return runInOriginScope("ordinary", () => dispatchForAgent<QueuedDispatchRequest, Array<typeof heartbeatRuns.$inferSelect>>(agentId, {
       request,
       idle: [],
       merge: (current, next) => ({
@@ -2592,7 +2595,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         activeRunExecutionPromises.add(tracked);
         void tracked.finally(() => activeRunExecutionPromises.delete(tracked));
       },
-    });
+    }));
   }
 
   async function runQueuedDispatchPass(agentId: string, { attachSetupRequest, retryRefused, triedRunIds }: QueuedDispatchRequest,
@@ -2814,6 +2817,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const triggerDetail = opts.triggerDetail ?? null;
     const contextSnapshot: Record<string, unknown> = {
       ...(opts.contextSnapshot ?? {}),
+      ...originMarker(),
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
@@ -2903,6 +2907,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
+      Object.assign(enrichedContextSnapshot, originMarker(originOf(receipt.payload)));
     }
 
 
@@ -2975,6 +2980,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           (failed.nativeIssueId ?? readNonEmptyString(failed.contextSnapshot?.issueId)) !== issueId) {
         throw conflict("The selected failed run cannot be retried for this task.");
       }
+      Object.assign(enrichedContextSnapshot, originMarker(originOf(failed.contextSnapshot)));
       if (!activeRunExecutions.has(failed.id) && !adapterExecutionControls.has(failed.id)) {
         await sweepPendingCleanupLeases({ explicitRetry: {
           companyId: failed.companyId, runId: failed.id, actorId: opts.requestedByActorId,
@@ -4956,6 +4962,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             let pendingFollowUps: typeof agentWakeupRequests.$inferSelect[] = [];
             if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse"].includes(String(followUpProvider))
                 && bindingId && activeExecutionRun.agentId === agentId && issue.assigneeAgentId === agentId
+                && !wakeOriginsConflict(activeExecutionRun.contextSnapshot, enrichedContextSnapshot)
                 && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false
                 && enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !opts.manualUserWake
                 && !enrichedContextSnapshot.interactionId && !payload?.interactionId && !receiptRequest) {
@@ -4972,7 +4979,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"),
                 eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, issue.id),
               )).for("update");
-              if (currentRun) followUp = await withExternalAdmissionGuard(tx, agent.companyId, agentId,
+              if (currentRun && !wakeOriginsConflict(currentRun.contextSnapshot, enrichedContextSnapshot)) followUp = await withExternalAdmissionGuard(tx, agent.companyId, agentId,
                 () => (museFollowUp ? publishActiveMuseComment : publishActiveDotComment)(tx as unknown as Db, {
                   companyId: agent.companyId, agentId, bindingId, runId: currentRun.id,
                   issueId: issue.id, commentId: wakeCommentId,
@@ -5402,7 +5409,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // conversation's reply into it; that reply queues its own run instead.
     const coalescedTargetRun = rawCoalescedTarget &&
       (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
-        wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
+        wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot) ||
+        wakeOriginsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot, opts.requestedByActorType === "user"))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
 

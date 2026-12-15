@@ -1,3 +1,4 @@
+import { inSupportSessionScope, originOf, runInOriginScope, savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import { randomUUID } from "node:crypto";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
@@ -894,6 +895,7 @@ async function resolveInteractionOnIssue(
         status: nextStatus,
         result: resultWithComment,
         resolvedByAgentId: actor.agentId ?? null,
+        supportSession: inSupportSessionScope(),
         resolvedByUserId: actor.agentId ? null : (actor.userId ?? null),
         resolvedAt: now,
         updatedAt: now,
@@ -1004,6 +1006,7 @@ async function resolveInteractionOnIssue(
           .update(issues)
           .set({
             status: "todo",
+            ...savedInstructionOrigin(actor.agentId ? null : actor.userId),
             updatedAt: now,
           })
           .where(eq(issues.id, issue.id));
@@ -1449,6 +1452,7 @@ export async function cancelSchedule(
 }
 
 export interface ScheduledPostWakeup {
+  supportSession: boolean;
   companyId: string;
   issueId: string;
   assigneeAgentId: string;
@@ -1570,6 +1574,7 @@ export function createScheduledBoardPostsWorker(
                   body: row.message,
                   kvLabels: row.kvLabels ?? {},
                   schemaBlocks: row.schemaBlocks ?? [],
+                  supportSession: row.supportSession,
                   authorType: row.authorAgentId
                     ? "agent"
                     : row.authorUserId
@@ -1611,6 +1616,7 @@ export function createScheduledBoardPostsWorker(
                   issueId: issue.id,
                   assigneeAgentId: issue.assigneeAgentId,
                   scheduleId: row.id,
+                  supportSession: row.supportSession,
                   commentId: comment!.id,
                   authorType: row.authorAgentId
                     ? "agent"
@@ -1697,6 +1703,7 @@ export function createScheduledBoardPostsWorker(
                     ? null
                     : (row.authorUserId ?? null),
                   createdByProfile: row.authorProfile ?? null,
+                  supportSession: row.supportSession,
                   originKind: "scheduled_post",
                   originId: row.id,
                 })
@@ -1813,35 +1820,37 @@ export function createScheduledBoardPostsWorker(
 
       for (const wake of committed.wakeups) {
         try {
-          if (opts.onWakeAssignee) {
-            await opts.onWakeAssignee(wake);
-          } else if (heartbeat) {
-            await heartbeat.wakeup(wake.assigneeAgentId, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: "scheduled_monitor",
-              payload: {
-                issueId: wake.issueId,
-                scheduleId: wake.scheduleId,
-                commentId: wake.commentId,
-                mutation: "schedule",
-              },
-              idempotencyKey: `schedule:${wake.scheduleId}:${wake.commentId}`,
-              requestedByActorType: wake.authorType,
-              requestedByActorId:
-                wake.authorType === "agent"
-                  ? wake.authorAgentId ?? "unknown-agent"
-                  : wake.authorType === "user"
-                    ? wake.authorUserId ?? "board"
-                    : "scheduler",
-              contextSnapshot: {
-                issueId: wake.issueId,
-                taskId: wake.issueId,
-                scheduleId: wake.scheduleId,
-                wakeReason: "scheduled_monitor",
-              },
-            });
-          }
+          await runInOriginScope(originOf(wake), async () => {
+            if (opts.onWakeAssignee) {
+              await opts.onWakeAssignee(wake);
+            } else if (heartbeat) {
+              await heartbeat.wakeup(wake.assigneeAgentId, {
+                source: "automation",
+                triggerDetail: "system",
+                reason: "scheduled_monitor",
+                payload: {
+                  issueId: wake.issueId,
+                  scheduleId: wake.scheduleId,
+                  commentId: wake.commentId,
+                  mutation: "schedule",
+                },
+                idempotencyKey: `schedule:${wake.scheduleId}:${wake.commentId}`,
+                requestedByActorType: wake.authorType,
+                requestedByActorId:
+                  wake.authorType === "agent"
+                    ? wake.authorAgentId ?? "unknown-agent"
+                    : wake.authorType === "user"
+                      ? wake.authorUserId ?? "board"
+                      : "scheduler",
+                contextSnapshot: {
+                  issueId: wake.issueId,
+                  taskId: wake.issueId,
+                  scheduleId: wake.scheduleId,
+                  wakeReason: "scheduled_monitor",
+                },
+              });
+            }
+          });
         } catch (err) {
           logger.warn(
             { err, scheduleId: wake.scheduleId, issueId: wake.issueId },

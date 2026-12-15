@@ -11,6 +11,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
@@ -74,7 +75,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       await notifyStatusCardIssueChange(tx, companyId);
       const updated = await tx
         .update(issueComments)
-        .set({ body, updatedAt })
+        .set({ body, updatedAt, supportSession: inSupportSessionScope() })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);

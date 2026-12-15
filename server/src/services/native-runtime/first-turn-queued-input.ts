@@ -1,3 +1,4 @@
+import { originOf, type WorkOrigin } from "@paperclipai/db/work-origin";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
@@ -178,8 +179,10 @@ export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): 
  * prompt carries text only; a message with files keeps its own delivery, which
  * stages those files for the turn that reads it.
  */
-function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string }) {
+function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string; origin: WorkOrigin }) {
   return and(
+    // A support session writes as the same person, but never joins their run.
+    eq(issueComments.supportSession, input.origin === "support_session"),
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     eq(issueComments.authorUserId, input.responsibleUserId),
     isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
@@ -189,7 +192,7 @@ function firstTurnEligibleComment(input: { companyId: string; issueId: string; r
 
 async function readQueuedMessages(
   tx: Db,
-  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean },
+  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; origin: WorkOrigin; commentIds: string[]; excludeDelivered: boolean },
 ): Promise<QueuedMessage[]> {
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
@@ -240,10 +243,11 @@ export async function claimFirstTurnQueuedInput(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
+    const origin = originOf(run.contextSnapshot);
     const receipt = readFirstTurnQueuedInputReceipt(run);
     // A restart before the provider accepted the turn repeats the sealed input.
     if (receipt) {
-      return render(await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
+      return render(await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId, origin,
         commentIds: receipt.commentIds, excludeDelivered: false }));
     }
     // Only the run that holds the task takes its queue. Conversations keep
@@ -252,7 +256,7 @@ export async function claimFirstTurnQueuedInput(
     const joining = !issue || issue.conversationAgentId || issue.executionRunId !== run.id || isAntigravitySwarmRun(run)
       ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run));
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
-    const taken = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
+    const taken = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId, origin,
       commentIds, excludeDelivered: true });
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
@@ -358,6 +362,7 @@ export async function firstTurnQueuedCommentIds(
     runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
+    supportSession: sql<unknown>`${heartbeatRuns.contextSnapshot}->'supportSession'`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId,
   }).from(heartbeatRuns)
@@ -377,7 +382,8 @@ export async function firstTurnQueuedCommentIds(
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
   const eligible = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     inArray(issueComments.id, wakeIds),
-    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId })));
+    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId,
+      origin: originOf(row) })));
   const ids = new Set(eligible.map(row => row.id));
   return wakeIds.filter(id => ids.has(id));
 }
@@ -389,12 +395,12 @@ export async function firstTurnQueuedCommentIds(
  */
 export async function firstTurnTakesAllQueuedComments(
   tx: Pick<Db, "select">,
-  input: { companyId: string; issueId: string; responsibleUserId: string | null; commentIds: string[] },
+  input: { companyId: string; issueId: string; responsibleUserId: string | null; run: { contextSnapshot?: unknown }; commentIds: string[] },
 ): Promise<boolean> {
   if (input.commentIds.length === 0 || !input.responsibleUserId) return false;
   const rows = await tx.select({
     id: issueComments.id,
-    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId })}), false)`,
+    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, origin: originOf(input.run.contextSnapshot) })}), false)`,
   }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     inArray(issueComments.id, input.commentIds), isNull(issueComments.deletedAt)));
   return rows.length > 0 && rows.every(row => row.eligible === true);

@@ -1,5 +1,6 @@
+import { markSupportSessionScope } from "@paperclipai/db/work-origin";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
-import { googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
+import { googleConnectionIdsAmong, runMayUseConnection, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportRunGoogleDataRestricted, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
   AwsMcpCredentialError,
   isAwsMcpConnection,
@@ -488,6 +489,8 @@ export interface ToolGatewaySession {
   responsibleUserId?: string | null;
   /** Captured by the controller for this request, never accepted from tool arguments. */
   identityContextId?: string | null;
+  /** The captured identity's support-session origin; undefined when none was captured. */
+  supportSession?: boolean;
   /** Set only after verifying the signed approved action. */
   approvedSlackInvocationId?: string;
   /** Set only after the signed review is verified. */
@@ -1501,7 +1504,7 @@ interface ToolDiscoveryScope {
   runId: string;
   agentChecked: Map<string, Promise<void>>;
   runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
-  capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
+  capturedIdentity: Map<string, Promise<{ identityContextId?: string; supportSession?: boolean; responsibleUserId?: string | null } | null>>;
   guestBotConnection: Map<string, Promise<string | null>>;
   connectedMcpTools: Map<string, Promise<ToolGatewayDescriptor[]>>;
   connectionTools: Map<string, Promise<ToolGatewayDescriptor[]>>;
@@ -3033,6 +3036,7 @@ export function createToolGatewayService(
         }, { readScope: "identity" });
         return {
           identityContextId: captured.context?.id,
+          supportSession: captured.context?.supportSession,
           responsibleUserId:
             captured.context?.cause === "company_default"
               ? null
@@ -3040,6 +3044,8 @@ export function createToolGatewayService(
         };
       },
     );
+    // A cached identity must mark the scope of each caller too.
+    if (overlay?.supportSession) markSupportSessionScope();
     return overlay ? { ...session, ...overlay } : session;
   }
 
@@ -4119,7 +4125,8 @@ export function createToolGatewayService(
           if (googleWorkspaceConnections.length) {
             const scopesByConnectionId = new Map(await Promise.all(googleWorkspaceConnections.map(async (connection) => {
               let scopes: string[] = [];
-              try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrant(session, connection, false)); }
+              // Support work still lists these tools, so a call answers why it is refused.
+              try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrantForSession(session, connection, false)); }
               catch { /* Missing identity or consent never contributes tools. */ }
               return [connection.id, scopes] as const;
             })));
@@ -5729,11 +5736,17 @@ export function createToolGatewayService(
     return result;
   }
 
+  async function assertRunMayUseConnection(session: ToolGatewaySession, connection: typeof toolConnections.$inferSelect) {
+    if (await runMayUseConnection(db, session, connection)) return;
+    throw new ToolGatewayHttpError(403, supportRunGoogleDataRestricted().message, SUPPORT_SESSION_GOOGLE_DATA_CODE);
+  }
+
   async function resolveConnectionGrant(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     allowInteraction = true,
   ): Promise<typeof connectionGrants.$inferSelect> {
+    await assertRunMayUseConnection(session, connection);
     const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction);
     if (session.createdByUserId && grant.subjectUserId && grant.subjectUserId !== session.createdByUserId) {
       throw new ToolGatewayHttpError(
@@ -13875,6 +13888,7 @@ export function createToolGatewayService(
               "identity_context_unavailable",
             );
           session.identityContextId = origin.id;
+          session.supportSession ||= origin.supportSession;
           session.responsibleUserId =
             origin.cause === "company_default"
               ? null

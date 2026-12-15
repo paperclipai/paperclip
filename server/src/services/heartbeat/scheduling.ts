@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { originMarker, originOf } from "@paperclipai/db/work-origin";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -1249,6 +1250,7 @@ export function createHeartbeatScheduling(
         id: agentSessionGoalActions.id,
         requestId: agentSessionGoalActions.requestId,
         payload: agentSessionGoalActions.payloadJson,
+        result: agentSessionGoalActions.resultJson,
         companyId: agentTaskSessions.companyId,
         agentId: agentTaskSessions.agentId,
         adapterType: agentTaskSessions.adapterType,
@@ -1345,6 +1347,7 @@ export function createHeartbeatScheduling(
           goalControlRequestId: action.requestId,
           runnerGoalControl: control,
           skipIssueComment: true,
+          ...originMarker(originOf(action.result)),
         },
       });
       if (run) enqueued += 1;

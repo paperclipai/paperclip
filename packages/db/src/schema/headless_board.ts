@@ -14,6 +14,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import { inSupportSessionScope } from "../work-origin.js";
 import { agents } from "./agents.js";
 import { channels } from "./channels.js";
 import { companies } from "./companies.js";
@@ -92,6 +93,8 @@ export const scheduledBoardPosts = pgTable(
     intervalMs: bigint("interval_ms", { mode: "number" }),
     untilAt: timestamp("until_at", { withTimezone: true }),
     nextRunAt: timestamp("next_run_at", { withTimezone: true }).notNull(),
+    /** Scheduled from a Paperclip support session, so every post it makes is support work. */
+    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope),
     lastRunAt: timestamp("last_run_at", { withTimezone: true }),
     runCount: integer("run_count").notNull().default(0),
     status: text("status")

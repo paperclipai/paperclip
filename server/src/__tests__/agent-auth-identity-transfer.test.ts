@@ -1,14 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentApiKeys, agents, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { captureRunIdentity, initializeRunIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -89,6 +90,30 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(revoked.body.code).toBe("agent_run_cancelled");
     const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     expect(stored).toMatchObject(fixture.payloads);
+  });
+
+  it.each([true, false])("carries a run's support-session origin (%s) into everything its agent requests", async (supportSession) => {
+    const { companyId, agentId, issueId } = await seed();
+    const runId = randomUUID(), key = `pcp_${randomUUID()}`;
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "owner", membershipRole: "owner", status: "active" });
+    await db.insert(agentApiKeys).values({ companyId, agentId, name: "Key", keyHash: createHash("sha256").update(key).digest("hex"), responsibleUserId: "owner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running",
+      contextSnapshot: { issueId, ...(supportSession ? { supportSession } : {}) } });
+    await initializeRunIdentity(db, { companyId, runId, issueId, messageIds: [], responsibleUserId: "owner", cause: "instruction" });
+    const app = express();
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.get("/origin", async (req, res) => {
+      await Promise.resolve();
+      res.json({ source: req.actor.source, actor: req.actor.supportSession ?? false, scope: inSupportSessionScope() });
+    });
+    app.use(errorHandler);
+    const token = createLocalAgentJwt(agentId, companyId, "codex_local", runId, "owner")!;
+    const byRunToken = await request(app).get("/origin").set("Authorization", `Bearer ${token}`);
+    expect(byRunToken.body).toEqual({ source: "agent_jwt", actor: supportSession, scope: supportSession });
+    const byKey = await request(app).get("/origin").set("Authorization", `Bearer ${key}`).set("X-Paperclip-Run-Id", runId);
+    expect(byKey.body).toEqual({ source: "agent_key", actor: supportSession, scope: supportSession });
+    const withoutRun = await request(app).get("/origin").set("Authorization", `Bearer ${key}`);
+    expect(withoutRun.body).toEqual({ source: "agent_key", actor: false, scope: false });
   });
 
   it.each(["company", "agent", "missing", "finished"] as const)("rejects %s run identity for the compact scope", async (fault) => {

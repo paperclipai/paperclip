@@ -18,6 +18,7 @@ import { projects } from "./projects.js";
 import { goals } from "./goals.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { folders } from "./folders.js";
+import { inSupportSessionScope } from "../work-origin.js";
 import type { RoutineEnvConfig, RoutineRevisionSnapshotV1, RoutineVariable, RoutineWebhookDelivery } from "@paperclipai/shared";
 
 export const routines = pgTable(
@@ -49,6 +50,8 @@ export const routines = pgTable(
     responsibleUserId: text("responsible_user_id"),
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     updatedByUserId: text("updated_by_user_id"),
+    /** Still directed by something a Paperclip support session wrote, so its runs are support work. */
+    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope),
     lastTriggeredAt: timestamp("last_triggered_at", { withTimezone: true }),
     lastEnqueuedAt: timestamp("last_enqueued_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -75,6 +78,8 @@ export const routineRevisions = pgTable(
     description: text("description"),
     snapshot: jsonb("snapshot").$type<RoutineRevisionSnapshotV1>().notNull(),
     changeSummary: text("change_summary"),
+    /** What a Paperclip support session wrote in this version and nobody has replaced since. */
+    supportSessionParts: jsonb("support_session_parts").$type<string[]>().notNull().default([]),
     restoredFromRevisionId: uuid("restored_from_revision_id").references(
       (): AnyPgColumn => routineRevisions.id,
       { onDelete: "set null" },

@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import type { ActorInfo } from "../types.js";
 import { and, eq } from "drizzle-orm";
@@ -182,6 +183,7 @@ async function rejectPendingOAuthInteraction(
             reason:
               "Authorization was declined or cancelled in the provider's window",
           },
+          supportSession: inSupportSessionScope(),
           resolvedByUserId: actor?.actorType === "user" ? actor.actorId : null,
           resolvedAt: now,
           updatedAt: now,

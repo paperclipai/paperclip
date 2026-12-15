@@ -1,3 +1,4 @@
+import { inSupportSessionScope, runInOriginScope } from "@paperclipai/db/work-origin";
 import { withPluginWorkspaceReplay } from "../services/plugin-workspace-replay-context.js";
 import { currentPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import path from "node:path";
@@ -308,6 +309,28 @@ describe("plugin-worker-manager stderr failure context", () => {
       process.off("unhandledRejection", unhandledRejection);
       await handle.stop().catch(() => undefined);
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("gives each host call the origin of the caller it serves, at the same time", async () => {
+    const origins: Array<[string, boolean]> = [];
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: { "companies.get": (async (params: { companyId: string }) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        origins.push([params.companyId, inSupportSessionScope()]);
+      }) as never },
+    });
+    const call = (companyId: string) => handle.call("resourceLifecycle", { companyId, resourceType: "agent", resourceId: "agent",
+      params: { mode: "echo", requestedCompanyId: companyId } } as never);
+    try {
+      // The worker starts inside a support session and then serves everyone.
+      await runInOriginScope("support_session", () => handle.start());
+      await Promise.all([runInOriginScope("support_session", () => call("support")), runInOriginScope("ordinary", () => call("owner"))]);
+      expect(Object.fromEntries(origins)).toEqual({ support: true, owner: false });
+    } finally {
+      await handle.stop();
     }
   });
 

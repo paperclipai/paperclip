@@ -381,6 +381,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { markSupportSessionScope, runInOriginScope } from "@paperclipai/db/work-origin";
 import {
   CHAT_PROVIDERS,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
@@ -1982,7 +1983,8 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
     } = {},
   ) {
-    return withRunExecutionTiming(runId, () => runInOwnStorageScope(() => executeRunAttempt(runId, runOptions)));
+    return withRunExecutionTiming(runId, () => runInOwnStorageScope(() =>
+      runInOriginScope("ordinary", () => executeRunAttempt(runId, runOptions))));
   }
 
   const { deferRunForProviderLimit } = createProviderLimitWait(db, {
@@ -2743,6 +2745,10 @@ export function heartbeatService(
       // Initialization has persisted the active context, including an explicit
       // absence of identity inherited from an automatic continuation.
       responsibleUserId = identityContext.responsibleUserId;
+      if (identityContext.supportSession) {
+        context.supportSession = true;
+        markSupportSessionScope();
+      }
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
       if (issueId && freshRetryFallback && !externalProvider &&

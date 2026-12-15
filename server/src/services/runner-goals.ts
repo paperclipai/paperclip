@@ -1,3 +1,5 @@
+import { inSupportSessionScope, originMarker, savedInstructionOrigin } from "@paperclipai/db/work-origin";
+import { runOrigin } from "./run-identity.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -353,6 +355,7 @@ export function runnerGoalService(
     companyId: string,
     issueId: string,
     request: RunnerGoalActionRequest,
+    actorUserId?: string | null,
   ): Promise<RunnerGoalActionAccepted> {
     const binding = await readBinding(companyId, issueId, request.agentId);
     if (!binding) throw new RunnerGoalActionError("issue_not_found", "Issue not found.");
@@ -370,6 +373,8 @@ export function runnerGoalService(
       );
     }
 
+    // Pause and clear only stop work. The other actions tell the agent what to do.
+    const directs = request.action !== "pause" && request.action !== "clear";
     const accepted = await db.transaction(async (tx) => {
       await tx.insert(agentTaskSessions).values({
         companyId,
@@ -447,6 +452,11 @@ export function runnerGoalService(
         : request.action === "clear"
           ? null
           : "active";
+      // Recovery can start the goal's run later, from the task alone.
+      const goalOrigin = directs ? savedInstructionOrigin(actorUserId, request.action !== "resume") : {};
+      if (goalOrigin.supportSession !== undefined) {
+        await tx.update(issues).set(goalOrigin).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+      }
       await tx.update(agentTaskSessions).set({
         goalDesiredState: desiredState,
         goalRevision: nextRevision,
@@ -463,7 +473,8 @@ export function runnerGoalService(
         requestId: request.requestId,
         action: request.action,
         payloadJson: request,
-        resultJson: { projection: pendingProjection },
+        // A recovery sweep reads the marker when it starts this action later.
+        resultJson: { projection: pendingProjection, ...(directs ? originMarker() : {}) },
       }).returning();
       return {
         repeated: false,
@@ -499,21 +510,20 @@ export function runnerGoalService(
       // projection proves a run is currently active; otherwise the outbox
       // resumes the provider session through the goal_control heartbeat.
       const hasActiveRun = typeof originalProjection?.activeRunId === "string";
-      const adapterControl = hasActiveRun
-        ? dispatchLiveControl({
-            companyId,
-            issueId,
-            agentId: request.agentId,
-          }, request)
-        : null;
+      // A support session directs only support work. It never reaches a person's
+      // live run, and the delivery names the run that was checked, because
+      // another run can take over in between. Otherwise its goal gets its own run.
+      const onlyRunId = hasActiveRun && directs && inSupportSessionScope() ? originalProjection.activeRunId! : undefined;
+      const reachesLiveRun = hasActiveRun
+        && (onlyRunId === undefined || await runOrigin(db, { companyId, runId: onlyRunId }) === "support_session");
+      const target = { companyId, issueId, agentId: request.agentId, ...(onlyRunId === undefined ? {} : { runId: onlyRunId }) };
+      const adapterControl = reachesLiveRun ? dispatchLiveControl(target, request) : null;
       if (adapterControl) {
         live = true;
         liveCompletions.push(adapterControl.completion);
-      } else if (hasActiveRun) {
+      } else if (reachesLiveRun) {
         const queuedCommands = commands.map((command, index) => queueLiveCommand({
-          companyId,
-          issueId,
-          agentId: request.agentId,
+          ...target,
           type: command.type,
           payload: command.payload,
           commandId: `goal_${request.requestId}_${index + 1}`,

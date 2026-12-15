@@ -22,6 +22,7 @@ import { heartbeatRuns } from "./heartbeat_runs.js";
 import { projectWorkspaces } from "./project_workspaces.js";
 import { executionWorkspaces } from "./execution_workspaces.js";
 import { channels } from "./channels.js";
+import { inSupportSessionScope } from "../work-origin.js";
 import type { IssueReviewPolicy, IssueScope, IssueUnblockDescriptor, SchemaBlock, SourceTrustMetadata, TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "@paperclipai/shared";
 
 export const issues = pgTable(
@@ -85,6 +86,8 @@ export const issues = pgTable(
     originIssueId: uuid("origin_issue_id").references((): AnyPgColumn => issues.id, { onDelete: "set null" }),
     originIdentityContextId: uuid("origin_identity_context_id"),
     continuationIdentityContextId: uuid("continuation_identity_context_id"),
+    /** The task's latest instruction came from a Paperclip support session; work that continues without a new one inherits it. */
+    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope),
     originFingerprint: text("origin_fingerprint").notNull().default("default"),
     requestDepth: integer("request_depth").notNull().default(0),
     billingCode: text("billing_code"),

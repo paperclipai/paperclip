@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
@@ -1318,6 +1319,7 @@ async function supersedeOnboardingTaskQuestionsMovedToChat(
       status: "expired",
       result: buildSupersededByNewerInteractionResult(input.replacementInteractionId),
       resolvedByAgentId: input.agentId,
+      supportSession: inSupportSessionScope(),
       resolvedByUserId: input.actor.userId ?? null,
       resolvedAt: now,
       updatedAt: now,
@@ -2422,6 +2424,7 @@ async function expireStaleRequestConfirmationTarget(
         },
         resolvedByAgentId: args.actor.agentId ?? null,
         resolvedByRunId: args.actor.runId ?? null,
+        supportSession: inSupportSessionScope(),
         resolvedByUserId: args.actor.userId ?? null,
         resolvedAt: now,
         updatedAt: now,
@@ -3055,6 +3058,7 @@ export function issueThreadInteractionService(
           },
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
+          supportSession: inSupportSessionScope(),
           resolvedByUserId: args.actor.userId ?? null,
           resolvedAt: now,
           updatedAt: now,
@@ -3419,6 +3423,7 @@ export function issueThreadInteractionService(
           },
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
+          supportSession: inSupportSessionScope(),
           resolvedByUserId: args.actor.userId ?? null,
           resolvedAt: now,
           updatedAt: now,
@@ -3792,6 +3797,7 @@ export function issueThreadInteractionService(
         .set({
           status,
           result,
+          supportSession: inSupportSessionScope(),
           resolvedByUserId: actor.userId,
           resolvedAt,
           updatedAt: resolvedAt,
@@ -3962,10 +3968,11 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set(stranded
-            ? { result, resolvedByUserId: actor.userId ?? null, updatedAt: claimedAt }
+            ? { result, supportSession: inSupportSessionScope(), resolvedByUserId: actor.userId ?? null, updatedAt: claimedAt }
             : {
               status: outcome === "accepted" ? "accepted" : "rejected",
               result,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: actor.userId ?? null,
               resolvedByAgentId: null,
               resolvedAt: claimedAt,
@@ -4124,7 +4131,7 @@ export function issueThreadInteractionService(
     ) => {
       await db
         .update(issueThreadInteractions)
-        .set({ status: "pending", result: null, resolvedByUserId: null, resolvedAt: null, updatedAt: now() })
+        .set({ status: "pending", result: null, supportSession: inSupportSessionScope(), resolvedByUserId: null, resolvedAt: null, updatedAt: now() })
         .where(and(
           eq(issueThreadInteractions.id, interactionId),
           eq(issueThreadInteractions.companyId, issue.companyId),
@@ -4292,6 +4299,7 @@ export function issueThreadInteractionService(
           .set({
             status: outcome === "accepted" ? "accepted" : "rejected",
             result,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedByAgentId: null,
             resolvedAt,
@@ -4469,6 +4477,7 @@ export function issueThreadInteractionService(
           .set({
             status: outcome === "accepted" ? "accepted" : "rejected",
             result,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedByAgentId: null,
             resolvedAt,
@@ -4642,10 +4651,11 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set(stranded
-            ? { result, resolvedByUserId: actor.userId ?? null, updatedAt: claimedAt }
+            ? { result, supportSession: inSupportSessionScope(), resolvedByUserId: actor.userId ?? null, updatedAt: claimedAt }
             : {
               status: outcome === "accepted" ? "accepted" : "rejected",
               result,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: actor.userId ?? null,
               resolvedByAgentId: null,
               resolvedAt: claimedAt,
@@ -4709,7 +4719,7 @@ export function issueThreadInteractionService(
     ) => {
       await db
         .update(issueThreadInteractions)
-        .set({ status: "pending", result: null, resolvedByUserId: null, resolvedAt: null, updatedAt: now() })
+        .set({ status: "pending", result: null, supportSession: inSupportSessionScope(), resolvedByUserId: null, resolvedAt: null, updatedAt: now() })
         .where(and(
           eq(issueThreadInteractions.id, interactionId),
           eq(issueThreadInteractions.companyId, issue.companyId),
@@ -5195,6 +5205,7 @@ export function issueThreadInteractionService(
               ),
               resolvedByAgentId: null,
               resolvedByRunId: null,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: null,
               resolvedAt: now,
               updatedAt: now,
@@ -5278,6 +5289,7 @@ export function issueThreadInteractionService(
                 replacementInteractionId,
               ),
               resolvedByAgentId: null,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: null,
               resolvedAt: now,
               updatedAt: now,
@@ -5821,6 +5833,7 @@ export function issueThreadInteractionService(
               status: "expired",
               result: supersededResult,
               resolvedByAgentId: actor.agentId,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: actor.userId ?? null,
               resolvedAt: now,
               updatedAt: now,
@@ -6119,6 +6132,7 @@ export function issueThreadInteractionService(
             status: "accepted",
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
@@ -6395,6 +6409,8 @@ export function issueThreadInteractionService(
             result,
             resolvedByAgentId: complete ? (actor.agentId ?? null) : null,
             resolvedByRunId: complete ? (actor.runId ?? null) : null,
+            // Several people can each answer some items. One answer from support marks the card.
+            supportSession: inSupportSessionScope() || (current.result !== null && current.supportSession),
             resolvedByUserId: complete ? (actor.userId ?? null) : null,
             resolvedAt: complete ? now : null,
             updatedAt: now,
@@ -6464,6 +6480,7 @@ export function issueThreadInteractionService(
           },
           resolvedByAgentId: actor.agentId ?? null,
           resolvedByRunId: actor.runId ?? null,
+          supportSession: inSupportSessionScope(),
           resolvedByUserId: actor.userId ?? null,
           resolvedAt: new Date(),
           updatedAt: new Date(),
@@ -6558,6 +6575,7 @@ export function issueThreadInteractionService(
               status: "expired",
               result: buildSupersededByCommentResult(row, comment.id),
               resolvedByAgentId: actor.agentId ?? null,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: actor.userId ?? null,
               resolvedAt: now,
               updatedAt: now,
@@ -6691,6 +6709,7 @@ export function issueThreadInteractionService(
                   comment.id,
                 ),
                 resolvedByAgentId: null,
+                supportSession: inSupportSessionScope(),
                 resolvedByUserId: comment.authorUserId,
                 resolvedAt: now,
                 updatedAt: now,
@@ -6733,6 +6752,7 @@ export function issueThreadInteractionService(
                   comment.id,
                 ),
                 resolvedByAgentId: null,
+                supportSession: inSupportSessionScope(),
                 resolvedByUserId: comment.authorUserId,
                 resolvedAt: now,
                 updatedAt: now,
@@ -6765,6 +6785,7 @@ export function issueThreadInteractionService(
               status: "expired",
               result: buildSupersededByCommentResult(row, comment.id),
               resolvedByAgentId: null,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: comment.authorUserId,
               resolvedAt: now,
               updatedAt: now,
@@ -6795,6 +6816,7 @@ export function issueThreadInteractionService(
                 status: "expired",
                 result: buildSupersededByCommentResult(row, comment.id),
                 resolvedByAgentId: null,
+                supportSession: inSupportSessionScope(),
                 resolvedByUserId: comment.authorUserId,
                 resolvedAt: now,
                 updatedAt: now,
@@ -6886,6 +6908,7 @@ export function issueThreadInteractionService(
                 : interaction.payload,
               result: buildStaleTargetResult(row, target),
               resolvedByAgentId: actor.agentId ?? null,
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: actor.userId ?? null,
               resolvedAt: now,
               updatedAt: now,
@@ -7032,6 +7055,7 @@ export function issueThreadInteractionService(
                 status: "expired",
                 result: buildAdministrativeOutcomeResult(row, "issue_closed"),
                 resolvedByAgentId: actor.agentId ?? null,
+                supportSession: inSupportSessionScope(),
                 resolvedByUserId: actor.userId ?? null,
                 resolvedAt: now,
                 updatedAt: now,
@@ -7164,6 +7188,7 @@ export function issueThreadInteractionService(
             ),
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedAt: now,
             updatedAt: now,
@@ -7294,6 +7319,7 @@ export function issueThreadInteractionService(
             },
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
@@ -7488,6 +7514,7 @@ export function issueThreadInteractionService(
             result: buildSkippedOutcomeResult(current, reason),
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedAt: now,
             updatedAt: now,
@@ -7562,6 +7589,7 @@ export function issueThreadInteractionService(
             },
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: actor.userId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,

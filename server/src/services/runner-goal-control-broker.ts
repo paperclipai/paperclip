@@ -40,11 +40,12 @@ export function registerLiveRunnerGoalController(
 }
 
 export function dispatchLiveRunnerGoalControl(
-  binding: Pick<GoalControllerBinding, "companyId" | "issueId" | "agentId">,
+  /** With `runId`, only that run takes the control. */
+  binding: Pick<GoalControllerBinding, "companyId" | "issueId" | "agentId"> & { runId?: string },
   control: RunnerSessionGoalControlInput,
 ): { runId: string; completion: Promise<void> } | null {
   const registered = registrations.get(bindingKey(binding));
-  if (!registered) return null;
+  if (!registered || (binding.runId !== undefined && registered.runId !== binding.runId)) return null;
   return {
     runId: registered.runId,
     completion: Promise.resolve().then(() => registered.controller.control(control)),

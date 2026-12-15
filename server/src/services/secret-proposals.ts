@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -307,6 +308,7 @@ export function createSecretProposalsService(db: Db) {
             updatedAt: now.toISOString(),
           },
         },
+        supportSession: inSupportSessionScope(),
         resolvedByUserId: input.resolvedByUserId ?? current.resolvedByUserId ?? null,
         resolvedAt: current.resolvedAt ?? now,
         updatedAt: now,

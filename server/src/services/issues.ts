@@ -122,6 +122,7 @@ import {
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import {
   activityLog,
   chatActions,
@@ -3764,7 +3765,7 @@ function resolveIssueLabelsForRow(
   return { kvLabels: unifiedKvLabels, labels: projectedLabels, labelIds };
 }
 
-type IssueListInputRow = Omit<IssueRow, "claimTokenHash"> & {
+type IssueListInputRow = Omit<IssueRow, "claimTokenHash" | "supportSession"> & {
   claimTokenHash?: unknown;
 };
 
@@ -7496,6 +7497,19 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
     order by ira.id
     limit 50
   `;
+}
+
+/**
+ * Who last directed the task. A support session's edit makes later automatic
+ * work support work. A person takes the task back when they start it (assignment
+ * or status) or rewrite its description. A person's title or monitor change
+ * leaves a support session's instructions in place, so it does not.
+ */
+function issueInstructionOrigin(patch: Partial<typeof issues.$inferInsert>, actorUserId?: string | null) {
+  const takesBack = patch.assigneeAgentId !== undefined || patch.status !== undefined || patch.description !== undefined;
+  const directs = takesBack || patch.title !== undefined
+    || patch.executionPolicy !== undefined || patch.monitorNextCheckAt !== undefined;
+  return directs ? savedInstructionOrigin(actorUserId, takesBack) : {};
 }
 
 export function issueService(db: Db) {
@@ -13513,6 +13527,7 @@ export function issueService(db: Db) {
         if (patch.originKind !== undefined || patch.originRunId !== undefined || patch.originId !== undefined) {
           await notifyRoutineExecutionStatus(tx, id);
         }
+        Object.assign(patch, issueInstructionOrigin(patch, actorUserId));
         const updated = await tx
           .update(issues)
           .set(patch)

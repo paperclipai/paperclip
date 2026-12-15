@@ -90,6 +90,7 @@ import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type 
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { enqueueWake } from "./status-decision-committer.js";
+import { runInOriginScope } from "@paperclipai/db/work-origin";
 import type { Db } from "@paperclipai/db";
 import {
   authUsers,
@@ -124,7 +125,7 @@ import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
-import { captureRunIdentity } from "../run-identity.js";
+import { captureRunIdentity, runOrigin } from "../run-identity.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
@@ -719,6 +720,21 @@ export class PaperclipRunnerToolAuthority {
       const variantError = toolInputVariantError(call.tool, call.arguments);
       if (variantError) throw unprocessable(variantError);
     }
+    // The connection that delivers a call can outlive or predate its run, so
+    // each call takes its origin from the run it is bound to.
+    return runInOriginScope(await runOrigin(this.db, this.binding), () => this.#execute(call));
+  }
+
+  async #identityContextId(): Promise<string | null> {
+    const { context } = await captureRunIdentity(this.db, this.binding, { readScope: "identity" });
+    return context?.id ?? null;
+  }
+
+  async #execute(call: {
+    tool: string;
+    callId: string;
+    arguments: unknown;
+  }): Promise<unknown> {
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
@@ -1320,10 +1336,8 @@ export class PaperclipRunnerToolAuthority {
       }
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
-      case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
-      case "create_task": return this.#createTask(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+      case "request_human_input": return this.#requestHumanInput(input, await this.#identityContextId());
+      case "create_task": return this.#createTask(input, await this.#identityContextId());
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);

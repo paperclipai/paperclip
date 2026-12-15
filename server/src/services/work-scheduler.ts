@@ -1,3 +1,5 @@
+import { runInOriginScope } from "@paperclipai/db/work-origin";
+
 interface ScheduledTaskEntry {
   key: string;
   at: number;
@@ -119,7 +121,8 @@ export function createWorkScheduler() {
           if (tasks.get(entry.key) !== entry) continue;
           tasks.delete(entry.key);
           try {
-            entry.run();
+            // A timer armed by one request also serves everyone else's work.
+            runInOriginScope("ordinary", entry.run);
           } catch (error) {
             process.emitWarning(`Scheduled work failed: ${String(error)}`);
           }

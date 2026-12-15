@@ -1,3 +1,4 @@
+import { savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -209,6 +210,7 @@ export async function assignTask(
     const [updated] = await tx
       .update(issues)
       .set({
+        ...savedInstructionOrigin(actor.agentId ? null : actor.userId),
         assigneeAgentId: resolvedAgentId,
         assigneeUserId: null,
         status: nextStatus,
@@ -503,6 +505,7 @@ export async function handoffTask(
     const [updated] = await tx
       .update(issues)
       .set({
+        ...savedInstructionOrigin(actor.agentId ? null : actor.userId),
         status: nextStatus,
         channelId: finalChannel ? finalChannel.id : issue.channelId,
         ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
@@ -874,6 +877,7 @@ export async function reopenTask(
     const [updated] = await tx
       .update(issues)
       .set({
+        ...savedInstructionOrigin(actor.agentId ? null : actor.userId),
         status: targetStatus,
         completedAt: null,
         cancelledAt: null,

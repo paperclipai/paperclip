@@ -1,3 +1,4 @@
+import { originMarker, originOf } from "@paperclipai/db/work-origin";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, budgetPolicies, issueComments, issues, type Db } from "@paperclipai/db";
 import { isAntigravityAgent } from "./antigravity-swarm-refusal.js";
@@ -149,7 +150,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
     // A direct human comment: no agent author and no creating run.
     const human = and(isNotNull(issueComments.authorUserId), isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId));
     const live = await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId,
-      authorAgentId: issueComments.authorAgentId }).from(issueComments).where(and(
+      authorAgentId: issueComments.authorAgentId, supportSession: issueComments.supportSession }).from(issueComments).where(and(
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
       inArray(issueComments.id, input.commentIds), isNull(issueComments.deletedAt),
       resumeIds.length ? or(human, and(inArray(issueComments.id, resumeIds), isNotNull(issueComments.authorAgentId),
@@ -158,10 +159,6 @@ export async function saveUndeliveredUserComments(db: Db, input: {
       issueId: input.issueId, agentId: input.agentId, commentIds: live.map(row => row.id) });
     const remaining = input.commentIds.filter(id => live.some(row => row.id === id) && !delivered.has(id));
     if (remaining.length === 0) return null;
-    const latest = remaining.at(-1)!;
-    const resumingAgentId = live.find(row => row.id === latest)?.authorAgentId ?? null;
-    const agentResume = resumingAgentId !== null && remaining.every(id => live.find(row => row.id === id)?.authorAgentId);
-    const resumeIntent = agentResume ? { resumeIntent: true, followUpRequested: true } : {};
     // A recorded /swarm request keeps its marker, so the receipt's run selects
     // that swarm (services/antigravity-swarm.ts) instead of sending it as
     // ordinary text. A request a later /swarm replaced already counts delivered.
@@ -172,21 +169,32 @@ export async function saveUndeliveredUserComments(db: Db, input: {
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
       inArray(issueComments.id, remaining), recordedSwarmRequestSql(input.companyId, sql`${issueComments}`)))
       .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-    const swarmMarker = swarmRequest ? { antigravitySwarmCommentId: swarmRequest.id } : {};
     await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
     await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
-    const [saved] = await tx.insert(agentWakeupRequests).values({
-      companyId: input.companyId, agentId: input.agentId, source: input.source ?? "automation",
-      triggerDetail: input.triggerDetail ?? "system", reason: "issue_commented", status: "deferred_issue_execution",
-      requestedByActorType: agentResume ? "agent" : "user",
-      requestedByActorId: agentResume ? resumingAgentId : input.requestedByActorId
-        ?? [...remaining].reverse().map(id => live.find(row => row.id === id)?.authorUserId).find(Boolean) ?? null,
-      payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, mutation: "comment", commentId: latest,
-        ...resumeIntent,
-        ...(input.executionWait ? { executionWait: input.executionWait } : {}),
-        [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
-          source: "issue.comment", wakeCommentIds: remaining, wakeCommentId: latest, ...resumeIntent, ...swarmMarker } }, remaining),
-    }).returning({ id: agentWakeupRequests.id });
+    // A support session's comments and everyone else's never share a run.
+    let saved: { id: string } | undefined;
+    for (const origin of ["support_session", "ordinary"] as const) {
+      const ids = remaining.filter(id => originOf(live.find(row => row.id === id)) === origin);
+      if (ids.length === 0) continue;
+      const latest = ids.at(-1)!;
+      const resumingAgentId = live.find(row => row.id === latest)?.authorAgentId ?? null;
+      const agentResume = resumingAgentId !== null && ids.every(id => live.find(row => row.id === id)?.authorAgentId);
+      const resumeIntent = agentResume ? { resumeIntent: true, followUpRequested: true } : {};
+      const swarmMarker = swarmRequest && ids.includes(swarmRequest.id) ? { antigravitySwarmCommentId: swarmRequest.id } : {};
+      [saved] = await tx.insert(agentWakeupRequests).values({
+        companyId: input.companyId, agentId: input.agentId, source: input.source ?? "automation",
+        triggerDetail: input.triggerDetail ?? "system", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedByActorType: agentResume ? "agent" : "user",
+        requestedByActorId: agentResume ? resumingAgentId : input.requestedByActorId
+          ?? [...ids].reverse().map(id => live.find(row => row.id === id)?.authorUserId).find(Boolean) ?? null,
+        payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, mutation: "comment", commentId: latest,
+          ...resumeIntent,
+          ...(input.executionWait ? { executionWait: input.executionWait } : {}),
+          [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
+            source: "issue.comment", wakeCommentIds: ids, wakeCommentId: latest, ...resumeIntent, ...swarmMarker,
+            ...originMarker(origin) } }, ids),
+      }).returning({ id: agentWakeupRequests.id });
+    }
     if (saved && issue.status === "done" && input.reopenAgentClosedDone) {
       const { issueService } = await import("./issues.js");
       const updated = await issueService(tx as unknown as Db).updateForCompany(input.issueId, input.companyId,

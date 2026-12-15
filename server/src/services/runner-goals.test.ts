@@ -9,7 +9,11 @@ import {
   createDb,
   heartbeatRuns,
   issues,
+  runIdentityContexts,
 } from "@paperclipai/db";
+import { originOf, runInOriginScope } from "@paperclipai/db/work-origin";
+import { runOrigin } from "./run-identity.js";
+import { registerLiveRunnerGoalController } from "./runner-goal-control-broker.js";
 
 import {
   getEmbeddedPostgresTestSupport,
@@ -126,6 +130,38 @@ describeEmbeddedPostgres("runner goal service", () => {
       ...binding, adapterType: "paperclip_runner",
     }, requestId, "duplicate_failure")).toBeNull();
     expect((await service.projection(binding.companyId, binding.issueId))?.revision).toBe(failed?.revision);
+  });
+
+  it.each([
+    { name: "the owner changes an owner's run", support: false, live: "ordinary", replaced: false, delivered: true },
+    { name: "a support session changes support work", support: true, live: "support_session", replaced: false, delivered: true },
+    { name: "a support session changes an owner's run", support: true, live: "ordinary", replaced: false, delivered: false },
+    { name: "an owner's run takes over after the check", support: true, live: "support_session", replaced: true, delivered: false },
+  ] as const)("sends a goal change only to a live run it may direct: $name", async ({ support, live, replaced, delivered }) => {
+    const binding = await seed();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: binding.companyId, agentId: binding.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: binding.issueId, contextSnapshot: { issueId: binding.issueId } }).returning();
+    const [identity] = await db.insert(runIdentityContexts).values({ companyId: binding.companyId, runId: run!.id, revision: 1,
+      cause: "dispatch", correlationId: "dispatch", acceptedAt: new Date(), supportSession: live === "support_session" }).returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: identity!.id }).where(eq(heartbeatRuns.id, run!.id));
+    const control = vi.fn(async () => undefined);
+    const release = registerLiveRunnerGoalController({ companyId: binding.companyId, issueId: binding.issueId, agentId: binding.agentId,
+      runId: replaced ? randomUUID() : run!.id }, { control });
+    const enqueueOfflineControl = vi.fn(async () => undefined);
+    const service = runnerGoalService(db, { enqueueOfflineControl });
+    try {
+      await runInOriginScope(support ? "support_session" : "ordinary", () => service.act(binding.companyId, binding.issueId, { requestId: randomUUID(),
+        agentId: binding.agentId, expectedRevision: 0, action: "create", objective: "Summarize the inbox" }));
+      await Promise.resolve();
+    } finally { release(); }
+    expect(control).toHaveBeenCalledTimes(delivered ? 1 : 0);
+    expect(enqueueOfflineControl).toHaveBeenCalledTimes(delivered ? 0 : 1);
+    expect(await runOrigin(db, { companyId: binding.companyId, runId: run!.id })).toBe(live);
+    const [task] = await db.select().from(issues).where(eq(issues.id, binding.issueId));
+    expect(task!.supportSession).toBe(support);
+    // A recovery sweep starts the saved action with the origin of its author.
+    const [action] = await db.select().from(agentSessionGoalActions).where(eq(agentSessionGoalActions.companyId, binding.companyId));
+    expect(originOf(action!.resultJson)).toBe(support ? "support_session" : "ordinary");
   });
 
   it("enforces revisions, correlates acknowledgements, and fences cleared goals", async () => {

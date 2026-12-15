@@ -16,11 +16,14 @@ import {
   plugins,
   projects,
   projectWorkspaces,
+  runIdentityContexts,
 } from "@paperclipai/db";
 import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { environmentService } from "../environments.js";
 import { issueService } from "../issues.js";
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
+import { recordSupportSessionInput } from "../run-identity.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 describe("runner task reassignment", () => {
@@ -64,6 +67,29 @@ describe("runner task reassignment", () => {
     expect(f.enqueueWakeup.mock.calls[0]![1].idempotencyKey).toEqual(f.enqueueWakeup.mock.calls[1]![1].idempotencyKey);
     expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.reassigned")))).toHaveLength(1);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.targetId))).toHaveLength(1);
+  });
+
+  it.each([true, false])("hands work on with the run's current origin (answered by a support session: %s)", async (support) => {
+    const f = await fixture();
+    const [identity] = await db.insert(runIdentityContexts).values({ companyId: f.companyId, runId: f.runId, revision: 1, responsibleUserId: null,
+      cause: "dispatch", correlationId: "dispatch", acceptedAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: identity!.id }).where(eq(heartbeatRuns.id, f.runId));
+    if (support) await recordSupportSessionInput(db, { companyId: f.companyId, runId: f.runId, inputId: randomUUID() });
+    let wakeOrigin: boolean | undefined;
+    f.enqueueWakeup.mockImplementation(async () => { wakeOrigin = inSupportSessionScope(); return { id: randomUUID() }; });
+    await f.authority.execute(f.call);
+    expect(wakeOrigin).toBe(support);
+    // Every native call runs in the same scope, so a document save does too.
+    const saves: boolean[] = [];
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof transaction>) => {
+      saves.push(inSupportSessionScope());
+      return transaction(...args);
+    }) as never);
+    await f.authority.execute({ tool: "write_document", callId: "save", arguments: {
+      idempotencyKey: "save", key: "output", title: "Result", body: "Requested output", baseRevisionId: null } }).finally(() => spy.mockRestore());
+    expect(new Set(saves)).toEqual(new Set([support]));
+    expect((await f.target()).supportSession).toBe(support);
   });
 
   it("records human assignment fields for native creation and reassignment", async () => {

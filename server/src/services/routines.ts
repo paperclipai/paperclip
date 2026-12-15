@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { inSupportSessionScope, originOf, runInOriginScope } from "@paperclipai/db/work-origin";
 import {
   agents,
   activityLog,
@@ -985,6 +986,7 @@ export function routineService(
     options: {
       changeSummary?: string | null;
       restoredFromRevisionId?: string | null;
+      rotatedTriggerId?: string;
     } = {},
   ) {
     const pluginOrigin = currentPluginInteractionOrigin();
@@ -998,7 +1000,7 @@ export function routineService(
       createdByAgentId: actor.agentId ?? null,
       createdByUserId: actor.userId ?? null,
       createdByRunId: actor.runId ?? null,
-    });
+    }, { rotatedTriggerId: options.rotatedTriggerId });
     await upsertRoutineDescriptionDocument(executor, routineForDocument, actor, {
       changeSummary: options.changeSummary ?? null,
     });
@@ -1587,7 +1589,13 @@ export function routineService(
     return value;
   }
 
-  async function dispatchRoutineRun(input: {
+  /** A routine that a support session still directs starts support work, whoever or whatever fires it. */
+  function dispatchRoutineRun(input: Parameters<typeof dispatchRoutineRunInOriginScope>[0]) {
+    return runInOriginScope(inSupportSessionScope() ? "support_session" : originOf(input.routine),
+      () => dispatchRoutineRunInOriginScope(input));
+  }
+
+  async function dispatchRoutineRunInOriginScope(input: {
     routine: typeof routines.$inferSelect;
     trigger: typeof routineTriggers.$inferSelect | null;
     source: "schedule" | "manual" | "api" | "webhook";
@@ -3222,6 +3230,7 @@ export function routineService(
         if (!routine) throw notFound("Routine not found");
         const appended = await appendRoutineRevision(txDb, routine, actor, {
           changeSummary: "Rotated webhook trigger secret",
+          rotatedTriggerId: id,
         });
         return { trigger: updated, revision: appended.revision };
       });

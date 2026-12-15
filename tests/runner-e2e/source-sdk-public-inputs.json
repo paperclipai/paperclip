@@ -762,6 +762,7 @@
     "packages/shared/src/validators/work-product.ts": "0934852449e44d779662def3c37be6cd0d0878ae",
     "packages/shared/src/validators/workspace-file-resource.ts": "7c38ed898337e694daca1f76ff8fa4478f3b27fa",
     "packages/shared/src/validators/workspace-repository.ts": "e753942ce573ad0389a61b27a40a976a31949684",
+    "packages/shared/src/work-origin.ts": "d74b141a15feaa2511d8d85f8ff31a5f68f26f63",
     "packages/shared/src/work-product.test.ts": "0fdfb875549416b2fe9347e3ba625bdc44bd6034",
     "packages/shared/src/workspace-commands.test.ts": "ee609120591e981c679cf50f84ff020ab8c9fde1",
     "packages/shared/src/workspace-commands.ts": "c567b4f8d934dc13f9081cd8ce03656a08471e20",

@@ -73,13 +73,21 @@ export async function runsThatUsedGoogleWorkspace(db: Pick<Db, "select">, compan
   if (runIds.length === 0) return new Set();
   const candidates = sql`(${sql.join(runIds.map((id) => sql`${id}::uuid`), sql`, `)})`;
   const direct = await googleRunIds(db, companyId, candidates);
+  return new Set([...direct, ...await runsSharingGoogleSession(db, companyId, runIds)]);
+}
+
+/** The runs that share a provider session with a run that used Google. `counts` limits which runs make that use. */
+export async function runsSharingGoogleSession(db: Pick<Db, "select">, companyId: string, runIds: string[],
+  counts: (run: SQL) => SQL = () => sql`true`): Promise<Set<string>> {
+  if (runIds.length === 0) return new Set();
+  const candidates = sql`(${sql.join(runIds.map((id) => sql`${id}::uuid`), sql`, `)})`;
   const google = googleConnectionIdsSql();
   const sessions = (alias: string) => sql.raw(`array_remove(array[${alias}.session_id_before, ${alias}.session_id_after], null)`);
-  const sameSession = await db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+  const rows = await db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.id} in ${candidates}`,
-      sql`exists (select 1 from heartbeat_runs g where g.company_id = ${companyId} and g.agent_id = ${heartbeatRuns.agentId}
+      sql`exists (select 1 from heartbeat_runs g where g.company_id = ${companyId} and g.agent_id = ${heartbeatRuns.agentId} and ${counts(sql.raw("g"))}
         and ${sessions("g")} && array_remove(array[${heartbeatRuns.sessionIdBefore}, ${heartbeatRuns.sessionIdAfter}], null)
         and (exists (select 1 from tool_invocations i where i.company_id = ${companyId} and i.run_id = g.id and i.connection_id in ${google})
           or exists (select 1 from tool_call_events ev where ev.company_id = ${companyId} and ev.run_id = g.id and ev.connection_id in ${google})
@@ -89,15 +97,20 @@ export async function runsThatUsedGoogleWorkspace(db: Pick<Db, "select">, compan
               join tool_invocations ti on ti.id = tar.invocation_id
               where ti.connection_id in ${google}))))`,
     ));
-  return new Set([...direct, ...sameSession.map((row) => row.runId)]);
+  return new Set(rows.map((row) => row.runId));
 }
 
-export async function sessionUsedGoogleWorkspace(db: Pick<Db, "select">, input: {
+export async function sessionUsedGoogleWorkspace(...args: Parameters<typeof sessionRunsThatUsedGoogleWorkspace>): Promise<boolean> {
+  return (await sessionRunsThatUsedGoogleWorkspace(...args)).size > 0;
+}
+
+/** The run and every other run of its provider sessions that called Google. */
+export async function sessionRunsThatUsedGoogleWorkspace(db: Pick<Db, "select">, input: {
   companyId: string;
   agentId: string;
   runId: string;
   sessionIds: Array<string | null>;
-}): Promise<boolean> {
+}): Promise<Set<string>> {
   const sessionIds = input.sessionIds.flatMap((id) => id ? [id] : []);
   const sameSession = sessionIds.length > 0
     ? or(inArray(heartbeatRuns.sessionIdBefore, sessionIds), inArray(heartbeatRuns.sessionIdAfter, sessionIds))
@@ -107,7 +120,7 @@ export async function sessionUsedGoogleWorkspace(db: Pick<Db, "select">, input: 
     eq(heartbeatRuns.agentId, input.agentId),
     sameSession ? or(eq(heartbeatRuns.id, input.runId), sameSession) : eq(heartbeatRuns.id, input.runId),
   )})`;
-  return (await googleRunIds(db, input.companyId, runs)).size > 0;
+  return googleRunIds(db, input.companyId, runs);
 }
 
 export async function interactionCarriesGoogleWorkspaceAction(db: Pick<Db, "select">, companyId: string, interactionId: string): Promise<boolean> {

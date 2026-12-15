@@ -1,3 +1,5 @@
+import { originMarker, runInOriginScope } from "@paperclipai/db/work-origin";
+import { runOrigin } from "../run-identity.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
@@ -539,6 +541,7 @@ export async function enqueueWake(input: {
           issueId: input.issueId,
           taskId: input.issueId,
           ...(input.contextSnapshot ?? {}),
+          ...originMarker(),
           wakeReason: input.reason,
           source: "native_status_decision",
           statusDecisionSource: "native_status_decision",
@@ -1729,7 +1732,12 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
-export async function commitNativeStatusDecision(input: {
+/** Every wake a run's decision saves records that run's origin, whichever worker commits it. */
+export async function commitNativeStatusDecision(input: Parameters<typeof commitNativeStatusDecisionInScope>[0]) {
+  return runInOriginScope(await runOrigin(input.db, input), () => commitNativeStatusDecisionInScope(input));
+}
+
+async function commitNativeStatusDecisionInScope(input: {
   db: Db;
   companyId: string;
   issueId: string;

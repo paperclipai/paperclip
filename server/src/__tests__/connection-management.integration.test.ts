@@ -282,6 +282,32 @@ describe("connection management with production default agents", () => {
     expect(await service.describeAgentInstallCapabilities(actor, poolResource, candidateIds.slice(0, 2))).toEqual([ordinary, ordinary]);
   });
 
+  it("shows an agent in support work the connection lists without Google's own words, and nothing new", async () => {
+    const f = await fixture();
+    const connect = async (name: string, source: string, createdByUserId: string | null) => {
+      const [application] = await server.db.insert(toolApplications).values({ companyId: f.companyId, name, type: "mcp_http" }).returning();
+      return (await server.db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id, uid: randomUUID(), name,
+        transport: "mcp_remote", authKind: "none", status: "active", createdByUserId, credentialPolicy: "per_user", healthStatus: "error",
+        healthMessage: `${name} health`, lastError: `${name} error`, config: { sourceTemplateKey: source, url: "https://1.1.1.1/mcp" } }).returning())[0]!.id;
+    };
+    const google = await connect("Mail", "gmail", f.responsibleUserId!);
+    const github = await connect("Code", "github", f.responsibleUserId!);
+    const read = async () => {
+      const listed = (await f.request("GET", `/companies/${f.companyId}/tools/connections`, undefined, f.jwt)).body.connections as Array<{ id: string; healthMessage: string; lastError: string }>;
+      const attention = (await f.request("GET", `/companies/${f.companyId}/tools/apps/attention`, undefined, f.jwt)).body.apps as Array<{ connection: { id: string } }>;
+      return { listed: Object.fromEntries(listed.filter(row => [google, github].includes(row.id)).map(row => [row.id, [row.healthMessage, row.lastError]])),
+        attention: attention.map(row => row.connection.id).sort() };
+    };
+    const ordinary = await read();
+    expect(ordinary.listed).toEqual({ [google]: ["Mail health", "Mail error"], [github]: ["Code health", "Code error"] });
+    expect(ordinary.attention).toContain(google);
+    await runIdentity.recordSupportSessionInput(server.db, { companyId: f.companyId, runId: f.runId, inputId: randomUUID() });
+    const support = await read();
+    expect(support.listed).toEqual({ [google]: [null, null], [github]: ["Code health", "Code error"] });
+    // The support filter adds to the agent's own limits. It never replaces them.
+    expect(support.attention).toEqual(ordinary.attention.filter(id => id !== google));
+  });
+
   it("creates and configures tool connections and profiles with fresh grants and actual key/JWT authentication", async () => {
     const f = await fixture();
     const grants = await server.db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, f.agentId));

@@ -13,6 +13,7 @@ import { issues } from "./issues.js";
 import { agents } from "./agents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { authUsers } from "./auth.js";
+import { inSupportSessionScope } from "../work-origin.js";
 
 export const issueComments = pgTable(
   "issue_comments",
@@ -47,6 +48,8 @@ export const issueComments = pgTable(
     actorProfile: text("actor_profile"),
     kvLabels: jsonb("kv_labels").$type<Record<string, string>>().notNull().default({}),
     schemaBlocks: jsonb("schema_blocks").$type<SchemaBlock[]>().notNull().default([]),
+    /** Written or last edited from a Paperclip support session, so the run it starts is too. */
+    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope),
     noSync: boolean("no_sync").notNull().default(false),
     sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

@@ -1,3 +1,4 @@
+import { runMayUseConnection, supportRunGoogleDataRestricted } from "../../cloud-support-session.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
@@ -62,6 +63,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
         input.connectionId,
         input.companyId,
       );
+      if (!(await runMayUseConnection(db, input, connection))) throw supportRunGoogleDataRestricted();
       // A plugin connector's connections reach no agent while its plugin is
       // not ready or no longer provides it, token exchange included.
       if (!(await pluginAppCatalogFor(db, [connection])).isAvailable(connectionSourceSlug(connection))) {
