@@ -11,6 +11,10 @@ export async function gatewayConnection(
   timeoutMs: number,
 ): Promise<Pick<ClientOptions, "createConnection">> {
   if (!network) return {};
-  const socket = await network.openSocket(url, AbortSignal.timeout(timeoutMs));
+  const socket = await network.openSocket(url, AbortSignal.timeout(timeoutMs)).catch((error: unknown) => {
+    const { code, name } = error as NodeJS.ErrnoException;
+    if (code === "ETIMEDOUT" || name === "TimeoutError") throw new Error("gateway websocket open timeout", { cause: error });
+    throw error;
+  });
   return { createConnection: () => socket };
 }

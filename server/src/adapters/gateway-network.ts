@@ -13,19 +13,50 @@ export function gatewayAdapterNetwork(): (HermesGatewayNetwork & OpenClawGateway
 }
 
 async function gatewayFetch(url: string, init: RequestInit): Promise<Response> {
+  const convert = (error: unknown) => init.signal?.aborted ? error : gatewayTransportError(error);
+  let response: Response;
   try {
-    return await guardedHttpAdapterFetch(url, init, { responseTimeoutMs: GATEWAY_RESPONSE_TIMEOUT_MS });
+    response = await guardedHttpAdapterFetch(url, init, { responseTimeoutMs: GATEWAY_RESPONSE_TIMEOUT_MS });
   } catch (error) {
-    if (!(error instanceof Error) || error.name === "AbortError" || init.signal?.aborted || error instanceof TypeError) throw error;
-    const reason = readRemoteConnectionFailure(error);
-    if (error instanceof HttpAdapterEndpointError && !reason) throw error;
-    const code = reason === "dns_failure" ? "ENOTFOUND" : reason === "connection_timeout" ? "ETIMEDOUT" : null;
-    throw new TypeError("fetch failed", { cause: code ? Object.assign(new Error(error.message), { code }) : error });
+    throw convert(error);
   }
+  if (!response.body) return response;
+  const reader = response.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        controller.error(convert(error));
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
-function openGatewaySocket(url: string, signal: AbortSignal): Promise<Socket> {
+function gatewayTransportError(error: unknown): unknown {
+  if (!(error instanceof Error) || error.name === "AbortError" || error instanceof TypeError) return error;
+  const failure = gatewayFailure(error);
+  if (error instanceof HttpAdapterEndpointError && !failure) return error;
+  return new TypeError("fetch failed", { cause: failure ?? error });
+}
+
+function gatewayFailure(error: unknown): Error | null {
+  const reason = readRemoteConnectionFailure(error);
+  if (reason === "dns_failure") return Object.assign(new Error("The gateway host name could not be resolved"), { code: "ENOTFOUND" });
+  if (reason === "connection_timeout") return Object.assign(new Error("The gateway did not respond in time"), { code: "ETIMEDOUT" });
+  return null;
+}
+
+async function openGatewaySocket(url: string, signal: AbortSignal): Promise<Socket> {
   const endpoint = new URL(url);
   endpoint.protocol = endpoint.protocol === "wss:" ? "https:" : "http:";
-  return openGuardedHttpAdapterSocket(endpoint, signal);
+  try {
+    return await openGuardedHttpAdapterSocket(endpoint, signal);
+  } catch (error) {
+    throw gatewayFailure(error) ?? error;
+  }
 }

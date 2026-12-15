@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
@@ -17,15 +17,20 @@ vi.mock("node:dns/promises", async (importOriginal) => {
 });
 
 const { requireServerAdapter } = await import("../adapters/registry.js");
+const { gatewayAdapterNetwork } = await import("../adapters/gateway-network.js");
 
 type Adapter = "hermes_gateway" | "openclaw_gateway";
 const servers: Server[] = [];
 
-async function gateway(options: { redirectTo?: string } = {}) {
+async function gateway(options: { redirectTo?: string; cutBody?: boolean } = {}) {
   const seen = { connections: 0, paths: [] as string[] };
   const server = createServer((req, res) => {
     seen.paths.push(`${req.method} ${req.url}`);
     if (options.redirectTo) return void res.writeHead(307, { location: `${options.redirectTo}${req.url}` }).end();
+    if (options.cutBody) {
+      res.writeHead(200, { "content-type": "application/json", "content-length": "100" });
+      return void res.write("{", () => res.destroy());
+    }
     const run = { run_id: "run-1", status: "completed", output: "hello" };
     if (req.url?.endsWith("/events")) {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -148,5 +153,38 @@ describe("a gateway that points elsewhere, on a Cloud managed instance", () => {
     expect(seen.paths).toEqual(["POST /v1/runs"]);
     expect(dns.asked).toBeGreaterThan(3);
     expect(log.join("")).toContain("private or reserved network addresses");
+  });
+
+  it("reports a Hermes response that stops halfway as a lost connection", async () => {
+    const { port } = await gateway({ cutBody: true });
+    vi.stubEnv("PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST", `http://allowed.gateway.test:${port}`);
+    expect(await execute("hermes_gateway", config("hermes_gateway", `allowed.gateway.test:${port}`))).toMatchObject({
+      exitCode: 1, resultJson: { connectionFailure: { operation: "create_run", reason: "connection_reset" } },
+    });
+  });
+
+  it("retries an OpenClaw gateway that does not answer, as a timeout", async () => {
+    const silent = createTcpServer();
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+    const { port } = silent.address() as AddressInfo;
+    vi.stubEnv("PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST", `https://allowed.gateway.test:${port}`);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const url = `wss://allowed.gateway.test:${port}`;
+      const opened = gatewayAdapterNetwork()!.openSocket(url, new AbortController().signal).catch((error: unknown) => error);
+      const { ctx, log } = context("openclaw_gateway", { ...config("openclaw_gateway", ""), url, timeoutSec: 60 });
+      let result: Awaited<ReturnType<typeof execute>> | undefined;
+      void requireServerAdapter("openclaw_gateway").execute(ctx).then((value) => { result = value; });
+      while (!result) {
+        await new Promise((resolve) => setImmediate(resolve));
+        await vi.advanceTimersByTimeAsync(500);
+      }
+      expect(await opened).toMatchObject({ code: "ETIMEDOUT", message: "The gateway did not respond in time" });
+      expect(log.join("")).toContain("transient error, retry 1/");
+      expect(result).toMatchObject({ exitCode: 1, timedOut: true, errorCode: "openclaw_gateway_timeout" });
+    } finally {
+      vi.useRealTimers();
+      silent.close();
+    }
   });
 });
