@@ -615,7 +615,44 @@ describe("remote launch asset staging", () => {
     expect(statSync(join(f.remote, "skills")).mode & 0o777).toBe(0o700);
   });
 
-  it("rejects a symlink inside the remote runtime-context skill source or ancestor during local mirroring", async () => {
+  it("ignores retained extra files and rejects tampered files or symlinks during local mirroring", async () => {
+    const fExtra = await filesystemFixture();
+    const ctxExtra = join(fExtra.root, "remote", "context");
+    const skillDirExtra = join(ctxExtra, "skills", "0-digest");
+    writeFileSync(join(fExtra.root, "runtime-context.json"), "{}\n");
+    fExtra.input.runtimeContext!.filesystemRoot = ctxExtra;
+    fExtra.input.runtimeContext!.target.instructions.bundle.rootPath = join(ctxExtra, "instructions");
+    fExtra.input.runtimeContext!.target.skills = [{
+      ...fExtra.source.skills[0]!,
+      bundle: { ...fExtra.source.skills[0]!.bundle, rootPath: skillDirExtra },
+    }];
+    mkdirSync(skillDirExtra, { recursive: true });
+    writeFileSync(join(skillDirExtra, "stale-extra.txt"), "retained from old run");
+    await stageRemoteLaunchAssets(fExtra.input);
+    expect(existsSync(join(fExtra.remote, "skills", "test", "stale-extra.txt"))).toBe(false);
+    expect(readFileSync(join(fExtra.remote, "skills", "test", "scripts", "selected.sh"), "utf8")).toContain("printf selected");
+
+    const fTamper = await filesystemFixture();
+    const ctxTamper = join(fTamper.root, "remote", "context");
+    const skillDirTamper = join(ctxTamper, "skills", "0-digest");
+    writeFileSync(join(fTamper.root, "runtime-context.json"), "{}\n");
+    fTamper.input.runtimeContext!.filesystemRoot = ctxTamper;
+    fTamper.input.runtimeContext!.target.instructions.bundle.rootPath = join(ctxTamper, "instructions");
+    fTamper.input.runtimeContext!.target.skills = [{
+      ...fTamper.source.skills[0]!,
+      bundle: { ...fTamper.source.skills[0]!.bundle, rootPath: skillDirTamper },
+    }];
+    const realStageTamper = fTamper.input.stageDirectory;
+    fTamper.input.stageDirectory = vi.fn(async (asset) => {
+      await realStageTamper(asset);
+      if (asset.targetPath === skillDirTamper) {
+        chmodSync(join(skillDirTamper, "scripts"), 0o700);
+        chmodSync(join(skillDirTamper, "scripts", "selected.sh"), 0o600);
+        writeFileSync(join(skillDirTamper, "scripts", "selected.sh"), "#!/bin/sh\necho tampered\n");
+      }
+    });
+    await expect(stageRemoteLaunchAssets(fTamper.input)).rejects.toThrow("runner_remote_codex_skills_mirror_failed");
+
     const f = await filesystemFixture();
     const remoteContextRoot = join(f.root, "remote", "context");
     const remoteSkillDir = join(remoteContextRoot, "skills", "0-digest");
@@ -632,7 +669,9 @@ describe("remote launch asset staging", () => {
       if (asset.targetPath === remoteSkillDir) {
         const outside = join(f.root, "outside-secret");
         writeFileSync(outside, "secret");
-        symlinkSync(outside, join(remoteSkillDir, "escape"));
+        chmodSync(join(remoteSkillDir, "scripts"), 0o700);
+        rmSync(join(remoteSkillDir, "scripts", "selected.sh"));
+        symlinkSync(outside, join(remoteSkillDir, "scripts", "selected.sh"));
       }
     });
     await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("runner_remote_codex_skills_mirror_failed");
