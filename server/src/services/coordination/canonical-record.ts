@@ -1,43 +1,20 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
-  agents,
-  companyMemberships,
-  documents,
-  instanceUserRoles,
-  issueRelations,
-  issues,
-  recordColumns,
-  recordDatabasePermissions,
-  recordDatabases,
-  recordRelations,
-  records,
-  type CompanyRecordRow,
-  type Db,
-  type RecordColumnRow,
-  type RecordDatabaseRow,
-  type RequirementRow,
+  agents, companyMemberships, documents, instanceUserRoles, issueRelations, issues,
+  recordColumns, recordDatabasePermissions, recordDatabases, recordRelations, records,
+  type CompanyRecordRow, type Db, type RecordColumnRow, type RecordDatabaseRow, type RequirementRow,
 } from "@paperclipai/db";
 import {
-  AGENT_ROLES,
-  COMPANY_MEMBERSHIP_ROLES,
-  inspectAndValidateCelExpression,
-  type ApprovedRequirementSnapshot,
-  type CanonicalRecordView,
-  type CoordinationCollectionSource,
-  type CoordinationPredicate,
-  type CreateCoordinatedTasksInput,
-  type RecordFilterClause,
-  type RequirementReviewConfig,
+  AGENT_ROLES, COMPANY_MEMBERSHIP_ROLES, inspectAndValidateCelExpression,
+  type ApprovedRequirementSnapshot, type CanonicalRecordView, type CoordinationCollectionSource,
+  type CoordinationPredicate, type CreateCoordinatedTasksInput, type RecordFilterClause, type RequirementReviewConfig,
 } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../../errors.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import {
-  evaluateEffectivePermissions,
-  toAuthorizationActorForRecords,
-  type DbOrTx,
-  type EvaluableRecordDatabasePermission,
-  type RecordServiceActor,
+  evaluateEffectivePermissions, toAuthorizationActorForRecords,
+  type DbOrTx, type EvaluableRecordDatabasePermission, type RecordServiceActor,
 } from "../records/common.js";
 
 export function normalizeValuesToCanonicalProps(
@@ -288,24 +265,39 @@ export const MAX_RECONCILE_COLLECTION_ROWS_EVALUATED = 2_500_000;
 
 export interface CollectionSnapshotCache {
   baseViewsByDatabaseId: Map<string, Promise<CanonicalRecordView[]>>;
+  baseRowCountByDatabaseId: Map<string, number>;
   filteredViewsByKey: Map<string, CanonicalRecordView[]>;
   dbRowsLoaded: number;
   maxDbRowsLoaded: number;
+  maxSingleReqDbRowsLoaded: number;
   collectionRowsEvaluated: number;
+  maxCollectionRowsEvaluated: number;
+  maxSingleReqCollectionRowsEvaluated: number;
+}
+
+export interface SingleEvalCollectionBudget {
+  loadedDbRowsByDbId: Map<string, number>;
+  maxDbRowsLoaded: number;
+  evaluatedRows: number;
   maxCollectionRowsEvaluated: number;
 }
 
 export function createCollectionSnapshotCache(
   maxCollectionRowsEvaluated = MAX_RECONCILE_COLLECTION_ROWS_EVALUATED,
   maxDbRowsLoaded = MAX_RECONCILE_DB_COLLECTION_ROWS_LOADED,
+  singleReqLimits?: { maxDbRowsLoaded?: number; maxCollectionRowsEvaluated?: number },
 ): CollectionSnapshotCache {
   return {
     baseViewsByDatabaseId: new Map(),
+    baseRowCountByDatabaseId: new Map(),
     filteredViewsByKey: new Map(),
     dbRowsLoaded: 0,
     maxDbRowsLoaded,
+    maxSingleReqDbRowsLoaded: singleReqLimits?.maxDbRowsLoaded ?? maxDbRowsLoaded,
     collectionRowsEvaluated: 0,
     maxCollectionRowsEvaluated,
+    maxSingleReqCollectionRowsEvaluated:
+      singleReqLimits?.maxCollectionRowsEvaluated ?? MAX_RECONCILE_COLLECTION_ROWS_EVALUATED,
   };
 }
 
@@ -314,6 +306,17 @@ export class CollectionBudgetDeferredError extends Error {
   constructor() {
     super("Collection evaluation deferred to background worker.");
     this.name = "CollectionBudgetDeferredError";
+  }
+}
+
+export class CollectionFootprintExceededError extends Error {
+  constructor(kind: "db_load" | "eval_rows", limit: number) {
+    super(
+      kind === "db_load"
+        ? `Requirement collection footprint exceeds ${limit.toLocaleString()} database rows; narrow source filters.`
+        : `Requirement collection evaluation exceeds ${limit.toLocaleString()} rows; narrow source filters.`,
+    );
+    this.name = "CollectionFootprintExceededError";
   }
 }
 
@@ -326,12 +329,21 @@ export class CollectionLimitExceededError extends Error {
   }
 }
 
+function recordSingleEvalDbRows(budget: SingleEvalCollectionBudget | undefined, databaseId: string, rowCount: number): void {
+  if (!budget || budget.loadedDbRowsByDbId.has(databaseId)) return;
+  let total = rowCount;
+  for (const c of budget.loadedDbRowsByDbId.values()) total += c;
+  if (total > budget.maxDbRowsLoaded) throw new CollectionFootprintExceededError("db_load", budget.maxDbRowsLoaded);
+  budget.loadedDbRowsByDbId.set(databaseId, rowCount);
+}
+
 export async function loadCollectionCanonicalViewsInTx(
   tx: DbOrTx,
   companyId: string,
   subjectRecordId: string,
   source: CoordinationCollectionSource,
   snapshotCache?: CollectionSnapshotCache,
+  evalBudget?: SingleEvalCollectionBudget,
 ): Promise<CanonicalRecordView[]> {
   let result: CanonicalRecordView[];
   if (source.kind === "relation") {
@@ -347,6 +359,7 @@ export async function loadCollectionCanonicalViewsInTx(
     const filterKey = `${source.databaseId}:${source.filters?.length ? JSON.stringify(source.filters) : ""}`;
     const cachedFiltered = snapshotCache?.filteredViewsByKey.get(filterKey);
     if (cachedFiltered) {
+      recordSingleEvalDbRows(evalBudget, source.databaseId, snapshotCache?.baseRowCountByDatabaseId.get(source.databaseId) ?? cachedFiltered.length);
       result = cachedFiltered;
     } else {
       let basePromise = snapshotCache?.baseViewsByDatabaseId.get(source.databaseId);
@@ -358,20 +371,18 @@ export async function loadCollectionCanonicalViewsInTx(
             .where(and(eq(records.companyId, companyId), eq(records.databaseId, source.databaseId), isNull(records.archivedAt)))
             .orderBy(asc(records.position), asc(records.createdAt))
             .limit(MAX_COLLECTION_EVAL_RECORDS + 1);
-          if (dbRecordIds.length > MAX_COLLECTION_EVAL_RECORDS) {
-            throw new CollectionLimitExceededError(MAX_COLLECTION_EVAL_RECORDS);
-          }
+          if (dbRecordIds.length > MAX_COLLECTION_EVAL_RECORDS) throw new CollectionLimitExceededError(MAX_COLLECTION_EVAL_RECORDS);
+          recordSingleEvalDbRows(evalBudget, source.databaseId, dbRecordIds.length);
           if (snapshotCache) {
-            if (snapshotCache.dbRowsLoaded + dbRecordIds.length > snapshotCache.maxDbRowsLoaded) {
-              throw new CollectionBudgetDeferredError();
-            }
+            if (snapshotCache.dbRowsLoaded + dbRecordIds.length > snapshotCache.maxDbRowsLoaded) throw new CollectionBudgetDeferredError();
             snapshotCache.dbRowsLoaded += dbRecordIds.length;
+            snapshotCache.baseRowCountByDatabaseId.set(source.databaseId, dbRecordIds.length);
           }
           const batch = await loadCanonicalRecordViewsBatchInTx(tx, companyId, dbRecordIds.map((r) => r.id));
           return dbRecordIds.map((r) => batch.get(r.id)?.view).filter((v): v is CanonicalRecordView => Boolean(v));
         })();
         basePromise = p.catch((err) => {
-          if (err instanceof CollectionBudgetDeferredError) {
+          if (err instanceof CollectionBudgetDeferredError || err instanceof CollectionFootprintExceededError) {
             snapshotCache?.baseViewsByDatabaseId.delete(source.databaseId);
           }
           throw err;
@@ -379,13 +390,18 @@ export async function loadCollectionCanonicalViewsInTx(
         snapshotCache?.baseViewsByDatabaseId.set(source.databaseId, basePromise);
       }
       const views = await basePromise;
-      result = !source.filters?.length
-        ? views
-        : views.filter((view) => source.filters!.every((clause) => matchesFilterClause(view, clause)));
+      recordSingleEvalDbRows(evalBudget, source.databaseId, snapshotCache?.baseRowCountByDatabaseId.get(source.databaseId) ?? views.length);
+      result = !source.filters?.length ? views : views.filter((view) => source.filters!.every((clause) => matchesFilterClause(view, clause)));
       snapshotCache?.filteredViewsByKey.set(filterKey, result);
     }
   }
 
+  if (evalBudget) {
+    if (evalBudget.evaluatedRows + result.length > evalBudget.maxCollectionRowsEvaluated) {
+      throw new CollectionFootprintExceededError("eval_rows", evalBudget.maxCollectionRowsEvaluated);
+    }
+    evalBudget.evaluatedRows += result.length;
+  }
   if (snapshotCache) {
     if (snapshotCache.collectionRowsEvaluated + result.length > snapshotCache.maxCollectionRowsEvaluated) {
       throw new CollectionBudgetDeferredError();

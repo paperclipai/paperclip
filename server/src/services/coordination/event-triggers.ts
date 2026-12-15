@@ -1,45 +1,23 @@
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import {
-  companies,
-  coordinationDependencyEdges,
-  recordDatabases,
-  recordRequirements,
-  records,
-  requirements,
-  routineEventTriggers,
-  routineRuns,
-  routineTriggerEventBuffer,
-  routines,
-  type Db,
-  type RoutineEventTriggerRow,
+  companies, coordinationDependencyEdges, recordDatabases, recordRequirements, records,
+  requirements, routineEventTriggers, routineRuns, routineTriggerEventBuffer, routines,
+  type Db, type RoutineEventTriggerRow,
 } from "@paperclipai/db";
 import {
-  evaluateCelBoolean,
-  humanizeRoutineEventTrigger,
-  type CanonicalRecordView,
-  type RecordEventType,
-  type ReviewEventType,
-  type RoutineEventTriggerDto,
-  type UpsertRoutineEventTriggerInput,
+  evaluateCelBoolean, humanizeRoutineEventTrigger, type CanonicalRecordView, type RecordEventType,
+  type ReviewEventType, type RoutineEventTriggerDto, type UpsertRoutineEventTriggerInput,
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import {
-  idleDeadlineRowLimit,
-  isFutureIdleDeadline,
-  type IdleDeadlineSnapshot,
-} from "../idle-deadline-types.js";
+import { idleDeadlineRowLimit, isFutureIdleDeadline, type IdleDeadlineSnapshot } from "../idle-deadline-types.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
-import {
-  assertDatabasePermission,
-  type DbOrTx,
-  type RecordServiceActor,
-} from "../records/common.js";
+import { assertDatabasePermission, type DbOrTx, type RecordServiceActor } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
-import { validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
+import { createCollectionSnapshotCache, validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
 import { assertActorCanReadRequirementOwnerInTx } from "./record-requirements.js";
 import {
   filterReadableDatabaseIdsInTx,
@@ -570,10 +548,14 @@ export class RoutineBatchRunFailedError extends Error {
   }
 }
 
+const MAX_BACKGROUND_RECONCILE_EVALS = 4_000;
+
 export function coordinationDeadlinesService(
   db: Db,
   deps: {
     heartbeat?: IssueAssignmentWakeupDeps;
+    maxBackgroundEvaluations?: number;
+    maxDbRowsLoaded?: number;
     checkIssueReady: (issueId: string) => Promise<boolean>;
     dispatchRoutineBatch: (params: {
       routineId: string;
@@ -584,6 +566,9 @@ export function coordinationDeadlinesService(
     }) => Promise<void>;
   },
 ) {
+  const maxBackgroundEvals = Math.max(1, deps.maxBackgroundEvaluations ?? MAX_BACKGROUND_RECONCILE_EVALS);
+  const makeSnapshotCache = () =>
+    deps.maxDbRowsLoaded !== undefined ? createCollectionSnapshotCache(undefined, deps.maxDbRowsLoaded) : undefined;
   return {
     async nextDeadlineAt(): Promise<number | null> {
       const [nextReq, nextFlush] = await Promise.all([
@@ -699,12 +684,9 @@ export function coordinationDeadlinesService(
           }
           evaluatedRequirements += stillDue.length;
           const depRes = await reconcileDependentsForEntityInTx({
-            tx,
-            companyId: compId,
-            directDependentIds: [...seedPendingSet],
-            now,
-            allowOversizedFirstScc: true,
-            onNonConvergentCycle: "mark_unmet",
+            tx, companyId: compId, directDependentIds: [...seedPendingSet], now,
+            maxSyncEvaluations: maxBackgroundEvals, onNonConvergentCycle: "mark_unmet",
+            snapshotCache: makeSnapshotCache(),
           });
           newlySatisfiedByCompany.push(...depRes.newlySatisfiedRecordRequirementIds);
         });
@@ -727,7 +709,7 @@ export function coordinationDeadlinesService(
             .where(and(eq(recordRequirements.id, rr.id), isNotNull(recordRequirements.nextEvalAt), lte(recordRequirements.nextEvalAt, now)))
             .limit(1);
           if (!freshRr) return;
-          const batchCtx = createEvaluationBatchContext();
+          const batchCtx = createEvaluationBatchContext(makeSnapshotCache());
           const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
             tx, companyId: freshRr.companyId, recordRequirement: freshRr, requirement: req, now, batchCtx,
           });
@@ -739,7 +721,9 @@ export function coordinationDeadlinesService(
               newlySatisfiedByCompany.push(freshRr.id);
             }
             const depRes = await reconcileDependentsForEntityInTx({
-              tx, companyId: freshRr.companyId, recordRequirementId: freshRr.id, now, onNonConvergentCycle: "mark_unmet",
+              tx, companyId: freshRr.companyId, recordRequirementId: freshRr.id, now,
+              maxSyncEvaluations: maxBackgroundEvals, onNonConvergentCycle: "mark_unmet",
+              snapshotCache: makeSnapshotCache(),
             });
             newlySatisfiedByCompany.push(...depRes.newlySatisfiedRecordRequirementIds);
           }

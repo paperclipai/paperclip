@@ -3943,5 +3943,233 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const [propCAfter] = await db.select().from(rrTable).where(eq(rrTable.id, rrPropC!.id));
     expect(propCAfter!.cachedOutcome).toBe("unmet");
     expect((await issueService(db).getDependencyReadiness(taskPropCId)).isDependencyReady).toBe(false);
+
+    // 15. Unrecoverable single-requirement collection footprint fails permanently (no infinite retry) while shared-batch exhaustion defers once; deferred cycles larger than background cap stop boundedly
+    const fpDbA = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ name: "Footprint DB A", path: "ops/fp-a" })
+      .expect(201);
+    const fpDbB = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ name: "Footprint DB B", path: "ops/fp-b" })
+      .expect(201);
+    for (let i = 0; i < 3; i += 1) {
+      await request(app)
+        .post(`/api/companies/${companyId}/record-databases/${fpDbA.body.id}/records`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ title: `FP A ${i}` })
+        .expect(201);
+      await request(app)
+        .post(`/api/companies/${companyId}/record-databases/${fpDbB.body.id}/records`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ title: `FP B ${i}` })
+        .expect(201);
+    }
+
+    const [reqTooWide] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "fp_too_wide",
+        title: "Footprint Too Wide",
+        kind: "quantity",
+        strength: "required",
+        predicate: {
+          kind: "all",
+          predicates: [
+            { kind: "collection", source: { kind: "database", databaseId: fpDbA.body.id }, cel: "count >= 1" },
+            { kind: "collection", source: { kind: "database", databaseId: fpDbB.body.id }, cel: "count >= 1" },
+          ],
+        },
+      })
+      .returning();
+    const [rrTooWide] = await db
+      .insert(rrTable)
+      .values({
+        companyId,
+        recordId: recId,
+        requirementId: reqTooWide!.id,
+        cachedOutcome: "unmet",
+        cachedReason: PENDING_RECONCILE_REASON,
+        nextEvalAt: new Date(Date.now() - 1_000),
+        position: 994,
+      })
+      .returning();
+
+    const smallRowDeadlines = coordinationDeadlinesService(db, {
+      maxDbRowsLoaded: 4,
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async () => {},
+    });
+    await smallRowDeadlines.tickDeadlines(new Date(Date.now() + 2_000));
+    const [tooWideAfter] = await db.select().from(rrTable).where(eq(rrTable.id, rrTooWide!.id));
+    expect(tooWideAfter!.cachedOutcome).toBe("unmet");
+    expect(tooWideAfter!.cachedReason).toContain("exceeds 4 database rows");
+    expect(tooWideAfter!.nextEvalAt).toBeNull();
+
+    // Shared-batch exhaustion (3 + 3 > 4, each individual requirement = 3 <= 4): first settles, second defers once and settles on tick
+    const [reqFitA] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "fp_fit_a",
+        title: "Footprint Fit A",
+        kind: "quantity",
+        strength: "required",
+        predicate: { kind: "collection", source: { kind: "database", databaseId: fpDbA.body.id }, cel: "count == 3" },
+      })
+      .returning();
+    const [rrFitA] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: reqFitA!.id, cachedOutcome: "unmet", position: 995 })
+      .returning();
+    const [reqFitB] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "fp_fit_b",
+        title: "Footprint Fit B",
+        kind: "quantity",
+        strength: "required",
+        predicate: { kind: "collection", source: { kind: "database", databaseId: fpDbB.body.id }, cel: "count == 3" },
+      })
+      .returning();
+    const [rrFitB] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: reqFitB!.id, cachedOutcome: "unmet", position: 996 })
+      .returning();
+    await db.transaction(async (rawTx) => {
+      await reconcileDependentsForEntityInTx({
+        tx: rawTx as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+        companyId,
+        directDependentIds: [rrFitA!.id, rrFitB!.id],
+        snapshotCache: createCollectionSnapshotCache(undefined, 4),
+      });
+    });
+    const [fitAAfterBatch] = await db.select().from(rrTable).where(eq(rrTable.id, rrFitA!.id));
+    const [fitBAfterBatch] = await db.select().from(rrTable).where(eq(rrTable.id, rrFitB!.id));
+    const batchPair = [fitAAfterBatch!, fitBAfterBatch!];
+    expect(batchPair.filter((r) => r.cachedOutcome === "met")).toHaveLength(1);
+    const deferredInBatch = batchPair.filter((r) => r.cachedOutcome === "unmet");
+    expect(deferredInBatch).toHaveLength(1);
+    expect(deferredInBatch[0]!.cachedReason).toBe(PENDING_RECONCILE_REASON);
+    expect(deferredInBatch[0]!.nextEvalAt).not.toBeNull();
+    await smallRowDeadlines.tickDeadlines(new Date(Date.now() + 5_000));
+    const [fitAAfterTick] = await db.select().from(rrTable).where(eq(rrTable.id, rrFitA!.id));
+    const [fitBAfterTick] = await db.select().from(rrTable).where(eq(rrTable.id, rrFitB!.id));
+    expect(fitAAfterTick!.cachedOutcome).toBe("met");
+    expect(fitAAfterTick!.nextEvalAt).toBeNull();
+    expect(fitBAfterTick!.cachedOutcome).toBe("met");
+    expect(fitBAfterTick!.nextEvalAt).toBeNull();
+
+    // Deferred 6-node monotonic cycle larger than background evaluation cap stops boundedly and clears nextEvalAt
+    const bigCycleReqs: string[] = [];
+    const bigCycleRrs: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const [cReq] = await db
+        .insert(requirements)
+        .values({
+          companyId,
+          scope: "record_local",
+          localRecordId: recId,
+          key: `big_def_cyc_${i}`,
+          title: `Big Def Cyc ${i}`,
+          kind: "state",
+          strength: "required",
+          predicate: { kind: "record", recordId: "self", cel: "false" },
+        })
+        .returning();
+      const [cRr] = await db
+        .insert(rrTable)
+        .values({ companyId, recordId: recId, requirementId: cReq!.id, cachedOutcome: "unmet", position: 1000 + i })
+        .returning();
+      bigCycleReqs.push(cReq!.id);
+      bigCycleRrs.push(cRr!.id);
+    }
+    for (let i = 0; i < 6; i += 1) {
+      const prevRrId = bigCycleRrs[(i + 5) % 6]!;
+      const pred =
+        i === 0
+          ? {
+              kind: "any" as const,
+              predicates: [
+                { kind: "task" as const, issueId: cycSeedTask.id },
+                { kind: "requirement" as const, recordRequirementId: prevRrId },
+              ],
+            }
+          : { kind: "requirement" as const, recordRequirementId: prevRrId };
+      await db.update(requirements).set({ predicate: pred }).where(eq(requirements.id, bigCycleReqs[i]!));
+      await db.insert(edgesTable).values({
+        companyId,
+        dependentRecordRequirementId: bigCycleRrs[i]!,
+        watchKind: "record_requirement",
+        watchRecordRequirementId: prevRrId,
+      });
+    }
+    const taskBlockedByBigCycle = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ tasks: [{ title: "Blocked By Big Deferred Cycle", blockedByRecordRequirementIds: [bigCycleRrs[5]!] }] })
+      .expect(201);
+    const taskBigCycleId = taskBlockedByBigCycle.body.tasks[0].issueId as string;
+
+    // Foreground cap (4 < 6) defers the 6-node cycle
+    await db.transaction(async (rawTx) => {
+      await reconcileDependentsForEntityInTx({
+        tx: rawTx as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+        companyId,
+        directDependentIds: bigCycleRrs,
+        maxSyncEvaluations: 4,
+      });
+    });
+    for (const id of bigCycleRrs) {
+      const [row] = await db.select().from(rrTable).where(eq(rrTable.id, id));
+      expect(row!.cachedReason).toBe(PENDING_RECONCILE_REASON);
+      expect(row!.nextEvalAt).not.toBeNull();
+    }
+
+    // Background cap smaller than single-pass SCC size (4 < 6) immediately marks unmet without retrying
+    const tinyBgDeadlines = coordinationDeadlinesService(db, {
+      maxBackgroundEvaluations: 4,
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async () => {},
+    });
+    await tinyBgDeadlines.tickDeadlines(new Date(Date.now() + 5_000));
+    for (const id of bigCycleRrs) {
+      const [row] = await db.select().from(rrTable).where(eq(rrTable.id, id));
+      expect(row!.cachedOutcome).toBe("unmet");
+      expect(row!.cachedReason).toContain("exceeded evaluation budget");
+      expect(row!.nextEvalAt).toBeNull();
+    }
+    expect((await issueService(db).getDependencyReadiness(taskBigCycleId)).isDependencyReady).toBe(false);
+
+    // Background cap larger than 1 pass (6 <= 10) but smaller than 2 passes (10 < 12) stops mid-loop after pass 0 and clears nextEvalAt
+    for (const id of bigCycleRrs) {
+      await db
+        .update(rrTable)
+        .set({ cachedOutcome: "unmet", cachedReason: PENDING_RECONCILE_REASON, nextEvalAt: new Date(Date.now() - 1_000) })
+        .where(eq(rrTable.id, id));
+    }
+    const midBgDeadlines = coordinationDeadlinesService(db, {
+      maxBackgroundEvaluations: 10,
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async () => {},
+    });
+    await midBgDeadlines.tickDeadlines(new Date(Date.now() + 5_000));
+    for (const id of bigCycleRrs) {
+      const [row] = await db.select().from(rrTable).where(eq(rrTable.id, id));
+      expect(row!.cachedOutcome).toBe("unmet");
+      expect(row!.cachedReason).toContain("exceeded evaluation budget");
+      expect(row!.nextEvalAt).toBeNull();
+    }
+    expect((await issueService(db).getDependencyReadiness(taskBigCycleId)).isDependencyReady).toBe(false);
   }, 60_000);
 });

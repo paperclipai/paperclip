@@ -30,6 +30,7 @@ import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../i
 import { type DbOrTx } from "../records/common.js";
 import {
   CollectionBudgetDeferredError,
+  CollectionFootprintExceededError,
   computeTopologicalSccs,
   createCollectionSnapshotCache,
   createSubjectDatabaseScopeGuard,
@@ -39,6 +40,7 @@ import {
   loadCollectionCanonicalViewsInTx,
   loadOneHopRelationsInTx,
   type CollectionSnapshotCache,
+  type SingleEvalCollectionBudget,
 } from "./canonical-record.js";
 import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
 import { evaluateResponsibilityEffectivePermissions } from "./responsibility-access.js";
@@ -206,6 +208,13 @@ export async function evaluateRecordRequirementLiveInTx(params: {
     params.batchCtx?.scopeGuardsByDbId.set(subjectView!.databaseId, scopeGuard);
   }
   const canSubjectReadDatabase = scopeGuard.canReadDatabase;
+  const evalCollectionCache = params.batchCtx?.snapshotCache ?? createCollectionSnapshotCache();
+  const evalBudget: SingleEvalCollectionBudget = {
+    loadedDbRowsByDbId: new Map(),
+    maxDbRowsLoaded: evalCollectionCache.maxSingleReqDbRowsLoaded,
+    evaluatedRows: 0,
+    maxCollectionRowsEvaluated: evalCollectionCache.maxSingleReqCollectionRowsEvaluated,
+  };
 
   let predResult: Awaited<ReturnType<typeof evaluateCoordinationPredicate>>;
   try {
@@ -253,7 +262,9 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             }
           }
         }
-        const views = await loadCollectionCanonicalViewsInTx(tx, companyId, subjectView!.id, source, params.batchCtx?.snapshotCache);
+        const views = await loadCollectionCanonicalViewsInTx(
+          tx, companyId, subjectView!.id, source, evalCollectionCache, evalBudget,
+        );
         for (const v of views) {
           if (!(await canSubjectReadDatabase(v.databaseId))) {
             throw new Error("Referenced collection is outside this database's read scope.");
@@ -542,13 +553,12 @@ export async function reconcileDependentsForEntityInTx(params: {
   directDependentIds?: readonly string[];
   now?: Date;
   maxSyncEvaluations?: number;
-  allowOversizedFirstScc?: boolean;
   onNonConvergentCycle?: "throw" | "mark_unmet";
   snapshotCache?: CollectionSnapshotCache;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const { tx, companyId } = params;
   const now = params.now ?? new Date();
-  const maxSyncEvals = params.maxSyncEvaluations ?? MAX_SYNC_RECONCILE_EVALS;
+  const maxSyncEvals = Math.max(1, params.maxSyncEvaluations ?? MAX_SYNC_RECONCILE_EVALS);
 
   const targetRecordIds = new Set<string>();
   if (params.recordId) targetRecordIds.add(params.recordId);
@@ -563,12 +573,7 @@ export async function reconcileDependentsForEntityInTx(params: {
     const rrRecs = await tx
       .select({ recordId: recordRequirements.recordId })
       .from(recordRequirements)
-      .where(
-        and(
-          eq(recordRequirements.companyId, companyId),
-          inArray(recordRequirements.id, [...targetRrIds]),
-        ),
-      );
+      .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, [...targetRrIds])));
     for (const r of rrRecs) targetRecordIds.add(r.recordId);
   }
 
@@ -579,32 +584,19 @@ export async function reconcileDependentsForEntityInTx(params: {
 
     // Also find 1-hop relation neighbors (both forward and reverse) whose relation collection predicates watch these records!
     const relLinks = await tx
-      .select({
-        fromRecordId: recordRelations.fromRecordId,
-        toRecordId: recordRelations.toRecordId,
-      })
+      .select({ fromRecordId: recordRelations.fromRecordId, toRecordId: recordRelations.toRecordId })
       .from(recordRelations)
-      .where(
-        and(
-          eq(recordRelations.companyId, companyId),
-          or(
-            inArray(recordRelations.fromRecordId, recIdList),
-            inArray(recordRelations.toRecordId, recIdList),
-          ),
-        ),
-      );
+      .where(and(
+        eq(recordRelations.companyId, companyId),
+        or(inArray(recordRelations.fromRecordId, recIdList), inArray(recordRelations.toRecordId, recIdList)),
+      ));
     const neighborIds = new Set<string>();
     for (const link of relLinks) {
       neighborIds.add(link.fromRecordId);
       neighborIds.add(link.toRecordId);
     }
     if (neighborIds.size > 0) {
-      seedClauses.push(
-        and(
-          eq(coordinationDependencyEdges.watchKind, "relation"),
-          inArray(coordinationDependencyEdges.watchRecordId, [...neighborIds]),
-        )!,
-      );
+      seedClauses.push(and(eq(coordinationDependencyEdges.watchKind, "relation"), inArray(coordinationDependencyEdges.watchRecordId, [...neighborIds]))!);
     }
   }
   if (params.databaseId) {
@@ -646,25 +638,14 @@ export async function reconcileDependentsForEntityInTx(params: {
           dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
         })
         .from(coordinationDependencyEdges)
-        .where(
-          and(
-            eq(coordinationDependencyEdges.companyId, companyId),
-            inArray(coordinationDependencyEdges.watchRecordRequirementId, chunk),
-          ),
-        );
+        .where(and(eq(coordinationDependencyEdges.companyId, companyId), inArray(coordinationDependencyEdges.watchRecordRequirementId, chunk)));
       for (const e of edges) {
         if (!e.upstreamId) continue;
         let downs = downstreamById.get(e.upstreamId);
-        if (!downs) {
-          downs = new Set<string>();
-          downstreamById.set(e.upstreamId, downs);
-        }
+        if (!downs) { downs = new Set<string>(); downstreamById.set(e.upstreamId, downs); }
         downs.add(e.dependentId);
         let ups = upstreamById.get(e.dependentId);
-        if (!ups) {
-          ups = new Set<string>();
-          upstreamById.set(e.dependentId, ups);
-        }
+        if (!ups) { ups = new Set<string>(); upstreamById.set(e.dependentId, ups); }
         ups.add(e.upstreamId);
         if (!reachableSet.has(e.dependentId)) {
           reachableSet.add(e.dependentId);
@@ -684,13 +665,7 @@ export async function reconcileDependentsForEntityInTx(params: {
       .select({ rr: recordRequirements, req: requirements })
       .from(recordRequirements)
       .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
-      .where(
-        and(
-          eq(recordRequirements.companyId, companyId),
-          inArray(recordRequirements.id, chunk),
-          isNull(requirements.archivedAt),
-        ),
-      );
+      .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, chunk), isNull(requirements.archivedAt)));
     for (const row of rows) pairById.set(row.rr.id, row);
   }
   if (pairById.size === 0) {
@@ -719,13 +694,21 @@ export async function reconcileDependentsForEntityInTx(params: {
     );
     const needsEval =
       hasDeferredUpstream ||
-      scc.some((id) => seedSet.has(id) || [...(upstreamById.get(id) ?? [])].some((upId) => changedSet.has(upId)));
+      scc.some(
+        (id) =>
+          seedSet.has(id) ||
+          pairById.get(id)?.rr.cachedReason === PENDING_RECONCILE_REASON ||
+          [...(upstreamById.get(id) ?? [])].some((upId) => changedSet.has(upId)),
+      );
     if (!needsEval) continue;
+    if (hasDeferredUpstream) {
+      for (const id of scc) deferredSet.add(id);
+      continue;
+    }
 
-    const exceedsSyncCap =
-      syncEvaluations >= maxSyncEvals ||
-      ((syncEvaluations > 0 || !params.allowOversizedFirstScc) && syncEvaluations + scc.length > maxSyncEvals);
-    if (hasDeferredUpstream || exceedsSyncCap) {
+    const evalsBeforeScc = syncEvaluations;
+    const canMarkOversizedUnmet = evalsBeforeScc === 0 && params.onNonConvergentCycle === "mark_unmet";
+    if ((syncEvaluations >= maxSyncEvals || syncEvaluations + scc.length > maxSyncEvals) && !canMarkOversizedUnmet) {
       for (const id of scc) deferredSet.add(id);
       continue;
     }
@@ -763,11 +746,16 @@ export async function reconcileDependentsForEntityInTx(params: {
     const observedFutureEvalAtById = new Map<string, Date>();
     batchCtx.activeSccIds = new Set(scc);
     let settled = false;
+    let cycleFailureReason = "Requirement dependency cycle failed to converge.";
     try {
       for (let pass = 0; pass < maxPasses; pass += 1) {
-        if (pass > 0 && !params.allowOversizedFirstScc && syncEvaluations + scc.length > maxSyncEvals) {
-          for (const id of scc) deferredSet.add(id);
-          settled = true;
+        if (syncEvaluations + scc.length > maxSyncEvals) {
+          if (!canMarkOversizedUnmet) {
+            for (const id of scc) deferredSet.add(id);
+            settled = true;
+          } else {
+            cycleFailureReason = "Requirement dependency cycle exceeded evaluation budget.";
+          }
           break;
         }
         let anyPassChange = false;
@@ -816,25 +804,37 @@ export async function reconcileDependentsForEntityInTx(params: {
     if (!settled) {
       if (params.onNonConvergentCycle === "mark_unmet") {
         let anyKeptDeadline = false;
+        const noDeadlineIds: string[] = [];
+        const withDeadlineIds: string[] = [];
         for (const id of scc) {
           const pair = pairById.get(id)!;
+          if (!initialOutcomeById.has(id)) initialOutcomeById.set(id, pair.rr.cachedOutcome);
           if (pair.rr.overrideOutcome) continue;
           finalOutcomeById.set(id, "unmet");
           const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
           if (initialOutcomeById.get(id) !== "unmet" || pair.rr.cachedOutcome !== "unmet" || prevMs !== null) {
             changedSet.add(id);
           }
-          const keptNextEvalAt = observedFutureEvalAtById.get(id) ?? null;
-          if (keptNextEvalAt !== null) anyKeptDeadline = true;
+          if (observedFutureEvalAtById.has(id)) withDeadlineIds.push(id);
+          else noDeadlineIds.push(id);
+        }
+        for (let i = 0; i < noDeadlineIds.length; i += 500) {
+          const updatedRows = await tx
+            .update(recordRequirements)
+            .set({ cachedOutcome: "unmet", cachedReason: cycleFailureReason, cachedProgressLabel: null, resolvedAt: null, nextEvalAt: null, updatedAt: now })
+            .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, noDeadlineIds.slice(i, i + 500)), isNull(recordRequirements.overrideOutcome)))
+            .returning();
+          for (const row of updatedRows) pairById.set(row.id, { rr: row, req: pairById.get(row.id)!.req });
+        }
+        for (const id of withDeadlineIds) {
+          const keptNextEvalAt = observedFutureEvalAtById.get(id)!;
+          anyKeptDeadline = true;
           const [updatedFallback] = await tx
             .update(recordRequirements)
-            .set({
-              cachedOutcome: "unmet", cachedReason: "Requirement dependency cycle failed to converge.",
-              cachedProgressLabel: null, resolvedAt: null, nextEvalAt: keptNextEvalAt, updatedAt: now,
-            })
+            .set({ cachedOutcome: "unmet", cachedReason: cycleFailureReason, cachedProgressLabel: null, resolvedAt: null, nextEvalAt: keptNextEvalAt, updatedAt: now })
             .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, id), isNull(recordRequirements.overrideOutcome)))
             .returning();
-          if (updatedFallback) pairById.set(id, { rr: updatedFallback, req: pair.req });
+          if (updatedFallback) pairById.set(id, { rr: updatedFallback, req: pairById.get(id)!.req });
         }
         if (anyKeptDeadline) await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
       } else {
