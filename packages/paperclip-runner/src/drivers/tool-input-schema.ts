@@ -111,24 +111,34 @@ function isolatedValidator(compiled: ValidateFunction): ValidateFunction {
   return validate;
 }
 
-export function admitToolInputSchema(schema: Readonly<Record<string, unknown>>): ToolInputSchemaAdmission {
+export function admitToolInputSchema(
+  schema: Readonly<Record<string, unknown>>,
+  options?: { omitSchema?: boolean },
+): ToolInputSchemaAdmission {
   const serialized = JSON.stringify(schema);
   const bytes = Buffer.byteLength(serialized, "utf8");
   if (bytes > TOOL_INPUT_SCHEMA_MAX_BYTES) return { ok: false, reason: "oversized" };
-  const canonical = canonicalToolInputSchema(schema);
-  if (canonical === null) return { ok: false, reason: "unsupported_dialect" };
-  const { dialect, schema: normalized } = canonical;
-  const canonicalSerialized = normalized.$schema === schema.$schema ? serialized : JSON.stringify(normalized);
-  const canonicalBytes = canonicalSerialized === serialized ? bytes : Buffer.byteLength(canonicalSerialized, "utf8");
+  const dialect = toolInputSchemaDialect(schema.$schema);
+  if (dialect === null) return { ok: false, reason: "unsupported_dialect" };
+  const needsCanonicalSchemaUrl = schema.$schema !== undefined && schema.$schema !== CANONICAL_DIALECTS[dialect];
+  const canonicalSource = needsCanonicalSchemaUrl
+    ? { ...schema, $schema: CANONICAL_DIALECTS[dialect] }
+    : schema;
+  const canonicalSerialized = needsCanonicalSchemaUrl ? JSON.stringify(canonicalSource) : serialized;
+  const canonicalBytes = needsCanonicalSchemaUrl ? Buffer.byteLength(canonicalSerialized, "utf8") : bytes;
   const cacheKey = `${dialect}\0${createHash("sha256").update(canonicalSerialized).digest("hex")}`;
   const cached = getCompiledCacheEntry(cacheKey);
   if (cached) {
-    return cached.ok
-      ? { ok: true, dialect, schema: normalized, validate: isolatedValidator(cached.validate) }
-      : { ok: false, reason: "uncompilable" };
+    if (!cached.ok) return { ok: false, reason: "uncompilable" };
+    return {
+      ok: true,
+      dialect,
+      schema: options?.omitSchema ? (canonicalSource as Record<string, unknown>) : structuredClone(canonicalSource) as Record<string, unknown>,
+      validate: isolatedValidator(cached.validate),
+    };
   }
   const ajv = compiler(dialect);
-  const compiled = structuredClone(normalized);
+  const compiled = structuredClone(canonicalSource) as Record<string, unknown>;
   let validate: ValidateFunction;
   try {
     validate = ajv.compile(compiled);
@@ -139,11 +149,14 @@ export function admitToolInputSchema(schema: Readonly<Record<string, unknown>>):
     forgetCompiledSchema(ajv, compiled);
   }
   deepFreeze(compiled);
+  const returnedSchema = options?.omitSchema
+    ? compiled
+    : structuredClone(canonicalSource) as Record<string, unknown>;
   if (!("$async" in validate && validate.$async)) {
     rememberCompiledSchema(cacheKey, { ok: true, bytes: canonicalBytes, validate });
-    return { ok: true, dialect, schema: normalized, validate: isolatedValidator(validate) };
+    return { ok: true, dialect, schema: returnedSchema, validate: isolatedValidator(validate) };
   }
-  return { ok: true, dialect, schema: normalized, validate };
+  return { ok: true, dialect, schema: returnedSchema, validate };
 }
 
 function forgetCompiledSchema(ajv: Ajv | Ajv2019 | Ajv2020, compiled: Record<string, unknown>): void {
