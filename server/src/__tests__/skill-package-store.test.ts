@@ -17,7 +17,7 @@ import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
-import { skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withSkillPackageReadScope } from "../services/skill-package-store.js";
+import { SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY, SKILL_PACKAGE_STORAGE_IO_CONCURRENCY, skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withSkillPackageReadScope } from "../services/skill-package-store.js";
 import { skillPackageMaintenance } from "../services/skill-package-maintenance.js";
 import { skillPackageManifest, validateSkillPackageManifest, writeSkillPackageArchive, extractSkillPackageArchive,
   verifySkillPackageDirectory } from "../services/skill-package-files.js";
@@ -740,11 +740,11 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
     let active = 0;
-    const occupying = Array.from({ length: 2 }, () => f.store.withIsolatedPackage(f.companyId, f.id, async () => {
+    const occupying = Array.from({ length: SKILL_PACKAGE_STORAGE_IO_CONCURRENCY }, () => f.store.withIsolatedPackage(f.companyId, f.id, async () => {
       active++;
       await blocked;
     }));
-    await vi.waitFor(() => expect(active).toBe(2));
+    await vi.waitFor(() => expect(active).toBe(SKILL_PACKAGE_STORAGE_IO_CONCURRENCY));
     let bodies = 0;
     const observe = (_connection: number, query: string) => {
       if (query.includes('"file_inventory"') && query.includes('"company_skill_repository_snapshots"')) bodies++;
@@ -770,7 +770,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const queued = rows.slice(0, 32).map(row => read(row.id));
     try {
       await vi.waitFor(() => expect(kind === "files" ? skillPackageStorageIoDepth().waiting : ready).toBe(32));
-      if (kind === "files") expect(dbModule.dedicatedDbConnectionStats(db)?.inUse).toBe(2);
+      if (kind === "files") expect(dbModule.dedicatedDbConnectionStats(db)?.inUse).toBe(SKILL_PACKAGE_STORAGE_IO_CONCURRENCY);
       // The final reader observes the full queue only after all earlier readers
       // have reached admission. None may preload repository bodies while waiting.
       await expect(read(rows[32]!.id)).rejects.toThrow("busy");
@@ -838,25 +838,25 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const blocked = new Promise<void>(resolve => { release = resolve; });
     vi.spyOn(fs, "open").mockImplementation(async (...args) => {
       if (args[0] === target) {
-        if (++entered === 2) bothEntered();
+        if (++entered === SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY) bothEntered();
         await blocked;
       }
       return open(...args);
     });
     const version = { ...f.skills[0]!.version, packageFileMap: null };
     const storageRead = vi.spyOn(storage, "getObject");
-    const reads = [f.store.versionFiles(version), f.store.versionFiles(version)];
+    const reads = Array.from({ length: SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY }, () => f.store.versionFiles(version));
     let preview: ReturnType<typeof f.store.readVersionFile> | undefined;
     try {
       await started;
       reads.push(f.store.versionFiles(version));
       preview = f.store.readVersionFile(version, files[0]!.path);
       reads.push(...Array.from({ length: 30 }, () => f.store.versionFiles(version)));
-      // These queries share the one-connection pool, so the third inventory has
+      // These queries share the one-connection pool, so the extra inventory has
       // loaded its descriptor by the time preparation finishes. Its byte read
-      // must still be queued behind the two active readers.
+      // must still be queued behind the active readers.
       expect((await f.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
-      expect(entered).toBe(2);
+      expect(entered).toBe(SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY);
       await expect(f.store.versionFiles(version)).rejects.toThrow("busy");
       expect(storageRead).not.toHaveBeenCalled();
       release();

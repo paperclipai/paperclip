@@ -4000,7 +4000,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           fileInventory: version.repositorySnapshotId || version.packageSnapshotId
             ? await packageRuntime.inventory(version) : await packages.versionFiles(version),
         });
-      });
+      }, false, "shared");
     }
     if (skill.sourceType !== "catalog" && skill.sourceType !== "local_path") {
       throw unprocessable("Only local-path and catalog-managed company skills support audit.");
@@ -6553,7 +6553,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (options.admittedVersionsOnly) {
       return withSkillPackageReadScope(db, () => resolve({ ...options, snapshotLatest: false }));
     }
-    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(db, companyId, () => resolve(options)));
+    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(db, companyId, () => resolve(options), false, "shared"));
   }
 
   async function listRuntimeSkillEntriesLocked(

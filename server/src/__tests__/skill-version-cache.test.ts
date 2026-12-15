@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
-import { skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { SkillCacheBusy, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 
 import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -540,5 +540,111 @@ describePostgres("immutable skill version cache", () => {
     await fs.symlink(outside, old.source);
     expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.unsafe_or_unavailable).toBe(1);
     expect(await fs.readFile(path.join(outside, "unique.txt"), "utf8")).toBe("keep");
+  });
+
+  it("allows 6 concurrent shared readers/materializers in parallel and race-free on the same skill version", async () => {
+    const f = await fixture();
+    const versionId = f.versions[0]!.id;
+    const paths = skillVersionCachePaths(f.companyId, f.skillId, versionId);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+
+    // Prove 6 concurrent shared locks enter simultaneously (barrier would deadlock if serialized)
+    // and measure real wall-clock speedup vs 6 exclusive locks holding 80ms each.
+    const holdMs = 80;
+    const allSixEntered = Promise.withResolvers<void>();
+    let inFlight = 0;
+    let peak = 0;
+    const sharedStart = performance.now();
+    await Promise.all(Array.from({ length: 6 }, () =>
+      withSkillVersionCacheLock(db, f.companyId, async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        if (inFlight === 6) allSixEntered.resolve();
+        await allSixEntered.promise;
+        await new Promise(resolve => setTimeout(resolve, holdMs));
+        inFlight -= 1;
+      }, false, "shared"),
+    ));
+    const sharedElapsedMs = performance.now() - sharedStart;
+    expect(peak).toBe(6);
+
+    const exclusiveStart = performance.now();
+    await Promise.all(Array.from({ length: 6 }, () =>
+      withSkillVersionCacheLock(db, f.companyId, async () => {
+        await new Promise(resolve => setTimeout(resolve, holdMs));
+      }, false, "exclusive"),
+    ));
+    const exclusiveElapsedMs = performance.now() - exclusiveStart;
+    expect(sharedElapsedMs).toBeLessThan(exclusiveElapsedMs * 0.6);
+
+    // 6 concurrent cold materializations of the exact same skill version succeed race-free.
+    const results = await Promise.all(Array.from({ length: 6 }, () =>
+      companySkillService(db).listRuntimeSkillEntries(f.companyId, {
+        onlyKeys: new Set([f.key]),
+        versionSelections: new Map([[f.key, versionId]]),
+      }),
+    ));
+    for (const entries of results) {
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.sourceStatus).toBe("available");
+      expect(entries[0]!.source).toBe(paths.directory);
+    }
+    expect(await fs.readFile(path.join(paths.directory, "SKILL.md"), "utf8")).toContain("Saved revision 1");
+  });
+
+  it("excludes exclusive eviction while shared holders are active and blocks shared readers during exclusive locks", async () => {
+    const f = await fixture();
+    const sharedEntered = Promise.withResolvers<void>();
+    const releaseShared = Promise.withResolvers<void>();
+
+    const sharedHolder = withSkillVersionCacheLock(db, f.companyId, async () => {
+      sharedEntered.resolve();
+      // Nested exclusive upgrade from a shared holder must fail fast, never deadlock.
+      await expect(withSkillVersionCacheLock(db, f.companyId, async () => "nope", true, "exclusive"))
+        .rejects.toBeInstanceOf(SkillCacheBusy);
+      await expect(withSkillVersionCacheLock(db, f.companyId, async () => "nope", false, "exclusive"))
+        .rejects.toThrow("Cannot upgrade shared skill version cache lock to exclusive");
+      await releaseShared.promise;
+    }, false, "shared");
+
+    await sharedEntered.promise;
+    // Try-only exclusive (used by eviction/trim) must fail with SkillCacheBusy while shared is held.
+    await expect(withSkillVersionCacheLock(db, f.companyId, async () => "evict", true, "exclusive"))
+      .rejects.toBeInstanceOf(SkillCacheBusy);
+
+    let exclusiveAcquired = false;
+    const exclusiveWaiter = withSkillVersionCacheLock(db, f.companyId, async () => {
+      exclusiveAcquired = true;
+    }, false, "exclusive");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(exclusiveAcquired).toBe(false);
+
+    releaseShared.resolve();
+    await sharedHolder;
+    await exclusiveWaiter;
+    expect(exclusiveAcquired).toBe(true);
+
+    // Conversely, an exclusive holder blocks shared readers until released.
+    const exclusiveEntered = Promise.withResolvers<void>();
+    const releaseExclusive = Promise.withResolvers<void>();
+    const exclusiveHolder = withSkillVersionCacheLock(db, f.companyId, async () => {
+      exclusiveEntered.resolve();
+      await releaseExclusive.promise;
+    }, false, "exclusive");
+    await exclusiveEntered.promise;
+    await expect(withSkillVersionCacheLock(db, f.companyId, async () => "read", true, "shared"))
+      .rejects.toBeInstanceOf(SkillCacheBusy);
+
+    let sharedAcquired = false;
+    const sharedWaiter = withSkillVersionCacheLock(db, f.companyId, async () => {
+      sharedAcquired = true;
+    }, false, "shared");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(sharedAcquired).toBe(false);
+
+    releaseExclusive.resolve();
+    await exclusiveHolder;
+    await sharedWaiter;
+    expect(sharedAcquired).toBe(true);
   });
 });
