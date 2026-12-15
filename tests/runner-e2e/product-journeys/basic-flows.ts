@@ -15,10 +15,18 @@ export async function taskCreate(context: JourneyContext, session: TargetSession
   const issue = await context.api.get(route);
   if (issue.companyId !== context.company.id || issue.title !== title || issue.description !== prompt
     || issue.assigneeUserId !== context.user.id || issue.assigneeAgentId !== null) throw new JourneyError("failed", "created_task_mismatch");
-  await context.page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues`);
-  await context.page.getByRole("link").filter({ hasText: title }).first().click();
-  await context.page.reload();
-  await expect(context.page.getByText(title, { exact: true }).first()).toBeVisible();
+  const { page } = context;
+  await page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("link").filter({ hasText: title }).first().click();
+  try {
+    // The visible task is the readback signal. An unrelated asset can keep
+    // the page's load event pending after the task has rendered.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: title, exact: true })).toBeVisible();
+  } catch {
+    // Browser exceptions may contain private page data.
+    throw new JourneyError("failed", "created_task_reload_failed");
+  }
   const saved = await context.api.get(route);
   if (saved.title !== title || saved.description !== prompt || saved.assigneeUserId !== context.user.id
     || (await context.api.get<unknown[]>(`${route}/runs`)).length) throw new JourneyError("failed", "created_task_not_persisted");
