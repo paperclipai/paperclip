@@ -572,7 +572,15 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     let moveFromIds: string[] = [];
     const owners = new Set([row.ownerUserId]);
     if (req.body.moveFrom === "all") {
-      moveFromIds = await svc.liveIdsOfOwner(row.companyId, row.ownerUserId, row.id);
+      const candidateIds = await svc.liveIdsOfOwner(row.companyId, row.ownerUserId, row.id);
+      for (const sourceId of candidateIds) {
+        await assertWriter(req, {
+          id: sourceId,
+          companyId: row.companyId,
+          ownerUserId: row.ownerUserId,
+        });
+      }
+      moveFromIds = candidateIds;
     } else if (req.body.moveFrom && req.body.moveFrom !== row.id) {
       const source = await svc.getById(req.body.moveFrom);
       if (!source || source.companyId !== row.companyId || source.ownerUserId !== row.ownerUserId) throw notFound("Responsibility to move from not found");

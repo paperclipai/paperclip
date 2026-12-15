@@ -1694,7 +1694,47 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(openProbeReqs.body.requirements[0].outcome).toBe("unmet");
     expect(openProbeReqs.body.requirements[0].reason).not.toContain("VP Engineering Offer Package");
 
+    // 17b. Vacuous universal collection checks (`rows.all(...)`) against an out-of-scope restricted
+    // database throw during evaluation and fail closed to `unmet` (never vacuously `met`)!
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: openProbeRec.body.record.id,
+        key: "owner_cross_scope_vacuous_collection",
+        title: "Cross-scope vacuous collection check",
+        kind: "quantity",
+        strength: "required",
+        predicate: {
+          kind: "collection",
+          source: { kind: "database", databaseId: restrictedPeerDb.body.id },
+          cel: 'rows.all(r, r.title == "NON_EXISTENT")',
+        },
+      })
+      .expect(201);
+    const openProbeReqsAfterCollection = await request(app)
+      .get(`/api/companies/${companyId}/records/${openProbeRec.body.record.id}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    const vacuousReq = openProbeReqsAfterCollection.body.requirements.find(
+      (r: { requirement: { key: string } }) =>
+        r.requirement.key === "owner_cross_scope_vacuous_collection",
+    );
+    expect(vacuousReq?.outcome).toBe("unmet");
+
     // 18. Shared responsibility edits & deletes honor responsibility_permissions when enableRecords === true
+    const privateOwnerResp = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Owner Private Responsibility", status: "active" })
+      .expect(201);
+    await request(app)
+      .put(`/api/responsibilities/${privateOwnerResp.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "restricted", permissions: [] })
+      .expect(200);
+
     const sharedRespRes = await request(app)
       .post(`/api/companies/${companyId}/responsibilities`)
       .set("x-test-user-id", ownerUserId)
@@ -1717,6 +1757,16 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         ],
       })
       .expect(200);
+    // 18b. Filing with `moveFrom: "all"` checks edit access on every source responsibility owned by
+    // the destination owner and fails closed with 403 when an unpermitted restricted source exists!
+    await request(app)
+      .post(`/api/responsibilities/${sharedRespId}/file`)
+      .set("x-test-user-id", memberUserId)
+      .send({
+        moveFrom: "all",
+        items: [{ kind: "routine", id: ownerRoutine!.id }],
+      })
+      .expect(403);
     // Granted editor (memberUserId) can edit title and status via PATCH /api/responsibilities/:id!
     const patchedByMember = await request(app)
       .patch(`/api/responsibilities/${sharedRespId}`)

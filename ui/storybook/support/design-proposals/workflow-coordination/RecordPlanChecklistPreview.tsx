@@ -47,7 +47,7 @@ import {
   ResizableSlideOverDrawer,
   VisualRuleCard,
 } from "./coordination-shared";
-import { RequirementPageBody } from "./RequirementPagePreview";
+import { RequirementPageBody } from "../../../stories/design-proposals/requirement-page.stories";
 
 const STRENGTH_LABELS: Record<RequirementStrength, string> = {
   required: "Required",

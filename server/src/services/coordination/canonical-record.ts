@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   documents,
+  issues,
   recordColumns,
+  recordDatabasePermissions,
   recordDatabases,
   recordRelations,
   records,
   type CompanyRecordRow,
+  type Db,
   type RecordColumnRow,
   type RequirementRow,
 } from "@paperclipai/db";
@@ -20,7 +23,12 @@ import {
   type RequirementReviewConfig,
 } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../../errors.js";
-import type { DbOrTx, RecordServiceActor } from "../records/common.js";
+import { issueReadSqlCondition } from "../authorization.js";
+import {
+  toAuthorizationActorForRecords,
+  type DbOrTx,
+  type RecordServiceActor,
+} from "../records/common.js";
 
 export function normalizeValuesToCanonicalProps(
   rawValues: Readonly<Record<string, unknown>> | null | undefined,
@@ -573,4 +581,163 @@ export function assertAgentCannotWeakenProtectedRequirement(
       { code: "human_gate_invariant" },
     );
   }
+}
+
+export function createSubjectDatabaseScopeGuard(params: {
+  tx: DbOrTx;
+  companyId: string;
+  subjectDatabaseId: string;
+}) {
+  const { tx, companyId, subjectDatabaseId } = params;
+  type DbMeta = { id: string; accessMode: string; createdByUserId: string | null };
+  const dbMetaCache = new Map<string, DbMeta | null>();
+  const permCache = new Map<string, Array<{ principalType: string; principalId: string }>>();
+  const scopeDecisionCache = new Map<string, boolean>();
+
+  const loadDbMeta = async (dbId: string): Promise<DbMeta | null> => {
+    if (dbMetaCache.has(dbId)) return dbMetaCache.get(dbId) ?? null;
+    const [row] = await tx
+      .select({
+        id: recordDatabases.id,
+        accessMode: recordDatabases.accessMode,
+        createdByUserId: recordDatabases.createdByUserId,
+      })
+      .from(recordDatabases)
+      .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.id, dbId)))
+      .limit(1);
+    const val = row ?? null;
+    dbMetaCache.set(dbId, val);
+    return val;
+  };
+
+  const loadReadGrants = async (dbId: string) => {
+    const cached = permCache.get(dbId);
+    if (cached) return cached;
+    const rows = await tx
+      .select({
+        principalType: recordDatabasePermissions.principalType,
+        principalId: recordDatabasePermissions.principalId,
+      })
+      .from(recordDatabasePermissions)
+      .where(
+        and(
+          eq(recordDatabasePermissions.companyId, companyId),
+          eq(recordDatabasePermissions.databaseId, dbId),
+          eq(recordDatabasePermissions.canRead, true),
+        ),
+      );
+    permCache.set(dbId, rows);
+    return rows;
+  };
+
+  const canReadDatabase = async (targetDbId: string): Promise<boolean> => {
+    if (targetDbId === subjectDatabaseId) return true;
+    const cached = scopeDecisionCache.get(targetDbId);
+    if (cached !== undefined) return cached;
+    const targetDb = await loadDbMeta(targetDbId);
+    if (!targetDb) {
+      scopeDecisionCache.set(targetDbId, false);
+      return false;
+    }
+    if (targetDb.accessMode !== "restricted") {
+      scopeDecisionCache.set(targetDbId, true);
+      return true;
+    }
+    const subjectDb = await loadDbMeta(subjectDatabaseId);
+    if (
+      !subjectDb ||
+      subjectDb.accessMode !== "restricted" ||
+      !subjectDb.createdByUserId ||
+      subjectDb.createdByUserId !== targetDb.createdByUserId
+    ) {
+      scopeDecisionCache.set(targetDbId, false);
+      return false;
+    }
+    const [subjectGrants, targetGrants] = await Promise.all([
+      loadReadGrants(subjectDb.id),
+      loadReadGrants(targetDb.id),
+    ]);
+    const hasWildcardTarget = targetGrants.some(
+      (g) => g.principalType === "member_role" && g.principalId === "*",
+    );
+    const targetGrantKeys = new Set(
+      targetGrants.map((g) => `${g.principalType}:${g.principalId.toLowerCase()}`),
+    );
+    const ok = subjectGrants.every((sg) => {
+      if (sg.principalType === "user" && sg.principalId === targetDb.createdByUserId) return true;
+      if (hasWildcardTarget) return true;
+      return targetGrantKeys.has(`${sg.principalType}:${sg.principalId.toLowerCase()}`);
+    });
+    scopeDecisionCache.set(targetDbId, ok);
+    return ok;
+  };
+
+  const assertIssueReadableFromSubjectScope = async (issueId: string): Promise<void> => {
+    const subjectDb = await loadDbMeta(subjectDatabaseId);
+    const audienceActors: RecordServiceActor[] = [];
+    const genericViewer: RecordServiceActor = {
+      actorType: "user",
+      actorId: "__coordination_company_reader__",
+      userId: "__coordination_company_reader__",
+      agentId: null,
+      membershipRole: "viewer",
+      isInstanceAdmin: false,
+      isLocalImplicit: false,
+    };
+    if (!subjectDb || subjectDb.accessMode !== "restricted") {
+      audienceActors.push(genericViewer);
+    } else {
+      const subjectGrants = await loadReadGrants(subjectDb.id);
+      if (subjectGrants.some((g) => g.principalType === "member_role")) {
+        audienceActors.push(genericViewer);
+      }
+      if (subjectDb.createdByUserId) {
+        audienceActors.push({
+          actorType: "user",
+          actorId: subjectDb.createdByUserId,
+          userId: subjectDb.createdByUserId,
+          agentId: null,
+          isInstanceAdmin: false,
+          isLocalImplicit: false,
+        });
+      }
+      for (const g of subjectGrants) {
+        if (g.principalType === "user" && g.principalId !== subjectDb.createdByUserId) {
+          audienceActors.push({
+            actorType: "user",
+            actorId: g.principalId,
+            userId: g.principalId,
+            agentId: null,
+            isInstanceAdmin: false,
+            isLocalImplicit: false,
+          });
+        } else if (g.principalType === "agent") {
+          audienceActors.push({
+            actorType: "agent",
+            actorId: g.principalId,
+            userId: null,
+            agentId: g.principalId,
+            isInstanceAdmin: false,
+            isLocalImplicit: false,
+          });
+        }
+      }
+      if (audienceActors.length === 0) audienceActors.push(genericViewer);
+    }
+    const readConds = await Promise.all(
+      audienceActors.map((a) =>
+        issueReadSqlCondition(tx as unknown as Db, toAuthorizationActorForRecords(a, companyId)),
+      ),
+    );
+    const [readable] = await tx
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), ...readConds))
+      .limit(1);
+    if (!readable) {
+      throw new Error("Referenced task is outside this database's read scope.");
+    }
+  };
+
+  return { canReadDatabase, assertIssueReadableFromSubjectScope };
 }

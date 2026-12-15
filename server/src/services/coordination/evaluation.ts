@@ -41,6 +41,7 @@ import {
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 import {
   CollectionLimitExceededError,
+  createSubjectDatabaseScopeGuard,
   isApprovedSnapshotStale,
   loadCanonicalRecordViewInTx,
   loadCollectionCanonicalViewsInTx,
@@ -239,85 +240,26 @@ export async function evaluateRecordRequirementLiveInTx(params: {
     };
   }
 
-  type DbMeta = { id: string; accessMode: string; createdByUserId: string | null };
-  const dbMetaCache = new Map<string, DbMeta | null>();
-  const permCache = new Map<string, Array<{ principalType: string; principalId: string }>>();
-  const loadDbMeta = async (dbId: string): Promise<DbMeta | null> => {
-    if (dbMetaCache.has(dbId)) return dbMetaCache.get(dbId) ?? null;
-    const [row] = await tx
-      .select({
-        id: recordDatabases.id,
-        accessMode: recordDatabases.accessMode,
-        createdByUserId: recordDatabases.createdByUserId,
-      })
-      .from(recordDatabases)
-      .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.id, dbId)))
-      .limit(1);
-    const val = row ?? null;
-    dbMetaCache.set(dbId, val);
-    return val;
-  };
-  const loadReadGrants = async (dbId: string) => {
-    const cached = permCache.get(dbId);
-    if (cached) return cached;
-    const rows = await tx
-      .select({
-        principalType: recordDatabasePermissions.principalType,
-        principalId: recordDatabasePermissions.principalId,
-      })
-      .from(recordDatabasePermissions)
-      .where(
-        and(
-          eq(recordDatabasePermissions.companyId, companyId),
-          eq(recordDatabasePermissions.databaseId, dbId),
-          eq(recordDatabasePermissions.canRead, true),
-        ),
-      );
-    permCache.set(dbId, rows);
-    return rows;
-  };
-  const scopeDecisionCache = new Map<string, boolean>();
-  const canSubjectReadDatabase = async (targetDbId: string): Promise<boolean> => {
-    if (targetDbId === subjectView!.databaseId) return true;
-    const cached = scopeDecisionCache.get(targetDbId);
-    if (cached !== undefined) return cached;
-    const targetDb = await loadDbMeta(targetDbId);
-    if (!targetDb) {
-      scopeDecisionCache.set(targetDbId, false);
-      return false;
+  const scopeGuard = createSubjectDatabaseScopeGuard({
+    tx,
+    companyId,
+    subjectDatabaseId: subjectView!.databaseId,
+  });
+  const canSubjectReadDatabase = scopeGuard.canReadDatabase;
+
+  const referencedRecordRelKeys = new Set<string>();
+  const collectRelKeys = (p: CoordinationPredicate) => {
+    if (p.kind === "record") {
+      for (const k of inspectAndValidateCelExpression(p.cel).referencedRelationKeys) {
+        referencedRecordRelKeys.add(k);
+      }
+    } else if (p.kind === "all" || p.kind === "any") {
+      p.predicates.forEach(collectRelKeys);
+    } else if (p.kind === "not") {
+      collectRelKeys(p.predicate);
     }
-    if (targetDb.accessMode !== "restricted") {
-      scopeDecisionCache.set(targetDbId, true);
-      return true;
-    }
-    const subjectDb = await loadDbMeta(subjectView!.databaseId);
-    if (
-      !subjectDb ||
-      subjectDb.accessMode !== "restricted" ||
-      !subjectDb.createdByUserId ||
-      subjectDb.createdByUserId !== targetDb.createdByUserId
-    ) {
-      scopeDecisionCache.set(targetDbId, false);
-      return false;
-    }
-    const [subjectGrants, targetGrants] = await Promise.all([
-      loadReadGrants(subjectDb.id),
-      loadReadGrants(targetDb.id),
-    ]);
-    const hasWildcardTarget = targetGrants.some(
-      (g) => g.principalType === "member_role" && g.principalId === "*",
-    );
-    const targetGrantKeys = new Set(
-      targetGrants.map((g) => `${g.principalType}:${g.principalId.toLowerCase()}`),
-    );
-    const ok = subjectGrants.every((sg) => {
-      if (sg.principalType === "user" && sg.principalId === targetDb.createdByUserId) return true;
-      if (hasWildcardTarget) return true;
-      return targetGrantKeys.has(`${sg.principalType}:${sg.principalId.toLowerCase()}`);
-    });
-    scopeDecisionCache.set(targetDbId, ok);
-    return ok;
   };
+  collectRelKeys(requirement.predicate);
 
   let predResult: Awaited<ReturnType<typeof evaluateCoordinationPredicate>>;
   try {
@@ -327,17 +269,20 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       scopeFinalized: recordRequirement.scopeFinalized,
       resolveRecord: async (recordId) => {
         const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
-        if (!loaded || !(await canSubjectReadDatabase(loaded.row.databaseId))) {
-          return { record: null, relations: {} };
+        if (!loaded) return { record: null, relations: {} };
+        if (!(await canSubjectReadDatabase(loaded.row.databaseId))) {
+          throw new Error("Referenced record is outside this database's read scope.");
         }
         const allowedColumns = [];
         for (const col of loaded.activeColumns) {
-          if (
-            col.kind !== "relation" ||
-            !col.relationTargetDatabaseId ||
-            (await canSubjectReadDatabase(col.relationTargetDatabaseId))
-          ) {
+          if (col.kind !== "relation" || !col.relationTargetDatabaseId) {
             allowedColumns.push(col);
+            continue;
+          }
+          if (await canSubjectReadDatabase(col.relationTargetDatabaseId)) {
+            allowedColumns.push(col);
+          } else if (referencedRecordRelKeys.has(col.key)) {
+            throw new Error("Referenced relation is outside this database's read scope.");
           }
         }
         const relations = await loadOneHopRelationsInTx(
@@ -350,14 +295,26 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       },
       resolveCollection: async (source) => {
         if (source.kind === "database") {
-          if (!(await canSubjectReadDatabase(source.databaseId))) return [];
-        } else if (source.fromRecordId !== "self") {
-          const [fromRec] = await tx
-            .select({ databaseId: records.databaseId })
-            .from(records)
-            .where(and(eq(records.companyId, companyId), eq(records.id, source.fromRecordId)))
-            .limit(1);
-          if (!fromRec || !(await canSubjectReadDatabase(fromRec.databaseId))) return [];
+          if (!(await canSubjectReadDatabase(source.databaseId))) {
+            throw new Error("Referenced collection is outside this database's read scope.");
+          }
+        } else {
+          const fromId = source.fromRecordId === "self" ? subjectView!.id : source.fromRecordId;
+          const loadedFrom = await loadCanonicalRecordViewInTx(tx, companyId, fromId);
+          if (loadedFrom) {
+            if (!(await canSubjectReadDatabase(loadedFrom.row.databaseId))) {
+              throw new Error("Referenced collection is outside this database's read scope.");
+            }
+            const relCol = loadedFrom.activeColumns.find(
+              (c) => c.kind === "relation" && c.key === source.columnKey,
+            );
+            if (
+              relCol?.relationTargetDatabaseId &&
+              !(await canSubjectReadDatabase(relCol.relationTargetDatabaseId))
+            ) {
+              throw new Error("Referenced collection is outside this database's read scope.");
+            }
+          }
         }
         const views = await loadCollectionCanonicalViewsInTx(
           tx,
@@ -365,13 +322,12 @@ export async function evaluateRecordRequirementLiveInTx(params: {
           subjectView!.id,
           source,
         );
-        const allowedViews: CanonicalRecordView[] = [];
         for (const v of views) {
-          if (await canSubjectReadDatabase(v.databaseId)) {
-            allowedViews.push(v);
+          if (!(await canSubjectReadDatabase(v.databaseId))) {
+            throw new Error("Referenced collection is outside this database's read scope.");
           }
         }
-        return allowedViews;
+        return views;
       },
       resolveIssue: async (issueId): Promise<CanonicalIssueView | null> => {
         const [iss] = await tx
@@ -381,29 +337,12 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             title: issues.title,
             status: issues.status,
             assigneeAgentId: issues.assigneeAgentId,
-            visibility: issues.visibility,
-            responsibleUserId: issues.responsibleUserId,
           })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
           .limit(1);
         if (!iss) return null;
-        if (iss.visibility === "private") {
-          const subjectDb = await loadDbMeta(subjectView!.databaseId);
-          if (
-            !subjectDb ||
-            subjectDb.accessMode !== "restricted" ||
-            !subjectDb.createdByUserId ||
-            iss.responsibleUserId !== subjectDb.createdByUserId
-          ) {
-            return null;
-          }
-          const subjectGrants = await loadReadGrants(subjectDb.id);
-          const hasOtherPrincipal = subjectGrants.some(
-            (g) => !(g.principalType === "user" && g.principalId === subjectDb.createdByUserId),
-          );
-          if (hasOtherPrincipal) return null;
-        }
+        await scopeGuard.assertIssueReadableFromSubjectScope(issueId);
         return {
           id: iss.id,
           identifier: iss.identifier ?? null,
@@ -430,7 +369,10 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             ),
           )
           .limit(1);
-        if (!found || !(await canSubjectReadDatabase(found.recordDatabaseId))) return null;
+        if (!found) return null;
+        if (!(await canSubjectReadDatabase(found.recordDatabaseId))) {
+          throw new Error("Referenced requirement is outside this database's read scope.");
+        }
         if (
           found.ownerResponsibilityId &&
           found.ownerResponsibilityId !== requirement.ownerResponsibilityId
@@ -445,7 +387,9 @@ export async function evaluateRecordRequirementLiveInTx(params: {
               ),
             )
             .limit(1);
-          if (respRow?.accessMode === "restricted") return null;
+          if (respRow?.accessMode === "restricted") {
+            throw new Error("Referenced requirement is outside this database's read scope.");
+          }
         }
         return {
           outcome: found.rr.cachedOutcome,

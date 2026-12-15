@@ -215,12 +215,12 @@ const WORK_CHECKS = [
   workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
   workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
     JOIN companies c ON c.id = rr.company_id
-    WHERE c.status <> 'archived' AND rr.next_eval_at IS NOT NULL
+    WHERE c.status = 'active' AND rr.next_eval_at IS NOT NULL
     UNION ALL
     SELECT 1 FROM routine_event_triggers t
     JOIN companies c ON c.id = t.company_id
     JOIN routines r ON r.id = t.routine_id
-    WHERE c.status <> 'archived' AND t.enabled = true AND r.status NOT IN ('paused', 'archived')
+    WHERE c.status = 'active' AND t.enabled = true AND r.status = 'active'
       AND (t.next_flush_at IS NOT NULL OR EXISTS (
         SELECT 1 FROM routine_trigger_event_buffer b WHERE b.trigger_id = t.id))`),
   workCheck("external_objects", `SELECT 1 FROM external_objects WHERE NOT is_terminal OR next_refresh_at IS NOT NULL`),

@@ -72,7 +72,7 @@ import {
   SkillNameChip,
 } from "./coordination-shared";
 import { RecordCoordinationPane } from "./RecordPlanChecklistPreview";
-import { RequirementPageBody, RequirementQuickPopover } from "./RequirementPagePreview";
+import { RequirementPageBody, RequirementQuickPopover } from "../../../stories/design-proposals/requirement-page.stories";
 
 function Field({ label, children, action }: { label: string; children: ReactNode; action?: ReactNode }) {
   const headingId = useId();
