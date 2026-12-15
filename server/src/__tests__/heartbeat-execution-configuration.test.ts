@@ -991,6 +991,70 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(repaired.runtimeSkillEntries).toContainEqual(expect.objectContaining({ key: skill.key,
       versionId: skill.currentVersionId, sourceStatus: "available" }));
   });
+
+  it("overlaps prepareManagedAiRuntime with skills and connector assignments and avoids polluting snapshot on busy deferral", async () => {
+    const f = await seed(true);
+    let active = 0;
+    let maxConcurrent = 0;
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const allThreeEntered = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const waitAtBarrier = async () => {
+      active += 1;
+      arrived += 1;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      if (arrived === 3) releaseBarrier();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          allThreeEntered,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        active -= 1;
+      }
+    };
+    const realPrepareAi = aiRuntime.prepareManagedAiRuntime;
+    vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (...args) => {
+      await waitAtBarrier();
+      return realPrepareAi(...args);
+    });
+    skillWaits.set(f.companyId, waitAtBarrier);
+    const realAssignments = connectorRuntime.resolveConnectorAssignments;
+    vi.spyOn(connectorRuntime, "resolveConnectorAssignments").mockImplementation(async (...args) => {
+      await waitAtBarrier();
+      return realAssignments(...args);
+    });
+
+    const { finished, input } = await execute(f);
+    expect(finished.status).toBe("succeeded");
+    expect(maxConcurrent).toBe(3);
+    expect(input?.context.aiConnection).toMatchObject({ accountName: "Fixture account", provider: "openai" });
+    expect((input?.config.env as Record<string, unknown> | undefined)?.OPENAI_API_KEY).toBe(f.credential);
+    expect(finished.contextSnapshot).toMatchObject({
+      aiConnection: { accountName: "Fixture account", provider: "openai" },
+      skillSelectionSnapshot: true,
+    });
+
+    vi.restoreAllMocks();
+    skillWaits.clear();
+    vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockRejectedValueOnce(
+      new HttpError(422, "AI credentials are being updated. Retry shortly.", { code: "ai_connection_busy" }),
+    );
+    const deferredRun = await execute(f);
+    expect(deferredRun.input).toBeUndefined();
+    expect(deferredRun.finished).toMatchObject({
+      status: "cancelled",
+      errorCode: "ai_connection_busy",
+      contextSnapshot: { aiConnectionBusyDeferredWhileAssignee: true },
+    });
+    expect(deferredRun.finished.contextSnapshot).not.toHaveProperty("skillSelectionSnapshot");
+  });
 });
 
 

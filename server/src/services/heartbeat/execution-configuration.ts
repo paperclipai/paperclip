@@ -255,70 +255,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }));
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
   identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
-  let aiConnectionPersist: Promise<unknown> = Promise.resolve();
-  if (aiBinding) {
-    try {
-      managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, { companyId: agent.companyId, agentId: agent.id, responsibleUserId, adapterType: agent.adapterType, binding: aiBinding, config: resolvedConfig }));
-      onManagedAiRuntimeAcquired(managedAiRuntime);
-    } catch (error) {
-      // Only fresh executions can receive a pre-provider wait receipt. A
-      // persisted native input may already have provider effects to recover.
-      if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
-        // Use the authority recorded by the locked admission gate, never
-        // the issue's mutable assignee observed during runtime preparation.
-        const authorizedNonAssigneeWake =
-          parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true ||
-          (run.scheduledRetryReason === AI_CONNECTION_BUSY_RETRY_REASON &&
-            isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, parseObject(run.contextSnapshot)));
-        await finalizeAiConnectionBusyDeferral(run, error, !authorizedNonAssigneeWake);
-        return { prepared: false as const };
-      }
-      if (responsibleUserId && issueId) {
-        await connectionIntentService(db).request({ sub: agent.id, company_id: agent.companyId, run_id: run.id, responsible_user_id: responsibleUserId }, aiBinding.provider, { purpose: "ai" }).catch(() => {
-          logger.warn({ runId: run.id, agentId: agent.id }, "Could not attach AI connection request; runtime configuration action remains available");
-        });
-      }
-      throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this agent’s AI connection", {
-        configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId,
-          ...(!persistedNativeExecutionInput && readAiConnectionConfigurationFailure(error)
-            ? { selectionFailure: readAiConnectionConfigurationFailure(error) } : {}),
-          ...(readAiCredentialAccessFailure(error)
-            ? { credentialAccess: readAiCredentialAccessFailure(error) } : {}),
-          provider: aiBinding.provider, method: aiBinding.method, actionUrl: `/agents/${agent.id}/runtime`,
-          fingerprint: `ai:${agent.id}:${responsibleUserId}:${JSON.stringify(aiBinding)}` },
-      });
-    }
-    const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
-    if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
-      savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
-      managedAiRuntime.sessionIdentity,
-      managedAiRuntime.identity,
-    )) {
-      throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
-    }
-    Object.assign(resolvedConfig, managedAiRuntime.config);
-    for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
-    context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
-    aiConnectionPersist = db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
-  } else if (isAgentUsingCloudTrialInference(agent.runtimeConfig)) {
-    const cloudTrialRuntime = await time("configuration_ai_runtime", () =>
-      getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
-        companyId: agent.companyId,
-        agentId: agent.id,
-        runId: run.id,
-        model: typeof resolvedConfig.model === "string" ? resolvedConfig.model : undefined,
-      }),
-    );
-    input.onCloudTrialRuntimeCleanup?.(cloudTrialRuntime.cleanup);
-    const currentEnv = parseObject(resolvedConfig.env);
-    resolvedConfig.env = {
-      ...stripAiAuthBindings(currentEnv),
-      ...cloudTrialRuntime.env,
-    };
-    resolvedConfig.model = cloudTrialRuntime.defaultModel;
-    for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
-    identityRedactor.addSecretValues(cloudTrialRuntime.secretValues);
-  }
   if (secretManifest.length > 0) {
     context.paperclipSecrets = {
       manifest: secretManifest,
@@ -328,56 +264,42 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   }
   const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
   const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
-  if (hasStoredVersions && (!run.contextSnapshot?.skillVersions || typeof run.contextSnapshot.skillVersions !== "object"
-    || Array.isArray(run.contextSnapshot.skillVersions) || Object.values(storedVersions).some(value =>
-      typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)))) {
-    await aiConnectionPersist.catch(() => undefined);
-    throw new ConfigurationIncompleteFailure("The saved skill selection is incomplete. Recover its exact versions before retrying.", {
-      configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
-    });
-  }
+  const storedVersionsInvalid = hasStoredVersions && (!run.contextSnapshot?.skillVersions
+    || typeof run.contextSnapshot.skillVersions !== "object"
+    || Array.isArray(run.contextSnapshot.skillVersions)
+    || Object.values(storedVersions).some(value =>
+      typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)));
   const savedShadowedSkills = Array.isArray(run.contextSnapshot?.shadowedSkills)
     ? run.contextSnapshot.shadowedSkills.flatMap(value => {
       const saved = parseObject(value);
       return typeof saved.key === "string" && typeof saved.shadowedBy === "string" && Object.hasOwn(storedVersions, saved.shadowedBy)
         ? [{ key: saved.key, shadowedBy: saved.shadowedBy }] : [];
     }) : [];
-  const selectedConfig = pinnedSkillTest
-    ? writePaperclipSkillSyncPreference(resolvedConfig, [pinnedSkillTest])
-    : applyRunScopedMentionedSkillKeys(resolvedConfig, runScopedSkillKeys);
-  const [, { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills }] = await Promise.all([
-    aiConnectionPersist,
-    hasStoredVersions
-      ? Promise.resolve({ config: selectedConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills })
-      : environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig),
-  ]);
-  if (shadowedSkills?.length) {
-    context.shadowedSkills = shadowedSkills;
-    if (!hasStoredVersions) await appendRunEvent(run, { eventType: "skills.shadowed", stream: "system", level: "warn",
-      message: shadowedSkills.map(({ key, shadowedBy }) => `Skill "${key}" was skipped because required plugin skill "${shadowedBy}" uses the same name.`).join("\n"),
-      payload: { shadowedSkills } });
-  }
-  const runtimeSkillPreference = readPaperclipSkillSyncPreference(
-    effectiveResolvedConfig,
-  );
+  const baseSkillConfig = pinnedSkillTest
+    ? writePaperclipSkillSyncPreference({ ...resolvedConfig }, [pinnedSkillTest])
+    : applyRunScopedMentionedSkillKeys({ ...resolvedConfig }, runScopedSkillKeys);
   const nativeRunnerPreparationSpans: NativeRunHistoricalSpan[] = [];
-  const skillsPrepareStartedAtMs = Date.now();
+  let skillsPrepareStartedAtMs = Date.now();
   let skillsPrepareEndedAtMs = skillsPrepareStartedAtMs;
-  let skillDeliveryConfig = effectiveResolvedConfig;
-  // A live remote Runner already holds the files of its admitted skill versions.
-  // Reuse that exact selection instead of re-downloading it on this server.
+  let skillDeliveryConfig: Record<string, unknown> = baseSkillConfig;
+  let resolvedShadowedSkills: Array<{ key: string; shadowedBy: string }> = savedShadowedSkills;
+  let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
   const prepareSkills = async () => {
-
+    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
+      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
+      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig);
+    resolvedShadowedSkills = shadowedSkills ?? [];
+    skillDeliveryConfig = effectiveResolvedConfig;
+    const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
+    skillsPrepareStartedAtMs = Date.now();
     try {
       const versionSelections = hasStoredVersions
         ? new Map(Object.entries(storedVersions).filter((entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === "string"))
         : skillVersionSelectionMap(runtimeSkillPreference.desiredSkillEntries, {
           versionPinsEnabled: resolvedInstanceSettings.experimental.enableBetaSkills === true,
         });
-      // Studio always executes its saved revision, independently of assignment
-      // pins and the Beta skills preference. Recovery keeps the admitted map.
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
@@ -409,9 +331,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
             const skillVersions = Object.fromEntries(resolved.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]));
-            context.skillVersions = skillVersions;
-            context.skillSelectionSnapshot = true;
-            await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ skillVersions, skillSelectionSnapshot: true, ...(shadowedSkills?.length ? { shadowedSkills } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+            pendingSkillSnapshotPatch = { skillVersions, skillSelectionSnapshot: true, ...(shadowedSkills?.length ? { shadowedSkills } : {}) };
           }
           return selectedKeys;
         },
@@ -442,8 +362,29 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       throw error;
     }
   };
-  // Context that MCP Apps widgets on this task reported (`ui/update-model-context`).
-  // One indexed read beside the other preparation; it never fails or delays the run on error.
+  const aiRuntimePreparation = aiBinding
+    ? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
+        companyId: agent.companyId,
+        agentId: agent.id,
+        responsibleUserId,
+        adapterType: agent.adapterType,
+        binding: aiBinding,
+        config: { ...resolvedConfig },
+      })).then(runtime => {
+        onManagedAiRuntimeAcquired(runtime);
+        return { kind: "managed" as const, runtime };
+      })
+    : isAgentUsingCloudTrialInference(agent.runtimeConfig)
+      ? time("configuration_ai_runtime", () => getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
+          companyId: agent.companyId,
+          agentId: agent.id,
+          runId: run.id,
+          model: typeof resolvedConfig.model === "string" ? resolvedConfig.model : undefined,
+        })).then(runtime => {
+          input.onCloudTrialRuntimeCleanup?.(runtime.cleanup);
+          return { kind: "cloud_trial" as const, runtime };
+        })
+      : Promise.resolve(null);
   const mcpAppContextPreparation = typeof context.issueId === "string"
     ? time("configuration_mcp_app_context", () => mcpAppViewsService(db).runContextForIssue(agent.companyId, context.issueId as string))
       .then(renderMcpAppRunContext)
@@ -452,10 +393,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         return null;
       })
     : Promise.resolve(null);
-  // Approved skills from connected apps load beside company skills. A skill
-  // that cannot load now is left out with a warning; it never fails the run.
   let mcpSkillsPreparation!: Promise<Awaited<ReturnType<typeof resolveMcpConnectionSkillsForRun>>>;
-  const [preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity] = await withToolDiscoveryScope(
+  const [preparedAiRuntime, preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity] = await withToolDiscoveryScope(
     db,
     { companyId: agent.companyId, agentId: agent.id, runId: run.id },
     () => withSlackPreparationScope(
@@ -468,7 +407,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
               logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
               return null;
             });
-        const skillsPreparation = (preconfiguredHome ? Promise.resolve([])
+        const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
           : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
           .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
@@ -476,6 +415,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
           : Promise.resolve(undefined);
         return Promise.allSettled([
+          aiRuntimePreparation,
           skillsPreparation,
           assignmentsPreparation,
           assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
@@ -484,10 +424,135 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       },
     ),
   );
-  if (preparedSkills.status === "rejected") throw preparedSkills.reason;
-  if (preparedAssignments.status === "rejected") throw preparedAssignments.reason;
-  if (preparedInstructions.status === "rejected") throw preparedInstructions.reason;
-  if (preparedAgentIdentity.status === "rejected") throw preparedAgentIdentity.reason;
+  let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
+  if (preparedAiRuntime.status === "rejected") {
+    const error = preparedAiRuntime.reason;
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    if (aiBinding) {
+      if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
+        const authorizedNonAssigneeWake =
+          parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true ||
+          (run.scheduledRetryReason === AI_CONNECTION_BUSY_RETRY_REASON &&
+            isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, parseObject(run.contextSnapshot)));
+        await finalizeAiConnectionBusyDeferral(run, error, !authorizedNonAssigneeWake);
+        return { prepared: false as const };
+      }
+      if (responsibleUserId && issueId) {
+        await connectionIntentService(db).request({ sub: agent.id, company_id: agent.companyId, run_id: run.id, responsible_user_id: responsibleUserId }, aiBinding.provider, { purpose: "ai" }).catch(() => {
+          logger.warn({ runId: run.id, agentId: agent.id }, "Could not attach AI connection request; runtime configuration action remains available");
+        });
+      }
+      throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this agent’s AI connection", {
+        configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId,
+          ...(!persistedNativeExecutionInput && readAiConnectionConfigurationFailure(error)
+            ? { selectionFailure: readAiConnectionConfigurationFailure(error) } : {}),
+          ...(readAiCredentialAccessFailure(error)
+            ? { credentialAccess: readAiCredentialAccessFailure(error) } : {}),
+          provider: aiBinding.provider, method: aiBinding.method, actionUrl: `/agents/${agent.id}/runtime`,
+          fingerprint: `ai:${agent.id}:${responsibleUserId}:${JSON.stringify(aiBinding)}` },
+      });
+    }
+    throw error;
+  }
+  const aiRuntimeOutcome = preparedAiRuntime.value;
+  if (aiRuntimeOutcome?.kind === "managed") {
+    managedAiRuntime = aiRuntimeOutcome.runtime;
+    const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
+    if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
+      savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
+      managedAiRuntime.sessionIdentity,
+      managedAiRuntime.identity,
+    )) {
+      await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+      throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
+    }
+    Object.assign(resolvedConfig, managedAiRuntime.config);
+    for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
+    identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
+    context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
+    aiConnectionSnapshotPatch = {
+      aiConnection: context.aiConnection,
+      ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}),
+      ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}),
+    };
+  } else if (aiRuntimeOutcome?.kind === "cloud_trial") {
+    const cloudTrialRuntime = aiRuntimeOutcome.runtime;
+    const currentEnv = parseObject(resolvedConfig.env);
+    resolvedConfig.env = {
+      ...stripAiAuthBindings(currentEnv),
+      ...cloudTrialRuntime.env,
+    };
+    resolvedConfig.model = cloudTrialRuntime.defaultModel;
+    for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
+    identityRedactor.addSecretValues(cloudTrialRuntime.secretValues);
+  }
+  if (storedVersionsInvalid) {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw new ConfigurationIncompleteFailure("The saved skill selection is incomplete. Recover its exact versions before retrying.", {
+      configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
+    });
+  }
+  if (preparedSkills.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    const err = preparedSkills.reason;
+    if (err instanceof ConfigurationIncompleteFailure && typeof err.resultJson?.configurationIncomplete === "object" && err.resultJson.configurationIncomplete !== null) {
+      const info = err.resultJson.configurationIncomplete as Record<string, unknown>;
+      if (typeof info.detail === "string") {
+        info.detail = identityRedactor.redact(info.detail);
+        err.message = identityRedactor.redact(err.message);
+      }
+    }
+    throw err;
+  }
+  if (preparedAssignments.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw preparedAssignments.reason;
+  }
+  if (preparedInstructions.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw preparedInstructions.reason;
+  }
+  if (preparedAgentIdentity.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw preparedAgentIdentity.reason;
+  }
+  if (aiRuntimeOutcome?.kind === "managed") {
+    skillDeliveryConfig = { ...skillDeliveryConfig, ...managedAiRuntime!.config };
+  } else if (aiRuntimeOutcome?.kind === "cloud_trial") {
+    skillDeliveryConfig = { ...skillDeliveryConfig, env: resolvedConfig.env, model: resolvedConfig.model };
+  }
+  if (pendingSkillSnapshotPatch) {
+    Object.assign(context, pendingSkillSnapshotPatch);
+  }
+  if (resolvedShadowedSkills.length) {
+    context.shadowedSkills = resolvedShadowedSkills;
+  }
+  const mergedContextSnapshotPatch = {
+    ...(aiConnectionSnapshotPatch ?? {}),
+    ...(pendingSkillSnapshotPatch ?? {}),
+  };
+  const postWaveUpdates: Promise<unknown>[] = [];
+  if (Object.keys(mergedContextSnapshotPatch).length > 0) {
+    postWaveUpdates.push(
+      db.update(heartbeatRuns).set({
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
+      }).where(eq(heartbeatRuns.id, run.id)),
+    );
+  }
+  if (resolvedShadowedSkills.length && !hasStoredVersions) {
+    postWaveUpdates.push(
+      appendRunEvent(run, {
+        eventType: "skills.shadowed",
+        stream: "system",
+        level: "warn",
+        message: resolvedShadowedSkills.map(({ key, shadowedBy }) => `Skill "${key}" was skipped because required plugin skill "${shadowedBy}" uses the same name.`).join("\n"),
+        payload: { shadowedSkills: resolvedShadowedSkills },
+      }),
+    );
+  }
+  if (postWaveUpdates.length > 0) {
+    await Promise.all(postWaveUpdates);
+  }
   const runtimeSkillEntries = preparedSkills.value;
   if (reuseAdmittedSkills) {
     await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
