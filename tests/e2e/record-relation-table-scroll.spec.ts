@@ -152,6 +152,23 @@ test("referenced record tables on record pages scroll full-bleed without page ov
   const relatedSection = page.locator('section[aria-label="Related records"]');
   await expect(relatedSection.getByText("Launch Day Announcement Post")).toBeVisible();
   await expect(relatedSection.getByText("Wave 1")).toBeVisible();
+  for (const header of [
+    "Channel",
+    "Owner",
+    "Audience",
+    "Region",
+    "Schedule",
+    "Call to Action",
+    "Campaign Notes",
+    "Tracking Summary",
+    "Phase",
+  ]) {
+    await expect(relatedSection.getByRole("columnheader", { name: header })).toBeVisible();
+  }
+  await expect(
+    relatedSection.getByText("utm_campaign=launch_q4_full_bleed_table_check"),
+  ).toBeVisible();
+  await expect(relatedSection.getByText("Initial")).toBeVisible();
 
   const metrics = await page.evaluate(() => {
     const main = document.querySelector<HTMLElement>("#main-content")!;
