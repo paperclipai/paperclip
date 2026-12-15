@@ -1,3 +1,4 @@
+import { managedSandboxFloorActive } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
@@ -163,8 +164,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
   const managedSandboxOnly =
-    (await instanceSettings.getExperimental()).enableManagedSandboxOnly ===
-    true;
+    await managedSandboxFloorActive(instanceSettings);
   const managedSandboxEnvironment = managedSandboxOnly && !providerApiPlacement
     ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
     : null;

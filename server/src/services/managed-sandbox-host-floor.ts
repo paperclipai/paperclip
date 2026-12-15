@@ -1,23 +1,23 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { Db } from "@paperclipai/db";
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { forbidden, unprocessable } from "../errors.js";
+import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 
 /**
- * Managed-sandbox-only floor for workspace routes.
+ * Managed-sandbox-only floor.
  *
- * When this instance runs every agent inside the platform-managed sandbox —
- * either because the operator enabled `enableManagedSandboxOnly`, or because
- * this is a Paperclip Cloud managed instance — Core must never use a
- * user-controlled folder or start a user-controlled command on its own host.
- * The execution-policy allowlist already fails an agent run that resolves to a
- * `local` environment (see `execution-allowlist.ts`), but the workspace
- * runtime-command and workspace-write routes reach the host directly, without
- * going through that run-time allowlist. This module is the one shared point
- * those routes call so every host-folder and host-command path is floored the
- * same way, whichever route asked.
+ * An instance that runs every agent inside the managed sandbox must not start a
+ * configured command, or use a configured folder, on its own host. Two things
+ * put an instance in that mode: the operator enabled `enableManagedSandboxOnly`,
+ * or this is a Cloud managed instance. Cloud managed instances run workspace
+ * commands in the managed sandbox.
  *
- * `cwd: null`/absent still passes: clearing a stale path, or a payload that
- * carries no path, is exactly what an instance that just turned the policy on
- * needs to do. The settings read only happens when the floor could apply.
+ * `managedSandboxRequired` is the one definition of that restriction. Routes,
+ * environment selection, the run-time allowlist and the places that start host
+ * processes all use it, so they cannot disagree.
  */
 
 export const MANAGED_SANDBOX_HOST_FOLDER_MESSAGE =
@@ -26,27 +26,57 @@ export const MANAGED_SANDBOX_HOST_FOLDER_MESSAGE =
 export const MANAGED_SANDBOX_HOST_COMMAND_MESSAGE =
   "This instance runs workspace commands only inside the platform-managed sandbox; host workspace commands are unavailable.";
 
+export const MANAGED_SANDBOX_HOST_COMMAND_CODE = "managed_sandbox_host_command_unavailable";
+
+type ManagedSandboxExperimental = { enableManagedSandboxOnly?: boolean } | null | undefined;
+
 export interface ManagedSandboxFloorSettings {
   getExperimental: () => Promise<{ enableManagedSandboxOnly?: boolean }>;
 }
 
-/**
- * True when Core must keep user-controlled workspace folders and commands off
- * its own host: a Cloud managed instance, or any instance with the
- * managed-sandbox-only policy on.
- */
+export function managedSandboxRequired(experimental: ManagedSandboxExperimental): boolean {
+  return isCloudManagedInstance() || experimental?.enableManagedSandboxOnly === true;
+}
+
+/** Reads settings only when the instance kind does not already decide. */
 export async function managedSandboxFloorActive(
   instanceSettings: ManagedSandboxFloorSettings,
 ): Promise<boolean> {
-  if (isCloudManagedInstance()) return true;
-  return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+  return managedSandboxRequired(null) || managedSandboxRequired(await instanceSettings.getExperimental());
 }
 
+let processSettings: ManagedSandboxFloorSettings | null = null;
+
+/** Whether this server process may start configured commands on its own host. */
+export async function hostCommandsRestricted(): Promise<boolean> {
+  return processSettings ? managedSandboxFloorActive(processSettings) : managedSandboxRequired(null);
+}
+
+// Adapter packages ask the same question through the shared policy module.
+setHostProcessRestriction(hostCommandsRestricted);
+
+/** Called once at startup, before anything that can start a process. */
+export async function installManagedSandboxFloor(db: Db): Promise<void> {
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  setManagedSandboxFloorSettings(instanceSettingsService(db));
+}
+
+/** Returns a function that restores the previous settings source. */
+export function setManagedSandboxFloorSettings(next: ManagedSandboxFloorSettings | null): () => void {
+  const previous = processSettings;
+  processSettings = next;
+  return () => { processSettings = previous; };
+}
+
+export function hostWorkspaceCommandUnavailable() {
+  return forbidden(MANAGED_SANDBOX_HOST_COMMAND_MESSAGE, { code: MANAGED_SANDBOX_HOST_COMMAND_CODE });
+}
+
+const HOST_FOLDER_KEYS = ["cwd", "providerRef"] as const;
+
 /**
- * Refuse a workspace write that would point Core at a host folder while the
- * managed-sandbox floor is active. Mirrors the project-workspace route's own
- * `cwd` floor so every workspace-write route refuses rather than storing a
- * path the managed runtime can never honor.
+ * Refuse a workspace write that would point Core at a host folder.
+ * Clearing a stale path (`null`) still passes.
  */
 export async function assertManagedSandboxAllowsHostWorkspaceFolder(
   instanceSettings: ManagedSandboxFloorSettings,
@@ -54,33 +84,80 @@ export async function assertManagedSandboxAllowsHostWorkspaceFolder(
 ): Promise<void> {
   if (typeof workspacePatch !== "object" || workspacePatch === null || Array.isArray(workspacePatch)) return;
   const patch = workspacePatch as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(patch, "cwd")) return;
-  if (patch.cwd === null || patch.cwd === undefined) return;
+  if (!HOST_FOLDER_KEYS.some((key) => patch[key] !== null && patch[key] !== undefined)) return;
   if (!(await managedSandboxFloorActive(instanceSettings))) return;
   throw unprocessable(MANAGED_SANDBOX_HOST_FOLDER_MESSAGE);
 }
 
 /**
- * Workspace runtime-control actions that start a user-controlled command on the
- * host: a job run, a service start/restart, and a repair reseed. `stop` only
- * tears processes down, so it is left available for recovery.
+ * Workspace runtime-control actions that start a configured command on the
+ * host. `stop` only tears processes down, so it stays available for recovery.
  */
 export function workspaceRuntimeActionStartsHostCommand(action: string): boolean {
   return action === "run" || action === "start" || action === "restart" || action === "repair";
 }
 
-/**
- * Refuse a workspace runtime-control action that would start a user-controlled
- * command on Core's own host while the managed-sandbox floor is active.
- * Legitimate sandbox and remote workspaces run their commands through the
- * agent runtime, not these host routes, so flooring the host routes leaves
- * them untouched.
- */
 export async function assertManagedSandboxAllowsHostWorkspaceCommand(
   instanceSettings: ManagedSandboxFloorSettings,
   action: string,
 ): Promise<void> {
   if (!workspaceRuntimeActionStartsHostCommand(action)) return;
   if (!(await managedSandboxFloorActive(instanceSettings))) return;
-  throw forbidden(MANAGED_SANDBOX_HOST_COMMAND_MESSAGE, { code: "managed_sandbox_host_command_unavailable" });
+  throw hostWorkspaceCommandUnavailable();
+}
+
+/** Instance folders that hold one subfolder per company. */
+const MANAGED_COMPANY_FOLDERS = [
+  "projects", "isolated-workspaces", "isolated-workspace-attempts", "isolated-repository-sources",
+] as const;
+
+async function canonicalFolder(folder: string): Promise<string> {
+  let current = path.resolve(folder);
+  const missing: string[] = [];
+  for (;;) {
+    const real = await fs.realpath(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (real) return path.join(real, ...missing);
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(folder);
+    missing.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+/**
+ * The folder a run may read on the host. Outside managed-sandbox mode the
+ * configured folder is returned unchanged. In that mode only a folder Paperclip
+ * made for this company's projects and tasks, or for this agent, is kept; any other
+ * configured folder is ignored and the caller uses its own managed folder.
+ * Links are resolved first, so a link inside a managed folder cannot lead out.
+ */
+export async function permittedHostFolder(
+  folder: string | null,
+  owner: { companyId: string; agentId?: string | null },
+): Promise<string | null> {
+  if (!folder || !(await hostCommandsRestricted())) return folder;
+  const actual = await canonicalFolder(folder).catch(() => null);
+  if (!actual) return null;
+  const contains = async (root: string) => {
+    const relative = path.relative(await canonicalFolder(root), actual);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : null;
+  };
+  if (owner.agentId && await contains(resolveDefaultAgentWorkspaceDir(owner.agentId)) !== null) return folder;
+  for (const kind of MANAGED_COMPANY_FOLDERS) {
+    // The company's own root holds other projects and tasks, so it is never a workspace.
+    if (await contains(path.join(resolvePaperclipInstanceRoot(), kind, owner.companyId))) return folder;
+  }
+  return null;
+}
+
+/** HTTP(S), SSH, or the `user@host:path` form; not a local path or `file:` URL. */
+const NETWORK_REPOSITORY_URL = /^(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
+
+/** A repository on this host's disk is a host folder too, so it follows the same rule. */
+export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {
+  if (NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted())) return;
+  throw new Error("This instance prepares repositories only from a network URL");
 }

@@ -1,3 +1,4 @@
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { restorePointSavesIgnoredFile } from "./git-restore-point.js";
 import { validateGitWorkspaceContents, type GitWorkspaceContents } from "./git-workspace-contents.js";
 import { recoverGitExpirationLocks, type GitExpirationLockLocation } from "./git-workspace-expiration-locks.js";
@@ -202,6 +203,7 @@ export async function gitCacheCommand(cwd: string, args: string[], signal?: Abor
 /** A fresh object store proves the object came from upstream, not our cache. */
 export async function verifyRemoteGitCommit(repoUrl: string, commit: string, resolveGitAuth: GitRemoteAuthProvider, signal?: AbortSignal) {
   if (!shaPattern.test(commit)) throw new GitCacheRestorationFailure();
+  await assertRepositorySourceAllowed(repoUrl);
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-proof-"));
   try {
     const auth = await resolveGitAuth(repoUrl);
@@ -823,6 +825,7 @@ export async function ensureSavedGitCommit(cwd: string, repoUrl: string, commit:
   if (!shaPattern.test(commit)) throw new GitCacheRestorationFailure();
   if (await gitCacheCommand(cwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false)) return;
   try {
+    await assertRepositorySourceAllowed(repoUrl);
     const auth = await resolveGitAuth(repoUrl);
     await execFile("git", [...auth?.configArgs ?? [], "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, "fetch", "--no-tags", "--no-recurse-submodules", "--", repoUrl, commit], {
       timeout: 60_000, maxBuffer: 1024 * 1024, env: { ...process.env, ...auth?.env, GIT_TERMINAL_PROMPT: "0" },

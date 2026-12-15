@@ -1,3 +1,4 @@
+import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -1016,6 +1017,8 @@ async function startServerWithDatabaseTeardown(
   // createApp fills the chat Retry callback; the continuation and
   // provider-limit Retry workers read it.
   const budgetResumeDelivery: BudgetResumeDelivery = {};
+  // Before recovery, schedulers or routes can start a process on this host.
+  await installManagedSandboxFloor(db as any);
   const app = await createApp(db as any, {
     idleDeadlineOwners,
     budgetResumeDelivery,

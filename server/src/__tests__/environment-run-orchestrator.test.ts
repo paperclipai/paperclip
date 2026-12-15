@@ -1,6 +1,6 @@
 import { RetainedSandboxAbsentError } from "../services/retained-sandbox-absent-error.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { randomUUID } from "node:crypto";
 import * as remoteWorkspaces from "../services/remote-workspaces.js";
 
@@ -507,7 +507,9 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
     expect(result.persistedExecutionWorkspace).toEqual(updatedEw);
   });
 
-  it("runs a remote provision command after workspace realization when configured", async () => {
+  it.each([false, true])("runs a remote provision command after workspace realization when configured (Cloud managed: %s)", async (cloudManaged) => {
+    if (cloudManaged) vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     mockBuildWorkspaceRealizationRequest.mockReturnValue({
       version: 1,
       adapterType: "claude_local",

@@ -1,3 +1,4 @@
+import { managedSandboxFloorActive } from "./managed-sandbox-host-floor.js";
 import { join } from "node:path";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
@@ -55,7 +56,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     if (environmentId) return environmentId;
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
-    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly === true) {
+    if (await managedSandboxFloorActive(instanceSettings)) {
       const managed = await environmentsSvc.findManagedSandboxEnvironment(companyId);
       if (!managed) {
         throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
@@ -131,7 +132,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     let environment = requestedEnvironment;
     if (requestedEnvironment.driver === "local") {
       const managedSandboxOnly =
-        (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+        await managedSandboxFloorActive(instanceSettings);
       if (managedSandboxOnly) {
         const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
           input.companyId,

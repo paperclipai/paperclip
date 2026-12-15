@@ -105,6 +105,8 @@ export async function discoverPiModels(input: {
   cwd?: unknown;
   env?: unknown;
 } = {}): Promise<AdapterModel[]> {
+  // With no configuration supplied this is Paperclip's own catalog lookup.
+  const paperclipOwnedCommand = input.command === undefined && input.cwd === undefined && input.env === undefined;
   const command = resolvePiCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
@@ -120,6 +122,7 @@ export async function discoverPiModels(input: {
       timeoutSec: 20,
       graceSec: 3,
       onLog: async () => {},
+      paperclipOwnedCommand,
     },
   );
 
@@ -161,7 +164,7 @@ export async function discoverPiModelsCached(input: {
   const cached = discoveryCache.get(key);
   if (cached && cached.expiresAt > now) return cached.models;
 
-  const models = await discoverPiModels({ command, cwd, env });
+  const models = await discoverPiModels(input);
   discoveryCache.set(key, { expiresAt: now + MODELS_CACHE_TTL_MS, models });
   return models;
 }

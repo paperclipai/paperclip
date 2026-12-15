@@ -7,12 +7,9 @@ import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { projectRoutes } from "../routes/projects.js";
 
 /**
- * Managed-sandbox host-execution floor (`enableManagedSandboxOnly` / Cloud):
- * when every agent runs inside the platform-managed sandbox, Core must never
- * start a user-controlled command or use a user-controlled folder on its own
- * host, whichever workspace route asked. These tests pin that floor on the
- * execution-workspace and project-workspace runtime-command routes and on the
- * execution-workspace write route, through the real route handlers.
+ * An instance that requires the managed sandbox runs workspace commands there.
+ * These tests cover the execution-workspace and project-workspace command
+ * routes and the execution-workspace write route through the real handlers.
  */
 
 const HOST_COMMAND_MESSAGE =
@@ -225,10 +222,28 @@ describe("managed-sandbox host-execution floor on workspace routes", () => {
     mockManagedSandboxOnly.value = true;
     const res = await request(createExecutionApp())
       .patch(`/api/execution-workspaces/${executionWorkspaceId}`)
-      .send({ cwd: "/tmp/attacker" });
+      .send({ cwd: "/srv/other-folder" });
     expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.error).toBe(HOST_FOLDER_MESSAGE);
     expect(mockExecutionWorkspaceService.update).not.toHaveBeenCalled();
+  });
+
+  it("applies the same rules on a Cloud managed instance", async () => {
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    try {
+      const job = await request(createExecutionApp())
+        .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/run`)
+        .send({ workspaceCommandId: "job-1" });
+      expect(job.status, JSON.stringify(job.body)).toBe(403);
+      for (const key of ["cwd", "providerRef"]) {
+        const write = await request(createExecutionApp())
+          .patch(`/api/execution-workspaces/${executionWorkspaceId}`)
+          .send({ [key]: "/srv/other-folder" });
+        expect(write.status, JSON.stringify(write.body)).toBe(422);
+      }
+      expect(mockRunWorkspaceJobForControl).not.toHaveBeenCalled();
+      expect(mockExecutionWorkspaceService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("still allows clearing an execution-workspace cwd when the policy is on", async () => {

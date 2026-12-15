@@ -40,6 +40,7 @@ import {
   listConfiguredRuntimeServiceEntries,
   normalizeAdapterManagedRuntimeServices,
   reconcilePersistedRuntimeServicesOnStartup,
+  restartDesiredRuntimeServicesOnStartup,
   realizeExecutionWorkspace,
   refreshRemoteTrackingBaseRef,
   releaseRuntimeServicesForRun,
@@ -84,6 +85,7 @@ import { resolvePaperclipConfigPath } from "../paths.ts";
 import type { WorkspaceOperation } from "@paperclipai/shared";
 import type { WorkspaceOperationRecorder } from "../services/workspace-operations.ts";
 import { HttpError } from "../errors.ts";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.ts";
 import { deriveWorktreeInstanceId } from "../services/workspace-instance-cleanup.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -7981,6 +7983,17 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       expect(registryOnlyServiceId).toBeTruthy();
       expect(await db.select().from(workspaceRuntimeServices)).toHaveLength(1);
 
+      // Startup must finish without starting the saved services on this host.
+      await resetRuntimeServicesForTests();
+      const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+      try {
+        expect(await restartDesiredRuntimeServicesOnStartup(db)).toMatchObject({ restarted: 0 });
+        expect(await startRuntimeServicesForWorkspaceControl({
+          db, actor, issue: null, workspace, executionWorkspaceId, config: { workspaceRuntime }, adapterEnv: {}, serviceIndex: 0,
+        })).toEqual([]);
+        await waitForLoopbackPortFree(stoppedPort);
+      } finally { restoreFloor(); }
+
       await resetRuntimeServicesForTests();
       const result = await reconcilePersistedRuntimeServicesOnStartup(db);
 
@@ -10275,5 +10288,82 @@ describe("runWorkspaceJobForControl", () => {
     } finally {
       await fs.rm(workspaceRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("when the managed sandbox is required", () => {
+  const actor = { id: "agent-1", name: "Test agent", companyId: "company-1" };
+  const issue = { id: "issue-1", identifier: "TEST-1", title: "Workspace setup" };
+  const restricted = { getExperimental: async () => ({ enableManagedSandboxOnly: true }) };
+
+  it.each([true, false])("leaves host workspace commands out of setup and cleanup, and fails a job (required: %s)", async (required) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-managed-sandbox-"));
+    const previousHome = process.env.PAPERCLIP_HOME, previousInstance = process.env.PAPERCLIP_INSTANCE_ID;
+    process.env.PAPERCLIP_HOME = root;
+    process.env.PAPERCLIP_INSTANCE_ID = "default";
+    const original = await createTempRepo();
+    const repoRoot = path.join(root, "instances", "default", "projects", "company-1", "project-1", "repo");
+    await fs.cp(original, repoRoot, { recursive: true });
+    const marker = (name: string) => path.join(root, `${name}.txt`);
+    const touch = (name: string) => `touch ${JSON.stringify(marker(name))}`;
+    const ran = (name: string) => existsSync(marker(name));
+    const restore = setManagedSandboxFloorSettings(required ? restricted : null);
+    try {
+      const outside = path.join(root, "other-worktrees");
+      const workspace = await realizeExecutionWorkspace({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        config: { workspaceStrategy: { type: "git_worktree", provisionCommand: touch("provision"), worktreeParentDir: outside } },
+        issue, agent: actor,
+      });
+      expect(workspace.created).toBe(true);
+      expect(ran("provision")).toBe(!required);
+      expect(existsSync(outside)).toBe(!required);
+
+      const job = runWorkspaceJobForControl({ actor, issue: null, workspace, command: { name: "Job", command: touch("job") } });
+      if (required) await expect(job).rejects.toMatchObject({ status: 403, details: { code: "managed_sandbox_host_command_unavailable" } });
+      else await job;
+      expect(ran("job")).toBe(!required);
+
+      const saved = {
+        id: "execution-workspace-1", companyId: "company-1", cwd: workspace.cwd, providerType: "git_worktree",
+        providerRef: workspace.worktreePath, branchName: workspace.branchName, repoUrl: null, baseRef: workspace.repoRef,
+        projectId: "project-1", projectWorkspaceId: "workspace-1", sourceIssueId: "issue-1",
+        metadata: { createdByRuntime: true, gitBranchOwnershipVersion: 1 },
+      };
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        workspace: saved, projectWorkspace: { cwd: repoRoot, cleanupCommand: touch("project-cleanup") },
+        cleanupCommand: touch("cleanup"), teardownCommand: touch("teardown"),
+      });
+      expect(cleanup).toMatchObject({ cleaned: true, warnings: [] });
+      for (const name of ["project-cleanup", "cleanup", "teardown"]) expect(ran(name), name).toBe(!required);
+
+      // A saved folder outside Paperclip's own locations is neither reused nor removed.
+      const other = path.join(root, "other-folder");
+      await fs.mkdir(other);
+      const local = { ...saved, cwd: other, providerRef: other, providerType: "local_fs", branchName: null };
+      const reopened = await ensurePersistedExecutionWorkspaceAvailable({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        workspace: { ...local, mode: "isolated_workspace", strategyType: "project_primary" }, issue, agent: actor,
+      });
+      expect(reopened === null).toBe(required);
+      await cleanupExecutionWorkspaceArtifacts({ workspace: local, projectWorkspace: { cwd: repoRoot, cleanupCommand: null } });
+      expect(existsSync(other)).toBe(required);
+    } finally {
+      restore();
+      if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
+      if (previousInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = previousInstance;
+      await fs.rm(root, { recursive: true, force: true });
+      await fs.rm(original, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a saved ref that Git would read as an option", async () => {
+    const repoRoot = await createTempRepo();
+    try {
+      await expect(realizeExecutionWorkspace({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        config: { workspaceStrategy: { type: "git_worktree", baseRef: "--quiet" } }, issue, agent: actor,
+      })).rejects.toThrow('must not start with "-"');
+    } finally { await fs.rm(repoRoot, { recursive: true, force: true }); }
   });
 });

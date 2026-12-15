@@ -1,3 +1,4 @@
+import { managedSandboxFloorActive } from "../services/managed-sandbox-host-floor.js";
 import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
@@ -749,7 +750,7 @@ export function environmentRoutes(
    * not the enforcement boundary.
    */
   async function isManagedSandboxOnlyInstance(): Promise<boolean> {
-    return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+    return managedSandboxFloorActive(instanceSettings);
   }
 
   router.get("/companies/:companyId/environments", async (req, res) => {

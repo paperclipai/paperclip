@@ -1,3 +1,4 @@
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "./git-mount-boundary-message.js";
 import fs from "node:fs/promises";
@@ -92,6 +93,9 @@ export async function materializeManagedProjectWorkspace(
     objectCacheCompanyDirectory?: string;
   },
 ): Promise<{ cwd: string; warning: string | null }> {
+  // Git never allows a ref that starts with "-"; passed on, it would be read as an option.
+  if (input.repoRef?.trim().startsWith("-")) throw new Error("Repository ref must not start with \"-\"");
+  if (input.repoUrl) await assertRepositorySourceAllowed(input.repoUrl);
   await retainCurrentWorkspaceSource(cwd);
   if (input.localSource) await retainCurrentWorkspaceSource(input.localSource);
   if (input.gitObjectSource) await retainCurrentWorkspaceSource(input.gitObjectSource.cwd);

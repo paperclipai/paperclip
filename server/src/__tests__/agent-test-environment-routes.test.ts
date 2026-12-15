@@ -655,6 +655,27 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: null }));
   });
 
+  it.each([null, "33333333-3333-4333-8333-333333333333"])("uses the managed sandbox on a Cloud managed instance for selection %s", async (environmentId) => {
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    try {
+      const managed = { id: "11111111-1111-4111-8111-111111111111", companyId: "company-1", name: "Managed", driver: "sandbox", config: { provider: "daytona" } };
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(managed);
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => id === managed.id ? managed
+        : { id, companyId: "company-1", name: "Local", driver: "local", config: {} });
+      const target = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona", runner: { execute: vi.fn() } };
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+      const app = await createApp();
+      const send = () => request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send({ environmentId });
+      const res = await send();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+      testEnvironmentSpy.mockClear();
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(null);
+      await send();
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("uses the managed sandbox when managed-only execution has no configured default", async () => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
     mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue({ id: "11111111-1111-4111-8111-111111111111" });

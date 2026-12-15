@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { githubBotCredentials } from "./chat-github-client.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
@@ -646,7 +647,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         const experimental = await settings.getExperimental();
         const environments = environmentService(db);
         const local = await environments.ensureLocalEnvironment(bot.companyId);
-        const managed = experimental.enableManagedSandboxOnly
+        const managed = managedSandboxRequired(experimental)
           ? await environments.findManagedSandboxEnvironment(bot.companyId)
           : null;
         const selected = resolveExecutionWorkspaceEnvironmentId({
@@ -654,7 +655,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           instanceDefaultEnvironmentId:
             (await settings.get()).defaultEnvironmentId ?? null,
           localDefaultEnvironmentId: local.id,
-          managedSandboxOnly: experimental.enableManagedSandboxOnly,
+          managedSandboxOnly: managedSandboxRequired(experimental),
           managedSandboxEnvironmentId: managed?.id,
         });
         const environment = await environments.getById(selected.environmentId);

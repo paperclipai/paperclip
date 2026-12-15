@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
@@ -129,7 +130,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         // name may be re-pointed without the allocation pinning it, so it never counts.
         const immutable = image && "image" in image;
         runner = immutable ? { kind: "sandbox", environmentId, ...image } : null;
-      } else if (environment && (await instanceSettingsService(db).getExperimental()).enableManagedSandboxOnly === true) {
+      } else if (environment && managedSandboxRequired(await instanceSettingsService(db).getExperimental())) {
         // The test runs in the managed sandbox instead, whose image is not named here.
         runner = null;
       }

@@ -412,6 +412,22 @@ describe("agent instructions bundle routes", () => {
     expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
   });
 
+  it("keeps instructions in managed storage on a Cloud managed instance, also for an instance admin", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    try {
+      const app = await createApp();
+      const agent = "/api/agents/11111111-1111-4111-8111-111111111111";
+      const bundle = await request(app).patch(`${agent}/instructions-bundle`).send({ mode: "external", rootPath: "/srv/example" });
+      expect(bundle.status, JSON.stringify(bundle.body)).toBe(422);
+      const patch = await request(app).patch(agent).send({ adapterConfig: {
+        instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" } });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(422);
+      expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("rejects external instruction roots through the generic agent patch", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
     const app = await createApp({
