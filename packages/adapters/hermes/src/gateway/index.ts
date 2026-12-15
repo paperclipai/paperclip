@@ -56,7 +56,6 @@ Security guidance:
 - Keep the default issue-scoped session strategy unless shared agent memory is intentional.
 `;
 
-/** `network` is read for every request, so the host can decide per environment. */
 export function createServerAdapter(options: { network?: () => HermesGatewayNetwork | undefined } = {}): ServerAdapterModule {
   return {
     type,

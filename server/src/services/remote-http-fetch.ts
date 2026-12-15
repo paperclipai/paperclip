@@ -118,11 +118,6 @@ export async function guardedRemoteHttpFetch(
   return pinnedRequest(endpoint, approved, init, options);
 }
 
-/**
- * Open a connection under the same rules as `guardedRemoteHttpFetch`, for a
- * protocol that starts as HTTP and then keeps the socket, such as WebSocket.
- * The result is already connected, and already has TLS for an `https` URL.
- */
 export async function openGuardedRemoteSocket(
   endpoint: URL,
   signal: AbortSignal | null,

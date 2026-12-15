@@ -21,7 +21,6 @@ const { requireServerAdapter } = await import("../adapters/registry.js");
 type Adapter = "hermes_gateway" | "openclaw_gateway";
 const servers: Server[] = [];
 
-/** Answers both gateways' protocols, and counts every TCP connection. */
 async function gateway(options: { redirectTo?: string } = {}) {
   const seen = { connections: 0, paths: [] as string[] };
   const server = createServer((req, res) => {

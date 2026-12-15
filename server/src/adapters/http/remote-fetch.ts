@@ -73,7 +73,6 @@ export async function guardedHttpAdapterFetch(
   return guardedRemoteHttpFetch(endpoint, init, guardOptions(endpoint, options));
 }
 
-/** A connection for a WebSocket, under the same rules. The URL is the http(s) form of the ws(s) one. */
 export async function openGuardedHttpAdapterSocket(
   url: string | URL,
   signal: AbortSignal | null,
