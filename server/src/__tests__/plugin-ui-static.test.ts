@@ -1,6 +1,6 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import request from "supertest";
@@ -109,6 +109,38 @@ describe("plugin UI static route", () => {
     expect(mockRegistry.getConfig).not.toHaveBeenCalled();
   });
 
+  it("returns 404 when the manifest ui entrypoint escapes the package root", async () => {
+    const packageRoot = createPluginPackage();
+    const outsideDir = path.join(
+      tmpdir(),
+      `paperclip-plugin-ui-outside-${randomUUID()}`,
+    );
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret\n");
+    tempDirs.push(outsideDir);
+    mockRegistry.getById.mockResolvedValue({
+      id: pluginId,
+      pluginKey: "paperclip.example",
+      packageName: "paperclip-plugin-example",
+      packagePath: packageRoot,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        id: "paperclip.example",
+        entrypoints: {
+          ui: outsideDir,
+        },
+      },
+    });
+    mockRegistry.getByKey.mockResolvedValue(null);
+    const app = await createApp({ type: "none", source: "none" });
+
+    const res = await request(app).get(`/_plugins/${pluginId}/ui/secret.txt`);
+
+    expect(res.status).toBe(404);
+    expect(res.text).not.toContain("top-secret");
+  });
+
   it.each([200, 404])("resolves plugin keys without querying the UUID column (%s)", async (status) => {
     readyPlugin(createPluginPackage("export const marker = 'key-bundle';\n"));
     const plugin = await mockRegistry.getById();
@@ -196,6 +228,13 @@ describe("plugin UI static route", () => {
 });
 
 describe("resolvePluginUiDir", () => {
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   async function loadResolver() {
     const { resolvePluginUiDir } = await import("../routes/plugin-ui-static.js");
     return resolvePluginUiDir;
@@ -270,6 +309,20 @@ describe("resolvePluginUiDir", () => {
 
     expect(
       resolvePluginUiDir(localPluginDir, "paperclip-plugin-example", traversal),
+    ).toBeNull();
+  });
+
+  it("rejects a symlinked ui directory that points outside the package root", async () => {
+    const resolvePluginUiDir = await loadResolver();
+    const { localPluginDir, uiDir } = createNodeModulesPackage(
+      "paperclip-plugin-example",
+    );
+    const outsideDir = createOutsideDir();
+    rmSync(uiDir, { recursive: true, force: true });
+    symlinkSync(outsideDir, uiDir, "dir");
+
+    expect(
+      resolvePluginUiDir(localPluginDir, "paperclip-plugin-example", "./dist/ui"),
     ).toBeNull();
   });
 

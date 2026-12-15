@@ -110,6 +110,16 @@ const MIME_TYPES: Record<string, string> = {
  * @param entrypointsUi - The UI entrypoint path from the manifest (e.g., "./dist/ui/")
  * @returns Absolute path to the UI directory, or null if not found
  */
+function isCanonicalPathInsideDir(dir: string, candidate: string): boolean {
+  try {
+    const realDir = fs.realpathSync(dir);
+    const realCandidate = fs.realpathSync(candidate);
+    return realCandidate === realDir || realCandidate.startsWith(realDir + path.sep);
+  } catch {
+    return false;
+  }
+}
+
 export function resolvePluginUiDir(
   localPluginDir: string,
   packageName: string,
@@ -122,8 +132,8 @@ export function resolvePluginUiDir(
     if (fs.existsSync(resolvedPackagePath)) {
       const uiDirFromPackagePath = path.resolve(resolvedPackagePath, entrypointsUi);
       if (
-        uiDirFromPackagePath.startsWith(resolvedPackagePath)
-        && fs.existsSync(uiDirFromPackagePath)
+        fs.existsSync(uiDirFromPackagePath)
+        && isCanonicalPathInsideDir(resolvedPackagePath, uiDirFromPackagePath)
       ) {
         return uiDirFromPackagePath;
       }
@@ -162,10 +172,12 @@ export function resolvePluginUiDir(
   // entrypoints.ui is manifest-controlled, so a crafted value like
   // "../../.." or an absolute path must not escape the package root —
   // otherwise the static route would serve arbitrary server-local files.
+  // The check is canonical (realpath) so a symlinked UI directory pointing
+  // outside the package is rejected as well.
   if (!fs.existsSync(uiDir)) {
     return null;
   }
-  if (uiDir !== packageRoot && !uiDir.startsWith(packageRoot + path.sep)) {
+  if (!isCanonicalPathInsideDir(packageRoot, uiDir)) {
     return null;
   }
 
