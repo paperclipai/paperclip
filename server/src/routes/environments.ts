@@ -1,3 +1,4 @@
+import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
 import type { Db } from "@paperclipai/db";
@@ -392,7 +393,7 @@ export function environmentRoutes(
   function assertCanAccessInstanceEnvironments(req: Request) {
     if (req.actor.type === "agent") throw boardAccessRequired(req);
     if (req.actor.type !== "board") {
-      throw forbidden("Instance environment management is restricted to board operators");
+      throw forbidden("Instance environment management is restricted to users");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     throw forbidden("Instance admin access required");
@@ -1177,7 +1178,7 @@ export function environmentRoutes(
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
     });
-    res.json(leases);
+    res.json(leases.map((lease) => withoutLeaseErrorForSupportSession(req.actor, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
@@ -1187,7 +1188,7 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(lease);
+    res.json(withoutLeaseErrorForSupportSession(req.actor, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {

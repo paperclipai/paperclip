@@ -1,8 +1,9 @@
 import { sql } from "drizzle-orm";
 import { activityLog, issues } from "@paperclipai/db";
+import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
 
-const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation"];
+const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation", "onboarding_chat"];
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && conversationKinds.includes(kind);
 }
@@ -46,25 +47,28 @@ export function isDashboardActivity(entityType: unknown) {
 export function dashboardActivityCondition(userId?: string | null) {
   const ordinary = sql`${activityLog.entityType} not in ('responsibility', 'responsibility_area', 'responsibility_dashboard_version')`;
   if (!userId) return sql<boolean>`${ordinary}`;
+  const entityUuid = textAsUuid(activityLog.entityId);
   return sql<boolean>`(${ordinary} or case ${activityLog.entityType}
-    when 'responsibility' then exists (select 1 from responsibilities r where r.id::text = ${activityLog.entityId} and r.company_id = ${activityLog.companyId} and r.owner_user_id = ${userId})
-    when 'responsibility_area' then exists (select 1 from responsibility_areas a where a.id::text = ${activityLog.entityId} and a.company_id = ${activityLog.companyId} and a.owner_user_id = ${userId})
-    when 'responsibility_dashboard_version' then exists (select 1 from responsibility_dashboard_versions v where v.id::text = ${activityLog.entityId} and v.company_id = ${activityLog.companyId} and v.owner_user_id = ${userId})
+    when 'responsibility' then exists (select 1 from responsibilities r where r.id = ${entityUuid} and r.company_id = ${activityLog.companyId} and r.owner_user_id = ${userId})
+    when 'responsibility_area' then exists (select 1 from responsibility_areas a where a.id = ${entityUuid} and a.company_id = ${activityLog.companyId} and a.owner_user_id = ${userId})
+    when 'responsibility_dashboard_version' then exists (select 1 from responsibility_dashboard_versions v where v.id = ${entityUuid} and v.company_id = ${activityLog.companyId} and v.owner_user_id = ${userId})
     else false end)`;
 }
 
 /** Audit entries can refer to a conversation directly, through a comment or through a document. */
 export function dashboardAuditConversationCondition(userId?: string | null) {
-  const entity = activityLog.entityId;
+  const entityUuid = textAsUuid(activityLog.entityId);
   const privateIssue = sql`select 1 from issues i where i.company_id = ${activityLog.companyId}
     and i.origin_kind in (${personalConversationKinds})
     and (${userId ?? null}::text is null or (case when i.origin_kind = 'responsibility_dashboard' then i.origin_id else i.responsible_user_id end)
       is distinct from ${userId ?? null})`;
   return sql<boolean>`case ${activityLog.entityType}
-    when 'issue' then not exists (${privateIssue} and i.id::text = ${entity})
+    when 'issue' then not exists (${privateIssue} and i.id = ${entityUuid})
     when 'issue_comment' then not exists (${privateIssue} and i.id in
-      (select c.issue_id from issue_comments c where c.id::text = ${entity}))
+      (select c.issue_id from issue_comments c where c.id = ${entityUuid}))
     when 'issue_document' then not exists (${privateIssue} and i.id in
-      (select d.issue_id from issue_documents d where d.id::text = ${entity} or d.document_id::text = ${entity}))
+      (select d.issue_id from issue_documents d where d.id = ${entityUuid}
+       union
+       select d.issue_id from issue_documents d where d.document_id = ${entityUuid}))
     else true end`;
 }

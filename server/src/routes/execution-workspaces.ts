@@ -1,5 +1,6 @@
 import { notifyStatusCardIssueChange } from "../services/status-card-notifications.js";
 import { removePluginWorkspace } from "../services/plugin-workspaces.js";
+import { withoutGoogleOperationsForSupportSession } from "../services/cloud-support-session.js";
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
 import { canActorReadExecutionWorkspace, executionWorkspaceReadSqlCondition } from "../services/authorization.js";
 import { spawn } from "node:child_process";
@@ -303,7 +304,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     for (const operation of operations) {
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
     }
-    res.json(visibleOperations);
+    res.json(await withoutGoogleOperationsForSupportSession(db, req.actor, workspace.companyId, visibleOperations));
   });
 
   async function handleExecutionWorkspaceRuntimeCommand(req: Request, res: Response) {
@@ -640,7 +641,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               : null,
             agent: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: existing.companyId,
             },
             recorder,
@@ -657,7 +658,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           return await runWorkspaceJobForControl({
             actor: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: existing.companyId,
             },
             issue: existing.sourceIssueId
@@ -889,7 +890,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 db,
                 actor: {
                   id: actor.agentId ?? null,
-                  name: actor.actorType === "user" ? "Board" : "Agent",
+                  name: actor.actorType === "user" ? "User" : "Agent",
                   companyId: existing.companyId,
                 },
                 issue: existing.sourceIssueId
@@ -947,7 +948,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               db,
               actor: {
                 id: actor.agentId ?? null,
-                name: actor.actorType === "user" ? "Board" : "Agent",
+                name: actor.actorType === "user" ? "User" : "Agent",
                 companyId: existing.companyId,
               },
               issue: existing.sourceIssueId

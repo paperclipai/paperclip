@@ -271,11 +271,17 @@ async function slackToolsForEndpoint(
 export async function slackToolsForSession(
   db: Db,
   session: Parameters<typeof slackToolsForEndpoint>[1],
+  candidateConnectionIds?: ReadonlySet<string>,
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
+  if (candidateConnectionIds?.size === 0) return [];
   const endpoints = await slackEndpointCandidates(db, {
     companyId: session.companyId,
     agentId: session.agentId,
   });
-  return prepareSlackEndpoints(endpoints, endpoint => slackToolsForEndpoint(db, session, endpoint.id));
+  const filtered = candidateConnectionIds
+    ? endpoints.filter((endpoint) => candidateConnectionIds.has(endpoint.connectionId))
+    : endpoints;
+  if (!filtered.length) return [];
+  return prepareSlackEndpoints(filtered, endpoint => slackToolsForEndpoint(db, session, endpoint.id));
 }

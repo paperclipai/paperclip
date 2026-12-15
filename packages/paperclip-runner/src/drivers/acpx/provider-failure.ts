@@ -106,6 +106,39 @@ export function acpxTypedTerminalSessionFailure(meta: unknown): AcpxTerminalSess
   };
 }
 
+const ACPX_GENERIC_TERMINAL_FAILURE = /^(?:ACP|ACPX) agent reported a terminal [a-z_ -]+ failure\.?$/i;
+
+const SESSION_ACCESS_AUTHENTICATION = new RegExp([
+  /\b401\b/,
+  /\boauth_org_not_allowed\b/,
+  /\brefresh_token_(?:reused|expired|invalidated)\b/,
+  /\bnot logged in\b/,
+  /(?:^|[\s"'`])\/login\b/,
+  /\b(?:sign|log)[- ]?in\b/,
+  /\b(?:failed to |re-?)authenticate\b/,
+  /\bauth(?:entication)?[_ -]+(?:error|failed|failure|required)\b/,
+  /\bauthentication\b/,
+  /\bunauthenticated\b/,
+  /\bunauthorized\b/,
+  /\b(?:invalid|incorrect|missing|expired|revoked)[_ -]+(?:api[_ -]?key|(?:bearer|access|oauth|refresh)[_ -]?token|token|session|credentials?)\b/,
+  /\b(?:api[_ -]?key|(?:bearer|access|oauth|refresh)[_ -]?token|token|session|credentials?)\s+(?:(?:is|are|has)\s+)?(?:invalid|incorrect|missing|expired|revoked)\b/,
+].map(pattern => pattern.source).join("|"), "i");
+
+const SESSION_ACCESS_PERMISSION =
+  /\b403\b|forbidden|(?:permission|access|authorization) denied|not authorized|insufficient permissions?|organization does not allow/i;
+
+function sessionAccessCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
+  if (failure?.category !== "access") return undefined;
+  const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
+  if (SESSION_ACCESS_AUTHENTICATION.test(text)) return "authentication";
+  if (SESSION_ACCESS_PERMISSION.test(text)) return "permission";
+  return undefined;
+}
+
+function ownMissingLoginCategory(ownMessage: boolean, message: string): ProviderFailure["category"] | undefined {
+  return ownMessage && /\bnot logged in\b|\bplease run \/login\b/i.test(message) ? "authentication" : undefined;
+}
+
 /**
  * AIR's `limit` category also covers context, turn and configured budget
  * limits. Only an exhausted account allowance is a provider limit; the
@@ -149,7 +182,9 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
     : typeof data.details === "string" ? data.details
       : typeof acp?.message === "string" ? acp.message : fallback.message;
   const title = typeof sessionFailure?.title === "string" ? sessionFailure.title.trim() : "";
-  const message = typeof ownText === "string" && title && !ownText.includes(title) ? `${ownText}\n${title}`
+  const genericTerminal = typeof ownText === "string" && ACPX_GENERIC_TERMINAL_FAILURE.test(ownText.trim());
+  const message = typeof ownText === "string" && title
+    ? (genericTerminal || ownText.trim() === title ? title : ownText.includes(title) ? ownText : `${ownText}\n${title}`)
     : typeof ownText === "string" ? ownText : title || undefined;
   if (typeof message !== "string" || !message) return null;
   const status = data.status ?? data.statusCode ?? detail.status
@@ -170,8 +205,10 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
   const code = detail.type ?? detail.code ?? data.errorType ?? data.errorKind;
   const category = (typeof code === "string" ? CATEGORIES.get(code) : undefined)
     ?? (acp?.code === ACP_AUTH_REQUIRED ? "authentication" : undefined)
+    ?? sessionAccessCategory(sessionFailure)
     ?? sessionLimitCategory(sessionFailure)
-    ?? sessionModelCategory(agent, sessionFailure);
+    ?? sessionModelCategory(agent, sessionFailure)
+    ?? ownMissingLoginCategory(ownMessage, message);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });
 }

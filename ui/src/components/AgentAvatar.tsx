@@ -5,6 +5,8 @@ import { cn } from "@/lib/utils";
 import { deriveInitials } from "./Identity";
 import { useAvatarInitials } from "./ui/avatar-initials";
 
+const loadedPresetUrls = new Set<string>();
+
 export type AvatarAgent = { id?: string; name?: string; appearance?: AgentAppearance | null; avatarUrl?: string | null };
 export const avatarSizeClasses: Record<AgentAvatarSize, string> = {
   16: "size-4", 20: "size-5", 24: "size-6", 32: "size-8", 40: "size-10", 48: "size-12",
@@ -32,7 +34,9 @@ export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = 
       role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : true}>
       {failedUrl === src ? <span className="text-xs text-muted-foreground">{initials}</span> :
         <img src={src} srcSet={srcSet} alt="" width={size} height={size}
-          decoding={identity.customAvatarAssetId ? "async" : "sync"} loading="lazy" className="size-full object-contain" onError={() => setFailedUrl(src)} />}
+          decoding={identity.customAvatarAssetId ? "async" : "sync"} loading={loadedPresetUrls.has(src) ? "eager" : "lazy"}
+          onLoad={identity.customAvatarAssetId ? undefined : () => { loadedPresetUrls.add(src); }}
+          className="size-full object-contain" onError={() => setFailedUrl(src)} />}
     </span>
   );
 }

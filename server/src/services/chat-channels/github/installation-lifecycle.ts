@@ -1,4 +1,8 @@
 import { notifyGitHubWebhookRecovery } from "./webhook-recovery-notifications.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+} from "../telemetry.js";
 import type { VerifiedProviderIdentity } from "../runtime-types.js";
 
 import type { EndpointRow, DbTransaction, LifecycleRuntimeFence, InternalSetupState } from "../runtime-types.js";
@@ -164,6 +168,13 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               updatedAt: revokedAt,
             })
             .where(eq(chatEndpoints.id, current.id));
+          if (current.status !== "revoked" && current.status !== "archived") {
+            emitChatChannelDisconnectedAfterCommit({
+              endpoint: current,
+              reason: "revoked",
+              previousStatus: current.status,
+            });
+          }
           await tx
             .update(toolConnections)
             .set({
@@ -361,6 +372,12 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
             .where(
               eq(toolConnections.id, canonical.endpoint.connectionId),
             );
+          if (status === "active" && canonical.endpoint.status !== "active") {
+            emitChatChannelConnectedAfterCommit({
+              endpoint: canonical.endpoint,
+              transition: "resumed",
+            });
+          }
         }
         await notifyChatDeliveryWork(tx);
         await tx

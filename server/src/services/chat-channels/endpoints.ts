@@ -1,3 +1,4 @@
+import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
@@ -24,7 +25,9 @@ import {
   desc,
   eq,
   ne,
+  sql,
 } from "drizzle-orm";
+import { preparedStatement } from "../prepared-statements.js";
 
 import type { Db } from "@paperclipai/db";
 
@@ -67,6 +70,40 @@ type ChatEndpointsOptions = {
   getWebhookPublicBaseUrl: () => string | null;
   slackRegistration: Pick<ReturnType<typeof slackChatRegistrationService>, "cleanup" | "managerGrants">;
 };
+const listActiveEndpointsStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatEndpoints.companyId, sql.placeholder("companyId")),
+        ne(chatEndpoints.status, "archived"),
+      ),
+    )
+    .orderBy(desc(chatEndpoints.updatedAt))
+    .prepare("chat_endpoints_list_active"),
+);
+
 export function createChatEndpoints(db: Db, options: ChatEndpointsOptions) {
   const { endpointRecord, CAPABILITIES, PROVIDER_LABELS, withCredentialMutationLease, getPublicBaseUrl, getWebhookPublicBaseUrl } = options;
 
@@ -131,6 +168,10 @@ function providerSetupState(
     case "telegram":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        telegramTransport: endpoint.setup.telegramTransport ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
@@ -201,36 +242,7 @@ function providerSetupState(
   }
 
   async function list(companyId: string) {
-    const rows = await db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(chatEndpoints.companyId, companyId),
-          ne(chatEndpoints.status, "archived"),
-        ),
-      )
-      .orderBy(desc(chatEndpoints.updatedAt));
+    const rows = await listActiveEndpointsStatement(db).execute({ companyId });
     return rows.map((row) => serializeEndpoint(row));
   }
 
@@ -286,6 +298,7 @@ function providerSetupState(
     ).slice(0, 145);
     await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
+      await lockPhotonCompanyMutation(tx, companyId, input.provider);
       if (input.applicationId) {
         const application = await tx
           .select({
@@ -409,8 +422,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (existing.endpoint.provider !== "slack") {
-            throw unprocessable("Communication instructions are currently supported for Slack connections");
+          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }

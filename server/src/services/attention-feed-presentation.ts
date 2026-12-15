@@ -688,7 +688,7 @@ export async function planDocumentMap(
     .select({
       issueId: issueDocuments.issueId,
       title: documents.title,
-      body: documents.latestBody,
+      body: sql<string>`left(${documents.latestBody}, 4096)`,
     })
     .from(issueDocuments)
     .innerJoin(documents, eq(issueDocuments.documentId, documents.id))

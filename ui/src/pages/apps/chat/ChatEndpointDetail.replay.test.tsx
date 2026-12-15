@@ -49,7 +49,7 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); client.clear(); container.remove(); });
 
 it.each([
-  ["slack", "slack", "Slack", "settings", "VoC Bot Settings"],
+  ["slack", "slackbot", "Slackbot", "settings", "VoC Bot Settings"],
   ["github", "github-code-review-bot", "GitHub Code Review Bot", "settings", "Review Bot Settings"],
   ["discord", "discord", "Discord", "access", "VoC Bot Access"],
   ["microsoft-teams", "microsoft-teams", "Microsoft Teams", "activity", "VoC Bot Activity"],

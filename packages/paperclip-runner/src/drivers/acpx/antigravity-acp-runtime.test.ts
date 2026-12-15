@@ -7,6 +7,7 @@ import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
+import { acpxTerminalResult } from "./provider-failure.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import { AcpxRuntimeHost, type AcpxRuntimePortOpenOptions } from "./runtime-host.js";
@@ -36,8 +37,8 @@ const logFile = process.argv[3];
 const write = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
 const log = msg => fs.appendFileSync(logFile, JSON.stringify(msg) + '\\n');
 let currentModel = 'gemini-4-argon';
-let currentLevel = 'medium';
-let currentMode = 'default';
+let currentLevel = scenario === 'disagreeing-config' ? 'low' : 'medium';
+let currentMode = scenario === 'resume-already-plan' ? 'plan' : 'default';
 let pendingPerm = null;
 let cancelPrompt = null;
 const configOptions = () => [
@@ -86,7 +87,7 @@ rl.on('line', line => {
       result: {
         sessionId: 'sess-ordinary-1',
         models: {
-          currentModelId: 'gemini-4-argon-medium',
+          currentModelId: scenario === 'disagreeing-reported-model' ? 'gemini-4-argon-low' : 'gemini-4-argon-medium',
           availableModels: [{ modelId: 'gemini-4-argon-medium' }, { modelId: 'gemini-4-argon-low' }, { modelId: 'gemini-3.8-flash-high' }],
         },
         configOptions: configOptions(),
@@ -108,7 +109,7 @@ rl.on('line', line => {
       result: {
         sessionId: params.sessionId,
         models: {
-          currentModelId: 'gemini-4-argon-medium',
+          currentModelId: scenario === 'disagreeing-reported-model' ? 'gemini-4-argon-low' : 'gemini-4-argon-medium',
           availableModels: [{ modelId: 'gemini-4-argon-medium' }, { modelId: 'gemini-4-argon-low' }, { modelId: 'gemini-3.8-flash-high' }],
         },
         configOptions: configOptions(),
@@ -127,6 +128,10 @@ rl.on('line', line => {
     return;
   }
   if (method === 'session/set_model') {
+    if (scenario === 'set-model-unsupported-same-family') {
+      write({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
     if (scenario === 'model-unconfirmed') {
       write({ jsonrpc: '2.0', id, result: {} });
       return;
@@ -147,6 +152,16 @@ rl.on('line', line => {
       write({ jsonrpc: '2.0', id, result: {} });
       return;
     }
+    if (scenario === 'set-model-unsupported-same-family') {
+      if (params.configId === 'model' && params.value.includes('-low')) {
+        write({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Set family and thought_level separately' } });
+        return;
+      }
+      if (params.configId === 'model') currentModel = params.value;
+      if (params.configId === 'thought_level') currentLevel = params.value;
+      write({ jsonrpc: '2.0', id, result: { configOptions: configOptions() } });
+      return;
+    }
     write({ jsonrpc: '2.0', id, result: { configOptions: configOptions() } });
     return;
   }
@@ -155,7 +170,7 @@ rl.on('line', line => {
     if (scenario === 'crash') {
       process.exit(9);
     }
-    if (scenario === 'plan-drift') {
+    if (scenario === 'plan-drift' || scenario === 'resume-already-plan') {
       write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' } } });
       return;
     }
@@ -170,6 +185,12 @@ rl.on('line', line => {
     }
     if (scenario === 'quota') {
       write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded\\n' } } } });
+      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (scenario === 'individual-quota-late') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Completed step 1 and ran regression checks.\\n'.repeat(150) } } } });
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 19m41s.\\n' } } } });
       write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
@@ -269,7 +290,6 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       expect(rpc.map(m => m.method)).toEqual([
         "initialize",
         "session/new",
-        "session/set_model",
         "session/prompt",
         "session/set_model",
         "session/prompt",
@@ -356,6 +376,30 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     expect(quotaRes.status).toBe("failed");
     expect(onTerminalSessionFailure).toHaveBeenCalledWith(expect.objectContaining({ category: "limit" }));
     await quotaRt.close({ reason: "test" });
+
+    const lateQuotaFx = await makeFixture("individual-quota-late");
+    const lateQuotaRt = await openAntigravityAcpRuntime(lateQuotaFx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    const onLateTerminalSessionFailure = vi.fn();
+    const beforeMs = Date.now();
+    const lateQuotaTurn = lateQuotaRt.startTurn({ requestId: "req-late-quota", text: "hi", onTerminalSessionFailure: onLateTerminalSessionFailure });
+    for await (const _ of lateQuotaTurn.events) { /* drain */ }
+    const lateQuotaRes = await lateQuotaTurn.result;
+    expect(lateQuotaRes.status).toBe("failed");
+    expect(onLateTerminalSessionFailure).toHaveBeenCalledWith(expect.objectContaining({
+      category: "limit",
+      provider: expect.objectContaining({ kind: "quota_exhausted", retryAfterSeconds: 19 * 60 + 41 }),
+    }));
+    const terminal = acpxTerminalResult(lateQuotaRes, "antigravity", {}, onLateTerminalSessionFailure.mock.calls[0]?.[0]);
+    const providerFailure = (terminal.error as Record<string, unknown> | undefined)?.providerFailure as Record<string, unknown> | undefined;
+    expect(providerFailure).toMatchObject({
+      provider: "antigravity",
+      phase: "turn",
+      category: "quota_exhausted",
+    });
+    const retryAtMs = Date.parse(String(providerFailure?.retryAt ?? ""));
+    expect(retryAtMs).toBeGreaterThanOrEqual(beforeMs + (19 * 60 + 41) * 1000 - 5_000);
+    expect(retryAtMs).toBeLessThanOrEqual(Date.now() + (19 * 60 + 41) * 1000 + 5_000);
+    await lateQuotaRt.close({ reason: "test" });
 
     const cancelFx = await makeFixture("cancel");
     const cancelRt = await openAntigravityAcpRuntime(cancelFx.openOptions(), { awaitProviderOwnership: async () => undefined });
@@ -580,6 +624,24 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     try {
       expect(first.identity().mode).toBeUndefined();
       expect(first.identity().backendSessionId).toBe("sess-ordinary-1");
+      const timing = first.bootstrapTiming();
+      expect(timing.totalMs).toBeGreaterThanOrEqual(0);
+      expect(timing.spans.map(span => span.name)).toEqual(
+        expect.arrayContaining([
+          "acpx.verify_installation",
+          "acpx.sandbox",
+          "acpx.command_and_bridge",
+          "acpx.spawn",
+          "acpx.initialize",
+          "acpx.session_open",
+          "acpx.runtime_open",
+          "acpx.identity",
+        ]),
+      );
+      for (const span of timing.spans) {
+        expect(span.startOffsetMs).toBeGreaterThanOrEqual(0);
+        expect(span.durationMs).toBeGreaterThanOrEqual(0);
+      }
       expectedIdentity = acpxProviderSessionIdentity(first.identity(), first.binding());
       expect(expectedIdentity.mode).toBeUndefined();
       expect(capturedBridge).not.toBeNull();
@@ -703,5 +765,67 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     await expect(
       openAntigravityAcpRuntime(openOptions({ mode: "swarm" }), { awaitProviderOwnership: async () => undefined }),
     ).rejects.toThrow(/provider mode|ordinary/i);
+  });
+
+  it("still sends session/set_model when configOptions or models.currentModelId disagrees", async () => {
+    for (const scenario of ["disagreeing-config", "disagreeing-reported-model"] as const) {
+      const { logFile, openOptions } = await makeFixture(scenario);
+      const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+      try {
+        const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+        expect(rpc.map(m => m.method)).toEqual(["initialize", "session/new", "session/set_model"]);
+      } finally {
+        await runtime.close({ reason: "test" });
+      }
+    }
+  });
+
+  it("skips session/set_mode when resumed readOnly session already confirms plan mode and still enforces drift", async () => {
+    const { cwd, logFile, stateDirectory, openOptions } = await makeFixture("resume-already-plan");
+    await writeFile(
+      join(stateDirectory, "antigravity-session.json"),
+      JSON.stringify({ sessionId: "sess-plan-1", cwd, model: "gemini-4-argon-medium", readOnly: true }),
+      "utf8",
+    );
+    const runtime = await openAntigravityAcpRuntime(
+      openOptions({
+        readOnly: true,
+        resumeIdentity: {
+          acpxRecordId: "sess-plan-1",
+          backendSessionId: "sess-plan-1",
+          agentSessionId: "sess-plan-1",
+        },
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(rpc.map(m => m.method)).toEqual(["initialize", "session/resume"]);
+      const turn = runtime.startTurn({ requestId: "req-drift-resumed", text: "inspect" });
+      expect(await turn.result).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_MODE_DRIFT", retryable: false } });
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("skips redundant model config_option in family+level fallback when model family already matches", async () => {
+    const { logFile, openOptions } = await makeFixture("set-model-unsupported-same-family");
+    const baseOptions = openOptions();
+    const runtime = await openAntigravityAcpRuntime(
+      openOptions({
+        profile: { ...baseOptions.profile, reportedModelId: "gemini-4-argon-low" },
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      const configCalls = rpc.filter(m => m.method === "session/set_config_option");
+      expect(configCalls.map(m => [m.params.configId, m.params.value])).toEqual([
+        ["model", "gemini-4-argon-low"],
+        ["thought_level", "low"],
+      ]);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
   });
 });
