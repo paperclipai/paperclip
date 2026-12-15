@@ -158,6 +158,133 @@ export interface DestroyLeaseInput {
   secretName: string | null;
 }
 
+export interface DestroyLeaseOptions {
+  timeoutMs?: number;
+  pollMs?: number;
+}
+
+export class LeaseTerminationTimeoutError extends Error {
+  constructor(namespace: string, name: string, timeoutMs: number, remaining: string[]) {
+    super(
+      `Kubernetes lease ${namespace}/${name} was not fully deleted within ${timeoutMs}ms; remaining: ${remaining.join(", ")}`,
+    );
+    this.name = "LeaseTerminationTimeoutError";
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function resourceExists(read: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await read();
+    return true;
+  } catch (err) {
+    if (isKubeNotFoundError(err)) return false;
+    throw err;
+  }
+}
+
+async function findRemainingLeaseResources(
+  clients: KubeClients,
+  input: DestroyLeaseInput,
+): Promise<string[]> {
+  const checks: Promise<string | null>[] = [
+    (input.backend === "sandbox-cr"
+      ? resourceExists(() =>
+          clients.custom.getNamespacedCustomObject({
+            group: "agents.x-k8s.io",
+            version: "v1alpha1",
+            namespace: input.namespace,
+            plural: "sandboxes",
+            name: input.name,
+          }),
+        )
+      : resourceExists(() =>
+          clients.batch.readNamespacedJobStatus({
+            namespace: input.namespace,
+            name: input.name,
+          }),
+        )
+    ).then((exists) => (exists ? `${input.backend}/${input.name}` : null)),
+  ];
+
+  if (input.podName) {
+    checks.push(
+      resourceExists(() =>
+        clients.core.readNamespacedPod({
+          namespace: input.namespace,
+          name: input.podName!,
+        }),
+      ).then((exists) => (exists ? `pod/${input.podName}` : null)),
+    );
+  } else {
+    if (input.backend === "sandbox-cr") {
+      // agent-sandbox v0.4.x names the pod exactly after the Sandbox CR and
+      // labels it only with a hash, so the full-name selector below cannot
+      // find that controller version. Check the collision-free exact name too.
+      checks.push(
+        resourceExists(() =>
+          clients.core.readNamespacedPod({
+            namespace: input.namespace,
+            name: input.name,
+          }),
+        ).then((exists) => (exists ? `pod/${input.name}` : null)),
+      );
+    }
+    const labelSelector =
+      input.backend === "sandbox-cr"
+        ? `agents.x-k8s.io/sandbox-name=${input.name}`
+        : `job-name=${input.name}`;
+    checks.push(
+      clients.core
+        .listNamespacedPod({ namespace: input.namespace, labelSelector })
+        .then((result) => {
+          const items = (result as { items?: unknown[] }).items ?? [];
+          return items.length > 0 ? `pods/${input.name}` : null;
+        }),
+    );
+  }
+
+  if (input.secretName) {
+    checks.push(
+      resourceExists(() =>
+        clients.core.readNamespacedSecret({
+          namespace: input.namespace,
+          name: input.secretName!,
+        }),
+      ).then((exists) => (exists ? `secret/${input.secretName}` : null)),
+    );
+  }
+
+  return (await Promise.all(checks)).filter((resource): resource is string => resource !== null);
+}
+
+export async function waitForLeaseResourcesDeleted(
+  clients: KubeClients,
+  input: DestroyLeaseInput,
+  options: DestroyLeaseOptions = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const pollMs = options.pollMs ?? 250;
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    const remaining = await findRemainingLeaseResources(clients, input);
+    if (remaining.length === 0) return;
+    if (Date.now() >= deadline) {
+      throw new LeaseTerminationTimeoutError(
+        input.namespace,
+        input.name,
+        timeoutMs,
+        remaining,
+      );
+    }
+    await sleep(pollMs);
+  }
+}
+
 /**
  * Forcibly delete every resource acquireLease created for this lease.
  * Workload first (its deletion cascades to the pod and, via ownerReferences,
@@ -168,6 +295,7 @@ export interface DestroyLeaseInput {
 export async function destroyLeaseResources(
   clients: KubeClients,
   input: DestroyLeaseInput,
+  options: DestroyLeaseOptions = {},
 ): Promise<void> {
   if (input.backend === "sandbox-cr") {
     await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
@@ -190,4 +318,5 @@ export async function destroyLeaseResources(
       }),
     );
   }
+  await waitForLeaseResourcesDeleted(clients, input, options);
 }

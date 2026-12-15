@@ -3,6 +3,7 @@ import {
   checkLeaseResumable,
   destroyLeaseResources,
   isKubeNotFoundError,
+  LeaseTerminationTimeoutError,
 } from "../../src/lease-lifecycle.js";
 
 const SANDBOX_GROUP = "agents.x-k8s.io";
@@ -245,11 +246,20 @@ describe("checkLeaseResumable (job backend)", () => {
 describe("destroyLeaseResources", () => {
   function makeClients() {
     return {
-      custom: { deleteNamespacedCustomObject: vi.fn().mockResolvedValue({}) },
-      batch: { deleteNamespacedJob: vi.fn().mockResolvedValue({}) },
+      custom: {
+        deleteNamespacedCustomObject: vi.fn().mockResolvedValue({}),
+        getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+      },
+      batch: {
+        deleteNamespacedJob: vi.fn().mockResolvedValue({}),
+        readNamespacedJobStatus: vi.fn().mockRejectedValue(notFound()),
+      },
       core: {
         deleteNamespacedPod: vi.fn().mockResolvedValue({}),
         deleteNamespacedSecret: vi.fn().mockResolvedValue({}),
+        readNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+        listNamespacedPod: vi.fn().mockResolvedValue({ items: [] }),
       },
     };
   }
@@ -306,11 +316,16 @@ describe("destroyLeaseResources", () => {
 
   it("is idempotent: every 404 is treated as success", async () => {
     const clients = {
-      custom: { deleteNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()) },
+      custom: {
+        deleteNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+        getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+      },
       batch: { deleteNamespacedJob: vi.fn() },
       core: {
         deleteNamespacedPod: vi.fn().mockRejectedValue(notFound()),
         deleteNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
       },
     };
     await expect(
@@ -323,6 +338,54 @@ describe("destroyLeaseResources", () => {
       }),
     ).resolves.toBeUndefined();
     expect(clients.core.deleteNamespacedSecret).toHaveBeenCalled();
+  });
+
+  it("fails closed when a pod is still running after deletion requests", async () => {
+    const clients = makeClients();
+    clients.core.readNamespacedPod.mockResolvedValue({
+      metadata: { name: "pc-abc-pod" },
+      status: { phase: "Running" },
+    });
+
+    await expect(
+      destroyLeaseResources(
+        clients as never,
+        {
+          namespace: "ns",
+          name: "pc-abc",
+          backend: "sandbox-cr",
+          podName: "pc-abc-pod",
+          secretName: "pc-abc-env",
+        },
+        { timeoutMs: 0, pollMs: 1 },
+      ),
+    ).rejects.toBeInstanceOf(LeaseTerminationTimeoutError);
+  });
+
+  it("checks the exact pod name when legacy lease metadata has no pod name", async () => {
+    const clients = makeClients();
+    clients.core.readNamespacedPod.mockResolvedValue({
+      metadata: { name: "pc-abc" },
+      status: { phase: "Running" },
+    });
+
+    await expect(
+      destroyLeaseResources(
+        clients as never,
+        {
+          namespace: "ns",
+          name: "pc-abc",
+          backend: "sandbox-cr",
+          podName: null,
+          secretName: "pc-abc-env",
+        },
+        { timeoutMs: 0, pollMs: 1 },
+      ),
+    ).rejects.toBeInstanceOf(LeaseTerminationTimeoutError);
+    expect(clients.core.readNamespacedPod).toHaveBeenCalledWith({
+      namespace: "ns",
+      name: "pc-abc",
+    });
   });
 
   it("rethrows unexpected (non-404) delete errors", async () => {
