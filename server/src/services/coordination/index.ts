@@ -245,3 +245,41 @@ export async function flushCoordinationUnblocksAfterRecordTx(params: {
     checkIssueReady,
   });
 }
+
+export async function loadRecordDocumentMetaInTx(
+  tx: DbOrTx,
+  companyId: string,
+  documentId: string | null,
+): Promise<{ latestBody: string; latestRevisionNumber: number } | null> {
+  if (!documentId) return null;
+  const [row] = await tx
+    .select({
+      latestBody: documents.latestBody,
+      latestRevisionNumber: documents.latestRevisionNumber,
+    })
+    .from(documents)
+    .where(and(eq(documents.companyId, companyId), eq(documents.id, documentId)))
+    .limit(1);
+  return row ?? null;
+}
+
+export async function runRecordWriteWithCoordinationFlush<T>(
+  db: Db,
+  companyId: string,
+  fn: (
+    tx: DbOrTx,
+    rawTx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+    newlySatisfiedIds: string[],
+  ) => Promise<T>,
+): Promise<T> {
+  const newlySatisfiedIds: string[] = [];
+  const result = await db.transaction(async (rawTx) =>
+    fn(rawTx as unknown as DbOrTx, rawTx, newlySatisfiedIds),
+  );
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return result;
+}

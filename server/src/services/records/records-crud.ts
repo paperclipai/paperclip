@@ -1,6 +1,5 @@
 import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
 import {
-  documents,
   recordColumns,
   recordDatabases,
   records,
@@ -47,10 +46,11 @@ import {
 } from "./records-relations.js";
 import { validateAndSyncRecordFileColumnsInTx } from "./records-attachments.js";
 import {
-  flushCoordinationUnblocksAfterRecordTx,
   loadOneHopRelationsInTx,
+  loadRecordDocumentMetaInTx,
   onRecordCreatedInTx,
   onRecordPatchedInTx,
+  runRecordWriteWithCoordinationFlush,
 } from "../coordination/index.js";
 
 async function loadAllColumnsForDatabase(
@@ -219,6 +219,118 @@ async function computeNextRecordPosition(
   return (row?.maxPos ?? -1) + 1;
 }
 
+async function insertAndFinalizeRecordInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  database: RecordDatabaseRow;
+  activeColumns: readonly RecordColumnRow[];
+  title: string;
+  normalized: {
+    values: Record<string, unknown>;
+    clearedColumnIds: string[];
+    relations: Record<string, import("@paperclipai/shared").RecordRelationInputOperation>;
+  };
+  recordKey: string | null | undefined;
+  naturalKeyHash: string | null;
+  body: string | null | undefined;
+  position: number | undefined;
+  externalRef: RecordExternalRef | null | undefined;
+  issueIds?: string[];
+  actor?: RecordServiceActor;
+  newlySatisfiedIds: string[];
+  translateInsertUnique?: boolean;
+}): Promise<CompanyRecordDetail> {
+  const { tx, companyId, database, activeColumns, title, normalized, actor } = params;
+  let documentId: string | null = null;
+  if (typeof params.body === "string" && params.body.length > 0) {
+    const createdDoc = await upsertRecordDocumentInTx({
+      tx,
+      companyId,
+      existingDocumentId: null,
+      title,
+      body: params.body,
+      actor,
+    });
+    documentId = createdDoc.documentId;
+  }
+  const position = params.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
+  const now = new Date();
+  let recordRow: CompanyRecordRow;
+  try {
+    const [inserted] = await tx
+      .insert(records)
+      .values({
+        companyId,
+        databaseId: database.id,
+        title,
+        values: normalized.values,
+        recordKey: params.recordKey ?? null,
+        naturalKeyHash: params.naturalKeyHash,
+        documentId,
+        ...externalRefColumns(params.externalRef),
+        generation: 1,
+        position,
+        createdByUserId: actor?.userId ?? null,
+        createdByAgentId: actor?.agentId ?? null,
+        updatedByUserId: actor?.userId ?? null,
+        updatedByAgentId: actor?.agentId ?? null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+    recordRow = inserted!;
+  } catch (err) {
+    if (params.translateInsertUnique) translateRecordUniqueViolation(err, database.path);
+    throw err;
+  }
+  await validateAndSyncRecordFileColumnsInTx({
+    tx,
+    companyId,
+    database,
+    recordId: recordRow.id,
+    activeColumns,
+    touchedValues: normalized.values,
+    finalValues: normalized.values,
+    clearedColumnIds: normalized.clearedColumnIds,
+    actor,
+  });
+  if (Object.keys(normalized.relations).length > 0) {
+    await applyRelationOperationsInTx({
+      tx,
+      companyId,
+      sourceRecordId: recordRow.id,
+      activeColumns,
+      relations: normalized.relations,
+      actor,
+    });
+  }
+  if (params.issueIds && params.issueIds.length > 0) {
+    await linkIssuesToRecordInTx({
+      tx,
+      companyId,
+      recordId: recordRow.id,
+      items: params.issueIds.map((issueRef) => ({ issueRef })),
+      actor,
+    });
+  }
+  const createdCoord = await onRecordCreatedInTx({
+    tx,
+    companyId,
+    database,
+    recordRow,
+    activeColumns,
+  });
+  params.newlySatisfiedIds.push(...createdCoord.newlySatisfiedRecordRequirementIds);
+  return hydrateCompanyRecordDetailInTx({
+    tx,
+    companyId,
+    database,
+    recordRow,
+    activeColumns,
+    actor,
+  });
+}
+
 export async function createRecord(
   db: Db,
   companyId: string,
@@ -226,9 +338,7 @@ export async function createRecord(
   input: CreateCompanyRecordInput,
   actor?: RecordServiceActor,
 ): Promise<CompanyRecordDetail> {
-  const newlySatisfiedIds: string[] = [];
-  const detail = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
+  return runRecordWriteWithCoordinationFlush(db, companyId, async (tx, _rawTx, newlySatisfiedIds) => {
     const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
     const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
     await assertDatabasePermission(tx, database, actor, "create");
@@ -262,115 +372,31 @@ export async function createRecord(
       columns: activeColumns,
     });
 
-    let documentId: string | null = null;
-    if (typeof input.body === "string" && input.body.length > 0) {
-      const createdDoc = await upsertRecordDocumentInTx({
-        tx,
-        companyId,
-        existingDocumentId: null,
-        title,
-        body: input.body,
-        actor,
-      });
-      documentId = createdDoc.documentId;
-    }
-
-    const position =
-      input.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
     await ensureNullObjectTypeExternalRefUniqueInTx({
       tx,
       companyId,
       database,
       externalRef: input.externalRef,
     });
-    const ext = externalRefColumns(input.externalRef);
-    const now = new Date();
 
-    let createdRow: CompanyRecordRow;
-    try {
-      const [inserted] = await tx
-        .insert(records)
-        .values({
-          companyId,
-          databaseId: database.id,
-          title,
-          values: normalized.values,
-          recordKey: input.recordKey ?? null,
-          naturalKeyHash,
-          documentId,
-          ...ext,
-          generation: 1,
-          position,
-          createdByUserId: actor?.userId ?? null,
-          createdByAgentId: actor?.agentId ?? null,
-          updatedByUserId: actor?.userId ?? null,
-          updatedByAgentId: actor?.agentId ?? null,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
-      createdRow = inserted!;
-    } catch (err) {
-      translateRecordUniqueViolation(err, database.path);
-    }
-
-    await validateAndSyncRecordFileColumnsInTx({
+    return insertAndFinalizeRecordInTx({
       tx,
       companyId,
       database,
-      recordId: createdRow.id,
       activeColumns,
-      touchedValues: normalized.values,
-      finalValues: normalized.values,
-      clearedColumnIds: normalized.clearedColumnIds,
+      title,
+      normalized,
+      recordKey: input.recordKey,
+      naturalKeyHash,
+      body: input.body,
+      position: input.position,
+      externalRef: input.externalRef,
+      issueIds: input.issueIds,
       actor,
-    });
-
-    if (Object.keys(normalized.relations).length > 0) {
-      await applyRelationOperationsInTx({
-        tx,
-        companyId,
-        sourceRecordId: createdRow.id,
-        activeColumns,
-        relations: normalized.relations,
-        actor,
-      });
-    }
-
-    if (input.issueIds && input.issueIds.length > 0) {
-      await linkIssuesToRecordInTx({
-        tx,
-        companyId,
-        recordId: createdRow.id,
-        items: input.issueIds.map((issueRef) => ({ issueRef })),
-        actor,
-      });
-    }
-
-    const createdCoord = await onRecordCreatedInTx({
-      tx,
-      companyId,
-      database,
-      recordRow: createdRow,
-      activeColumns,
-    });
-    newlySatisfiedIds.push(...createdCoord.newlySatisfiedRecordRequirementIds);
-
-    return hydrateCompanyRecordDetailInTx({
-      tx,
-      companyId,
-      database,
-      recordRow: createdRow,
-      activeColumns,
-      actor,
+      newlySatisfiedIds,
+      translateInsertUnique: true,
     });
   });
-  await flushCoordinationUnblocksAfterRecordTx({
-    db,
-    companyId,
-    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
-  });
-  return detail;
 }
 
 async function applyRecordPatchToExistingInTx(params: {
@@ -455,14 +481,7 @@ async function applyRecordPatchToExistingInTx(params: {
     columns: activeColumns,
   });
 
-  const beforeDocMeta = existingRecord.documentId
-    ? await tx
-        .select({ latestBody: documents.latestBody, latestRevisionNumber: documents.latestRevisionNumber })
-        .from(documents)
-        .where(and(eq(documents.companyId, companyId), eq(documents.id, existingRecord.documentId)))
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
+  const beforeDocMeta = await loadRecordDocumentMetaInTx(tx, companyId, existingRecord.documentId);
 
   let nextDocumentId = existingRecord.documentId;
   if (patch.body !== undefined && patch.body !== null) {
@@ -638,9 +657,7 @@ export async function updateRecord(
   input: UpdateCompanyRecordInput,
   actor?: RecordServiceActor,
 ): Promise<CompanyRecordDetail> {
-  const newlySatisfiedIds: string[] = [];
-  const detail = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
+  return runRecordWriteWithCoordinationFlush(db, companyId, async (tx, _rawTx, newlySatisfiedIds) => {
     const prelim = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -686,12 +703,6 @@ export async function updateRecord(
       newlySatisfiedIds,
     });
   });
-  await flushCoordinationUnblocksAfterRecordTx({
-    db,
-    companyId,
-    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
-  });
-  return detail;
 }
 
 async function findExistingRecordForUpsertInTx(params: {
@@ -796,9 +807,7 @@ export async function upsertRecord(
   input: UpsertCompanyRecordInput,
   actor?: RecordServiceActor,
 ): Promise<UpsertCompanyRecordResponse> {
-  const newlySatisfiedIds: string[] = [];
-  const res = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
+  return runRecordWriteWithCoordinationFlush(db, companyId, async (tx, rawTx, newlySatisfiedIds) => {
     const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
     const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
     if (actor) {
@@ -928,95 +937,21 @@ export async function upsertRecord(
     try {
       return await rawTx.transaction(async (rawSp) => {
         const sp = rawSp as unknown as DbOrTx;
-        let documentId: string | null = null;
-        if (typeof input.body === "string" && input.body.length > 0) {
-          const createdDoc = await upsertRecordDocumentInTx({
-            tx: sp,
-            companyId,
-            existingDocumentId: null,
-            title,
-            body: input.body,
-            actor,
-          });
-          documentId = createdDoc.documentId;
-        }
-
-        const position =
-          input.position ?? (await computeNextRecordPosition(sp, companyId, database.id));
-        const ext = externalRefColumns(input.externalRef);
-        const now = new Date();
-
-        const [inserted] = await sp
-          .insert(records)
-          .values({
-            companyId,
-            databaseId: database.id,
-            title,
-            values: createNormalized.values,
-            recordKey: input.recordKey ?? null,
-            naturalKeyHash: createNaturalKeyHash,
-            documentId,
-            ...ext,
-            generation: 1,
-            position,
-            createdByUserId: actor?.userId ?? null,
-            createdByAgentId: actor?.agentId ?? null,
-            updatedByUserId: actor?.userId ?? null,
-            updatedByAgentId: actor?.agentId ?? null,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .returning();
-
-        await validateAndSyncRecordFileColumnsInTx({
+        const detail = await insertAndFinalizeRecordInTx({
           tx: sp,
           companyId,
           database,
-          recordId: inserted!.id,
           activeColumns,
-          touchedValues: createNormalized.values,
-          finalValues: createNormalized.values,
-          clearedColumnIds: createNormalized.clearedColumnIds,
+          title,
+          normalized: createNormalized,
+          recordKey: input.recordKey,
+          naturalKeyHash: createNaturalKeyHash,
+          body: input.body,
+          position: input.position,
+          externalRef: input.externalRef,
+          issueIds: input.issueIds,
           actor,
-        });
-
-        if (Object.keys(createNormalized.relations).length > 0) {
-          await applyRelationOperationsInTx({
-            tx: sp,
-            companyId,
-            sourceRecordId: inserted!.id,
-            activeColumns,
-            relations: createNormalized.relations,
-            actor,
-          });
-        }
-
-        if (input.issueIds && input.issueIds.length > 0) {
-          await linkIssuesToRecordInTx({
-            tx: sp,
-            companyId,
-            recordId: inserted!.id,
-            items: input.issueIds.map((issueRef) => ({ issueRef })),
-            actor,
-          });
-        }
-
-        const createdCoord = await onRecordCreatedInTx({
-          tx: sp,
-          companyId,
-          database,
-          recordRow: inserted!,
-          activeColumns,
-        });
-        newlySatisfiedIds.push(...createdCoord.newlySatisfiedRecordRequirementIds);
-
-        const detail = await hydrateCompanyRecordDetailInTx({
-          tx: sp,
-          companyId,
-          database,
-          recordRow: inserted!,
-          activeColumns,
-          actor,
+          newlySatisfiedIds,
         });
         return { record: detail, created: true };
       });
@@ -1038,10 +973,4 @@ export async function upsertRecord(
       return updateMatchedRecord(racedRecord);
     }
   });
-  await flushCoordinationUnblocksAfterRecordTx({
-    db,
-    companyId,
-    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
-  });
-  return res;
 }
