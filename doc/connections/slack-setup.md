@@ -1,5 +1,7 @@
 # Slack app ownership and setup
 
+This page covers Slack chat app setup. The separate [Slack tool connection](#slack-as-an-agent-tool) gives agents search and posting without setting up chat with an agent.
+
 Slack has one chat runtime and two provisioning paths. A saved connection's
 `slackSetupMethod` selects provisioning; it does not change tools, scopes,
 conversation routing, people permissions, or channel access.
@@ -277,3 +279,13 @@ The guard rejects off-host and unowned socket targets before transport. Caught
 unexpected attempts still fail the fixture. No private preload path or manual
 `SLACK_GATE_GUARD_PID` setting is needed. The fixture remains opt-in during the
 normal test suite; its default owner and guard regressions run without databases.
+
+
+## Slack as an agent tool
+
+Choose **Use this connection as an agent tool** in Slack setup.
+
+- For a new Slack app, select **Create New App → From an app manifest** in Slack and paste the JSON from **Copy Slack app manifest** in Paperclip. The manifest includes this instance's callback URL, the connector's user scopes, and the Slack MCP setting.
+- For an existing Slack app that already supports this Paperclip instance, use its Client ID and Client Secret from **Basic Information → App Credentials**. Do not create a new Slack app for each account.
+- Use **Add account** to sign in to a second Slack account without replacing an existing connection. Confirm the Slack identity on the approval screen. New setups default to **Just me** for human access; change it only if you mean to share that credential.
+- Slack still requires its approval screen. Use **Edit permissions** there to decline optional capabilities. Paperclip displays the actions available on the saved connection.

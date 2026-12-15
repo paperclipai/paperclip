@@ -177,6 +177,7 @@ describe("ConnectionSetupFlow — Slack customer OAuth error surface and guidanc
     renderFlow();
     await settle();
 
+    expect(container.textContent).toContain("Connects for everyone in your organization");
     const alert = container.querySelector('[role="alert"]');
     expect(alert, "expected OAuth failure banner to be visible on KeyStep").not.toBeNull();
     expect(alert?.textContent).toMatch(/rejected the requested permissions/i);
@@ -193,14 +194,56 @@ describe("ConnectionSetupFlow — Slack customer OAuth error surface and guidanc
     expect(alert?.textContent).toMatch(/Slack MCP access is disabled/i);
   });
 
-  it("shows Slack MCP setup prerequisites alongside the customer OAuth client fields", async () => {
+  it("copies a Slack manifest with the exact callback and catalog user scopes", async () => {
     fixture.search = "source=slack";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      renderFlow();
+      await settle();
+
+      expect(container.textContent).toContain("From an app manifest");
+      expect(container.textContent).toContain("Basic Information → App Credentials");
+      expect(container.textContent).toContain("Edit permissions");
+      const copy = container.querySelector<HTMLButtonElement>('button[aria-label="Copy Slack app manifest"]')!;
+      flushSync(() => copy.click());
+      await settle();
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const manifest = JSON.parse(writeText.mock.calls[0]![0]);
+      expect(manifest).toEqual({
+        display_information: { name: "Paperclip Slack Tools" },
+        oauth_config: {
+          redirect_urls: ["https://paperclip.example/api/tools/oauth/callback"],
+          scopes: {
+            user: SLACK.methods.find((method) => method.key === "mcp-oauth")?.defaults?.scopesHint,
+            user_optional: expect.arrayContaining(["im:history", "search:read.im", "files:write"]),
+          },
+        },
+        settings: { is_mcp_enabled: true },
+      });
+      expect(manifest.oauth_config.scopes.user).toContain("chat:write");
+      expect(manifest.oauth_config.scopes.user).toContain("search:read.public");
+      expect(manifest.oauth_config.scopes.user_optional).not.toContain("chat:write");
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("starts Add account as personal without reusing an active Slack connection", async () => {
+    fixture.search = "source=slack&applicationId=app-slack-1&new=1";
+    fixture.listConnections.mockResolvedValue({
+      connections: [{ ...SLACK_DRAFT, status: "active", enabled: true }],
+    });
 
     renderFlow();
     await settle();
 
-    expect(container.textContent).toContain("User Token Scopes");
-    expect(container.textContent).toContain("Model Context Protocol");
+    expect(container.textContent).toContain("Connects as you");
+    expect(container.querySelector<HTMLInputElement>("#curated-oauth-client-id")?.value).toBe("");
+    expect(fixture.startOAuth).not.toHaveBeenCalled();
   });
 
   it("shows the OAuth error and fallback sign-in link when the popup is blocked on a customer OAuth app", async () => {
