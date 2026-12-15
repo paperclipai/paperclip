@@ -517,7 +517,10 @@ function readNullableString(value: unknown): string | null {
 
 function cloneRecord(value: unknown): Record<string, unknown> | null {
   if (!isRecord(value)) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function assigneeMatchesExecutionPrincipal(input: {
