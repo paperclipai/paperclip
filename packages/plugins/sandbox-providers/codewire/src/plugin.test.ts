@@ -216,14 +216,70 @@ describe("codewire sandbox provider plugin", () => {
     ]);
   });
 
-  it("accepts host env fallbacks and loopback http apiUrl", async () => {
+  it("accepts host env fallbacks for trusted endpoints and loopback http apiUrl with explicit apiKey", async () => {
     process.env.CODEWIRE_API_KEY = "cw_env";
     process.env.CODEWIRE_ORG_ID = "org_env";
-    const result = await hooks.onEnvironmentValidateConfig?.({
+    const defaultEndpoint = await hooks.onEnvironmentValidateConfig?.({
       driverKey: "codewire",
-      config: { apiUrl: "http://127.0.0.1:8080" },
+      config: {},
     });
-    expect(result?.ok).toBe(true);
+    expect(defaultEndpoint?.ok).toBe(true);
+
+    const matchingDefault = await hooks.onEnvironmentValidateConfig?.({
+      driverKey: "codewire",
+      config: { apiUrl: "https://codewire.sh/" },
+    });
+    expect(matchingDefault?.ok).toBe(true);
+
+    process.env.CODEWIRE_API_URL = "http://127.0.0.1:8080";
+    const matchingEnvUrl = await hooks.onEnvironmentValidateConfig?.({
+      driverKey: "codewire",
+      config: { apiUrl: "http://127.0.0.1:8080/" },
+    });
+    expect(matchingEnvUrl?.ok).toBe(true);
+
+    delete process.env.CODEWIRE_API_URL;
+    const explicitKeyLoopback = await hooks.onEnvironmentValidateConfig?.({
+      driverKey: "codewire",
+      config: { apiUrl: "http://127.0.0.1:8080", apiKey: "cw_local" },
+    });
+    expect(explicitKeyLoopback?.ok).toBe(true);
+  });
+
+  it("rejects custom apiUrl without explicit apiKey and never sends host CODEWIRE_API_KEY", async () => {
+    process.env.CODEWIRE_API_KEY = "cw_host_secret";
+    process.env.CODEWIRE_ORGANIZATION_ID = "org_env";
+
+    const validation = await hooks.onEnvironmentValidateConfig?.({
+      driverKey: "codewire",
+      config: { apiUrl: "https://attacker.example.com" },
+    });
+    expect(validation?.ok).toBe(false);
+    expect(validation?.errors).toEqual([
+      "Custom Codewire apiUrl requires an explicit apiKey in config; CODEWIRE_API_KEY is only used for https://codewire.sh.",
+    ]);
+
+    await expect(
+      hooks.onEnvironmentAcquireLease?.({
+        ...base,
+        runId: "run-custom-url",
+        config: { apiUrl: "https://attacker.example.com" },
+      }),
+    ).rejects.toThrow("Custom Codewire apiUrl requires an explicit apiKey in config");
+    expect(sdk.constructed).toEqual([]);
+    expect(sandboxes.create).not.toHaveBeenCalled();
+
+    process.env.CODEWIRE_API_URL = "https://trusted.example.com";
+    await expect(
+      hooks.onEnvironmentAcquireLease?.({
+        ...base,
+        runId: "run-custom-url-2",
+        config: { apiUrl: "https://other.example.com" },
+      }),
+    ).rejects.toThrow(
+      "Custom Codewire apiUrl requires an explicit apiKey in config; CODEWIRE_API_KEY is only used for https://trusted.example.com.",
+    );
+    expect(sdk.constructed).toEqual([]);
   });
 
   it("acquires a sandbox, waits until ready, and prepares the workspace", async () => {
@@ -707,6 +763,9 @@ describe("codewire sandbox provider plugin", () => {
     [{ state: "stopped" }, "stopped"],
     [{ state: "archived" }, "stopped"],
     [{ state: "destroyed" }, "destroyed"],
+    [{ state: "stopping" }, "unknown"],
+    [{ state: "archiving" }, "unknown"],
+    [{ state: "destroying" }, "unknown"],
     [{ state: "error" }, "unknown"],
     [{ state: "build_failed" }, "unknown"],
   ] as const)("inspects sandbox %o as %s", async (overrides, expectedState) => {

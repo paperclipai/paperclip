@@ -54,6 +54,7 @@ interface CodewireDriverConfig {
   reuseLease: boolean;
 }
 
+const DEFAULT_API_URL = "https://codewire.sh";
 const DEFAULT_TIMEOUT_MS = 3_600_000;
 const DEFAULT_WORKING_DIRECTORY = "/workspace";
 const READY_TIMEOUT_MS = 180_000;
@@ -76,7 +77,7 @@ const ACTIVE_STATES = new Set([
   "restoring",
   "resizing",
 ]);
-const STOPPED_STATES = new Set(["stopping", "stopped", "archiving", "archived"]);
+const STOPPED_STATES = new Set(["stopped", "archived"]);
 const DESTROYED_STATES = new Set(["destroying", "destroyed"]);
 const TERMINAL_EXPIRED_STATES = new Set(["destroying", "destroyed", "error", "build_failed"]);
 
@@ -152,8 +153,35 @@ function validateApiUrl(apiUrl: string): string | null {
   return null;
 }
 
+function canonicalApiUrl(value: string): string {
+  const trimmed = value.trim().replace(/\/+$/, "");
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function trustedApiUrl(): string {
+  const envUrl =
+    parseOptionalString(process.env.CODEWIRE_API_URL)
+    ?? parseOptionalString(process.env.CODEWIRE_SERVER_URL);
+  return canonicalApiUrl(envUrl ?? DEFAULT_API_URL);
+}
+
+function isCustomApiUrl(config: CodewireDriverConfig): boolean {
+  if (!config.apiUrl) return false;
+  return canonicalApiUrl(config.apiUrl) !== trustedApiUrl();
+}
+
 function resolveApiKey(config: CodewireDriverConfig): string {
   if (config.apiKey) return config.apiKey;
+  if (isCustomApiUrl(config)) {
+    throw new Error(
+      `Custom Codewire apiUrl requires an explicit apiKey in config; CODEWIRE_API_KEY is only used for ${trustedApiUrl()}.`,
+    );
+  }
   const envApiKey = process.env.CODEWIRE_API_KEY?.trim() ?? "";
   if (!envApiKey) {
     throw new Error("Codewire environments require an API key in config or CODEWIRE_API_KEY.");
@@ -612,9 +640,7 @@ const plugin = definePlugin({
     for (const client of open) {
       try {
         client.close();
-      } catch {
-        // Ignore shutdown close errors.
-      }
+      } catch {}
     }
   },
 
@@ -646,11 +672,16 @@ const plugin = definePlugin({
     if (config.isolationTier != null && !ISOLATION_TIERS.has(config.isolationTier)) {
       errors.push("isolationTier must be one of standard, gvisor, or confidential.");
     }
+    let urlError: string | null = null;
     if (config.apiUrl) {
-      const urlError = validateApiUrl(config.apiUrl);
+      urlError = validateApiUrl(config.apiUrl);
       if (urlError) errors.push(urlError);
     }
-    if (!config.apiKey && !(process.env.CODEWIRE_API_KEY?.trim())) {
+    if (!config.apiKey && !urlError && isCustomApiUrl(config)) {
+      errors.push(
+        `Custom Codewire apiUrl requires an explicit apiKey in config; CODEWIRE_API_KEY is only used for ${trustedApiUrl()}.`,
+      );
+    } else if (!config.apiKey && !(process.env.CODEWIRE_API_KEY?.trim())) {
       errors.push("Codewire environments require an API key in config or CODEWIRE_API_KEY.");
     }
     if (
@@ -812,7 +843,7 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentLeaseObservation> {
     const config = parseDriverConfig(params.config);
     const sandbox = await sandboxOrNull(clientFor(config), params.providerLeaseId);
-    if (!sandbox || DESTROYED_STATES.has(sandbox.state)) {
+    if (!sandbox || sandbox.state === "destroyed") {
       return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
     }
     if (isSuspended(sandbox) || STOPPED_STATES.has(sandbox.state)) {
