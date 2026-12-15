@@ -820,10 +820,6 @@ export function projectRoutes(db: Db) {
     }
     if (!(await assertRuntimeManageAllowed(req, res, project.companyId))) return;
 
-    // Managed-sandbox floor: a project workspace runs its commands on Core's own
-    // host. When this instance keeps all execution inside the platform sandbox,
-    // refuse the host-command actions, the same shared point the execution-
-    // workspace runtime route calls.
     await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const isSharedWorkspace = Boolean(workspace.sharedWorkspaceKey);

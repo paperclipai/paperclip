@@ -336,10 +336,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       throw unprocessable("Workspace commands are not supported for remote workspaces yet. Run the command through an agent task.",
         { code: "remote_workspace_runtime_commands_unsupported" });
     }
-    // Managed-sandbox floor: a non-remote workspace runs its commands on Core's
-    // own host. When this instance keeps all execution inside the platform
-    // sandbox, refuse the host-command actions here, the one shared point the
-    // project-workspace runtime route also calls.
     await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const workspaceCwd = existing.cwd;
@@ -1218,8 +1214,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         metadata: req.body.metadata,
       }),
     );
-    // Managed-sandbox floor: refuse a write that points this workspace at a host
-    // folder, mirroring the project-workspace routes. `cwd: null` still clears.
     await assertManagedSandboxAllowsHostWorkspaceFolder(instanceSettings, req.body);
     const patch: Record<string, unknown> = {
       ...(req.body.name === undefined ? {} : { name: req.body.name }),

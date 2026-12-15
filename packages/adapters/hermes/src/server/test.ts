@@ -359,7 +359,6 @@ export async function testEnvironment(
   const command = resolveHermesCommand(config);
   const checks: AdapterEnvironmentCheck[] = [];
 
-  // Every Hermes probe below starts the configured command on the server host.
   if (await hostProcessesRestricted()) {
     checks.push({ level: "error", code: HOST_PROCESS_RESTRICTED_CODE, message: "This instance runs agents only in the managed sandbox, which Hermes does not support." });
     return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };

@@ -885,7 +885,6 @@ export function agentRoutes(
     { secretId: string; secretName: string; accountHomeDir: string; companyIdentityDiffers: boolean }
   >();
 
-
   const adapterLoginService = createDeviceLoginService({
     store: adapterLoginStore,
     runtime: createProductionLoginSessionRuntime({
@@ -2765,17 +2764,12 @@ export function agentRoutes(
     }
   }
 
-  /** Cloud managed instances keep agent instructions in managed storage; a saved external bundle stays editable. */
   async function assertProposedInstructionsAllowed(
     req: Request,
     proposed: Parameters<typeof agentInstructionsBundleMode>[0],
     existing?: Parameters<typeof agentInstructionsBundleMode>[0],
   ) {
     assertExternalInstructionsAdmin(req, proposed);
-    // Gate the write on the same floor the run path enforces
-    // (`permittedInstructionsConfig` -> `hostCommandsRestricted`): Cloud OR
-    // `enableManagedSandboxOnly`. Otherwise an operator could save an external
-    // bundle on a self-hosted managed-sandbox instance that then blocks every run.
     if (agentInstructionsBundleMode(proposed) !== "external" || !(await managedSandboxFloorActive(instanceSettings))) return;
     const before = asRecord(existing?.adapterConfig) ?? {}, after = asRecord(proposed.adapterConfig) ?? {};
     if (existing && KNOWN_INSTRUCTIONS_BUNDLE_KEYS.every((key) => before[key] === after[key]) && before.cwd === after.cwd) return;
@@ -3496,7 +3490,6 @@ export function agentRoutes(
           : asNonEmptyString(req.body.environmentId),
         aiBinding?.provider === "github",
       ).catch((error: unknown) => {
-        // The Dot check starts no probe and reports a missing sandbox as one of its results.
         if (inputAdapterConfig.provider === "openai_dot" && type === "paperclip_runner"
           && error instanceof HttpError && asRecord(error.details)?.code === "managed_sandbox_unavailable") return null;
         throw error;
@@ -6946,7 +6939,6 @@ export function agentRoutes(
       return;
     }
 
-    // This sign-in runs the agent's command on the server host.
     if (await managedSandboxFloorActive(instanceSettings)) throw hostWorkspaceCommandUnavailable();
 
     const config = asRecord(agent.adapterConfig) ?? {};

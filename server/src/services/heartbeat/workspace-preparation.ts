@@ -1896,9 +1896,6 @@ async function prepareHeartbeatWorkspaceLocked(
   const workspaceRealization = realizationResult.workspaceRealization;
   const executionTarget = realizationResult.executionTarget;
   assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
-  // Managed-sandbox backstop: refuse an adapter that fell back to host execution
-  // (a non-remote target) when the instance policy denies local execution, so no
-  // adapter choice runs the agent on Core's own host.
   if (isHostExecutionTargetDeniedByPolicy({ policy: executionPolicy, controllerOnly,
     startsNoHostProcess: adapterStartsNoHostProcess(agent.adapterType), executionTargetKind: executionTarget?.kind })) {
     throw unprocessable(

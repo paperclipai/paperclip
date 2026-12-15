@@ -749,10 +749,6 @@ export function environmentRoutes(
    * not the enforcement boundary.
    */
   async function isManagedSandboxOnlyInstance(): Promise<boolean> {
-    // List/read visibility is presentation tied to the operator setting, not
-    // the enforcement boundary: the run path, the command and folder floors,
-    // and the environment test refuse host execution on a Cloud instance even
-    // when this flag is off, so the local row stays visible there.
     return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
   }
 

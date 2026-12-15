@@ -6,12 +6,6 @@ import { errorHandler } from "../middleware/index.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { projectRoutes } from "../routes/projects.js";
 
-/**
- * An instance that requires the managed sandbox runs workspace commands there.
- * These tests cover the execution-workspace and project-workspace command
- * routes and the execution-workspace write route through the real handlers.
- */
-
 const HOST_COMMAND_MESSAGE =
   "This instance runs workspace commands only inside the platform-managed sandbox; host workspace commands are unavailable.";
 const HOST_FOLDER_MESSAGE =
@@ -194,8 +188,6 @@ describe("managed-sandbox host-execution floor on workspace routes", () => {
     const res = await request(createExecutionApp())
       .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/run`)
       .send({});
-    // The floor did not fire: resolution proceeds and rejects the missing job
-    // selection with its own 422, never the 403 host-command refusal.
     expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.error).toBe("Select a workspace job to run");
   });
@@ -214,7 +206,6 @@ describe("managed-sandbox host-execution floor on workspace routes", () => {
     const res = await request(createExecutionApp())
       .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/stop`)
       .send({});
-    // Stop only tears processes down; the floor must not refuse it.
     expect(res.status).not.toBe(403);
   });
 

@@ -288,7 +288,6 @@ type EmbeddedPostgresCtor = new (opts: {
   onError?: (message: unknown) => void;
 }) => EmbeddedPostgresInstance;
 
-
 export interface StartedServer {
   server: Server;
   host: string;
@@ -1024,7 +1023,6 @@ async function startServerWithDatabaseTeardown(
   // createApp fills the chat Retry callback; the continuation and
   // provider-limit Retry workers read it.
   const budgetResumeDelivery: BudgetResumeDelivery = {};
-  // Before recovery, schedulers or routes can start a process on this host.
   await installManagedSandboxFloor(db as any);
   const app = await createApp(db as any, {
     idleDeadlineOwners,

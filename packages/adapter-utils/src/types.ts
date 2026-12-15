@@ -517,13 +517,6 @@ export interface ServerAdapterModule {
   /** Selected harness can resume its conversation with this run's tool bindings. */
   supportsToolRefreshOnResume?: boolean | ((config: Record<string, unknown>) => boolean);
   supportsLocalAgentJwt?: boolean;
-  /**
-   * This adapter only makes outbound network calls. It starts no process on the
-   * server's host and reads no host path chosen in the agent's configuration.
-   * An instance that runs agents only in a managed sandbox still runs it, even
-   * though it has no remote execution target. The server honours this only for
-   * adapters it ships; any other adapter is treated as host execution.
-   */
   startsNoHostProcess?: true;
   /** How this adapter receives Paperclip's run-scoped control tools. */
   runtimeToolDelivery?: AdapterRuntimeToolDelivery;

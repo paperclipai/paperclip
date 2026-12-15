@@ -13,6 +13,14 @@ describe("host process policy", () => {
     expect((await runChildProcess("run-1", process.execPath, args, options)).stdout).toBe("ran");
   });
 
+  it("fails closed on a cloud-managed env when nothing has installed a policy", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      await expect(runChildProcess("run-1", process.execPath, args, options))
+        .rejects.toMatchObject({ code: "managed_sandbox_host_process_unavailable" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("refuses configured host commands and folders, whichever helper asked", async () => {
     restore = setHostProcessRestriction(() => true);
     const refused = { code: "managed_sandbox_host_process_unavailable" };

@@ -127,8 +127,6 @@ describe("evaluateExecutionAllowlist", () => {
   describe("isHostExecutionTargetDeniedByPolicy backstop", () => {
     it("refuses a host (non-remote) execution target when local execution is denied", async () => {
       const { isHostExecutionTargetDeniedByPolicy } = await import("./execution-allowlist.js");
-      // A process/local adapter placed on a managed environment resolves to a
-      // null (host) target; managed-sandbox-only must refuse it.
       expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: true }, controllerOnly: false, executionTargetKind: null })).toBe(true);
       expect(isHostExecutionTargetDeniedByPolicy({ policy: { managedSandboxOnly: true }, controllerOnly: false, executionTargetKind: "local" })).toBe(true);
     });

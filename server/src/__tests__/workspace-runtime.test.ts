@@ -2692,8 +2692,6 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     }
   });
 
-
-
   it("records worktree setup and provision operations when a recorder is provided", async () => {
     const repoRoot = await createTempRepo();
     const { recorder, operations } = createWorkspaceOperationRecorderDouble();
@@ -4012,9 +4010,7 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
         recorder,
       });
       expect(cleanup.cleaned).toBe(true);
-      // The saved cleanup command never ran on the host.
       await expect(fs.stat(marker)).rejects.toThrow();
-      // The skip is recorded in the workspace's own log, not silent.
       expect(operations).toContainEqual({ phase: "workspace_teardown", status: "skipped" });
     } finally { restoreFloor(); }
   });
@@ -8021,7 +8017,6 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       expect(registryOnlyServiceId).toBeTruthy();
       expect(await db.select().from(workspaceRuntimeServices)).toHaveLength(1);
 
-      // Startup must finish without starting the saved services on this host.
       await resetRuntimeServicesForTests();
       const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
       try {
@@ -10375,7 +10370,6 @@ describe("when the managed sandbox is required", () => {
       expect(cleanup).toMatchObject({ cleaned: true, warnings: [] });
       for (const name of ["project-cleanup", "cleanup", "teardown"]) expect(ran(name), name).toBe(!required);
 
-      // A saved folder outside Paperclip's own locations is neither reused nor removed.
       const other = path.join(root, "other-folder");
       await fs.mkdir(other);
       const local = { ...saved, cwd: other, providerRef: other, providerType: "local_fs", branchName: null };

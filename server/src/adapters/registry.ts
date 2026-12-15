@@ -1042,8 +1042,6 @@ Pull-only headless identity. Headless agents pull tasks and subscribe to board e
 
 const adaptersByType = new Map<string, ServerAdapterModule>();
 
-// The adapter modules this server ships. Only these can declare
-// `startsNoHostProcess`; a plugin that sets the flag on its own module is ignored.
 const shippedAdapters = new WeakSet<ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
@@ -1082,11 +1080,6 @@ function registerBuiltInAdapters() {
 
 registerBuiltInAdapters();
 
-/**
- * Whether a run of this adapter only makes outbound calls, so it needs no
- * remote execution target on an instance that keeps agents in a managed sandbox.
- * Unknown adapters, and every adapter that does not declare it, return false.
- */
 export function adapterStartsNoHostProcess(type: string): boolean {
   const adapter = findActiveServerAdapter(type);
   return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;

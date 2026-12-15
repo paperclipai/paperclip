@@ -20,7 +20,6 @@ const OUTBOUND = ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", 
 const HOST = ["process", "acpx_local", "hermes_local", "unknown_adapter"];
 const REFUSED = { status: 422, details: { code: "managed_sandbox_requires_remote_execution_target" } };
 
-// What a Cloud document gives an agent computer stack.
 const ENVIRONMENTS = {
   sandbox: { driver: "sandbox", config: { provider: "fake", image: "ubuntu:24.04", reuseLease: false } },
   computer: { driver: "plugin", config: { pluginKey: "example.agent-computer", driverKey: "tasks", driverConfig: {} } },
@@ -66,9 +65,6 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
       expect((await prepare(adapter, kind)).executionTarget).toBeNull();
     }, 30_000);
 
-  // Paperclip Runner provider variants reported under their own telemetry name
-  // (aws_agentcore, antigravity_runtime) or folded into the "other" bucket all
-  // resolve to the managed sandbox, never to a host target.
   it.each([["aws_agentcore"], ["antigravity"], ["cursor"]] as const)(
     "runs a Paperclip Runner %s provider on a managed sandbox", async (provider) => {
       const config = provider === "antigravity" || provider === "cursor"

@@ -411,7 +411,6 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
         instructionsRootPath: outsideDir, instructionsEntryFile: "AGENTS.md", instructionsFilePath: outside }, {}, "codex_local");
       await expect(opening.prepare()).rejects.toMatchObject({ name: "ConfigurationIncompleteFailure",
         resultJson: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } });
-      // Blocked, not silently carried on without the instructions.
       expect(opening.appendRunEvent).not.toHaveBeenCalled();
     } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
   });
@@ -423,8 +422,6 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     try {
       const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
         instructionsFilePath: path.join(outsideDir, "missing.md") }, {}, "codex_local");
-      // Preparation may later stop for unrelated reasons; we only assert the
-      // instructions path warned instead of blocking.
       await opening.prepare().catch(() => {});
       expect(opening.appendRunEvent).toHaveBeenCalledWith(opening.run, expect.objectContaining({
         level: "warn", message: expect.stringContaining("did not load them"),
@@ -1026,6 +1023,5 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       versionId: skill.currentVersionId, sourceStatus: "available" }));
   });
 });
-
 
 enableRunFailureReporting();

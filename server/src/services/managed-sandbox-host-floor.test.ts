@@ -7,12 +7,12 @@ import { materializeManagedProjectWorkspace } from "./managed-repository-checkou
 import {
   assertManagedSandboxAllowsHostWorkspaceCommand,
   assertManagedSandboxAllowsHostWorkspaceFolder,
+  assertRepositorySourceAllowed,
   hostCommandsRestricted,
   managedSandboxFloorActive,
   permittedHostFolder,
   setManagedSandboxFloorSettings,
 } from "./managed-sandbox-host-floor.js";
-
 /** Cloud managed instances run workspace commands in the managed sandbox. */
 const mockIsCloudManagedInstance = vi.hoisted(() => vi.fn());
 vi.mock("./cloud-instance.js", () => ({ isCloudManagedInstance: mockIsCloudManagedInstance }));
@@ -101,9 +101,25 @@ describe("repository sources", () => {
     })).rejects.toThrow('must not start with "-"');
   });
 
-  it.each(["/srv/example/repo", "file:///srv/example/repo", "ext::example"])("prepares only network repositories when the managed sandbox is required: %s", async (repoUrl) => {
+  it.each(["/srv/example/repo", "file:///srv/example/repo", "ext::example", "-x@host:path"])("prepares only network repositories when the managed sandbox is required: %s", async (repoUrl) => {
     mockIsCloudManagedInstance.mockReturnValue(true);
     await expect(materializeManagedProjectWorkspace(path.join(root, "target"), { repoUrl }))
       .rejects.toThrow("only from a network URL");
+  });
+
+  it("treats a hyphen-leading scp-like source as non-network while keeping a normal one", async () => {
+    mockIsCloudManagedInstance.mockReturnValue(true);
+    await expect(assertRepositorySourceAllowed("-x@host:path")).rejects.toThrow("only from a network URL");
+    await expect(assertRepositorySourceAllowed("git@host:example/repo.git")).resolves.toBeUndefined();
+  });
+});
+
+describe("host process restriction wiring", () => {
+  it("is installed when the floor module loads and stays cloud-aware with no settings source", async () => {
+    mockIsCloudManagedInstance.mockReturnValue(true);
+    restore = setManagedSandboxFloorSettings(null);
+    expect(await hostProcessesRestricted()).toBe(true);
+    mockIsCloudManagedInstance.mockReturnValue(false);
+    expect(await hostProcessesRestricted()).toBe(false);
   });
 });

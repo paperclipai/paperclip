@@ -188,9 +188,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // (ManagedSandboxUnavailableError) — never local. Mirrors the forced
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
-  // Cloud managed instances are restricted by their process environment even
-  // when the setting is absent, so take the shared floor, not the flag alone.
-  // Reuse the already-resolved settings; do not issue another query.
   const managedSandboxOnly =
     managedSandboxRequired(resolvedInstanceSettings.experimental);
   if (admittedLeaseResult.status === "rejected") throw admittedLeaseResult.reason;

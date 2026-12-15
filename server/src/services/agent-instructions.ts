@@ -337,11 +337,6 @@ export function agentInstructionsBundleMode(agent: AgentLike): BundleMode | null
   return state.mode;
 }
 
-/**
- * The instructions settings a run may use. An instance that keeps agents in a
- * managed sandbox reads instructions only from the agent's managed storage, so
- * a saved path anywhere else is left out. Other instances get the config unchanged.
- */
 export async function permittedInstructionsConfig(
   agent: AgentLike,
   config: Record<string, unknown>,
@@ -364,28 +359,19 @@ export async function permittedInstructionsConfig(
   const next = { ...config };
   const state = deriveBundleState({ ...agent, adapterConfig: config });
   const entry = path.resolve(root, state.entryFile);
-  // A managed bundle saved by an earlier host names that host's folder. Its
-  // files live in this agent's managed storage now.
   if (agentInstructionsBundleMode({ ...agent, adapterConfig: config }) === "managed" && await managed(entry)) {
     return { config: { ...next, [ROOT_KEY]: root, [FILE_KEY]: entry }, omitted: false, blocked: false };
   }
-  // Instructions saved anywhere under this company's own managed area are
-  // Paperclip-managed storage on this host, so they load safely in place.
   const companyRoot = path.resolve(resolvePaperclipInstanceRoot(), "companies", agent.companyId);
   const realCompanyRoot = await fs.realpath(companyRoot).catch(() => companyRoot);
   if ((await Promise.all(configured.map((candidate) => within(companyRoot, realCompanyRoot, candidate)))).every(Boolean)) {
     return { config, omitted: false, blocked: false };
   }
   for (const key of [MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY]) delete next[key];
-  // The saved path is on the host, outside Paperclip's managed storage. If the
-  // agent actually has instruction content there, running without it could do
-  // harm unnoticed, so block the run. If nothing loads from that path, the
-  // adapter never used it, so drop the keys and carry on.
   if (await externalInstructionsHaveContent(agent, config)) return { config: next, omitted: false, blocked: true };
   return { config: next, omitted: true, blocked: false };
 }
 
-/** True when the saved external path actually holds loadable instruction text. */
 async function externalInstructionsHaveContent(agent: AgentLike, config: Record<string, unknown>): Promise<boolean> {
   const state = deriveBundleState({ ...agent, adapterConfig: config });
   const candidates = [

@@ -93,7 +93,6 @@ export async function materializeManagedProjectWorkspace(
     objectCacheCompanyDirectory?: string;
   },
 ): Promise<{ cwd: string; warning: string | null }> {
-  // Git never allows a ref that starts with "-"; passed on, it would be read as an option.
   if (input.repoRef?.trim().startsWith("-")) throw new Error("Repository ref must not start with \"-\"");
   if (input.repoUrl) await assertRepositorySourceAllowed(input.repoUrl);
   await retainCurrentWorkspaceSource(cwd);
@@ -251,7 +250,6 @@ export async function materializeManagedProjectWorkspace(
   }
   return { cwd, warning: null };
 }
-
 
 export async function ensureManagedRepositoriesIgnored(cwd: string, options: { plainTaskDirectory?: boolean } = {}): Promise<void> {
   const gitEntry = await fs.lstat(path.join(cwd, ".git")).catch(() => null);

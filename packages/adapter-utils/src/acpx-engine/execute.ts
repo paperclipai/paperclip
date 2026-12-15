@@ -961,7 +961,6 @@ function geminiAcpCommandTokens(commandShell: string): string[] | null {
 
 async function normalizeGeminiAcpCommandShell(commandShell: string, env: NodeJS.ProcessEnv): Promise<string> {
   const tokens = geminiAcpCommandTokens(commandShell);
-  // The version probe runs on the server host, also for a remote target.
   if (!tokens || await hostProcessesRestricted()) return commandShell;
   let versionParts: number[] | null = null;
   try {
@@ -2267,7 +2266,6 @@ async function buildRuntime(input: {
     executionTarget?.kind === "remote" &&
     (executionTarget.transport === "sandbox" ? Boolean(executionTarget.runner) : executionTarget.spec.useHostAuth === false && Boolean(config.managedAiConnection)) &&
     Boolean(agentCommandShell);
-  // Without a remote process session the ACP runtime starts the agent here.
   if (!useRemoteProcessSession) await assertHostProcessAllowed();
   if (acpxAgent === "gemini" && agentCommandShell) {
     const normalized = await normalizeGeminiAcpCommandShell(
@@ -6148,6 +6146,5 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     }
   };
 }
-
 
 export const execute = createAcpxEngineExecutor();

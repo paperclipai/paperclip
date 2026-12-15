@@ -77,8 +77,6 @@ vi.mock("../services/workspace-runtime.js", async (importActual) => {
   };
 });
 
-// The managed-sandbox host-execution floor reads experimental settings; this
-// suite runs with the policy off so host workspace commands remain available.
 vi.mock("../services/instance-settings.js", () => ({
   instanceSettingsService: () => ({
     getExperimental: async () => ({ enableManagedSandboxOnly: false }),

@@ -104,7 +104,6 @@ const execFile = promisify(execFileCallback);
 
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
 
-
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 
 const GITHUB_PR_WORKFLOW_SKILL_KEY =
@@ -543,7 +542,6 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       throw new Error("Invalid project repository checkout path");
     }) : null;
     if (linked && !await isVerifiedNestedRepositoryBase(linked.base, baseCandidates!, repoUrl)) throw new Error("Invalid project repository checkout path");
-    // Every repository here has a URL to clone, so a saved folder is only a shortcut.
     const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL
       && !await hostCommandsRestricted() ? workspace.cwd : null;
     const localSource = configuredLocalSource

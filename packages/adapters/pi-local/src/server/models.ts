@@ -105,7 +105,6 @@ export async function discoverPiModels(input: {
   cwd?: unknown;
   env?: unknown;
 } = {}): Promise<AdapterModel[]> {
-  // With no configuration supplied this is Paperclip's own catalog lookup.
   const paperclipOwnedCommand = input.command === undefined && input.cwd === undefined && input.env === undefined;
   const command = resolvePiCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());

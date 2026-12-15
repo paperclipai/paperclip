@@ -5014,11 +5014,6 @@ export async function runChildProcess(
     stdin?: string;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
-    /**
-     * Set only for a command whose program, arguments, folder and environment
-     * all come from Paperclip itself. Anything read from saved configuration
-     * must leave this unset so the host process policy applies.
-     */
     paperclipOwnedCommand?: boolean;
   },
 ): Promise<RunProcessResult> {
