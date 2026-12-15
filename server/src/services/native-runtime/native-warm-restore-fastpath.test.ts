@@ -1,6 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { shouldFastPathWarmControllerRestore } from "./native-session-executor.js";
+import {
+  resolveResumedIncompleteHarnessRecovery,
+  shouldFastPathWarmControllerRestore,
+} from "./native-session-executor.js";
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
+});
 
 function makeExecution(overrides?: Partial<{ runId: string; sessionId: string; mode: "warm" | "per_turn" }>) {
   return {
@@ -128,5 +139,89 @@ describe("shouldFastPathWarmControllerRestore", () => {
       retainedRunId: "run-2",
       existingIdentity: makeIdentity({ runId: "run-2", normalizedSessionId: "session-other" }),
     })).toBe(false);
+  });
+});
+
+describe("resolveResumedIncompleteHarnessRecovery", () => {
+  it("lazily restores a missing local backup on incomplete resumed state and requires retired-source proof", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-warm-late-recovery-"));
+    tempDirs.push(root);
+
+    const materializeBackup = async () => {
+      const current = path.join(root, "failover-backups", "current");
+      await mkdir(current, { recursive: true });
+      await writeFile(path.join(current, "manifest.json"), JSON.stringify({ schema: "test" }));
+    };
+
+    const restoreWithProof = vi.fn(materializeBackup);
+    const retiredSourceAuthPass = vi.fn(async () => true);
+    const claimUntouched = vi.fn(async () => true);
+
+    const authorizedDecision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: false,
+      incompleteReason: "unavailable",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: false,
+      restoreDurableBackup: restoreWithProof,
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: retiredSourceAuthPass,
+      claimUntouchedRemoteSession: claimUntouched,
+    });
+
+    expect(restoreWithProof).toHaveBeenCalledTimes(1);
+    expect(retiredSourceAuthPass).toHaveBeenCalledTimes(1);
+    expect(claimUntouched).not.toHaveBeenCalled();
+    expect(authorizedDecision).toBe("restore_retired_source");
+
+    // Without retired-source proof, a lazily restored backup still fails closed
+    // and never falls through to claiming an untouched session.
+    const rootNoProof = await mkdtemp(path.join(os.tmpdir(), "pc-warm-late-noproof-"));
+    tempDirs.push(rootNoProof);
+    const restoreNoProof = vi.fn(async () => {
+      const current = path.join(rootNoProof, "failover-backups", "current");
+      await mkdir(current, { recursive: true });
+      await writeFile(path.join(current, "manifest.json"), JSON.stringify({ schema: "test" }));
+    });
+    const retiredSourceAuthDeny = vi.fn(async () => false);
+    const claimUntouchedDenied = vi.fn(async () => true);
+
+    const deniedDecision = await resolveResumedIncompleteHarnessRecovery({
+      root: rootNoProof,
+      backupAvailable: false,
+      incompleteReason: "unavailable",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: false,
+      restoreDurableBackup: restoreNoProof,
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: retiredSourceAuthDeny,
+      claimUntouchedRemoteSession: claimUntouchedDenied,
+    });
+
+    expect(restoreNoProof).toHaveBeenCalledTimes(1);
+    expect(retiredSourceAuthDeny).toHaveBeenCalledTimes(1);
+    expect(claimUntouchedDenied).not.toHaveBeenCalled();
+    expect(deniedDecision).toBe("fail_closed");
+  });
+
+  it("skips redundant restoreDurableBackup when backupAvailable is already true", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-warm-late-existing-"));
+    tempDirs.push(root);
+    const restoreBackup = vi.fn(async () => undefined);
+
+    const decision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: true,
+      incompleteReason: "unavailable",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: false,
+      restoreDurableBackup: restoreBackup,
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: vi.fn(async () => true),
+      claimUntouchedRemoteSession: vi.fn(async () => false),
+    });
+
+    expect(restoreBackup).not.toHaveBeenCalled();
+    expect(decision).toBe("restore_retired_source");
   });
 });
