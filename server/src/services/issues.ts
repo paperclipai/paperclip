@@ -13926,7 +13926,13 @@ export function issueService(db: Db) {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
         actorUserId?: string | null;
       } = {},
-    ) => {
+    ): Promise<
+      Awaited<ReturnType<typeof withIssueLabels>>[number] & {
+        checkoutChanges?: {
+          responsibleUserId: { from: string | null; to: string | null };
+        };
+      }
+    > => {
       const issueCompany = await db
         .select({ companyId: issues.companyId })
         .from(issues)
@@ -14005,7 +14011,7 @@ export function issueService(db: Db) {
             eq(issues.executionRunId, checkoutRunId),
           )
         : isNull(issues.executionRunId);
-      const updated = await db.transaction(async tx => {
+      const checkoutResult = await db.transaction(async tx => {
         await assertAgentInteraction(tx as unknown as Db, {
           companyId: issueCompany.companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
@@ -14082,11 +14088,29 @@ export function issueService(db: Db) {
             userId: options.actorUserId ?? null,
           });
         }
-        return row;
+        const responsibleUserChange =
+          row &&
+          claimedResponsibleUserId !== undefined &&
+          checkoutPrevious != null &&
+          row.responsibleUserId !== checkoutPrevious.responsibleUserId
+            ? {
+                from: checkoutPrevious.responsibleUserId,
+                to: row.responsibleUserId,
+              }
+            : null;
+        return { row, responsibleUserChange };
       });
 
-      if (updated) {
-        const [enriched] = await withIssueLabels(db, [updated]);
+      if (checkoutResult.row) {
+        const [enriched] = await withIssueLabels(db, [checkoutResult.row]);
+        if (checkoutResult.responsibleUserChange) {
+          return {
+            ...enriched,
+            checkoutChanges: {
+              responsibleUserId: checkoutResult.responsibleUserChange,
+            },
+          };
+        }
         return enriched;
       }
 

@@ -3645,6 +3645,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     const companyId = randomUUID();
     const creatorUserId = randomUUID();
     const assignerUserId = randomUUID();
+    const secondAssignerUserId = randomUUID();
     const agentId = randomUUID();
     await seedIssueCompany(db, companyId);
     await db.insert(agents).values({
@@ -3669,6 +3670,19 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     });
     expect(checkedOut?.responsibleUserId).toBe(assignerUserId);
     expect(checkedOut?.assigneeAgentId).toBe(agentId);
+    expect(checkedOut && "checkoutChanges" in checkedOut ? checkedOut.checkoutChanges : undefined).toEqual({
+      responsibleUserId: { from: creatorUserId, to: assignerUserId },
+    });
+
+    const repeatCheckout = await svc.checkout(unassigned.id, agentId, ["todo", "in_progress"], null, {
+      actorUserId: secondAssignerUserId,
+    });
+    expect(repeatCheckout?.responsibleUserId).toBe(assignerUserId);
+    expect(
+      repeatCheckout && "checkoutChanges" in repeatCheckout
+        ? repeatCheckout.checkoutChanges
+        : undefined,
+    ).toBeUndefined();
   });
 
   it("rejects personal private project assignment when a concurrent assignment changed responsibility", async () => {

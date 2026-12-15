@@ -11650,6 +11650,7 @@ export function issueRoutes(
             status: sourceIssueStatus,
             ...(repairedWorkspaceSettings ? { executionWorkspaceSettings: repairedWorkspaceSettings } : {}),
           };
+          let workflowControlledAssignment = false;
           if (!safeHandBack) {
             await assertInReviewReviewPath({
               existing: lockedIssue,
@@ -11676,6 +11677,9 @@ export function issueRoutes(
               commentBody: resolutionNote ?? null,
             });
             Object.assign(updateFields, transition.patch);
+            if (transition.workflowControlledAssignment) {
+              workflowControlledAssignment = true;
+            }
             if (transition.decision) {
               const decisionId = randomUUID();
               const nextExecutionState = updateFields.executionState;
@@ -11710,6 +11714,7 @@ export function issueRoutes(
             ...updateFields,
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
+            ...(workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
           };
           const updatedIssue =
             sourceIssueStatus === "done" || sourceIssueStatus === "cancelled"
@@ -18772,8 +18777,8 @@ export function issueRoutes(
         );
       }
 
-      const checkoutResponsibleUserChanged =
-        updated != null && updated.responsibleUserId !== issue.responsibleUserId;
+      const checkoutResponsibleUserChange =
+        updated?.checkoutChanges?.responsibleUserId ?? null;
       await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
@@ -18787,21 +18792,18 @@ export function issueRoutes(
         details: {
           agentId: req.body.agentId,
           status: updated?.status,
-          ...(checkoutResponsibleUserChanged
+          ...(checkoutResponsibleUserChange
             ? {
-                responsibleUserId: updated.responsibleUserId,
+                responsibleUserId: checkoutResponsibleUserChange.to,
                 changes: {
-                  responsibleUserId: {
-                    from: issue.responsibleUserId,
-                    to: updated.responsibleUserId,
-                  },
+                  responsibleUserId: checkoutResponsibleUserChange,
                 },
               }
             : {}),
           _previous: {
             status: issue.status,
-            ...(checkoutResponsibleUserChanged
-              ? { responsibleUserId: issue.responsibleUserId }
+            ...(checkoutResponsibleUserChange
+              ? { responsibleUserId: checkoutResponsibleUserChange.from }
               : {}),
           },
         },
@@ -18834,7 +18836,13 @@ export function issueRoutes(
           );
       }
 
-      res.json(updated ? stripIssueClaimTokenHash(updated) : updated);
+      const checkoutResponse = updated
+        ? (() => {
+            const { checkoutChanges: _checkoutChanges, ...issueResponse } = updated;
+            return stripIssueClaimTokenHash(issueResponse);
+          })()
+        : updated;
+      res.json(checkoutResponse);
     },
   );
 
@@ -21456,6 +21464,7 @@ export function issueRoutes(
               : "done",
           actorAgentId: actor.agentId ?? null,
           actorUserId: actor.actorType === "user" ? actor.actorId : null,
+          ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
         };
 
         const sourceTrust = await sourceTrustForActorWrite(currentIssue, actor);
