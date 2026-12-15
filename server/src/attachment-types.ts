@@ -135,12 +135,6 @@ export function inferOfficeAttachmentContentTypeFromFilename(
   return null;
 }
 
-/**
- * Detect PNG, JPEG, GIF and WebP from their leading bytes. Callers that have
- * only raw bytes (no client-declared type) use this before they fall back to
- * the generic binary type. SVG is never inferred: an SVG upload must declare
- * its type so that it always goes through the sanitizer path.
- */
 export function sniffImageContentType(bytes: Uint8Array): string | null {
   const startsWith = (signature: number[], offset = 0) =>
     bytes.length >= offset + signature.length &&
