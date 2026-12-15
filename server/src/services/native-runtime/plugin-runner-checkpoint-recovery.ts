@@ -61,8 +61,3 @@ export function inspectPluginRunnerCheckpointSettlement(control: Record<string, 
       && (command.controllerSeq !== suspend.controllerSeq || commandId === suspend.commandId);
   }) ? "settled" : "not_settled";
 }
-
-export function isPluginRunnerCheckpointSettled(control: Record<string, unknown>, identity: Record<string, unknown>,
-  runnerState: Record<string, unknown>): boolean {
-  return inspectPluginRunnerCheckpointSettlement(control, identity, runnerState) === "settled";
-}
