@@ -6,6 +6,7 @@ import type {
 import { asString, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
+import { gatewayConnection, type OpenClawGatewayNetwork } from "./network.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -97,9 +98,11 @@ async function probeGateway(input: {
   role: string;
   scopes: string[];
   timeoutMs: number;
+  network?: OpenClawGatewayNetwork;
 }): Promise<"ok" | "challenge_only" | "failed"> {
+  const connection = await gatewayConnection(input.network, input.url, input.timeoutMs);
   return await new Promise((resolve) => {
-    const ws = new WebSocket(input.url, { headers: input.headers, maxPayload: 2 * 1024 * 1024 });
+    const ws = new WebSocket(input.url, { ...connection, headers: input.headers, maxPayload: 2 * 1024 * 1024 });
     const timeout = setTimeout(() => {
       try {
         ws.close();
@@ -189,6 +192,7 @@ async function probeGateway(input: {
 
 export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
+  network?: OpenClawGatewayNetwork,
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);
@@ -276,6 +280,7 @@ export async function testEnvironment(
         role,
         scopes: scopes.length > 0 ? scopes : ["operator.admin"],
         timeoutMs: 3_000,
+        network,
       });
 
       if (probeResult === "ok") {

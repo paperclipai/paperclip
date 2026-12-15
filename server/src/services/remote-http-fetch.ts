@@ -118,6 +118,29 @@ export async function guardedRemoteHttpFetch(
   return pinnedRequest(endpoint, approved, init, options);
 }
 
+/**
+ * Open a connection under the same rules as `guardedRemoteHttpFetch`, for a
+ * protocol that starts as HTTP and then keeps the socket, such as WebSocket.
+ * The result is already connected, and already has TLS for an `https` URL.
+ */
+export async function openGuardedRemoteSocket(
+  endpoint: URL,
+  signal: AbortSignal | null,
+  options: GuardedRemoteHttpFetchOptions,
+): Promise<Socket> {
+  const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
+  const useTls = endpoint.protocol === "https:";
+  return dialApprovedAddress({
+    approved,
+    approvedSet: new Set(approved.map(normalizeIpAddress)),
+    port: endpoint.port ? Number(endpoint.port) : useTls ? 443 : 80,
+    hostname: endpoint.hostname.replace(/^\[|\]$/g, ""),
+    useTls,
+    signal,
+    options,
+  });
+}
+
 /** Node's platform fetch wraps DNS failures in TypeError.cause. */
 function isDnsResolutionError(error: unknown): boolean {
   const seen = new Set<unknown>();
