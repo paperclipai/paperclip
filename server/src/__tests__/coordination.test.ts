@@ -12,6 +12,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  instanceUserRoles,
   issues,
   requirements,
   routines,
@@ -1988,6 +1989,113 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .set("x-test-user-id", ownerUserId)
       .expect(200);
     expect(matchedReqs.body.requirements[0].outcome).toBe("met");
+
+    // 17g. Personal dashboard conversations (`responsibility_dashboard`) are invisible even to
+    // non-owner instance admins via `issueReadSqlCondition`, while restricted databases ARE readable
+    // by instance admins — ensure `assertIssueReadableFromSubjectScope` prevents leaking personal
+    // conversation identifiers/titles into a restricted database record's cached requirement reason,
+    // while still permitting ordinary owner-private tasks on an owner-only restricted database.
+    const nonOwnerAdminId = `inst-admin-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: nonOwnerAdminId,
+      name: "Non-Owner Instance Admin",
+      email: `${nonOwnerAdminId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(instanceUserRoles).values({
+      userId: nonOwnerAdminId,
+      role: "instance_admin",
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: nonOwnerAdminId,
+      membershipRole: "member",
+      status: "active",
+    });
+
+    const ownerOnlyRestrictedDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/owner-only-restricted",
+        name: "Owner Only Restricted",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${ownerOnlyRestrictedDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "restricted", permissions: [] })
+      .expect(200);
+    const ownerOnlyRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${ownerOnlyRestrictedDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "owner-rec-1", title: "Owner Record" })
+      .expect(201);
+
+    const personalDashboardIssue = await issueService(db).create(companyId, {
+      title: "Confidential Owner Personal Dashboard Thread",
+      status: "done",
+      visibility: "private",
+      createdByUserId: ownerUserId,
+      originKind: "responsibility_dashboard",
+      originId: ownerUserId,
+    });
+
+    // Ordinary owner-private task succeeds on owner-only restricted DB
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: ownerOnlyRec.body.record.id,
+        key: "normal_owner_private_task",
+        title: "Normal owner private task",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "task",
+          issueId: ownerPrivateIssue.id,
+        },
+      })
+      .expect(201);
+
+    // Personal dashboard conversation fails closed on restricted DB so non-owner instance admins cannot see its title/identifier
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "record_local",
+        localRecordId: ownerOnlyRec.body.record.id,
+        key: "personal_dashboard_conv_task",
+        title: "Personal dashboard conversation check",
+        kind: "state",
+        strength: "required",
+        predicate: {
+          kind: "task",
+          issueId: personalDashboardIssue.id,
+        },
+      })
+      .expect(201);
+
+    const adminViewOwnerOnlyReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${ownerOnlyRec.body.record.id}/requirements`)
+      .set("x-test-user-id", nonOwnerAdminId)
+      .expect(200);
+    const normalPrivReq = adminViewOwnerOnlyReqs.body.requirements.find(
+      (r: { requirement: { key: string } }) => r.requirement.key === "normal_owner_private_task",
+    );
+    const personalConvReq = adminViewOwnerOnlyReqs.body.requirements.find(
+      (r: { requirement: { key: string } }) => r.requirement.key === "personal_dashboard_conv_task",
+    );
+    expect(normalPrivReq?.outcome).toBe("met");
+    expect(personalConvReq?.outcome).toBe("unmet");
+    expect(personalConvReq?.reason).not.toContain("Confidential Owner Personal Dashboard Thread");
+    expect(personalConvReq?.reason).not.toContain(personalDashboardIssue.identifier ?? "NEVER");
 
     // 18. Shared responsibility edits & deletes honor responsibility_permissions when enableRecords === true
     const privateOwnerResp = await request(app)

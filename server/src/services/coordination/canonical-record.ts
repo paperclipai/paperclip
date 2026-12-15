@@ -646,6 +646,30 @@ export function createSubjectDatabaseScopeGuard(params: {
 
   const USER_ROLE_TOKENS = new Set(["user", "owner", "admin", "member", "viewer"]);
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const NIL_AGENT_ID = "00000000-0000-0000-0000-000000000000";
+  const makeUserActor = (
+    uid: string,
+    membershipRole?: string,
+    isInstanceAdmin = false,
+    isLocalImplicit = false,
+  ): RecordServiceActor => ({
+    actorType: "user",
+    actorId: uid,
+    userId: uid,
+    agentId: null,
+    membershipRole,
+    isInstanceAdmin,
+    isLocalImplicit,
+  });
+  const makeAgentActor = (aid: string, agentRole?: string): RecordServiceActor => ({
+    actorType: "agent",
+    actorId: aid,
+    userId: null,
+    agentId: aid,
+    agentRole,
+    isInstanceAdmin: false,
+    isLocalImplicit: false,
+  });
 
   const canReadDatabase = async (targetDbId: string): Promise<boolean> => {
     if (targetDbId === subjectDatabaseId) return true;
@@ -738,32 +762,14 @@ export function createSubjectDatabaseScopeGuard(params: {
     );
 
     for (const uid of concreteUserIds) {
-      const actor: RecordServiceActor = {
-        actorType: "user",
-        actorId: uid,
-        userId: uid,
-        agentId: null,
-        membershipRole: membershipByUser.get(uid),
-        isInstanceAdmin: adminUserIds.has(uid),
-        isLocalImplicit: false,
-      };
-      if (!impliesRead(actor)) {
+      if (!impliesRead(makeUserActor(uid, membershipByUser.get(uid), adminUserIds.has(uid)))) {
         scopeDecisionCache.set(targetDbId, false);
         return false;
       }
     }
 
     for (const aid of concreteAgentIds) {
-      const actor: RecordServiceActor = {
-        actorType: "agent",
-        actorId: aid,
-        userId: null,
-        agentId: aid,
-        agentRole: roleByAgent.get(aid),
-        isInstanceAdmin: false,
-        isLocalImplicit: false,
-      };
-      if (!impliesRead(actor)) {
+      if (!impliesRead(makeAgentActor(aid, roleByAgent.get(aid)))) {
         scopeDecisionCache.set(targetDbId, false);
         return false;
       }
@@ -780,16 +786,7 @@ export function createSubjectDatabaseScopeGuard(params: {
     ];
     for (const isAdmin of [false, true]) {
       for (const membershipRole of userRoleCandidates) {
-        const actor: RecordServiceActor = {
-          actorType: "user",
-          actorId: "__unlisted_user__",
-          userId: "__unlisted_user__",
-          agentId: null,
-          membershipRole,
-          isInstanceAdmin: isAdmin,
-          isLocalImplicit: false,
-        };
-        if (!impliesRead(actor)) {
+        if (!impliesRead(makeUserActor("__unlisted_user__", membershipRole, isAdmin))) {
           scopeDecisionCache.set(targetDbId, false);
           return false;
         }
@@ -803,16 +800,7 @@ export function createSubjectDatabaseScopeGuard(params: {
       ...[...customRoleTokens].filter((t) => !USER_ROLE_TOKENS.has(t)),
     ];
     for (const agentRole of agentRoleCandidates) {
-      const actor: RecordServiceActor = {
-        actorType: "agent",
-        actorId: "00000000-0000-0000-0000-000000000000",
-        userId: null,
-        agentId: "00000000-0000-0000-0000-000000000000",
-        agentRole,
-        isInstanceAdmin: false,
-        isLocalImplicit: false,
-      };
-      if (!impliesRead(actor)) {
+      if (!impliesRead(makeAgentActor(NIL_AGENT_ID, agentRole))) {
         scopeDecisionCache.set(targetDbId, false);
         return false;
       }
@@ -824,93 +812,112 @@ export function createSubjectDatabaseScopeGuard(params: {
 
   const assertIssueReadableFromSubjectScope = async (issueId: string): Promise<void> => {
     const subjectDb = await loadDbMeta(subjectDatabaseId);
-    const audienceActors: RecordServiceActor[] = [];
-    const genericViewer: RecordServiceActor = {
-      actorType: "user",
-      actorId: "__coordination_company_reader__",
-      userId: "__coordination_company_reader__",
-      agentId: null,
-      membershipRole: "viewer",
-      isInstanceAdmin: false,
-      isLocalImplicit: false,
-    };
-    const genericAgent: RecordServiceActor = {
-      actorType: "agent",
-      actorId: "00000000-0000-0000-0000-000000000000",
-      userId: null,
-      agentId: "00000000-0000-0000-0000-000000000000",
-      isInstanceAdmin: false,
-      isLocalImplicit: false,
-    };
-    if (!subjectDb || subjectDb.accessMode !== "restricted") {
-      audienceActors.push(genericViewer, genericAgent);
-    } else {
-      const [subjectPerms, activeOwners] = await Promise.all([
-        loadPermissionRows(subjectDb.id),
-        tx
-          .select({ principalId: companyMemberships.principalId })
-          .from(companyMemberships)
-          .where(
-            and(
-              eq(companyMemberships.companyId, companyId),
-              eq(companyMemberships.principalType, "user"),
-              eq(companyMemberships.status, "active"),
-              eq(companyMemberships.membershipRole, "owner"),
-            ),
+    if (!subjectDb) {
+      throw new Error("Referenced task is outside this database's read scope.");
+    }
+    const [subjectPerms, activeUserMembers, adminRows, companyAgents] = await Promise.all([
+      loadPermissionRows(subjectDb.id),
+      tx
+        .select({
+          principalId: companyMemberships.principalId,
+          membershipRole: companyMemberships.membershipRole,
+        })
+        .from(companyMemberships)
+        .where(
+          and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.status, "active"),
           ),
+        ),
+      tx
+        .select({ userId: instanceUserRoles.userId })
+        .from(instanceUserRoles)
+        .where(eq(instanceUserRoles.role, "instance_admin")),
+      tx
+        .select({ id: agents.id, role: agents.role })
+        .from(agents)
+        .where(eq(agents.companyId, companyId)),
+    ]);
+
+    const canReadSubject = (actor: RecordServiceActor): boolean =>
+      evaluateEffectivePermissions(actor, subjectDb, subjectPerms).read;
+    const customRoles = subjectPerms
+      .filter((p) => p.principalType === "role" && p.principalId)
+      .map((p) => p.principalId.toLowerCase())
+      .filter((t) => t !== "*" && t !== "user" && t !== "agent");
+
+    const nonOwnerUserRoles: Array<string | undefined> = [
+      undefined,
+      "admin",
+      "member",
+      "viewer",
+      "__unlisted_user_role__",
+      ...customRoles.filter(
+        (t) => t !== "owner" && !AGENT_ROLES.includes(t as (typeof AGENT_ROLES)[number]),
+      ),
+    ];
+    const admitsUnlistedNonOwnerUsers = nonOwnerUserRoles.some((role) =>
+      canReadSubject(makeUserActor("__coordination_company_reader__", role)),
+    );
+    const unlistedAgentRoles: Array<string | undefined> = [
+      undefined,
+      "__unlisted_agent_role__",
+      ...AGENT_ROLES,
+      ...customRoles.filter((t) => !USER_ROLE_TOKENS.has(t)),
+    ];
+    const admitsUnlistedAgents = unlistedAgentRoles.some((role) =>
+      canReadSubject(makeAgentActor(NIL_AGENT_ID, role)),
+    );
+
+    const audienceActors: RecordServiceActor[] = [];
+    const genericInstanceAdmin = makeUserActor("__coordination_instance_admin__", undefined, true, false);
+    if (canReadSubject(genericInstanceAdmin)) audienceActors.push(genericInstanceAdmin);
+
+    const localImplicitActor = makeUserActor("__coordination_local_implicit__", undefined, false, true);
+    if (canReadSubject(localImplicitActor)) audienceActors.push(localImplicitActor);
+
+    if (admitsUnlistedNonOwnerUsers) {
+      audienceActors.push(makeUserActor("__coordination_company_reader__", "viewer"));
+    } else {
+      const membershipByUser = new Map(
+        activeUserMembers.map((r) => [r.principalId, r.membershipRole?.toLowerCase() ?? undefined]),
+      );
+      const adminUserIds = new Set(adminRows.map((r) => r.userId));
+      const candidateUserIds = new Set<string>([
+        ...membershipByUser.keys(),
+        ...adminUserIds,
+        ...(subjectDb.createdByUserId ? [subjectDb.createdByUserId] : []),
+        ...subjectPerms
+          .filter((p) => p.principalType === "user" && p.principalId)
+          .map((p) => p.principalId),
       ]);
-      const subjectReadGrants = subjectPerms.filter((g) => g.canRead);
-      const addedUsers = new Set<string>();
-      const addedAgents = new Set<string>();
-      const pushUser = (uid: string) => {
-        if (addedUsers.has(uid)) return;
-        addedUsers.add(uid);
-        audienceActors.push({
-          actorType: "user",
-          actorId: uid,
-          userId: uid,
-          agentId: null,
-          isInstanceAdmin: false,
-          isLocalImplicit: false,
-        });
-      };
-      const pushAgent = (aid: string) => {
-        if (!UUID_RE.test(aid) || addedAgents.has(aid)) return;
-        addedAgents.add(aid);
-        audienceActors.push({
-          actorType: "agent",
-          actorId: aid,
-          userId: null,
-          agentId: aid,
-          isInstanceAdmin: false,
-          isLocalImplicit: false,
-        });
-      };
-
-      if (subjectDb.createdByUserId) pushUser(subjectDb.createdByUserId);
-      for (const ownerRow of activeOwners) pushUser(ownerRow.principalId);
-
-      for (const g of subjectReadGrants) {
-        if (g.principalType === "user") {
-          pushUser(g.principalId);
-        } else if (g.principalType === "agent") {
-          pushAgent(g.principalId);
-        } else if (g.principalType === "role") {
-          const token = g.principalId.toLowerCase();
-          if (token === "*") {
-            audienceActors.push(genericViewer, genericAgent);
-          } else if (token === "owner") {
-            // Active company owners were already added above via activeOwners.
-          } else if (USER_ROLE_TOKENS.has(token)) {
-            audienceActors.push(genericViewer);
-          } else {
-            audienceActors.push(genericAgent);
-          }
-        } else {
-          audienceActors.push(genericViewer, genericAgent);
-        }
+      for (const uid of candidateUserIds) {
+        const userActor = makeUserActor(uid, membershipByUser.get(uid), adminUserIds.has(uid));
+        if (canReadSubject(userActor)) audienceActors.push(userActor);
       }
-      if (audienceActors.length === 0) audienceActors.push(genericViewer, genericAgent);
+    }
+
+    if (admitsUnlistedAgents) {
+      audienceActors.push(makeAgentActor(NIL_AGENT_ID));
+    } else {
+      const roleByAgent = new Map(
+        companyAgents.map((a) => [a.id, a.role?.toLowerCase() ?? undefined]),
+      );
+      const candidateAgentIds = new Set<string>([
+        ...roleByAgent.keys(),
+        ...subjectPerms
+          .filter((p) => p.principalType === "agent" && UUID_RE.test(p.principalId))
+          .map((p) => p.principalId),
+      ]);
+      for (const aid of candidateAgentIds) {
+        const agentActor = makeAgentActor(aid, roleByAgent.get(aid));
+        if (canReadSubject(agentActor)) audienceActors.push(agentActor);
+      }
+    }
+
+    if (audienceActors.length === 0) {
+      throw new Error("Referenced task is outside this database's read scope.");
     }
     const readConds = await Promise.all(
       audienceActors.map((a) =>
