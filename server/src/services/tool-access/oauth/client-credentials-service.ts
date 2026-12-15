@@ -1,3 +1,4 @@
+import { assertCredentialDestination, credentialDestinations, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { randomUUID } from "node:crypto";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { and, eq, ne, sql } from "drizzle-orm";
@@ -281,6 +282,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
   async function vaultValue(connection: typeof toolConnections.$inferSelect, configPath: string, actor?: ActorInfo) {
     const ref = connection.credentialSecretRefs.find((candidate) => candidate.configPath === configPath);
     if (!ref) return null;
+    await assertCredentialDestination(db, connection);
     return secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
       consumerType: "tool_connection",
       consumerId: connection.id,
@@ -454,7 +456,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const revision = Number(oauthConfig(locked).credentialRevision ?? 0) + 1;
       const config = { ...baseConfig, oauth: { ...asRecord(asRecord(baseConfig).oauth), credentialRevision: revision } };
       const [row] = await tx.update(toolConnections)
-        .set({ ...resolved, config, transportConfig: config, updatedAt: now() })
+        .set({ ...resolved, config, transportConfig: config, credentialDestinations: destinationsAfterDiscovery(locked, config), updatedAt: now() })
         .where(eq(toolConnections.id, locked.id))
         .returning();
       return row!;
@@ -548,6 +550,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
           connectionKind: "managed",
           ownership: "customer",
           authKind: "oauth",
+          credentialDestinations: credentialDestinations(config),
           credentialSource: "paperclip_vault",
           transport: "mcp_remote",
           status: "draft",

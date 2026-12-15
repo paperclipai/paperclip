@@ -1,3 +1,4 @@
+import { destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
 import { retryTransientLockContention } from "../../transient-lock-contention.js";
@@ -400,6 +401,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             credentialPolicy: connection.credentialPolicy,
             config: nextConfig,
             transportConfig: nextConfig,
+            credentialDestinations: destinationsAfterDiscovery(connection, nextConfig),
             // A personal-only connection keeps tokens exclusively on its user
             // grant. Adding a personal identity to an existing shared/fallback
             // connection must not erase that connection's organization token.
@@ -678,6 +680,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextConfig,
+          credentialDestinations: destinationsAfterDiscovery(connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
             ...connection.credentialRefs.filter(

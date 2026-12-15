@@ -3809,6 +3809,13 @@
       "when": 1797349324000,
       "tag": "0545_woozy_proteus",
       "breakpoints": true
+    },
+    {
+      "idx": 546,
+      "version": "7",
+      "when": 1797362146858,
+      "tag": "0546_next_marten_broadcloak",
+      "breakpoints": true
     }
   ]
 }

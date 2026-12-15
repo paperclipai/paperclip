@@ -4,6 +4,7 @@ import { companySecrets, companySecretVersions, companySecretProposals, managedA
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
 function isConnectionOAuthTokenPath(configPath: string) {
@@ -169,11 +170,14 @@ export async function validateConnectionGrantSecretOwnership(db: Pick<Db, "selec
 /** The same owner/declaration checks apply during setup, testing and execution. */
 export async function resolveConnectionGrantSecret(
   db: CredentialDb,
-  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
+  connection: typeof toolConnections.$inferSelect,
   grant: Pick<typeof connectionGrants.$inferSelect, "id" | "companyId" | "connectionId" | "kind" | "subjectUserId">,
   ref: ToolCredentialSecretRef,
   context: ConsumerContext,
+  /** "provider": the caller sends the credential to a fixed provider address, never to the connection's own. */
+  destination: "connection" | "provider" = "connection",
 ) {
+  if (destination === "connection") await assertCredentialDestination(db, connection);
   const secret = await validateConnectionGrantSecretOwnership(db, connection, grant, ref);
   const personal = grant.kind === "user";
   const accessContext = { ...context, consumerType: "tool_connection" as const, consumerId: connection.id,

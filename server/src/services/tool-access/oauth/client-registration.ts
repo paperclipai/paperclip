@@ -1,3 +1,4 @@
+import { destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol } from "./client.js";
 import { asRecord, oauthConfig, sameOAuthIssuer } from "./metadata.js";
@@ -141,6 +142,7 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
         ownership: "dcr",
         config: nextConfig,
         transportConfig: nextConfig,
+        credentialDestinations: destinationsAfterDiscovery(input.connection, nextConfig),
         credentialSecretRefs: nextCredentialSecretRefs,
         updatedAt: now(),
       })
@@ -211,6 +213,7 @@ async function adoptClientIdMetadataDocument(input: {
         authKind: "oauth",
         config: nextConfig,
         transportConfig: nextConfig,
+        credentialDestinations: destinationsAfterDiscovery(input.connection, nextConfig),
         credentialSecretRefs: nextCredentialSecretRefs,
         updatedAt: now(),
       })

@@ -1,3 +1,4 @@
+import { destinationsAfterDiscovery, restoreCatalogAddress } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { credentialScope, managedConnectorIssuer, managedConnectorProfile } from "./client-settings.js";
@@ -102,7 +103,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     },
   ): Promise<ToolOAuthStartResult> {
     await input.actor.managementContext?.reauthorize();
-    let connection = await getConnectionRow(connectionId, companyId);
+    let connection = await restoreCatalogAddress(db, await getConnectionRow(connectionId, companyId));
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
@@ -855,6 +856,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextTransportConfig,
+          credentialDestinations: destinationsAfterDiscovery(saved, nextConfig),
           updatedAt: new Date(),
         })
         .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)));
