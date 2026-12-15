@@ -183,12 +183,6 @@ export function sandboxProviderPluginRemedy(pluginStatus: string): string {
   }
 }
 
-/**
- * Seed for a `configuration_incomplete` escalation. `configurationIncomplete`
- * is the structured payload the failed run recorded in `resultJson`; the body
- * names the specific gap for the reasons this notice knows, and falls back to
- * the secret/env-binding wording (the original and most common reason).
- */
 export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_subscription_expired",
   "dot_pairing_required",
@@ -196,7 +190,6 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_config_invalid",
 ]);
 
-/** Recognize an old dangling company secret without echoing run diagnostics. */
 export function describeUnavailableCompanySecret(configuration: unknown) {
   if (!configuration || typeof configuration !== "object" ||
       !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
@@ -206,7 +199,7 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
   let hasAdapterSetting = false;
   let hasOtherMissingBindings = false;
   for (const binding of configuration.missingBindings) {
-    if (binding?.bindingType !== "secret_ref" || binding.secretName !== null ||
+    if (!["secret_ref", "user_secret_ref"].includes(binding?.bindingType) ||
         typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
       hasOtherMissingBindings = true;
       continue;
@@ -234,7 +227,18 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
 
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
-): StrandedRecoveryNoticeSeed {
+): StrandedRecoveryNoticeSeed & { nextAction: string } {
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "skill_unavailable" ||
+      readNonEmptyStringField(configurationIncomplete, "reason") === "skill_access_changed") {
+    const slug = readNonEmptyStringField(configurationIncomplete, "skillKey")?.split("/").at(-1);
+    const skill = slug && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(slug) ? `the /${slug} skill` : "a required skill";
+    return {
+      title: "Skill unavailable",
+      body: `Paperclip could not prepare ${skill}, so the agent did not start.`,
+      nextAction: "Check the skill in Skills. Restore its saved version or update the task's skill reference, then press Retry. The run details contain the preparation error.",
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
     return { title: "Choose GitHub access", tone: "danger",
       body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",
@@ -365,6 +369,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
         `plugin is \`ready\` again. Moving it to \`blocked\` so an operator can ${sandboxProviderPluginRemedy(pluginStatus)} ` +
         "before resuming.",
       title: "Configuration incomplete",
+      nextAction: `The plugin that starts this agent's sandbox is not running. To fix it, ${sandboxProviderPluginRemedy(pluginStatus)}, then press Retry.`,
       tone: "danger",
     };
   }
@@ -373,9 +378,8 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
     return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
   }
   return {
-    body:
-      "The agent did not start because a secret it needs is not set. " +
-      "Add the secret in the agent's settings, then press Retry.",
+    body: "The agent did not start because its configuration is incomplete.",
+    nextAction: "Check the run details and correct the reported settings, then press Retry.",
     title: "Configuration incomplete",
     tone: "danger",
   };
