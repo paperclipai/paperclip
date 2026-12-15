@@ -1,3 +1,5 @@
+import { sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
 import { signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 
 /** Topics for existing durable queues; register intent before their writes. */
@@ -41,6 +43,7 @@ export const DELIVERY_QUEUES = {
   externalObjectRefresh: "external-object-refresh",
   databaseBackups: "database-backups",
   importSpoolCleanup: "import-spool-cleanup",
+  computerUploadCleanup: "computer-upload-cleanup",
   externalConversationSettlement: "external-conversation-settlement",
   nativeRecoveryNotices: "native-recovery-notices",
   nativeEnvironmentSettlement: "native-environment-settlement",
@@ -80,12 +83,15 @@ export const DELIVERY_QUEUES = {
   decisionArchiveDelivery: "decision-archive-delivery",
   toolConnectionHealth: "tool-connection-health",
   toolConnectionContentDeletion: "tool-connection-content-deletion",
+  googlePendingRevocation: "google-pending-revocation",
+  googleTechnicalInformation: "google-technical-information",
   toolReviewProjection: "tool-review-projection",
   toolReviewInterruption: "tool-review-interruption",
   toolReviewRecovery: "tool-review-recovery",
   toolReviewExpiry: "tool-review-expiry",
   gatewayCredentialExpiry: "gateway-credential-expiry",
   secretProposalExpiry: "secret-proposal-expiry",
+  pluginAvailability: "plugin-availability",
   customImageExpiry: "custom-image-expiry",
   historicalCleanup: "historical-cleanup",
   adapterLoginCleanup: "adapter-login-cleanup",
@@ -160,9 +166,11 @@ export const DELIVERY_QUEUES = {
   routineSchedules: "routine-schedules",
   issueMonitors: "issue-monitors",
   agentTimers: "agent-timers",
-  caseHandoffs: "case-handoffs",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  claimLeaseExpiry: "claim-lease-expiry",
+  scheduledBoardPosts: "scheduled-board-posts",
+  managedChannelPools: "managed-channel-pools",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
@@ -175,4 +183,12 @@ export function subscribeDeliveryWork(owner: object, queue: DeliveryQueue, wake:
   return subscribeDatabaseWork(owner, queue, event => {
     if (event === "settled") wake();
   });
+}
+
+export const PLUGIN_NOTICE_CHANNEL = "paperclip_plugin_availability";
+
+export async function notifyPluginAvailability(tx: Pick<Db, "execute">) {
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginAvailability);
+  // Standalone senders have their own process and DB connection.
+  await tx.execute(sql`select pg_notify(${PLUGIN_NOTICE_CHANNEL}, '')`);
 }

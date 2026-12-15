@@ -802,7 +802,7 @@ export function projectCapabilityIssueThread(
         kind: "user_message",
         id: entry.id,
         at: entry.at,
-        author: "You (board user)",
+        author: "You",
         body: entry.text,
       });
     } else if (entry.role === "assistant") {

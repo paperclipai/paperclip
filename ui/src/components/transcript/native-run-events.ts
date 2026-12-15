@@ -1,8 +1,10 @@
+import { PROVIDER_ACTIVITY_PRESENTATIONS, type ProviderActivityEventType } from "@paperclipai/shared/provider-activity-presentations";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
+import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
@@ -46,6 +48,18 @@ function normalizedItemId(
 function normalizedItemText(payload: Record<string, unknown>): string | null {
   const item = normalizedItem(payload);
   return text(payload.text) ?? text(item.text);
+}
+
+function isTruncatedAssistantSnapshot(
+  payload: Record<string, unknown>,
+  completedText: string | null,
+): boolean {
+  return payload.truncated === true
+    || (completedText !== null && completedText.endsWith("…[truncated]"));
+}
+
+function providerMessageId(payload: Record<string, unknown>): string | null {
+  return text(payload.providerItemId) ?? text(record(payload.update)?.providerItemId);
 }
 
 function assistantChannel(
@@ -392,143 +406,6 @@ function runTerminalEntry(
       : {}),
   };
 }
-
-const PROVIDER_ACTIVITY_PRESENTATIONS = {
-  "plan.updated": {
-    schema: "paperclip.plan.updated.v1",
-    idKey: "planId",
-    name: "plan",
-    summaryKeys: ["explanation"],
-  },
-  "research.started": {
-    schema: "paperclip.research.v1",
-    idKey: "researchId",
-    name: "research",
-    summaryKeys: ["query", "pattern", "url"],
-  },
-  "research.progressed": {
-    schema: "paperclip.research.v1",
-    idKey: "researchId",
-    name: "research",
-    summaryKeys: ["query", "pattern", "url"],
-  },
-  "research.completed": {
-    schema: "paperclip.research.v1",
-    idKey: "researchId",
-    name: "research",
-    summaryKeys: ["query", "pattern", "url"],
-  },
-  "delegation.started": {
-    schema: "paperclip.delegation.v1",
-    idKey: "delegationId",
-    name: "delegation",
-    summaryKeys: ["action"],
-  },
-  "delegation.updated": {
-    schema: "paperclip.delegation.v1",
-    idKey: "delegationId",
-    name: "delegation",
-    summaryKeys: ["action"],
-  },
-  "delegation.completed": {
-    schema: "paperclip.delegation.v1",
-    idKey: "delegationId",
-    name: "delegation",
-    summaryKeys: ["action"],
-  },
-  "model.route.changed": {
-    schema: "paperclip.model.route_changed.v1",
-    idKey: "routeId",
-    name: "model",
-    summaryKeys: ["reason", "effectiveModel"],
-  },
-  "model.verification.updated": {
-    schema: "paperclip.model.verification.v1",
-    idKey: "verificationId",
-    name: "model",
-    summaryKeys: ["summary"],
-  },
-  "context.compacted": {
-    schema: "paperclip.context.compacted.v1",
-    idKey: "compactionId",
-    name: "context",
-    summaryKeys: ["reason"],
-  },
-  "artifact.viewed": {
-    schema: "paperclip.artifact.viewed.v1",
-    idKey: "artifactId",
-    name: "artifact",
-    summaryKeys: ["title", "reference"],
-  },
-  "artifact.generated": {
-    schema: "paperclip.artifact.generated.v1",
-    idKey: "artifactId",
-    name: "artifact",
-    summaryKeys: ["failure", "reference"],
-  },
-  "review.mode.changed": {
-    schema: "paperclip.review.mode_changed.v1",
-    idKey: "reviewId",
-    name: "review",
-    summaryKeys: ["scope", "state"],
-  },
-  "hook.started": {
-    schema: "paperclip.hook.v1",
-    idKey: "hookId",
-    name: "hook",
-    summaryKeys: ["summary", "event"],
-  },
-  "hook.completed": {
-    schema: "paperclip.hook.v1",
-    idKey: "hookId",
-    name: "hook",
-    summaryKeys: ["summary", "event"],
-  },
-  "memory.citation.referenced": {
-    schema: "paperclip.memory.citation.v1",
-    idKey: "citationId",
-    name: "memory",
-    summaryKeys: ["label"],
-  },
-  "safety.review.started": {
-    schema: "paperclip.safety.review.v1",
-    idKey: "reviewId",
-    name: "safety",
-    summaryKeys: ["summary", "decision"],
-  },
-  "safety.review.completed": {
-    schema: "paperclip.safety.review.v1",
-    idKey: "reviewId",
-    name: "safety",
-    summaryKeys: ["summary", "decision"],
-  },
-  "terminal.input.sent": {
-    schema: "paperclip.terminal.input_sent.v1",
-    idKey: "executionId",
-    name: "terminal",
-    summaryKeys: ["inputClass"],
-  },
-  "wait.started": {
-    schema: "paperclip.wait.v1",
-    idKey: "waitId",
-    name: "wait",
-    summaryKeys: ["reason"],
-  },
-  "wait.completed": {
-    schema: "paperclip.wait.v1",
-    idKey: "waitId",
-    name: "wait",
-    summaryKeys: ["reason"],
-  },
-  "provider.notice.recorded": {
-    schema: "paperclip.provider.notice.v1",
-    idKey: "noticeId",
-    name: "Provider notice",
-    summaryKeys: ["summary"],
-  },
-} as const;
-
-type ProviderActivityEventType = keyof typeof PROVIDER_ACTIVITY_PRESENTATIONS;
 
 const NONTERMINAL_PROVIDER_ACTIVITY_STATUSES = new Set([
   "running",
@@ -898,6 +775,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
   >();
   const completedAgentMessageIds = new Set<string>();
+  const truncatedFinalAgentMessageIds = new Set<string>();
+  const assistantDeltaItemIds = new Set<string>();
   const completedReasoningIds = new Set<string>();
   const completionItemIdentityById = new Map<string, ItemIdentity>();
   const nativeToolItemsById = new Map<string, NativeToolItemDetails>();
@@ -921,6 +800,17 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       fileChangesByExecutionId.set(executionId, payload.fileChanges);
     }
   }
+  // A bridge call under its own id joins the provider's row for the same call.
+  const bridgeCalls = createBridgeCallPairing();
+  for (const event of orderedEvents) {
+    const payload = record(record(event.payload?.prpEvent)?.payload);
+    if (!payload) continue;
+    if (event.eventType.startsWith("tool.execution.")) bridgeCalls.execution(event.eventType, payload);
+    else if (event.eventType === "item.started") {
+      const tool = nativeToolItemDetails(payload);
+      if (tool?.kind === "tooluse" && tool.id) bridgeCalls.bridgeCall(tool.id, tool.details.name);
+    }
+  }
   for (const event of orderedEvents) {
     if (!isItemIdentityEvent(event.eventType)) continue;
     const envelope = record(event.payload?.prpEvent);
@@ -937,7 +827,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (!itemId) continue;
     const toolItem = nativeToolItemDetails(payload);
     if (toolItem) {
-      const toolId = toolItem.id ?? itemId;
+      const toolId = (toolItem.id && bridgeCalls.pairedExecution(toolItem.id)) ?? toolItem.id ?? itemId;
       const previous = nativeToolItemsById.get(toolId);
       nativeToolItemsById.set(toolId, {
         name: toolItem.details.name ?? previous?.name ?? null,
@@ -959,12 +849,25 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       completionItemIdentityById.get(itemId),
     );
     if (identity.kind) completionItemIdentityById.set(itemId, identity);
-    if (event.eventType !== "item.completed") continue;
     const kind = identity.kind;
-    if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
-      completedAgentMessageIds.add(itemId);
+    if (event.eventType === "item.delta") {
+      if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
+        assistantDeltaItemIds.add(itemId);
+      }
+      continue;
     }
-    if (kind === "reasoning" && itemId && normalizedItemText(payload)) {
+    if (event.eventType !== "item.completed") continue;
+    const completedText = normalizedItemText(payload);
+    if (isAssistantItemKind(kind) && itemId) {
+      if (isTruncatedAssistantSnapshot(payload, completedText)) {
+        if (identity.assistantChannel === "final") {
+          truncatedFinalAgentMessageIds.add(itemId);
+        }
+      } else if (completedText) {
+        completedAgentMessageIds.add(itemId);
+      }
+    }
+    if (kind === "reasoning" && itemId && completedText) {
       completedReasoningIds.add(itemId);
     }
   }
@@ -978,6 +881,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let usageSinceLastCompaction = false;
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
+  let lastAssistantDeltaIndex = -1;
+  let lastAssistantDeltaItemId: string | null = null;
+  let lastAssistantDeltaMessageId: string | null = null;
   for (const event of orderedEvents) {
     const envelope = record(event.payload?.prpEvent);
     if (
@@ -1047,17 +953,46 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       // Once the loss-resistant completion is present, prefer its full text.
       // Before that point the deltas still provide the live streaming view.
       if (completedAgentMessageIds.has(itemId)) continue;
-      const channel = itemIdentity.assistantChannel;
-      entries.push({ kind: "assistant", ts, text: value, delta: true, channel, itemId });
+      const channel = truncatedFinalAgentMessageIds.has(itemId)
+        ? "final"
+        : itemIdentity.assistantChannel;
+      const messageId = providerMessageId(payload);
+      const startsNewMessage =
+        lastAssistantDeltaIndex === entries.length - 1
+        && lastAssistantDeltaItemId === itemId
+        && messageId !== null
+        && lastAssistantDeltaMessageId !== null
+        && messageId !== lastAssistantDeltaMessageId;
+      entries.push({
+        kind: "assistant",
+        ts,
+        text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
+        delta: true,
+        channel,
+        itemId,
+      });
+      lastAssistantDeltaIndex = entries.length - 1;
+      lastAssistantDeltaItemId = itemId;
+      lastAssistantDeltaMessageId = messageId;
       continue;
     }
 
     if (event.eventType === "item.completed" && isAssistantItemKind(itemKind)) {
       // A `<proposed_plan>` block is shown by its plan proposal card instead.
       const raw = normalizedItemText(payload) ?? "";
+      const isTruncatedSnapshot = isTruncatedAssistantSnapshot(payload, raw);
+      if (
+        isTruncatedSnapshot
+        && itemId
+        && (assistantDeltaItemIds.has(itemId) || completedAgentMessageIds.has(itemId))
+      ) {
+        continue;
+      }
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : raw;
       if (!value) continue;
-      const channel = itemIdentity.assistantChannel;
+      const channel = itemId && truncatedFinalAgentMessageIds.has(itemId)
+        ? "final"
+        : itemIdentity.assistantChannel;
       entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}) });
       continue;
     }
@@ -1109,6 +1044,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (nativeToolEvent) {
       const toolId = nativeToolEvent.id ?? itemId;
       if (!toolId) continue;
+      // Shown on the provider's own row for the same call.
+      if (bridgeCalls.pairedExecution(toolId)) continue;
       const nativeToolItem = nativeToolItemsById.get(toolId)
         ?? nativeToolEvent.details;
       const presentation = toolPresentation({}, nativeToolItem);

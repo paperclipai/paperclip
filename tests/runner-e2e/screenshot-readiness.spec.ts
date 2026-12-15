@@ -1,11 +1,29 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import { captureLoadedContinuation, waitForTaskIdentity, waitForTaskChatRendered } from "./continuation-screenshot.js";
+import { captureProductScreenshot } from "./product-journeys/product-screenshot.js";
 
 const shell = (busy: boolean, title = "Continuation example") => `
   <main data-testid="task-chat-thread"><div aria-busy="${busy}">
     <div data-testid="issue-detail-header"><h2>${title}</h2></div>
     ${busy ? '<div data-testid="task-chat-history-loading">Loading conversation</div>' : '<p>Saved note is ready</p>'}
   </div></main>`;
+
+test("captures the authenticated task after its layout takes more than two seconds to settle", async ({ page }, testInfo) => {
+  const origin = "https://fixture.invalid";
+  await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: `
+    <main id="main-content">Write an answer</main>
+    <style>
+      main { animation: expand 3s linear both; }
+      @keyframes expand { from { width: 100px; } to { width: 500px; } }
+    </style>
+  ` }));
+  await page.goto(`${origin}/RUN/issues/RUN-1`, { waitUntil: "domcontentloaded" });
+  const screenshotPath = testInfo.outputPath("question.png");
+  await captureProductScreenshot(page, origin, screenshotPath);
+  const screenshot = await readFile(screenshotPath);
+  expect(screenshot.readUInt32BE(16)).toBe(500);
+});
 
 test("capture waits through app loading and conversation loading", async ({ page }) => {
   await page.setContent(`<p>App loading</p><script>

@@ -353,6 +353,16 @@ export function environmentRunOrchestrator(
           lease.metadata?.agentId !== input.agentId)) throw new Error("native_plugin_recovery_lease_mismatch");
       const errors: unknown[] = [];
       await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); });
+      const pendingLeaseIds = prior.filter(lease => lease.status === "pending_cleanup").map(lease => lease.id);
+      if (!errors.length && pendingLeaseIds.length > 0) {
+        await environmentRuntime.settleRunPendingCleanup?.({
+          companyId: input.companyId,
+          heartbeatRunId: input.heartbeatRunId,
+          environment,
+          leaseIds: pendingLeaseIds,
+          onLeaseReleaseError: (_id, error) => { errors.push(error); },
+        });
+      }
       // Same-run task resume requires every prior lease released with its receipt;
       // a stop recorded before a held release is not enough here.
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {

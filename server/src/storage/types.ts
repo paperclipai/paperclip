@@ -59,6 +59,20 @@ export interface HeadObjectResult {
   lastModified?: Date;
 }
 
+export interface PresignObjectInput {
+  objectKey: string;
+  expiresInSeconds: number;
+  contentType?: string;
+  contentLength?: number;
+}
+
+export interface PresignedUrlResult {
+  url: string;
+  method: "PUT" | "GET";
+  headers: Record<string, string>;
+  expiresAt: Date;
+}
+
 export interface StorageProvider {
   id: StorageProviderId;
   readonly immutableObjectNamespace?: string;
@@ -66,6 +80,9 @@ export interface StorageProvider {
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
   headObject(input: GetObjectInput): Promise<HeadObjectResult>;
   deleteObject(input: DeleteObjectInput): Promise<void>;
+
+  presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
+  presignGetObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
 
   putObjectConditional?(input: PutObjectInput & (
     | { ifNoneMatch: "*"; ifMatch?: never }
@@ -109,4 +126,6 @@ export interface StorageService {
   headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
+  presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
+  presignGetObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
 }

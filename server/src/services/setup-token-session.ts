@@ -35,7 +35,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 //     testable.
 
 import { randomBytes } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { environmentService } from "./environments.js";
 import { adapterAuthSessions } from "@paperclipai/db";
@@ -76,6 +76,9 @@ export type SetupTokenSessionState =
   | "failed"
   | "timed_out"
   | "cancelled";
+
+/** Only these states occupy the active login slot. A stored claim no longer needs sign-in. */
+export const SETUP_TOKEN_ACTIVE_STATES: readonly SetupTokenSessionState[] = ["starting", "awaiting_code", "submitting"];
 
 /** The four terminal states. Cleanup runs once when a session reaches one. */
 export const SETUP_TOKEN_TERMINAL_STATES: readonly SetupTokenSessionState[] = [
@@ -302,9 +305,8 @@ export interface SetupTokenCleanupStore {
    * fallback source of truth for session discovery: the row survives the
    * restart even though the live process and the in-memory session do not. It
    * returns a row only when the company, the owner, and the adapter match, the
-   * state is not terminal, and the deadline is not yet past. It returns null
-   * for a missing row, a foreign-scope row, a terminal row, and an expired
-   * row.
+   * login is in progress, and its deadline has not passed. Stored claims
+   * remain available to the caller that completed sign-in.
    */
   findActiveDurable(
     key: Pick<SetupTokenCleanupIdentity, "companyId" | "ownerUserId" | "adapterType">,
@@ -314,10 +316,25 @@ export interface SetupTokenCleanupStore {
 
 /** The counts one reaper sweep produced over the durable cleanup store. */
 export interface SetupTokenReapResult {
-  /** The reapable records whose lease released and whose row cleared. */
+  /** The reapable records cleared after releasing any lease they held. */
   released: number;
-  /** The reapable records whose lease release failed. The row stays for a retry. */
+  /** The reapable records whose cleanup failed. The row stays for a retry. */
   failed: number;
+}
+
+function releaseFailureLink(error: unknown): string {
+  const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name) ? error.name : "unknown error";
+  const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? `${name} (${code})` : name;
+}
+
+function releaseFailureCause(error: unknown): string {
+  const links: string[] = [];
+  for (let current = error, depth = 0; current !== undefined && current !== null && depth < 4; depth++) {
+    links.push(releaseFailureLink(current));
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return links.join(" > ");
 }
 
 /**
@@ -342,7 +359,9 @@ export async function reapSetupTokenLeases(
   let failed = 0;
   for (const record of records) {
     try {
-      await deps.leases.releaseById(record.leaseId);
+      if (record.leaseId) {
+        await deps.leases.releaseById(record.leaseId);
+      }
       await deps.store.remove({
         sessionId: record.sessionId,
         companyId: record.companyId,
@@ -350,9 +369,9 @@ export async function reapSetupTokenLeases(
         adapterType: record.adapterType,
       });
       released += 1;
-    } catch {
+    } catch (error) {
       failed += 1;
-      log("[paperclip] Setup-token reaper: a lease release failed; it stays retryable.");
+      log(`[paperclip] Setup-token reaper: a cleanup failed; it stays retryable. Cause: ${releaseFailureCause(error)}.`);
     }
   }
   return { released, failed };
@@ -376,7 +395,7 @@ export const DEFAULT_SETUP_TOKEN_SESSION_CAPS: SetupTokenSessionCaps = {
 };
 
 /** The default host timeout for one login session. */
-export const DEFAULT_SETUP_TOKEN_SESSION_TTL_MS = 5 * 60_000;
+export const DEFAULT_SETUP_TOKEN_SESSION_TTL_MS = 15 * 60_000;
 
 /**
  * The default retention window for a completed token. The service releases the
@@ -1179,7 +1198,7 @@ export class SetupTokenSessionService {
    * Finds the caller's active session for a scope, with no session id. The
    * browser rediscovers its own session after a reload with no local state. It
    * matches the company, the owner, and the adapter, and it returns only a
-   * non-terminal session, so a caller with no active login and a caller with a
+   * login still in progress, so a caller with no active login and a caller with a
    * foreign scope both find nothing.
    *
    * It checks the in-memory session first. A server restart drops every
@@ -1193,7 +1212,7 @@ export class SetupTokenSessionService {
     key: Pick<SetupTokenSessionScope, "companyId" | "ownerUserId" | "adapterType">,
   ): Promise<SetupTokenSessionDescriptor | null> {
     for (const session of this.sessions.values()) {
-      if (isTerminalSessionState(session.state)) continue;
+      if (!SETUP_TOKEN_ACTIVE_STATES.includes(session.state)) continue;
       if (
         session.scope.companyId === key.companyId &&
         session.scope.ownerUserId === key.ownerUserId &&
@@ -1663,7 +1682,7 @@ export function createDbSetupTokenCleanupStore(db: Db): SetupTokenCleanupStore {
             eq(adapterAuthSessions.companyId, key.companyId),
             eq(adapterAuthSessions.startedByUserId, key.ownerUserId),
             eq(adapterAuthSessions.adapterType, key.adapterType as AgentAdapterType),
-            notInArray(adapterAuthSessions.status, [...SETUP_TOKEN_TERMINAL_STATES]),
+            inArray(adapterAuthSessions.status, [...SETUP_TOKEN_ACTIVE_STATES]),
             gt(adapterAuthSessions.expiresAt, new Date(now)),
           ),
         )

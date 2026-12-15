@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
 import request from "supertest";
 import { and, eq, like } from "drizzle-orm";
-import { expect, it } from "vitest";
-import { folders } from "@paperclipai/db";
+import { expect, it, vi } from "vitest";
+import { agents, companySkills, companySkillVersions, folders } from "@paperclipai/db";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { folderService } from "../services/folders.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
@@ -36,8 +38,102 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect(second.body).toEqual(first.body);
       expect(after.transactions - before.transactions).toBe(0);
       expect(log.filter((entry) => /pg_advisory/.test(entry.sql))).toEqual([]);
-      expect(after.statements - before.statements).toBeLessThanOrEqual(45);
+      expect(after.statements - before.statements).toBeLessThanOrEqual(7);
       expect(await bundledFolders(company.companyId)).toEqual(foldersAfterFirst);
+    } finally {
+      statements.uninstall();
+    }
+  }, 60_000);
+
+  it("keeps statement count bounded on a realistic 100-skill and 30-agent library", async () => {
+    const statements = meter();
+    try {
+      const company = await seedCompanyWithBoardAccess(ctx.db, "Skills scale");
+      const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+      await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+
+      const rootFolder = await folderService(ctx.db).create(company.companyId, {
+        kind: "skill",
+        name: "Engineering",
+      });
+      const childFolder = await folderService(ctx.db).create(company.companyId, {
+        kind: "skill",
+        name: "Backend",
+        parentId: rootFolder.id,
+      });
+
+      const insertedSkills = Array.from({ length: 100 }, (_, index) => {
+        const id = randomUUID();
+        const slug = `custom-skill-${String(index).padStart(3, "0")}`;
+        return {
+          id,
+          companyId: company.companyId,
+          folderId: index % 3 === 0 ? rootFolder.id : index % 3 === 1 ? childFolder.id : null,
+          key: `company/${company.companyId}/${slug}`,
+          slug,
+          name: `Custom Skill ${String(index).padStart(3, "0")}`,
+          description: `Skill description ${index}`,
+          markdown: `# Custom Skill ${index}\n\nBody`,
+          sourceType: "local_path" as const,
+          trustLevel: "markdown_only" as const,
+          compatibility: "compatible" as const,
+          categories: index % 2 === 0 ? ["engineering", "ops"] : ["product"],
+          metadata: { sourceKind: "managed_local" },
+        };
+      });
+      await ctx.db.insert(companySkills).values(insertedSkills);
+      await ctx.db.insert(companySkillVersions).values(insertedSkills.slice(0, 20).map((skill) => ({
+        companyId: company.companyId,
+        companySkillId: skill.id,
+        revisionNumber: 1,
+        authorUserId: company.actor.userId,
+        fileInventory: [{ path: "SKILL.md", kind: "skill" as const, content: skill.markdown }],
+      })));
+
+      const skillKeys = insertedSkills.map((skill) => skill.key);
+      await ctx.db.insert(agents).values(Array.from({ length: 30 }, (_, index) => ({
+        companyId: company.companyId,
+        name: `Agent ${index}`,
+        adapterType: "process",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: skillKeys.slice((index * 3) % 80, ((index * 3) % 80) + 12),
+          },
+        },
+      })));
+
+      await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+
+      const beforeDefault = statements.read();
+      const defaultRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      const afterDefault = statements.read();
+
+      const beforeFiltered = statements.read();
+      const filteredRes = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .query({ folderId: rootFolder.id, includeSubtree: "true", include: "lastEditor", sort: "agents" })
+        .expect(200);
+      const afterFiltered = statements.read();
+
+      expect(defaultRes.body.length).toBeGreaterThanOrEqual(100);
+      expect(filteredRes.body.length).toBe(67);
+      expect(filteredRes.body.some((item: { lastEditor?: { kind?: string } | null }) => item.lastEditor?.kind === "user")).toBe(true);
+      expect(filteredRes.body[0].attachedAgentCount).toBeGreaterThanOrEqual(filteredRes.body[filteredRes.body.length - 1].attachedAgentCount);
+      expect(afterDefault.transactions - beforeDefault.transactions).toBe(0);
+      expect(afterFiltered.transactions - beforeFiltered.transactions).toBe(0);
+      expect(afterDefault.statements - beforeDefault.statements).toBeLessThanOrEqual(5);
+      expect(afterFiltered.statements - beforeFiltered.statements).toBeLessThanOrEqual(6);
+
+      await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .query({ folderId: randomUUID() })
+        .expect(404);
+
+      const coreFolder = (await bundledFolders(company.companyId)).find((row) => row.systemKey === "bundled:paperclip-core");
+      expect(coreFolder).toBeTruthy();
+      await ctx.db.update(folders).set({ name: "Renamed Core" }).where(eq(folders.id, coreFolder!.id));
+      await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      expect((await bundledFolders(company.companyId)).find((row) => row.id === coreFolder!.id)?.name).toBe("Paperclip Core");
     } finally {
       statements.uninstall();
     }
@@ -99,6 +195,56 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect((await bundledFolders(company.companyId)).map((row) => row.id)).not.toContain(category!.id);
     } finally {
       statements.uninstall();
+    }
+  }, 60_000);
+
+  it("retries bundled skill and release disk reads after a transient filesystem error", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills transient retry");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+    const transientCwd = `${process.cwd()}/nonexistent-transient-${randomUUID()}`;
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(transientCwd);
+    const originalStat = fs.stat.bind(fs);
+    const originalReadFile = fs.readFile.bind(fs);
+    const statSpy = vi.spyOn(fs, "stat").mockImplementation((async (targetPath: Parameters<typeof fs.stat>[0], ...rest: unknown[]) => {
+      if (String(targetPath).endsWith("/skills")) {
+        const error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+        throw error;
+      }
+      return (originalStat as (...args: unknown[]) => ReturnType<typeof fs.stat>)(targetPath, ...rest);
+    }) as typeof fs.stat);
+    const readFileSpy = vi.spyOn(fs, "readFile").mockImplementation((async (targetPath: Parameters<typeof fs.readFile>[0], ...rest: unknown[]) => {
+      if (String(targetPath).endsWith("/releases.json")) {
+        const error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+        throw error;
+      }
+      return (originalReadFile as (...args: unknown[]) => ReturnType<typeof fs.readFile>)(targetPath, ...rest);
+    }) as typeof fs.readFile);
+
+    try {
+      const degraded = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      expect(degraded.body.map((item: { key: string }) => item.key)).toEqual(["paperclipai/paperclip/first-task"]);
+
+      statSpy.mockRestore();
+      readFileSpy.mockRestore();
+
+      const recovered = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      const keys = recovered.body.map((item: { key: string }) => item.key);
+      expect(keys).toContain("paperclipai/paperclip/paperclip");
+      expect(keys.length).toBeGreaterThan(1);
+
+      const paperclipSkill = recovered.body.find((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip");
+      const releaseVersions = await ctx.db
+        .select({ releaseId: companySkillVersions.releaseId })
+        .from(companySkillVersions)
+        .where(and(
+          eq(companySkillVersions.companyId, company.companyId),
+          eq(companySkillVersions.companySkillId, paperclipSkill.id),
+        ));
+      expect(releaseVersions.some((row) => row.releaseId !== null)).toBe(true);
+    } finally {
+      statSpy.mockRestore();
+      readFileSpy.mockRestore();
+      cwdSpy.mockRestore();
     }
   }, 60_000);
 });

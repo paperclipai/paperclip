@@ -10,7 +10,7 @@ import {
   ShieldX,
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMessageBody } from "./TaskChatBubble";
 import { cn } from "@/lib/utils";
 import { useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -31,7 +31,7 @@ import {
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { latestReasoningHeadline } from "./reasoning-summary";
-import { toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
+import { retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { useTaskReferenceLabel, withTaskReference } from "./task-reference";
@@ -40,9 +40,9 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 type Activity = TaskChatActivityPhaseItem["items"][number];
 type ToolActivity = Extract<Activity, { kind: "tool" }>;
 
-/** Families whose rows read as "<verb> <subject>", for example "Ran $ node --test". */
-const SUBJECT_FAMILIES = new Set(["terminal", "read", "edit", "grep", "search", "web"]);
 const READ_RUN_MIN = 3;
+const DISCLOSURE_CARET_CLASS =
+  "tc-hover-disclosure-caret size-3.5 shrink-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none";
 
 /** "120ms", "1.2s", "14s", "2m 03s". */
 export function formatToolDuration(ms: number): string {
@@ -114,7 +114,7 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
       active && (item.status === "pending" || item.status === "in_progress");
     const label =
       item.status === "failed"
-        ? tool.failedLabel
+        ? item.retried ? retriedLabel(tool.failedLabel) : tool.failedLabel
         : item.status === "interrupted"
           ? tool.interruptedLabel
           : running
@@ -125,13 +125,12 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
     // With a concrete subject, the verb alone reads better: "Read README.md".
     // A finished command needs no verb at all: the icon and "$" say it ran.
     // A failure or stop keeps its marker ("Read · failed") unless an exit
-    // chip already says how a command ended.
-    const marker = item.status === "failed" || item.status === "interrupted" ? label.split(" · ").at(1) : undefined;
-    const verb = subject && SUBJECT_FAMILIES.has(tool.family)
-      ? terminal && !running && (item.status === "completed" || item.exitCode != null)
-        ? ""
-        : `${label.split(" ")[0]!}${marker ? ` · ${marker}` : ""}`
-      : label;
+    // chip already says how a command ended. Live rows use the same helper.
+    const verb = subject && tool.sentenceSubject
+      ? sentenceRowLabel(label)
+      : subject && SUBJECT_FAMILIES.has(tool.family)
+        ? subjectRowLabel(label, terminal && !running && (item.status === "completed" || item.exitCode != null))
+        : label;
     // Exit 0 is only news for commands; for reads and searches it is noise.
     const exitCode = item.exitCode ?? null;
     const shownExit = exitCode === 0 && !terminal ? null : exitCode;
@@ -463,12 +462,14 @@ function hasActivityDetails(item: Activity): boolean {
   );
 }
 
-function ExpandedActivity({
+export function ExpandedActivity({
   item,
   active,
+  showDetails = false,
 }: {
   item: Activity;
   active: boolean;
+  showDetails?: boolean;
 }) {
   const [open, setOpen] = useTaskChatExpansion(
     `runner-detail:${item.id}`,
@@ -481,18 +482,23 @@ function ExpandedActivity({
   const note = row?.note;
   return (
     <li className="min-w-0" data-activity-item-id={item.id}>
-      {expandable ? (
+      {expandable && !showDetails ? (
         <button
           type="button"
-          className="flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="group/activity-row flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setOpen(!open)}
           aria-expanded={open}
           aria-controls={open ? detailId : undefined}
         >
           {content}
           <ChevronRight
-            className={cn("size-3.5 shrink-0", open && "rotate-90")}
+            className={cn(
+              DISCLOSURE_CARET_CLASS,
+              "group-hover/activity-row:opacity-100 group-focus-visible/activity-row:opacity-100",
+              open ? "rotate-90 opacity-80" : "opacity-0",
+            )}
             aria-hidden="true"
+            data-testid="task-chat-activity-row-caret"
           />
         </button>
       ) : (
@@ -511,7 +517,7 @@ function ExpandedActivity({
       {!open && item.kind === "protocol" && item.surface === "provider_activity" && item.family === "research" && item.status !== "running" ? (
         <ResearchSourceStrip item={item} />
       ) : null}
-      {expandable && open ? (
+      {expandable && (showDetails || open) ? (
         <div
           id={detailId}
           className="flex min-w-0 flex-col gap-2 overflow-hidden rounded-md bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground"
@@ -556,7 +562,7 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
     <li className="min-w-0" data-activity-read-run={items.length}>
       <button
         type="button"
-        className="flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group/read-run flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={() => setOpen(!open)}
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
@@ -570,7 +576,15 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
             <span className="truncate font-mono text-xs text-muted-foreground">{readRunPreview(items)}</span>
           </span>
         </span>
-        <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} aria-hidden="true" />
+        <ChevronRight
+          className={cn(
+            DISCLOSURE_CARET_CLASS,
+            "group-hover/read-run:opacity-100 group-focus-visible/read-run:opacity-100",
+            open ? "rotate-90 opacity-80" : "opacity-0",
+          )}
+          aria-hidden="true"
+          data-testid="task-chat-read-run-caret"
+        />
       </button>
       {open ? (
         <ol id={listId} className="ml-2.5 flex min-w-0 flex-col border-l border-border pl-2" aria-label="Files read">
@@ -580,6 +594,58 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
         </ol>
       ) : null}
     </li>
+  );
+}
+
+export function ActivityDisclosureButton({ expanded, onToggle, controls, label, testId, children }: {
+  expanded: boolean;
+  onToggle: () => void;
+  controls: string;
+  label?: string;
+  testId?: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className="group/activity-phase flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      data-testid={testId}
+      onClick={onToggle}
+      aria-expanded={expanded}
+      aria-controls={expanded ? controls : undefined}
+      aria-label={label}
+    >
+      {children}
+      <ChevronRight
+        className={cn(
+          DISCLOSURE_CARET_CLASS,
+          "group-hover/activity-phase:opacity-100 group-focus-visible/activity-phase:opacity-100",
+          expanded ? "rotate-90 opacity-80" : "opacity-0",
+        )}
+        aria-hidden="true"
+        data-testid="task-chat-activity-phase-caret"
+      />
+    </button>
+  );
+}
+
+export function CompletedActivityLabel({ icon: Icon, label, title = label }: {
+  icon: ToolIcon;
+  label: string;
+  title?: string;
+}) {
+  return (
+    <span
+      className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs"
+      data-completed-summary
+    >
+      <span className="flex size-5 shrink-0 items-center justify-center">
+        <Icon className="size-3.5" aria-hidden="true" />
+      </span>
+      <span className="truncate" title={title}>
+        {label}
+      </span>
+    </span>
   );
 }
 
@@ -618,39 +684,19 @@ export function TaskChatRunnerActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <div
-          className="min-w-0 px-1 text-sm text-foreground/90"
-          data-testid="task-chat-phase-interstitial"
-          data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
-        >
-          <MarkdownBody softBreaks linkIssueReferences>
-            {item.interstitial.text}
-          </MarkdownBody>
-        </div>
+        <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
       ) : null}
       {latest ? (
         <div className="min-w-0">
-          <button
-            type="button"
-            className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="task-chat-activity-phase-toggle"
-            onClick={() => setExpanded(!expanded)}
-            aria-expanded={expanded}
-            aria-controls={expanded ? historyId : undefined}
-            aria-label={`${expanded ? "Collapse" : "Expand"} ${item.active ? countLabel : `${summary.fullLabel.toLowerCase()} (${countLabel})`}`}
+          <ActivityDisclosureButton
+            expanded={expanded}
+            controls={historyId}
+            testId="task-chat-activity-phase-toggle"
+            onToggle={() => setExpanded(!expanded)}
+            label={`${expanded ? "Collapse" : "Expand"} ${item.active ? countLabel : `${summary.fullLabel.toLowerCase()} (${countLabel})`}`}
           >
             {!item.active ? (
-              <span
-                className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs"
-                data-completed-summary
-              >
-                <span className="flex size-5 shrink-0 items-center justify-center">
-                  <SummaryIcon className="size-3.5" aria-hidden="true" />
-                </span>
-                <span className="truncate" title={summary.fullLabel}>
-                  {summary.label}
-                </span>
-              </span>
+              <CompletedActivityLabel icon={SummaryIcon} label={summary.label} title={summary.fullLabel} />
             ) : expanded ? (
               <span className="flex min-h-8 flex-1 items-center gap-2 text-xs">
                 <span className="flex size-5 shrink-0 items-center justify-center">
@@ -670,12 +716,8 @@ export function TaskChatRunnerActivityGroup({
                 />
               ) : null}
               {expanded ? countLabel : item.active ? activities.length : null}
-              <ChevronRight
-                className={cn("size-3.5", expanded && "rotate-90")}
-                aria-hidden="true"
-              />
             </span>
-          </button>
+          </ActivityDisclosureButton>
           {expanded ? (
             <ol
               id={historyId}

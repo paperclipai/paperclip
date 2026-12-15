@@ -156,6 +156,74 @@ export function folderService(db: Db, mutationLockHeld = false) {
       .groupBy(companySkills.folderId);
   }
 
+  function descendantIdsFromViews(views: Folder[], folderId: string, includeSubtree: boolean): Set<string> {
+    const target = views.find((folder) => folder.id === folderId);
+    if (!target || target.kind !== "skill") throw notFound("Skill folder not found");
+    if (!includeSubtree) return new Set([folderId]);
+    const children = new Map<string, string[]>();
+    for (const folder of views) {
+      if (!folder.parentId) continue;
+      const list = children.get(folder.parentId);
+      if (list) list.push(folder.id);
+      else children.set(folder.parentId, [folder.id]);
+    }
+    const result = new Set([folderId]);
+    const queue = [folderId];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const childId of children.get(current) ?? []) {
+        if (result.has(childId)) throw unprocessable("Folder hierarchy contains a cycle");
+        result.add(childId);
+        queue.push(childId);
+      }
+    }
+    return result;
+  }
+
+  function bundledCategoriesNeedReconciliation(
+    views: Folder[],
+    usedFolderIds: Set<string>,
+    assignments: Array<{ folderId: string | null; categoryLabel: string }>,
+  ): boolean {
+    const bundledRoot = views.find((folder) => folder.kind === "skill" && folder.systemKey === "bundled") ?? null;
+    const bySystemKey = new Map<string, Folder>();
+    const parentIds = new Set<string>();
+    for (const folder of views) {
+      if (folder.systemKey && !bySystemKey.has(folder.systemKey)) {
+        bySystemKey.set(folder.systemKey, folder);
+      }
+      if (folder.parentId) parentIds.add(folder.parentId);
+    }
+    const retainedSystemKeys = new Set<string>();
+    for (const assignment of assignments) {
+      if (!bundledRoot) return true;
+      const name = normalizeName(assignment.categoryLabel);
+      const systemKey = `bundled:${normalizeFolderSlug(assignment.categoryLabel)}`;
+      retainedSystemKeys.add(systemKey);
+      const target = bySystemKey.get(systemKey);
+      if (!target || target.name !== name || assignment.folderId !== target.id) return true;
+    }
+    if (!bundledRoot) return false;
+    for (const folder of views) {
+      if (
+        folder.parentId === bundledRoot.id
+        && folder.systemKey?.startsWith("bundled:")
+        && !retainedSystemKeys.has(folder.systemKey)
+        && !usedFolderIds.has(folder.id)
+        && !parentIds.has(folder.id)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function listViews(companyId: string, kind: FolderKind): Promise<Folder[]> {
+    const folderRows = await getRows(companyId, kind);
+    const views = buildFolderViews(folderRows);
+    return folderRows.map((row) => views.get(row.id)!);
+  }
+
   async function list(companyId: string, kind: FolderKind): Promise<FolderListResult> {
     const [folderRows, countRows] = await Promise.all([
       getRows(companyId, kind),
@@ -617,6 +685,9 @@ export function folderService(db: Db, mutationLockHeld = false) {
 
   return {
     list,
+    listViews,
+    descendantIdsFromViews,
+    bundledCategoriesNeedReconciliation,
     create,
     update,
     moveFolder,

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, stripMonitorFromExecutionPolicy } from "../services/issue-execution-policy.ts";
+import {
+  applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
+  normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
+  stripMonitorFromExecutionPolicy,
+} from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { buildExecutionPolicy } from "../../../ui/src/lib/issue-execution-policy.ts";
 
@@ -2320,5 +2326,168 @@ describe("review round circuit breaker", () => {
       currentParticipant: { type: "user", userId: boardUserId },
       changesRequestedCount: 1,
     });
+  });
+
+  it("validates expectedExecutionStageId and expectedExecutionStageAttemptId against the pending stage, round, and active participant", () => {
+    const stage1Id = "11111111-1111-4111-8111-111111111111";
+    const stage2Id = "22222222-2222-4222-8222-222222222222";
+    const attempt1Id = "33333333-3333-4333-8333-333333333333";
+    const attempt2Id = "44444444-4444-4444-8444-444444444444";
+    const pendingState = {
+      status: "pending",
+      currentStageId: stage1Id,
+      currentStageAttemptId: attempt1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: boardUserId },
+      returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: attempt1Id,
+        actor: { userId: boardUserId },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: { ...pendingState, currentStageAttemptId: undefined },
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: null,
+        actor: { userId: boardUserId },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: attempt2Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: null,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage2Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: { ...pendingState, status: "completed" },
+        expectedStageId: stage1Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        actor: { userId: ctoUserId },
+      }),
+    ).toThrow(/no longer the active reviewer or approver/i);
+  });
+
+  it("rotates currentStageAttemptId when a stage is resubmitted after requesting changes", () => {
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          type: "approval",
+          participants: [{ type: "user", userId: boardUserId }],
+        },
+      ],
+    })!;
+
+    const round1 = applyIssueExecutionPolicyTransition({
+      issue: { status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    const round1State = round1.patch.executionState as IssueExecutionState;
+    expect(round1State.currentStageAttemptId).toMatch(/^[0-9a-f-]{36}$/i);
+
+    const requestedChanges = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionState: round1State,
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      commentBody: "Please update copy.",
+    });
+    const changesState = requestedChanges.patch.executionState as IssueExecutionState;
+    expect(changesState.status).toBe("changes_requested");
+    expect(changesState.currentStageAttemptId).toBeNull();
+
+    const round2 = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        executionState: changesState,
+      },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    const round2State = round2.patch.executionState as IssueExecutionState;
+    expect(round2State.status).toBe("pending");
+    expect(round2State.currentStageId).toBe(round1State.currentStageId);
+    expect(round2State.currentStageAttemptId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(round2State.currentStageAttemptId).not.toBe(round1State.currentStageAttemptId);
+
+    // A stale tab holding Round 1's attempt token must be rejected on Round 2.
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: round2State,
+        expectedStageId: round1State.currentStageId!,
+        expectedStageAttemptId: round1State.currentStageAttemptId,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    // Drift repair on the same pending round preserves the active attempt token.
+    const driftRepair = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionState: round2State,
+      },
+      policy,
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect((driftRepair.patch.executionState as IssueExecutionState).currentStageAttemptId).toBe(
+      round2State.currentStageAttemptId,
+    );
   });
 });

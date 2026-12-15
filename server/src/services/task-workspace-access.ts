@@ -127,7 +127,14 @@ export async function assertTaskWorkspaceExecutionAccess(
   db: Db | DbTransaction,
   actor: AuthorizationActor,
   companyId: string,
-  input: { issueId: string; workspaceId?: string | null; projectWorkspaceId?: string | null; persistedSelection?: TaskWorkspaceSelection },
+  input: {
+    issueId: string;
+    workspaceId?: string | null;
+    projectWorkspaceId?: string | null;
+    persistedSelection?: TaskWorkspaceSelection;
+    /** Detached review task directories only require task ownership/project container checks. */
+    detachedTaskDirectory?: boolean;
+  },
 ) {
   return measureRunPhase("workspace.access.execution", async () => {
     if (actor.companyId && actor.companyId !== companyId) throw forbidden("Task workspace belongs to another company");
@@ -168,16 +175,25 @@ export async function assertTaskWorkspaceExecutionAccess(
       : input.workspaceId;
     const [workspace] = workspaceId ? await measureRunPhase("workspace.access.workspace_read", async () => db.select({
       id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
+      sourceIssueId: executionWorkspaces.sourceIssueId,
       projectId: executionWorkspaces.projectId, projectWorkspaceId: executionWorkspaces.projectWorkspaceId,
     }).from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspaceId), eq(executionWorkspaces.companyId, companyId)))) : [];
-    if (workspaceId && (!workspace || (task.executionWorkspaceId !== workspace.id
+    const allowedDetachedReviewWorkspace = Boolean(
+      input.detachedTaskDirectory &&
+      workspace &&
+      workspace.sourceIssueId === task.id &&
+      workspace.projectWorkspaceId === null,
+    );
+    if (workspaceId && (!workspace || (!allowedDetachedReviewWorkspace && task.executionWorkspaceId !== workspace.id
       && !(selection?.kind === "existing" && selection.workspaceId === workspace.id)
       && !(pendingSelection?.kind === "existing" && pendingSelection.workspaceId === workspace.id)))) {
       throw forbidden("Task workspace binding is unavailable");
     }
-    const selectedSourceId = effectiveSelection
-      ? effectiveSelection.kind === "configured_source" ? effectiveSelection.projectWorkspaceId : workspace?.projectWorkspaceId ?? null
-      : input.projectWorkspaceId ?? workspace?.projectWorkspaceId ?? task.projectWorkspaceId;
+    const selectedSourceId = input.detachedTaskDirectory
+      ? null
+      : effectiveSelection
+        ? effectiveSelection.kind === "configured_source" ? effectiveSelection.projectWorkspaceId : workspace?.projectWorkspaceId ?? null
+        : input.projectWorkspaceId ?? workspace?.projectWorkspaceId ?? task.projectWorkspaceId;
     if (input.projectWorkspaceId && input.projectWorkspaceId !== task.projectWorkspaceId
       && input.projectWorkspaceId !== workspace?.projectWorkspaceId
       && !(selection?.kind === "configured_source" && selection.projectWorkspaceId === input.projectWorkspaceId)
@@ -200,7 +216,7 @@ export async function assertTaskWorkspaceExecutionAccess(
       project: selectedProjects.find(project => project.id === task.projectId),
       workspaceSourceProject: selectedProjects.find(project => project.id === sourceProjectId),
       run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
-    if (trust.kind === "denied") throw forbidden(trust.detail);
+    if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
     await measureRunPhase("workspace.access.trust", () => assertSelectedWorkspaceTrust(db, { companyId, actor, issueId: task.id,
       sourceProjectId: sourceProjectId ?? null, sourceWorkspaceId: effectiveSelection ? workspace?.id ?? null : workspace?.id }));
     return { task, workspace, source };

@@ -39,7 +39,7 @@ function call(bridge: OpenCodeMcpBridge, agent: Agent, id: number, name: string)
 
 const tools = [
   { name: "list_agents", inputSchema: { type: "object" } },
-  { name: "list_workflows", inputSchema: { type: "object" } },
+  { name: "list_routines", inputSchema: { type: "object" } },
   { name: "list_projects", inputSchema: { type: "object" } },
 ];
 
@@ -48,7 +48,7 @@ it("answers each tool call, including a parallel pair on a pooled keep-alive cli
   const bridge = await startOpenCodeMcpBridge({
     tools,
     handler: async ({ tool }) => {
-      await new Promise(resolve => setTimeout(resolve, tool === "list_workflows" ? 40 : 10));
+      await new Promise(resolve => setTimeout(resolve, tool === "list_routines" ? 40 : 10));
       return { tool };
     },
     onDiagnostic: message => { if (message.includes("tool-delivery-diagnostic")) messages.push(message); },
@@ -61,12 +61,12 @@ it("answers each tool call, including a parallel pair on a pooled keep-alive cli
   // Let the client finish handling the first response before the parallel
   // pair, as OpenCode does while the model writes its next step.
   await new Promise(resolve => setTimeout(resolve, 20));
-  const [workflows, projects] = await Promise.all([
-    call(bridge, agent, 3, "list_workflows"),
+  const [routines, projects] = await Promise.all([
+    call(bridge, agent, 3, "list_routines"),
     call(bridge, agent, 4, "list_projects"),
   ]);
 
-  for (const [answer, id, tool] of [[first, 2, "list_agents"], [workflows, 3, "list_workflows"], [projects, 4, "list_projects"]] as const) {
+  for (const [answer, id, tool] of [[first, 2, "list_agents"], [routines, 3, "list_routines"], [projects, 4, "list_projects"]] as const) {
     expect(answer.status).toBe(200);
     expect(answer.body.id).toBe(id);
     expect(JSON.parse(answer.body.result!.content![0]!.text)).toEqual({ tool });

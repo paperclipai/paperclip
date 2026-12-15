@@ -4,9 +4,9 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { dashboardService } from "../services/dashboard.js";
 
-const { overview } = vi.hoisted(() => ({ overview: vi.fn() }));
+const { dashboardCounts } = vi.hoisted(() => ({ dashboardCounts: vi.fn() }));
 vi.mock("../services/budgets.js", () => ({
-  budgetService: () => ({ overview }),
+  budgetService: () => ({ dashboardCounts }),
 }));
 
 const companyId = "00000000-0000-4000-8000-000000000001";
@@ -70,8 +70,8 @@ function fixture(failures: Error[] = [], options: {
 }
 
 beforeEach(() => {
-  overview.mockReset().mockResolvedValue({
-    activeIncidents: [], pendingApprovalCount: 0, pausedAgentCount: 0, pausedProjectCount: 0,
+  dashboardCounts.mockReset().mockResolvedValue({
+    activeIncidents: 0, pendingApprovalCount: 0, pausedAgentCount: 0, pausedProjectCount: 0,
   });
 });
 
@@ -87,9 +87,10 @@ describe("dashboard read connection recovery", () => {
         pendingApprovals: 3,
       });
       expect(test.companyParameters).toEqual([[companyId], [companyId]]);
-      expect(test.reads).toEqual(["companies", "companies", "agents", "issues", "approvals", "cost_events"]);
+      expect(test.reads.slice(0, 2)).toEqual(["companies", "companies"]);
+      expect(test.reads.slice(2).sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
       expect(test.execute).toHaveBeenCalledTimes(1);
-      expect(overview).toHaveBeenCalledExactlyOnceWith(companyId);
+      expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
     },
   );
 
@@ -97,7 +98,7 @@ describe("dashboard read connection recovery", () => {
     const test = fixture([disconnected(), disconnected()]);
     await expect(test.service.summary(companyId)).resolves.toMatchObject({ companyId });
     expect(test.companyParameters).toEqual([[companyId], [companyId], [companyId]]);
-    expect(overview).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledTimes(1);
   });
 
   it("propagates the final failure after three attempts without starting later work", async () => {
@@ -106,7 +107,7 @@ describe("dashboard read connection recovery", () => {
     await expect(test.service.summary(companyId)).rejects.toBe(failures[2]);
     expect(test.reads).toEqual(["companies", "companies", "companies"]);
     expect(test.execute).not.toHaveBeenCalled();
-    expect(overview).not.toHaveBeenCalled();
+    expect(dashboardCounts).not.toHaveBeenCalled();
   });
 
   it.each([new Error("write CONNECTION_CLOSED"), disconnected("28P01"), disconnected("23505")])(
@@ -115,7 +116,7 @@ describe("dashboard read connection recovery", () => {
       await expect(test.service.summary(companyId)).rejects.toBe(error);
       expect(test.reads).toEqual(["companies"]);
       expect(test.execute).not.toHaveBeenCalled();
-      expect(overview).not.toHaveBeenCalled();
+      expect(dashboardCounts).not.toHaveBeenCalled();
     },
   );
 
@@ -123,49 +124,55 @@ describe("dashboard read connection recovery", () => {
     const test = fixture([], { missingCompany: true });
     await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
     expect(test.reads).toEqual(["companies"]);
-    expect(overview).not.toHaveBeenCalled();
+    expect(dashboardCounts).not.toHaveBeenCalled();
   });
 
-  it("does not replay the budget workflow when it loses a connection", async () => {
+  it("does not replay the budget counts query when it loses a connection", async () => {
     const error = disconnected();
-    overview.mockRejectedValue(error);
+    dashboardCounts.mockRejectedValue(error);
     const test = fixture();
     await expect(test.service.summary(companyId)).rejects.toBe(error);
     expect(test.companyParameters).toEqual([[companyId]]);
-    expect(overview).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledTimes(1);
   });
 
   const tables = ["companies", "agents", "issues", "approvals", "cost_events"];
   it.each(["agents", "issues", "approvals", "cost_events"])("retries only the failed %s read", async (table) => {
     const test = fixture([], { readFailures: { [table]: [disconnected()] } });
     await expect(test.service.summary(companyId)).resolves.toMatchObject({ companyId });
-    const prefix = tables.slice(0, tables.indexOf(table) + 1);
-    const suffix = tables.slice(tables.indexOf(table) + 1);
-    expect(test.reads).toEqual([...prefix, table, ...suffix]);
+    for (const name of tables) {
+      const expectedCount = name === table ? 2 : 1;
+      expect(test.reads.filter((entry) => entry === name)).toHaveLength(expectedCount);
+    }
     expect(test.select).toHaveBeenCalledTimes(tables.length + 1);
     const attempts = test.parameters.get(table)!;
     expect(attempts).toHaveLength(2);
     expect(attempts[0]).toContain(companyId);
     expect(attempts[1]).toEqual(attempts[0]);
     expect(test.execute).toHaveBeenCalledTimes(1);
-    expect(overview).toHaveBeenCalledExactlyOnceWith(companyId);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it.each(["agents", "issues", "approvals", "cost_events"])("stops after the %s read exhausts its budget", async (table) => {
     const failures = [disconnected(), disconnected(), disconnected()];
     const test = fixture([], { readFailures: { [table]: failures } });
     await expect(test.service.summary(companyId)).rejects.toBe(failures[2]);
-    const prefix = tables.slice(0, tables.indexOf(table));
-    expect(test.reads).toEqual([...prefix, table, table, table]);
-    expect(test.execute).not.toHaveBeenCalled();
-    expect(overview).not.toHaveBeenCalled();
+    expect(test.reads.filter((entry) => entry === table)).toHaveLength(3);
+    for (const name of tables) {
+      if (name !== table) {
+        expect(test.reads.filter((entry) => entry === name)).toHaveLength(1);
+      }
+    }
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it("rebuilds only the run activity query through two transient disconnects", async () => {
     const test = fixture([], { activityFailures: [disconnected(), disconnected()] });
     const result = await test.service.summary(companyId);
     expect(result.runActivity.at(-1)).toMatchObject({ succeeded: 2, total: 2 });
-    expect(test.reads).toEqual(tables);
+    expect(test.reads[0]).toBe("companies");
+    expect(test.reads.slice(1).sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
     expect(test.select).toHaveBeenCalledTimes(tables.length);
     expect(test.execute).toHaveBeenCalledTimes(3);
     expect(new Set(test.activityQueries).size).toBe(3);
@@ -173,16 +180,17 @@ describe("dashboard read connection recovery", () => {
     expect(queries[0].params).toContain(companyId);
     expect(queries[1]).toEqual(queries[0]);
     expect(queries[2]).toEqual(queries[0]);
-    expect(overview).toHaveBeenCalledExactlyOnceWith(companyId);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
-  it("propagates the last run activity failure without entering the budget workflow", async () => {
+  it("propagates the last run activity failure after exhausting retries", async () => {
     const failures = [disconnected(), disconnected(), disconnected()];
     const test = fixture([], { activityFailures: failures });
     await expect(test.service.summary(companyId)).rejects.toBe(failures[2]);
-    expect(test.reads).toEqual(tables);
+    expect(test.reads[0]).toBe("companies");
+    expect(test.reads.slice(1).sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
     expect(test.execute).toHaveBeenCalledTimes(3);
-    expect(overview).not.toHaveBeenCalled();
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it.each(["agents", "activity"])("does not retry a non-transient %s error", async (read) => {
@@ -192,8 +200,8 @@ describe("dashboard read connection recovery", () => {
       : { activityFailures: [error] });
     await expect(test.service.summary(companyId)).rejects.toBe(error);
     expect(test.reads.filter((table) => table === "agents")).toHaveLength(1);
-    expect(test.execute).toHaveBeenCalledTimes(read === "activity" ? 1 : 0);
-    expect(overview).not.toHaveBeenCalled();
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
 });
