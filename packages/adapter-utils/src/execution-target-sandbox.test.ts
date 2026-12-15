@@ -2220,7 +2220,14 @@ describe("sandbox adapter execution targets", () => {
 
     expect(runner.execute).toHaveBeenNthCalledWith(2, expect.objectContaining({
       command: "sh",
-      args: ["-c", "npm install -g opencode"],
+      args: [
+        "-c",
+        expect.stringContaining("grep -i -e '^LANGFUSE_'"),
+        "paperclip-agent-env",
+        "sh",
+        "-c",
+        "npm install -g opencode",
+      ],
       timeoutMs: 1_800_000,
     }));
   });

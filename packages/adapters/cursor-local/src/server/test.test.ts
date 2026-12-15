@@ -28,6 +28,19 @@ function buildInstallSimulationCommand(commandPath: string): string {
   ].join("\n");
 }
 
+// Sandbox commands arrive wrapped by the agent env-isolation shell:
+// `<shell> -c <sanitizer> paperclip-agent-env <shell> -c <script>`. Match the
+// install on its final script and require that wrapper, so an unwrapped
+// install fails here instead of silently running the real installer.
+function rewriteWrappedSandboxInstall(args: string[], replacement: string): boolean {
+  if (args.at(-1) !== SANDBOX_INSTALL_COMMAND) return false;
+  expect(args[0]).toBe("-c");
+  expect(args[1]).toContain('exec "$@"');
+  expect(args[2]).toBe("paperclip-agent-env");
+  args[args.length - 1] = replacement;
+  return true;
+}
+
 function createSandboxRunner(options: { homeDir: string; installCommandPath: string }) {
   let counter = 0;
   const installCommands: string[] = [];
@@ -46,9 +59,8 @@ function createSandboxRunner(options: { homeDir: string; installCommandPath: str
     }) => {
       counter += 1;
       const args = [...(input.args ?? [])];
-      if (args[1] === SANDBOX_INSTALL_COMMAND) {
-        installCommands.push(args[1]);
-        args[1] = buildInstallSimulationCommand(options.installCommandPath);
+      if (rewriteWrappedSandboxInstall(args, buildInstallSimulationCommand(options.installCommandPath))) {
+        installCommands.push(SANDBOX_INSTALL_COMMAND);
       }
       return await runChildProcess(`cursor-envtest-runner-${counter}`, input.command, args, {
         cwd: input.cwd ?? process.cwd(),

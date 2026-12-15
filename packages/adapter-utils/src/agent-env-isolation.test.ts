@@ -33,9 +33,12 @@ describe("agent ambient environment isolation", () => {
         LANGFUSE_HOST: "ambient-host",
         LANGFUSE_PUBLIC_KEY: "scoped-public",
         LANGFUSE_SECRET_KEY: "ambient-secret",
+        Langfuse_Host: "ambient-mixed-case",
       },
     });
     const childEnv = JSON.parse(stdout) as Record<string, string | undefined>;
+    expect(Object.keys(childEnv).filter((key) => key.toUpperCase().startsWith("LANGFUSE_")))
+      .toEqual(["LANGFUSE_PUBLIC_KEY"]);
     expect(childEnv.LANGFUSE_HOST).toBeUndefined();
     expect(childEnv.LANGFUSE_SECRET_KEY).toBeUndefined();
     expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("scoped-public");
@@ -44,7 +47,7 @@ describe("agent ambient environment isolation", () => {
   /** covers: AC-3 (spec: SOL-20046 §Acceptance) */
   it("AC_3 emits a profile-safe prefix scrub before remote execution", () => {
     const sanitizer = buildPosixAgentAmbientEnvSanitizer();
-    expect(sanitizer).toContain("LANGFUSE_*");
+    expect(sanitizer).toContain("grep -i -e '^LANGFUSE_'");
     expect(sanitizer).toContain('unset "$paperclip_agent_env_name"');
     expect(sanitizer).not.toContain("synthetic-secret");
   });

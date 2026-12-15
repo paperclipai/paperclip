@@ -563,9 +563,9 @@ describe("ssh env-lab fixture", () => {
     expect(remoteScript).toContain("cd ");
     expect(remoteScript).toContain("/srv/paperclip/workspace");
     expect(remoteScript).toContain("exec env ");
-    expect(remoteScript).toContain("LANGFUSE_*) unset");
-    expect(remoteScript.indexOf("LANGFUSE_*) unset")).toBeGreaterThan(remoteScript.indexOf(".profile"));
-    expect(remoteScript.indexOf("LANGFUSE_*) unset")).toBeLessThan(remoteScript.indexOf("exec env "));
+    expect(remoteScript).toContain("grep -i -e '^LANGFUSE_'");
+    expect(remoteScript.indexOf("grep -i -e '^LANGFUSE_'")).toBeGreaterThan(remoteScript.indexOf(".profile"));
+    expect(remoteScript.indexOf("grep -i -e '^LANGFUSE_'")).toBeLessThan(remoteScript.indexOf("exec env "));
     expect(remoteScript).toContain("node");
     expect(remoteScript).toContain("--version");
     await target.cleanup();

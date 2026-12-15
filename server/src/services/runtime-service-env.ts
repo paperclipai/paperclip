@@ -1,5 +1,10 @@
+import { sanitizeAgentAmbientEnv } from "@paperclipai/adapter-utils/agent-env-isolation";
+
 export function sanitizeRuntimeServiceBaseEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  // Ambient server credentials (LANGFUSE_*) never cross into workspace
+  // commands, runtime services or cleanup commands. Callers layer explicit
+  // run-scoped values on top of this base afterwards.
+  const env: NodeJS.ProcessEnv = sanitizeAgentAmbientEnv(baseEnv);
   for (const key of Object.keys(env)) {
     if (key.startsWith("PAPERCLIP_")) {
       delete env[key];

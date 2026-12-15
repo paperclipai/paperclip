@@ -30,11 +30,14 @@ export function buildPosixAgentAmbientEnvSanitizer(
   const capture = explicitDeniedKeys.map(
     (key, index) => `paperclip_saved_agent_env_${index}="\${${key}-}"`,
   );
+  // One `env | sed | grep -i` pipeline lists every case variant of the denied
+  // names. A per-variable case test would fork once per inherited variable on
+  // every sandbox command.
+  const deniedNamePatterns = AGENT_AMBIENT_ENV_DENY_PREFIXES.map((prefix) => `-e '^${prefix}'`).join(" ");
   const clear = [
-    "for paperclip_agent_env_name in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do",
-    "case $(printf '%s' \"$paperclip_agent_env_name\" | tr '[:lower:]' '[:upper:]') in",
-    "LANGFUSE_*) unset \"$paperclip_agent_env_name\" ;;",
-    "esac; done; unset paperclip_agent_env_name",
+    "for paperclip_agent_env_name in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'",
+    `| grep -i ${deniedNamePatterns}); do`,
+    "unset \"$paperclip_agent_env_name\"; done; unset paperclip_agent_env_name",
   ].join(" ");
   const restore = explicitDeniedKeys.flatMap((key, index) => [
     `${key}="$paperclip_saved_agent_env_${index}"`,

@@ -850,9 +850,15 @@ async function ensureSandboxCommandResolvable(
         ? Math.floor(timeoutSec * 1000)
         : target.timeoutMs ?? 300_000;
     try {
-      const installResult = await runner.execute({
+      const isolatedInstall = wrapPosixCommandWithAgentEnvIsolation({
+        shell: "sh",
         command: "sh",
         args: shellCommandArgs(installCommand),
+        explicitEnvKeys: Object.keys(env),
+      });
+      const installResult = await runner.execute({
+        command: isolatedInstall.command,
+        args: isolatedInstall.args,
         cwd: target.remoteCwd,
         env,
         timeoutMs: installTimeoutMs,
