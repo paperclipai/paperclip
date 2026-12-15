@@ -49,6 +49,7 @@ export const PENDING_RECONCILE_REASON = "Pending background requirement re-evalu
 export interface EvaluationBatchContext {
   snapshotCache: CollectionSnapshotCache;
   scopeGuardsByDbId: Map<string, ReturnType<typeof createSubjectDatabaseScopeGuard>>;
+  recordCache: Map<string, ReturnType<typeof loadCanonicalRecordViewInTx>>;
   activeSccIds?: ReadonlySet<string>;
 }
 
@@ -56,6 +57,7 @@ export function createEvaluationBatchContext(snapshotCache?: CollectionSnapshotC
   return {
     snapshotCache: snapshotCache ?? createCollectionSnapshotCache(),
     scopeGuardsByDbId: new Map(),
+    recordCache: new Map(),
   };
 }
 
@@ -94,41 +96,23 @@ export interface LiveEvaluatedRequirementState {
 }
 
 export async function syncRecordRequirementDependencyEdgesInTx(params: {
-  tx: DbOrTx;
-  companyId: string;
-  recordRequirementId: string;
-  subjectRecordId: string;
+  tx: DbOrTx; companyId: string; recordRequirementId: string; subjectRecordId: string;
   requirement: Pick<RequirementRow, "predicate" | "reviewConfig" | "blocksWhenCel">;
 }): Promise<void> {
   const { tx, companyId, recordRequirementId, subjectRecordId, requirement } = params;
-
   await tx
     .delete(coordinationDependencyEdges)
-    .where(
-      and(
-        eq(coordinationDependencyEdges.companyId, companyId),
-        eq(coordinationDependencyEdges.dependentRecordRequirementId, recordRequirementId),
-      ),
-    );
-
+    .where(and(eq(coordinationDependencyEdges.companyId, companyId), eq(coordinationDependencyEdges.dependentRecordRequirementId, recordRequirementId)));
   const descriptors = extractRequirementWatchDescriptors({
-    subjectRecordId,
-    predicate: requirement.predicate ?? null,
-    reviewConfig: requirement.reviewConfig ?? null,
-    blocksWhenCel: requirement.blocksWhenCel ?? null,
+    subjectRecordId, predicate: requirement.predicate ?? null,
+    reviewConfig: requirement.reviewConfig ?? null, blocksWhenCel: requirement.blocksWhenCel ?? null,
   });
-
   if (descriptors.length === 0) return;
-
   await tx.insert(coordinationDependencyEdges).values(
     descriptors.map((desc) => ({
-      companyId,
-      dependentRecordRequirementId: recordRequirementId,
-      watchKind: desc.watchKind,
-      watchRecordId: desc.recordId ?? null,
-      watchRelationColumnKey: desc.relationColumnKey ?? null,
-      watchDatabaseId: desc.databaseId ?? null,
-      watchIssueId: desc.issueId ?? null,
+      companyId, dependentRecordRequirementId: recordRequirementId, watchKind: desc.watchKind,
+      watchRecordId: desc.recordId ?? null, watchRelationColumnKey: desc.relationColumnKey ?? null,
+      watchDatabaseId: desc.databaseId ?? null, watchIssueId: desc.issueId ?? null,
       watchRecordRequirementId: desc.recordRequirementId ?? null,
     })),
   );
@@ -230,7 +214,12 @@ export async function evaluateRecordRequirementLiveInTx(params: {
       subjectRecord: subjectView,
       scopeFinalized: recordRequirement.scopeFinalized,
       resolveRecord: async (recordId, referencedRelationKeys = []) => {
-        const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordId);
+        let cachedLoad = params.batchCtx?.recordCache.get(recordId);
+        if (!cachedLoad) {
+          cachedLoad = loadCanonicalRecordViewInTx(tx, companyId, recordId);
+          params.batchCtx?.recordCache.set(recordId, cachedLoad);
+        }
+        const loaded = await cachedLoad;
         if (!loaded) return { record: null, relations: {} };
         if (!(await canSubjectReadDatabase(loaded.row.databaseId))) {
           throw new Error("Referenced record is outside this database's read scope.");
@@ -480,10 +469,7 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   const blockers: RecordRequirementBlockerSummary[] = [];
   const newlySatisfiedRecordRequirementIds: string[] = [];
   const changedRecordRequirementIds: string[] = [];
-  const batchCtx: EvaluationBatchContext = {
-    snapshotCache: createCollectionSnapshotCache(),
-    scopeGuardsByDbId: new Map(),
-  };
+  const batchCtx = createEvaluationBatchContext();
 
   for (const { rr, req } of attached) {
     if (req.archivedAt !== null) continue;

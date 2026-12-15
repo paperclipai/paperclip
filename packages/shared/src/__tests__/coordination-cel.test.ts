@@ -382,4 +382,56 @@ describe("coordination CEL & predicate engine", () => {
       CoordinationCelValidationError,
     );
   });
+
+  it("enforces an aggregate predicate node budget on nested combinator trees and deduplicates resolveRecord calls", async () => {
+    const { coordinationPredicateSchema, evaluateCoordinationPredicate, validateCoordinationPredicate } = await import(
+      "../index.js"
+    );
+    const leaf = { kind: "record" as const, recordId: "self" as const, cel: "r.hasBody" };
+    const level1 = { kind: "all" as const, predicates: Array.from({ length: 32 }, () => leaf) };
+    const level2 = { kind: "all" as const, predicates: Array.from({ length: 32 }, () => level1) };
+    const level3 = { kind: "all" as const, predicates: Array.from({ length: 32 }, () => level2) };
+
+    expect(() => validateCoordinationPredicate(level3)).toThrow(/total nodes|serialized size/);
+    expect(coordinationPredicateSchema.safeParse(level2).success).toBe(false);
+
+    let resolveRecordCalls = 0;
+    const subjectRecord = {
+      id: "00000000-0000-0000-0000-000000000001",
+      databaseId: "00000000-0000-0000-0000-000000000002",
+      databasePath: "ops/items",
+      recordKey: "item-1",
+      title: "Item 1",
+      hasBody: true,
+      bodyRevision: 1,
+      bodyLength: 10,
+      generation: 1,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+      props: { status: "done" },
+    };
+    const evalRes = await evaluateCoordinationPredicate(
+      {
+        kind: "all",
+        predicates: [
+          { kind: "record", recordId: "self", cel: "r.hasBody" },
+          { kind: "record", recordId: "self", cel: 'r.props.status == "done"' },
+        ],
+      },
+      {
+        now: new Date("2026-12-15T00:00:00.000Z"),
+        subjectRecord,
+        scopeFinalized: true,
+        resolveRecord: async () => {
+          resolveRecordCalls += 1;
+          return { record: subjectRecord, relations: {} };
+        },
+        resolveCollection: async () => [],
+        resolveIssue: async () => null,
+        resolveRecordRequirement: async () => null,
+      },
+    );
+    expect(evalRes.satisfied).toBe(true);
+    expect(resolveRecordCalls).toBe(1);
+  });
 });

@@ -738,6 +738,8 @@ export const MAX_COORDINATION_CEL_LENGTH = 2048;
 export const MAX_COORDINATION_CEL_AST_DEPTH = 24;
 export const MAX_COORDINATION_CEL_AST_NODES = 256;
 export const MAX_COORDINATION_PREDICATE_DEPTH = 12;
+export const MAX_COORDINATION_PREDICATE_NODES = 64;
+export const MAX_COORDINATION_PREDICATE_JSON_BYTES = 65_536;
 
 export interface CelAstInspection {
   depth: number;
@@ -919,10 +921,22 @@ export function inspectAndValidateCelExpression(expression: string): CelAstInspe
 export function validateCoordinationPredicate(
   predicate: CoordinationPredicate,
   depth = 1,
+  budget: { nodes: number } = { nodes: 0 },
 ): void {
+  if (depth === 1 && JSON.stringify(predicate).length > MAX_COORDINATION_PREDICATE_JSON_BYTES) {
+    throw new CoordinationCelValidationError(
+      `Predicate exceeds maximum serialized size of ${MAX_COORDINATION_PREDICATE_JSON_BYTES} bytes`,
+    );
+  }
   if (depth > MAX_COORDINATION_PREDICATE_DEPTH) {
     throw new CoordinationCelValidationError(
       `Predicate combinator nesting exceeds maximum depth of ${MAX_COORDINATION_PREDICATE_DEPTH}`,
+    );
+  }
+  budget.nodes += 1;
+  if (budget.nodes > MAX_COORDINATION_PREDICATE_NODES) {
+    throw new CoordinationCelValidationError(
+      `Predicate exceeds maximum of ${MAX_COORDINATION_PREDICATE_NODES} total nodes`,
     );
   }
 
@@ -934,9 +948,7 @@ export function validateCoordinationPredicate(
       inspectAndValidateCelExpression(predicate.cel);
       return;
     case "task":
-      if (predicate.cel !== undefined) {
-        inspectAndValidateCelExpression(predicate.cel);
-      }
+      if (predicate.cel !== undefined) inspectAndValidateCelExpression(predicate.cel);
       return;
     case "requirement":
       if (!predicate.recordRequirementId.trim()) {
@@ -945,9 +957,7 @@ export function validateCoordinationPredicate(
       return;
     case "time":
       if (!predicate.notBefore && !predicate.afterRequirement) {
-        throw new CoordinationCelValidationError(
-          "Time predicate must specify notBefore or afterRequirement",
-        );
+        throw new CoordinationCelValidationError("Time predicate must specify notBefore or afterRequirement");
       }
       if (predicate.notBefore && Number.isNaN(Date.parse(predicate.notBefore))) {
         throw new CoordinationCelValidationError(`Invalid ISO-8601 timestamp: ${predicate.notBefore}`);
@@ -958,12 +968,10 @@ export function validateCoordinationPredicate(
       if (predicate.predicates.length === 0) {
         throw new CoordinationCelValidationError(`'${predicate.kind}' predicate must contain at least 1 child`);
       }
-      for (const child of predicate.predicates) {
-        validateCoordinationPredicate(child, depth + 1);
-      }
+      for (const child of predicate.predicates) validateCoordinationPredicate(child, depth + 1, budget);
       return;
     case "not":
-      validateCoordinationPredicate(predicate.predicate, depth + 1);
+      validateCoordinationPredicate(predicate.predicate, depth + 1, budget);
       return;
   }
 }

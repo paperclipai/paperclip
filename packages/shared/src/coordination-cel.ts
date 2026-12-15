@@ -5,6 +5,8 @@ import {
   MAX_COORDINATION_CEL_AST_NODES,
   MAX_COORDINATION_CEL_LENGTH,
   MAX_COORDINATION_PREDICATE_DEPTH,
+  MAX_COORDINATION_PREDICATE_JSON_BYTES,
+  MAX_COORDINATION_PREDICATE_NODES,
   collectCelChildNodes,
   evaluateCelAst,
   extractCelMemberChain,
@@ -32,6 +34,8 @@ export {
   MAX_COORDINATION_CEL_AST_NODES,
   MAX_COORDINATION_CEL_LENGTH,
   MAX_COORDINATION_PREDICATE_DEPTH,
+  MAX_COORDINATION_PREDICATE_JSON_BYTES,
+  MAX_COORDINATION_PREDICATE_NODES,
   inspectAndValidateCelExpression,
   validateCoordinationPredicate,
   type CelAstInspection,
@@ -181,17 +185,36 @@ function minDate(a: Date | null, b: Date | null): Date | null {
   return a.getTime() <= b.getTime() ? a : b;
 }
 
+interface PredicateEvaluationState {
+  nodes: number;
+  recordCache: Map<string, ReturnType<PredicateEvaluationContext["resolveRecord"]>>;
+}
+
 export async function evaluateCoordinationPredicate(
   predicate: CoordinationPredicate,
   ctx: PredicateEvaluationContext,
+  state?: PredicateEvaluationState,
 ): Promise<PredicateEvaluationResult> {
+  const evalState = state ?? { nodes: 0, recordCache: new Map() };
+  evalState.nodes += 1;
+  if (evalState.nodes > MAX_COORDINATION_PREDICATE_NODES) {
+    throw new CoordinationCelValidationError(
+      `Predicate exceeds maximum of ${MAX_COORDINATION_PREDICATE_NODES} total nodes`,
+    );
+  }
   const nowIso = ctx.now.toISOString();
 
   switch (predicate.kind) {
     case "record": {
       const targetId = predicate.recordId === "self" ? ctx.subjectRecord.id : predicate.recordId;
       const inspected = inspectAndValidateCelExpression(predicate.cel);
-      const loaded = await ctx.resolveRecord(targetId, inspected.referencedRelationKeys);
+      const cacheKey = `${targetId}:${[...inspected.referencedRelationKeys].sort().join(",")}`;
+      let pending = evalState.recordCache.get(cacheKey);
+      if (!pending) {
+        pending = ctx.resolveRecord(targetId, inspected.referencedRelationKeys);
+        evalState.recordCache.set(cacheKey, pending);
+      }
+      const loaded = await pending;
       if (!loaded.record) {
         return {
           satisfied: false,
@@ -351,57 +374,41 @@ export async function evaluateCoordinationPredicate(
 
     case "all": {
       const results = await Promise.all(
-        predicate.predicates.map((child) => evaluateCoordinationPredicate(child, ctx)),
+        predicate.predicates.map((child) => evaluateCoordinationPredicate(child, ctx, evalState)),
       );
       const unmet = results.filter((r) => !r.satisfied);
       let nextEvalAt: Date | null = null;
-      const deadlineSources = unmet.length === 0 ? results : results;
-      for (const res of deadlineSources) {
-        nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
-      }
+      for (const res of results) nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
       if (unmet.length === 0) {
         return {
-          satisfied: true,
-          reason: "All conditions met.",
-          progressLabel: results.find((r) => r.progressLabel)?.progressLabel ?? null,
-          nextEvalAt,
+          satisfied: true, reason: "All conditions met.",
+          progressLabel: results.find((r) => r.progressLabel)?.progressLabel ?? null, nextEvalAt,
         };
       }
       return {
-        satisfied: false,
-        reason: unmet.map((r) => r.reason).join(" "),
-        progressLabel: unmet.find((r) => r.progressLabel)?.progressLabel ?? null,
-        nextEvalAt,
+        satisfied: false, reason: unmet.map((r) => r.reason).join(" "),
+        progressLabel: unmet.find((r) => r.progressLabel)?.progressLabel ?? null, nextEvalAt,
       };
     }
 
     case "any": {
       const results = await Promise.all(
-        predicate.predicates.map((child) => evaluateCoordinationPredicate(child, ctx)),
+        predicate.predicates.map((child) => evaluateCoordinationPredicate(child, ctx, evalState)),
       );
       let nextEvalAt: Date | null = null;
-      for (const res of results) {
-        nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
-      }
+      for (const res of results) nextEvalAt = minDate(nextEvalAt, res.nextEvalAt);
       const metOne = results.find((r) => r.satisfied);
       if (metOne) {
-        return {
-          satisfied: true,
-          reason: metOne.reason,
-          progressLabel: metOne.progressLabel,
-          nextEvalAt,
-        };
+        return { satisfied: true, reason: metOne.reason, progressLabel: metOne.progressLabel, nextEvalAt };
       }
       return {
-        satisfied: false,
-        reason: results.map((r) => r.reason).join(" or "),
-        progressLabel: results.find((r) => r.progressLabel)?.progressLabel ?? null,
-        nextEvalAt,
+        satisfied: false, reason: results.map((r) => r.reason).join(" or "),
+        progressLabel: results.find((r) => r.progressLabel)?.progressLabel ?? null, nextEvalAt,
       };
     }
 
     case "not": {
-      const inner = await evaluateCoordinationPredicate(predicate.predicate, ctx);
+      const inner = await evaluateCoordinationPredicate(predicate.predicate, ctx, evalState);
       return {
         satisfied: !inner.satisfied,
         reason: !inner.satisfied ? "Exclusion condition holds." : "Excluded condition is currently active.",
