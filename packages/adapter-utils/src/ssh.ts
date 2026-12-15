@@ -1811,18 +1811,63 @@ export async function buildSshSpawnTarget(input: {
 
 export const SSH_RUN_STOPPED_MARKER = "paperclip-run-stopped";
 
-export function buildSshRunStopScript(runId: string): string {
+export function buildSshRunStopScript(runId: string, runAgeSec: number): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) {
     throw new Error(`Invalid run id: ${runId}`);
   }
+  if (!Number.isSafeInteger(runAgeSec) || runAgeSec < 0) throw new Error(`Invalid run age: ${runAgeSec}`);
   return [
-    `paperclip_tag=${shellQuote(`PAPERCLIP_RUN_ID=${runId}`)}`,
+    `paperclip_run=${shellQuote(runId)}`,
     'tr "\\000" "\\n" < /proc/$$/environ 2>/dev/null | grep -q . || exit 3',
-    'paperclip_scan() { grep -lzxF "$paperclip_tag" /proc/[0-9]*/environ 2>/dev/null | sed -n "s#^/proc/\\([0-9]*\\)/environ\\$#\\1#p" | tr "\\n" " "; }',
+    "paperclip_uid=$(id -u)",
+    `paperclip_since=$(( $(date +%s) - ${runAgeSec} ))`,
+    "paperclip_btime=$(sed -n 's/^btime //p' /proc/stat)",
+    "paperclip_hz=$(getconf CLK_TCK 2>/dev/null || echo 100)",
+    'case "$paperclip_btime" in ""|*[!0-9]*) exit 3;; esac',
+    "paperclip_status() {",
+    "  paperclip_owner=; paperclip_ppid=",
+    '  { while read -r paperclip_key paperclip_value paperclip_rest; do case $paperclip_key in Uid:) paperclip_owner=$paperclip_value;; PPid:) paperclip_ppid=$paperclip_value;; esac; done < "/proc/$1/status"; } 2>/dev/null',
+    "}",
+    "paperclip_tagged() { grep -qzxF \"PAPERCLIP_RUN_ID=$paperclip_run\" \"/proc/$1/environ\" 2>/dev/null; }",
+    "paperclip_classify() {",
+    '  paperclip_status "$1"',
+    '  [ "$paperclip_owner" = "$paperclip_uid" ] || [ "$paperclip_uid" = 0 ] || return 0',
+    '  paperclip_tagged "$1"; case $? in 0) return 10;; 1) return 0;; esac',
+    '  [ "$paperclip_owner" = "$paperclip_uid" ] || return 0',
+    '  paperclip_stat=; { read -r paperclip_stat < "/proc/$1/stat"; } 2>/dev/null',
+    '  set -- ${paperclip_stat##*) }',
+    '  case "$1" in ""|Z|X) return 0;; esac',
+    '  case "${20}" in ""|*[!0-9]*) ;; *) [ $((paperclip_btime + ${20} / paperclip_hz)) -lt "$paperclip_since" ] && return 0;; esac',
+    "  paperclip_depth=0",
+    '  while [ "$paperclip_depth" -lt 64 ]; do',
+    "    paperclip_depth=$((paperclip_depth + 1))",
+    '    paperclip_parent=$paperclip_ppid',
+    '    [ "$paperclip_parent" = 1 ] && break',
+    '    paperclip_status "$paperclip_parent"',
+    '    [ -z "$paperclip_owner" ] && break',
+    '    [ "$paperclip_owner" = "$paperclip_uid" ] || return 0',
+    '    paperclip_tagged "$paperclip_parent"; case $? in 0) return 10;; 1) return 0;; esac',
+    "  done",
+    "  return 11",
+    "}",
+    "paperclip_scan() {",
+    "  paperclip_pids=; paperclip_unknown=",
+    "  for paperclip_dir in /proc/[0-9]*; do",
+    '    paperclip_pid=${paperclip_dir#/proc/}',
+    '    paperclip_classify "$paperclip_pid"',
+    "    case $? in",
+    '      10) paperclip_pids="$paperclip_pids $paperclip_pid";;',
+    '      11) paperclip_unknown="$paperclip_unknown $paperclip_pid";;',
+    "    esac",
+    "  done",
+    "}",
     "paperclip_try=0",
     "while :; do",
-    '  paperclip_pids=$(paperclip_scan)',
-    `  if [ -z "$paperclip_pids" ]; then echo ${SSH_RUN_STOPPED_MARKER}; exit 0; fi`,
+    "  paperclip_scan",
+    '  if [ -z "$paperclip_pids" ]; then',
+    '    [ -n "$paperclip_unknown" ] && exit 5',
+    `    echo ${SSH_RUN_STOPPED_MARKER}; exit 0`,
+    "  fi",
     '  paperclip_try=$((paperclip_try + 1))',
     '  [ "$paperclip_try" -gt 10 ] && exit 4',
     '  kill -KILL $paperclip_pids 2>/dev/null',
@@ -1831,9 +1876,9 @@ export function buildSshRunStopScript(runId: string): string {
   ].join("\n");
 }
 
-export async function stopAndVerifySshRun(config: SshConnectionConfig, runId: string): Promise<boolean> {
+export async function stopAndVerifySshRun(config: SshConnectionConfig, runId: string, runAgeSec: number): Promise<boolean> {
   try {
-    const result = await runSshCommand(config, buildSshRunStopScript(runId), { timeoutMs: 30_000 });
+    const result = await runSshCommand(config, buildSshRunStopScript(runId, runAgeSec), { timeoutMs: 30_000 });
     return result.stdout.split("\n").includes(SSH_RUN_STOPPED_MARKER);
   } catch {
     return false;
