@@ -2203,10 +2203,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const [connections, canManageConnections, total] = await Promise.all([
-      svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined),
+    const [{ connections, total }, canManageConnections] = await Promise.all([
+      svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
       isToolConnectionManagerQuiet(req, companyId),
-      req.actor.type === "board" ? svc.countConnections(companyId) : Promise.resolve(0),
     ]);
     let visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
     if (req.actor.type === "agent") {
@@ -3020,8 +3019,6 @@ function connectorEnrollmentPrincipal(req: Request): string {
     })
       .filter((connection) =>
         connection.status !== "archived"
-        && connection.transport !== "chat_sdk"
-        && connection.transport !== "voice"
         && connection.transport !== "runtime_auth")
       .map((connection) => connection.id);
     res.setHeader("Cache-Control", "private, max-age=300");

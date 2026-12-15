@@ -4210,6 +4210,70 @@ export function toolAccessService(
     };
   }
 
+  async function listConnectionsSnapshot(
+    companyId: string,
+    viewerUserId?: string,
+  ): Promise<{ connections: ToolConnection[]; total: number }> {
+    const allRows = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.companyId, companyId))
+      .orderBy(desc(toolConnections.updatedAt));
+    const total = allRows.length;
+    const pluginApps = await pluginAppCatalogFor(db, allRows);
+    const rows = allRows.filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)));
+    const connections = rows.map(toConnection);
+    if (connections.length === 0) return { connections, total };
+    const toolCallConnectionIds = connections
+      .filter((connection) => connection.transport !== "runtime_auth")
+      .map((connection) => connection.id);
+    // Enrich with installs, "last used" tool-call timestamp, and grant health/auth
+    // flags concurrently so independent reads do not serialize round trips.
+    const [installRows, lastUsedRows] = await Promise.all([
+      db
+        .select()
+        .from(toolConnectionInstalls)
+        .where(eq(toolConnectionInstalls.companyId, companyId))
+        .orderBy(
+          asc(toolConnectionInstalls.targetType),
+          asc(toolConnectionInstalls.targetId),
+        ),
+      toolCallConnectionIds.length > 0
+        ? db
+            .select({
+              connectionId: toolCallEvents.connectionId,
+              lastUsedAt: max(toolCallEvents.createdAt),
+            })
+            .from(toolCallEvents)
+            .where(
+              and(
+                eq(toolCallEvents.companyId, companyId),
+                inArray(toolCallEvents.connectionId, toolCallConnectionIds),
+              ),
+            )
+            .groupBy(toolCallEvents.connectionId)
+        : Promise.resolve([]),
+      annotateAiGrantHealth(connections),
+      annotateGitHubAuthorization(connections, viewerUserId),
+      annotateSavedOAuthClientSecret(connections, viewerUserId),
+      firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections),
+    ]);
+    const installsByConnection = new Map<string, ToolConnectionInstall[]>();
+    for (const row of installRows) {
+      const installs = installsByConnection.get(row.connectionId) ?? [];
+      installs.push(toConnectionInstall(row));
+      installsByConnection.set(row.connectionId, installs);
+    }
+    const lastUsedByConnection = new Map(
+      lastUsedRows.map((row) => [row.connectionId, row.lastUsedAt]),
+    );
+    for (const connection of connections) {
+      connection.installs = installsByConnection.get(connection.id) ?? [];
+      connection.lastUsedAt = lastUsedByConnection.get(connection.id) ?? null;
+    }
+    return { connections, total };
+  }
+
   return {
     /** Identity-only verification: no bot installation/repository access required. */
     verifyPersonalGitHubIdentity: async (companyId: string, connectionId: string, userId: string) => {
@@ -4906,68 +4970,18 @@ export function toolAccessService(
     listConnections: async (
       companyId: string,
       viewerUserId?: string,
-    ): Promise<ToolConnection[]> => {
-      const allRows = await db
-        .select()
-        .from(toolConnections)
-        .where(eq(toolConnections.companyId, companyId))
-        .orderBy(desc(toolConnections.updatedAt));
-      const pluginApps = await pluginAppCatalogFor(db, allRows);
-      const rows = allRows.filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)));
-      const connections = rows.map(toConnection);
-      if (connections.length === 0) return connections;
-      const toolCallConnectionIds = connections
-        .filter((connection) =>
-          connection.transport !== "chat_sdk"
-          && connection.transport !== "voice"
-          && connection.transport !== "runtime_auth")
-        .map((connection) => connection.id);
-      // Enrich with installs, "last used" tool-call timestamp, and grant health/auth
-      // flags concurrently so independent reads do not serialize round trips.
-      const [installRows, lastUsedRows] = await Promise.all([
-        db
-          .select()
-          .from(toolConnectionInstalls)
-          .where(eq(toolConnectionInstalls.companyId, companyId))
-          .orderBy(
-            asc(toolConnectionInstalls.targetType),
-            asc(toolConnectionInstalls.targetId),
-          ),
-        toolCallConnectionIds.length > 0
-          ? db
-              .select({
-                connectionId: toolCallEvents.connectionId,
-                lastUsedAt: max(toolCallEvents.createdAt),
-              })
-              .from(toolCallEvents)
-              .where(
-                and(
-                  eq(toolCallEvents.companyId, companyId),
-                  inArray(toolCallEvents.connectionId, toolCallConnectionIds),
-                ),
-              )
-              .groupBy(toolCallEvents.connectionId)
-          : Promise.resolve([]),
-        annotateAiGrantHealth(connections),
-        annotateGitHubAuthorization(connections, viewerUserId),
-        annotateSavedOAuthClientSecret(connections, viewerUserId),
-        firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections),
-      ]);
-      const installsByConnection = new Map<string, ToolConnectionInstall[]>();
-      for (const row of installRows) {
-        const installs = installsByConnection.get(row.connectionId) ?? [];
-        installs.push(toConnectionInstall(row));
-        installsByConnection.set(row.connectionId, installs);
-      }
-      const lastUsedByConnection = new Map(
-        lastUsedRows.map((row) => [row.connectionId, row.lastUsedAt]),
-      );
-      for (const connection of connections) {
-        connection.installs = installsByConnection.get(connection.id) ?? [];
-        connection.lastUsedAt = lastUsedByConnection.get(connection.id) ?? null;
-      }
-      return connections;
-    },
+    ): Promise<ToolConnection[]> =>
+      (await listConnectionsSnapshot(companyId, viewerUserId)).connections,
+
+    /**
+     * Same connection list plus the exact row count from the same `tool_connections`
+     * query snapshot, so `hiddenCount` cannot drift under concurrent inserts or deletes.
+     */
+    listConnectionsWithTotal: async (
+      companyId: string,
+      viewerUserId?: string,
+    ): Promise<{ connections: ToolConnection[]; total: number }> =>
+      listConnectionsSnapshot(companyId, viewerUserId),
 
     /**
      * Narrow connection projection for visibility checks (such as tool-icons),

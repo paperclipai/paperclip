@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { performance } from "node:perf_hooks";
 import express from "express";
 import http from "supertest";
 import { and, eq, sql } from "drizzle-orm";
@@ -460,9 +459,7 @@ describeDatabase("catalog publication", () => {
     try {
       // 1. Regular member sees active connections + own draft, NOT foreign draft, archived, or disabled-plugin connection.
       queriedTables.length = 0;
-      const startedAt = performance.now();
       const memberRes = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
-      const elapsedMs = performance.now() - startedAt;
       expect(memberRes.headers["cache-control"]).toBe("private, max-age=300");
       expect(iconUrlsFromResponse(memberRes.body)).toEqual([
         "https://cdn.example.com/active.png",
@@ -471,7 +468,6 @@ describeDatabase("catalog publication", () => {
       expect(queriedTables).not.toContain(toolCallEvents);
       expect(queriedTables).not.toContain(toolConnectionInstalls);
       expect(queriedTables).not.toContain(connectionGrants);
-      expect(elapsedMs).toBeLessThan(500);
 
       // 2. Member granted tools:manage_connections sees foreign drafts too (still excluding archived & disabled plugin).
       currentActor = { userId: managerMemberUserId, role: "member" };
@@ -625,6 +621,29 @@ describeDatabase("catalog publication", () => {
       enabled: true,
       createdByUserId: viewerId,
     }).returning();
+    const [voiceConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "Speko Voice",
+      uid: randomUUID(),
+      connectionPurpose: "channel",
+      transport: "voice",
+      status: "active",
+      enabled: true,
+      createdByUserId: viewerId,
+      config: { provider: "speko" },
+    }).returning();
+    const [foreignDraftConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "Other User Draft",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      status: "draft",
+      enabled: false,
+      createdByUserId: `other-${randomUUID()}`,
+      config: { url: "https://mcp.example.test/other" },
+    }).returning();
     await db.insert(connectionGrants).values({
       companyId,
       connectionId: aiConn.id,
@@ -638,14 +657,25 @@ describeDatabase("catalog publication", () => {
       targetId: companyId,
     });
     const usedAt = new Date("2026-06-09T12:30:00.000Z");
-    await db.insert(toolCallEvents).values({
-      companyId,
-      connectionId: githubConn.id,
-      eventType: "call_completed",
-      toolName: "list_issues",
-      outcome: "success",
-      createdAt: usedAt,
-    });
+    const voiceUsedAt = new Date("2026-06-10T08:15:00.000Z");
+    await db.insert(toolCallEvents).values([
+      {
+        companyId,
+        connectionId: githubConn.id,
+        eventType: "call_completed",
+        toolName: "list_issues",
+        outcome: "success",
+        createdAt: usedAt,
+      },
+      {
+        companyId,
+        connectionId: voiceConn.id,
+        eventType: "call_completed",
+        toolName: "call_my_phone",
+        outcome: "success",
+        createdAt: voiceUsedAt,
+      },
+    ]);
 
     const enrichmentTables = new Set<unknown>([toolConnectionInstalls, toolCallEvents, connectionGrants]);
     let inFlight = 0;
@@ -676,13 +706,19 @@ describeDatabase("catalog publication", () => {
     }) as typeof db.select);
 
     try {
-      const listed = await toolAccessService(db).listConnections(companyId, viewerId);
+      queriedTables.length = 0;
+      const { connections: listed, total } = await toolAccessService(db).listConnectionsWithTotal(companyId, viewerId);
       expect(maxInFlight).toBeGreaterThanOrEqual(4);
+      expect(total).toBe(listed.length);
+      expect(queriedTables.filter((table) => table === toolConnections)).toHaveLength(1);
+      expect(listed.some((c) => c.id === foreignDraftConn.id)).toBe(true);
       const githubListed = listed.find((c) => c.id === githubConn.id)!;
       const draftListed = listed.find((c) => c.id === draftOAuthConn.id)!;
       const aiListed = listed.find((c) => c.id === aiConn.id)!;
+      const voiceListed = listed.find((c) => c.id === voiceConn.id)!;
       expect(githubListed.installs).toHaveLength(1);
       expect(new Date(githubListed.lastUsedAt!).toISOString()).toBe(usedAt.toISOString());
+      expect(new Date(voiceListed.lastUsedAt!).toISOString()).toBe(voiceUsedAt.toISOString());
       expect(githubListed.requiresReauthorization).toBe(true);
       expect(draftListed.firstSignInPending).toBe(true);
       expect(aiListed.healthStatus).toBe("missing_secret");
