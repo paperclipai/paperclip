@@ -600,12 +600,6 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
       const membershipSelects = selectWheres.filter((entry) => entry.table === companyMemberships);
       expect(membershipSelects).toHaveLength(3);
       expect(membershipSelects.filter((entry) => entry.locked)).toHaveLength(1);
-      // An unlocked read checks the primary membership, which this fixture
-      // reports missing, so a second read locks it before its upsert; the
-      // third loads the user's active memberships for request authorization.
-      // Rows for other users and rows in any non-active status are excluded
-      // by the query itself: the filter binds exactly this user id and the
-      // "active" status — the same condition the session path applies.
       const authorizationReads = membershipSelects.filter((entry) => !entry.locked);
       expect(authorizationReads).toHaveLength(2);
       expect(authorizationReads.map((entry) => entry.condition)).toContainEqual(

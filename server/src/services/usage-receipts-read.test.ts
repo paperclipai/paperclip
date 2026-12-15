@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, runUsageReceipts, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
@@ -149,11 +149,10 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
     });
     await lockHeld;
     try {
-      const outcome = await Promise.race([
-        persistUsageReceipt(db, f.receipt(1)).then(() => "persisted" as const),
-        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 3_000)),
-      ]);
-      expect(outcome).toBe("persisted");
+      let persisted = false;
+      const persisting = persistUsageReceipt(db, f.receipt(1)).then(() => { persisted = true; });
+      await vi.waitFor(() => expect(persisted).toBe(true), { timeout: 3_000 });
+      await persisting;
       const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
       expect(stored.usageJson).toMatchObject({ preserved: "receipt metadata", accountingReceiptSequence: 1 });
       expect(await db.select().from(runUsageReceipts).where(eq(runUsageReceipts.runId, f.runId))).toHaveLength(1);
