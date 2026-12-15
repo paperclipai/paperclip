@@ -1500,7 +1500,9 @@ interface ToolDiscoveryScope {
   agentId: string;
   runId: string;
   version: number;
-  freshnessStamp: string | null;
+  configStamp: string | null;
+  fullConnectionStamp: string | null;
+  connectionStamps: Map<string, string>;
   agentChecked: Map<string, Promise<void>>;
   runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
@@ -1513,39 +1515,154 @@ interface ToolDiscoveryScope {
 
 const toolDiscoveryScopes = new AsyncLocalStorage<ToolDiscoveryScope>();
 
-async function readToolDiscoveryFreshnessStamp(db: Db, companyId: string): Promise<string> {
-  const rows = Array.from(
-    await db.execute(sql<{ stamp: string }>`
+async function readToolDiscoveryFreshness(
+  db: Db,
+  companyId: string,
+  candidateConnectionIds?: ReadonlySet<string>,
+): Promise<{
+  configStamp: string;
+  connectionStamps: Map<string, string>;
+  fullConnectionStamp: string | null;
+}> {
+  const scopedIds = candidateConnectionIds && candidateConnectionIds.size > 0
+    ? [...candidateConnectionIds]
+    : null;
+  const connFilter = scopedIds
+    ? and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, scopedIds))
+    : eq(toolConnections.companyId, companyId);
+  const grantFilter = scopedIds
+    ? and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, scopedIds))
+    : eq(connectionGrants.companyId, companyId);
+  const catalogFilter = scopedIds
+    ? and(eq(toolCatalogEntries.companyId, companyId), inArray(toolCatalogEntries.connectionId, scopedIds))
+    : eq(toolCatalogEntries.companyId, companyId);
+
+  const [configRows, connRows] = await Promise.all([
+    db.execute(sql<{ stamp: string }>`
       select concat_ws(
         ';',
         (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolPolicies.id}, ${toolPolicies.policyType}, ${toolPolicies.priority}, ${toolPolicies.enabled}, ${toolPolicies.selectors}::text, ${toolPolicies.conditions}::text, ${toolPolicies.config}::text, ${toolPolicies.updatedAt}), 0)), 0)::text from ${toolPolicies} where ${toolPolicies.companyId} = ${companyId}),
         (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolProfiles.id}, ${toolProfiles.status}, ${toolProfiles.defaultAction}, ${toolProfiles.updatedAt}), 0)), 0)::text from ${toolProfiles} where ${toolProfiles.companyId} = ${companyId}),
         (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolProfileEntries.id}, ${toolProfileEntries.profileId}, ${toolProfileEntries.selectorType}, ${toolProfileEntries.effect}, ${toolProfileEntries.connectionId}, ${toolProfileEntries.catalogEntryId}, ${toolProfileEntries.toolName}, ${toolProfileEntries.riskLevel}, ${toolProfileEntries.conditions}::text, ${toolProfileEntries.updatedAt}), 0)), 0)::text from ${toolProfileEntries} where ${toolProfileEntries.companyId} = ${companyId}),
         (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolProfileBindings.id}, ${toolProfileBindings.profileId}, ${toolProfileBindings.targetType}, ${toolProfileBindings.targetId}, ${toolProfileBindings.priority}, ${toolProfileBindings.updatedAt}), 0)), 0)::text from ${toolProfileBindings} where ${toolProfileBindings.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolConnections.id}, ${toolConnections.status}, ${toolConnections.enabled}, ${toolConnections.healthStatus}, ${toolConnections.credentialPolicy}, ${toolConnections.updatedAt}), 0)), 0)::text from ${toolConnections} where ${toolConnections.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${connectionGrants.id}, ${connectionGrants.connectionId}, ${connectionGrants.status}, ${connectionGrants.isDefault}, ${connectionGrants.updatedAt}), 0)), 0)::text from ${connectionGrants} where ${connectionGrants.companyId} = ${companyId}),
-        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolCatalogEntries.id}, ${toolCatalogEntries.connectionId}, ${toolCatalogEntries.status}, ${toolCatalogEntries.quarantinedAt}, ${toolCatalogEntries.versionHash}, ${toolCatalogEntries.updatedAt}), 0)), 0)::text from ${toolCatalogEntries} where ${toolCatalogEntries.companyId} = ${companyId})
+        (select count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolApplications.id}, ${toolApplications.status}, ${toolApplications.updatedAt}), 0)), 0)::text from ${toolApplications} where ${toolApplications.companyId} = ${companyId})
       ) as stamp
     `),
-  );
-  return String(rows[0]?.stamp ?? "");
+    db.execute(sql<{ connection_id: string; stamp: string }>`
+      with c as (
+        select ${toolConnections.id} as connection_id,
+               concat_ws('|', ${toolConnections.status}, ${toolConnections.enabled}, ${toolConnections.healthStatus}, ${toolConnections.credentialPolicy}, ${toolConnections.updatedAt}) as c_stamp
+        from ${toolConnections}
+        where ${connFilter}
+      ),
+      g as (
+        select ${connectionGrants.connectionId} as connection_id,
+               count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${connectionGrants.id}, ${connectionGrants.status}, ${connectionGrants.isDefault}, ${connectionGrants.updatedAt}), 0)), 0)::text as g_stamp
+        from ${connectionGrants}
+        where ${grantFilter}
+        group by ${connectionGrants.connectionId}
+      ),
+      e as (
+        select ${toolCatalogEntries.connectionId} as connection_id,
+               count(*)::text || ':' || coalesce(bit_xor(hashtextextended(concat_ws('|', ${toolCatalogEntries.id}, ${toolCatalogEntries.status}, ${toolCatalogEntries.quarantinedAt}, ${toolCatalogEntries.versionHash}, ${toolCatalogEntries.updatedAt}), 0)), 0)::text as e_stamp
+        from ${toolCatalogEntries}
+        where ${catalogFilter}
+        group by ${toolCatalogEntries.connectionId}
+      )
+      select coalesce(c.connection_id, g.connection_id, e.connection_id)::text as connection_id,
+             concat_ws(';', coalesce(c.c_stamp, ''), coalesce(g.g_stamp, ''), coalesce(e.e_stamp, '')) as stamp
+      from c
+      full outer join g on g.connection_id = c.connection_id
+      full outer join e on e.connection_id = coalesce(c.connection_id, g.connection_id)
+    `),
+  ]);
+
+  const configStamp = String(Array.from(configRows)[0]?.stamp ?? "");
+  const connectionStamps = new Map<string, string>();
+  for (const row of Array.from(connRows)) {
+    connectionStamps.set(String(row.connection_id), String(row.stamp ?? ""));
+  }
+  const fullConnectionStamp = scopedIds
+    ? null
+    : [...connectionStamps.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([id, stamp]) => `${id}=${stamp}`)
+        .join("\n");
+  return { configStamp, connectionStamps, fullConnectionStamp };
 }
 
 /**
- * Verifies live policy, profile, connection, grant, and catalog freshness in
- * one round trip before reusing a run-scoped discovery cache across phases.
- * Any concurrent mutation from another request invalidates cached entries.
+ * Verifies live policy, profile, application, connection, grant, and catalog
+ * freshness before reusing a run-scoped discovery cache across phases.
+ * When `candidateConnectionIds` is provided, only those connections' catalog
+ * and grant rows are scanned, avoiding full-company catalog scans on small lookups.
  */
-async function ensureToolDiscoveryScopeFresh(db: Db, scope: ToolDiscoveryScope | null): Promise<void> {
+async function ensureToolDiscoveryScopeFresh(
+  db: Db,
+  scope: ToolDiscoveryScope | null,
+  candidateConnectionIds?: ReadonlySet<string>,
+): Promise<void> {
   if (!scope) return;
-  const stamp = await readToolDiscoveryFreshnessStamp(db, scope.companyId);
-  if (scope.freshnessStamp !== null && scope.freshnessStamp !== stamp) {
+  const { configStamp, connectionStamps, fullConnectionStamp } = await readToolDiscoveryFreshness(
+    db,
+    scope.companyId,
+    candidateConnectionIds,
+  );
+  let stale = false;
+  if (scope.configStamp !== null && scope.configStamp !== configStamp) {
+    stale = true;
+  }
+  if (!stale && fullConnectionStamp !== null) {
+    if (scope.fullConnectionStamp !== null && scope.fullConnectionStamp !== fullConnectionStamp) {
+      stale = true;
+    } else if (scope.connectionStamps.size > 0) {
+      for (const [id, prev] of scope.connectionStamps) {
+        if (connectionStamps.get(id) !== prev) {
+          stale = true;
+          break;
+        }
+      }
+    }
+  } else if (!stale && candidateConnectionIds && candidateConnectionIds.size > 0) {
+    const hasCachedData =
+      scope.connectedMcpTools.size > 0 ||
+      scope.connectionTools.size > 0 ||
+      scope.decisionCache.size > 0;
+    if (hasCachedData) {
+      for (const id of candidateConnectionIds) {
+        const current = connectionStamps.get(id) ?? "";
+        const previous = scope.connectionStamps.get(id);
+        if (previous !== undefined && previous !== current) {
+          stale = true;
+          break;
+        }
+        if (previous === undefined && scope.fullConnectionStamp !== null && current !== "") {
+          stale = true;
+          break;
+        }
+      }
+    }
+  }
+  if (stale) {
     scope.version += 1;
     scope.connectedMcpTools.clear();
     scope.connectionTools.clear();
     scope.decisionCache.clear();
+    scope.connectionStamps.clear();
+    scope.fullConnectionStamp = null;
   }
-  scope.freshnessStamp = stamp;
+  scope.configStamp = configStamp;
+  if (fullConnectionStamp !== null) {
+    scope.fullConnectionStamp = fullConnectionStamp;
+    scope.connectionStamps.clear();
+    for (const [id, stamp] of connectionStamps) {
+      scope.connectionStamps.set(id, stamp);
+    }
+  } else if (candidateConnectionIds) {
+    for (const id of candidateConnectionIds) {
+      scope.connectionStamps.set(id, connectionStamps.get(id) ?? "");
+    }
+  }
 }
 
 /**
@@ -1574,7 +1691,9 @@ export function withToolDiscoveryScope<T>(
       agentId: scope.agentId,
       runId: scope.runId,
       version: 0,
-      freshnessStamp: null,
+      configStamp: null,
+      fullConnectionStamp: null,
+      connectionStamps: new Map(),
       agentChecked: new Map(),
       runContext: new Map(),
       capturedIdentity: new Map(),
@@ -1598,7 +1717,9 @@ export function invalidateToolDiscoveryScope(
   if (scope?.agentId && active.agentId !== scope.agentId) return;
   if (scope?.runId && active.runId !== scope.runId) return;
   active.version += 1;
-  active.freshnessStamp = null;
+  active.configStamp = null;
+  active.fullConnectionStamp = null;
+  active.connectionStamps.clear();
   active.agentChecked.clear();
   active.runContext.clear();
   active.capturedIdentity.clear();
@@ -7135,8 +7256,8 @@ export function createToolGatewayService(
 
   /** Connections whose tools this agent may use now (allowed or ask first) and whose grant resolves. */
   async function usableConnectionsForAgent(session: ToolGatewaySession, candidates: Array<typeof toolConnections.$inferSelect>) {
-    await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session));
     const candidateIds = new Set(candidates.map((connection) => connection.id));
+    await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session), candidateIds);
     const tools = (await connectionToolsForContext(session, candidateIds, candidates))
       .filter((tool) => tool.connectionId && candidateIds.has(tool.connectionId));
     const decisions = await decideToolsForListing(
@@ -12752,8 +12873,8 @@ export function createToolGatewayService(
       const session = await captureSessionIdentity({
         ...binding, ...runContext, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
       });
-      await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session));
       const candidateIds = new Set(candidates.map((connection) => connection.id));
+      await ensureToolDiscoveryScopeFresh(db, matchingToolDiscoveryScope(db, session), candidateIds);
       // Prompt assembly needs authorization, not a full discovery listing. Share
       // descriptors and policy decisions, but only authorize candidate sources;
       // discovery admission pressure must not remove guidance or reset sessions.

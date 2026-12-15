@@ -378,11 +378,12 @@ async function createMcpConnectionWithTools(
 
     const measureThreePhases = async (scoped: boolean) => {
       const selectSpy = vi.spyOn(db, "select");
+      const executeSpy = vi.spyOn(db, "execute");
       const txSpy = vi.spyOn(db, "transaction");
       const runPhases = async () => {
         // Phase 1: full listing (e.g. assigned_mcp / session discovery)
         const tools1 = await gateway.listToolsForSession(session.token);
-        // Phase 2: standing instructions (subset candidateConnectionIds)
+        // Phase 2: standing instructions (1 candidate connection against 11 unrelated connections / 110 unrelated tools)
         const instructions = await gateway.resolveConnectionInstructionsForRun(binding);
         // Phase 3: repeated listing within the same startup scope
         const tools2 = await gateway.listToolsForSession(session.token);
@@ -398,10 +399,13 @@ async function createMcpConnectionWithTools(
           result,
           elapsedMs,
           selectCalls: selectSpy.mock.calls.length,
+          executeCalls: executeSpy.mock.calls.length,
+          totalReads: selectSpy.mock.calls.length + executeSpy.mock.calls.length,
           txCalls: txSpy.mock.calls.length,
         };
       } finally {
         selectSpy.mockRestore();
+        executeSpy.mockRestore();
         txSpy.mockRestore();
       }
     };
@@ -416,15 +420,15 @@ async function createMcpConnectionWithTools(
     expect(scoped.result.instructions).toEqual(baseline.result.instructions);
     expect(scoped.result.instructions?.text).toContain(standingInstructionText);
 
-    // Substantial DB query and transaction reduction: eliminates both duplicate catalog transactions.
+    // Substantial DB query and transaction reduction (including freshness execute calls).
     expect(baseline.txCalls).toBeGreaterThanOrEqual(3);
     expect(scoped.txCalls).toBe(baseline.txCalls - 2);
-    expect(scoped.selectCalls).toBeLessThan(baseline.selectCalls * 0.55);
+    expect(scoped.totalReads).toBeLessThan(baseline.totalReads * 0.6);
 
     console.info(
       `[tool-gateway-discovery-bench] 12 connections / 120 tools (3 phases): ` +
-        `baseline=${baseline.elapsedMs.toFixed(1)}ms (${baseline.selectCalls} selects, ${baseline.txCalls} txs) -> ` +
-        `scoped=${scoped.elapsedMs.toFixed(1)}ms (${scoped.selectCalls} selects, ${scoped.txCalls} txs)`,
+        `baseline=${baseline.elapsedMs.toFixed(1)}ms (${baseline.totalReads} reads [${baseline.selectCalls} selects, ${baseline.executeCalls} executes], ${baseline.txCalls} txs) -> ` +
+        `scoped=${scoped.elapsedMs.toFixed(1)}ms (${scoped.totalReads} reads [${scoped.selectCalls} selects, ${scoped.executeCalls} executes], ${scoped.txCalls} txs)`,
     );
   });
 
@@ -536,6 +540,23 @@ async function createMcpConnectionWithTools(
         .set({ policyType: "block" })
         .where(eq(toolPolicies.id, policy!.id));
       expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).toBeNull();
+
+      // Remove block policy, then disable/archive the application between phases
+      // without manual invalidation: disabled apps must not supply instructions.
+      await db.delete(toolPolicies).where(eq(toolPolicies.id, policy!.id));
+      expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).not.toBeNull();
+
+      await db
+        .update(toolApplications)
+        .set({ status: "archived" })
+        .where(eq(toolApplications.id, aConn.application.id));
+      expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).toBeNull();
+
+      await db
+        .update(toolApplications)
+        .set({ status: "active" })
+        .where(eq(toolApplications.id, aConn.application.id));
+      expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).not.toBeNull();
     });
   });
 });
