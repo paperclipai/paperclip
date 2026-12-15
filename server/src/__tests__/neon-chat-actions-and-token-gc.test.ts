@@ -10,87 +10,17 @@ import {
 } from "@paperclipai/db";
 import { dueChatAction, nextChatActionAt } from "../services/chat-action-work.js";
 import { githubLatestTaskResponseUrl, githubRunReplyState } from "../services/chat-run-publications.js";
-import type { ScheduledChatAction } from "../services/chat-work-notifications.js";
+import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "../services/chat-work-notifications.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 const supported = (await getEmbeddedPostgresTestSupport()).supported;
 
-const ALL_SCHEDULED_KINDS: ScheduledChatAction[] = [
-  "failed_run_retry",
-  "telegram_maintenance",
-  "provider_effect",
-  "github_webhook_ingress",
-  "slack_session_sync",
-  "slack_board_message",
-  "slash_task_start",
-  "receipt_reaction",
-  "slack_session_stop",
-];
+const ALL_SCHEDULED_KINDS = Object.keys(CHAT_ACTION_QUEUES) as ScheduledChatAction[];
 
-function extractSharedHits(lines: string[]): number {
-  const topBufferLine = lines.find((line) => line.includes("Buffers: shared"));
-  if (!topBufferLine) return 0;
-  const hitMatch = topBufferLine.match(/hit=(\d+)/);
-  const readMatch = topBufferLine.match(/read=(\d+)/);
-  return (hitMatch ? Number(hitMatch[1]) : 0) + (readMatch ? Number(readMatch[1]) : 0);
-}
-
-async function explainPreparedGeneric(
-  db: ReturnType<typeof createDb>,
-  built: { sql: string; params: unknown[] },
-) {
-  const name = `stmt_${randomUUID().replace(/-/g, "")}`;
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`set local plan_cache_mode = 'force_generic_plan'`);
-    await tx.execute(sql.raw(`prepare ${name} as ${built.sql}`));
-    const args = built.params.map((p) => (p instanceof Date ? p.toISOString() : p));
-    const argList = args.length
-      ? `(${args.map((a) => (typeof a === "number" ? String(a) : `'${String(a).replace(/'/g, "''")}'`)).join(", ")})`
-      : "";
-    const rows = await tx.execute<{ "QUERY PLAN": string }>(
-      sql.raw(`explain (analyze, buffers) execute ${name}${argList}`),
-    );
-    await tx.execute(sql.raw(`deallocate ${name}`));
-    return rows.map((r) => r["QUERY PLAN"]);
-  });
-}
-
-function captureSelectSql(db: ReturnType<typeof createDb>) {
-  const captured: Array<{ sql: string; params: unknown[] }> = [];
-  const wrapChain = (obj: unknown): unknown => {
-    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return obj;
-    return new Proxy(obj as object, {
-      get(target, prop) {
-        if (
-          prop === "then" &&
-          "toSQL" in target &&
-          typeof (target as { toSQL: () => { sql: string; params: unknown[] } }).toSQL === "function"
-        ) {
-          captured.push((target as { toSQL: () => { sql: string; params: unknown[] } }).toSQL());
-        }
-        const value = Reflect.get(target, prop, target);
-        if (typeof value === "function") {
-          return (...args: unknown[]) => {
-            const result = value.apply(target, args);
-            if (prop === "then" || prop === "catch" || prop === "finally") return result;
-            return wrapChain(result);
-          };
-        }
-        return value;
-      },
-    });
-  };
-  const wrappedDb = new Proxy(db, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop, target);
-      if (prop === "select" && typeof value === "function") {
-        return (...args: unknown[]) => wrapChain(value.apply(target, args));
-      }
-      return value;
-    },
-  });
-  return { db: wrappedDb, captured };
+function totalSharedBlocks(planTree: Record<string, unknown>): number {
+  return Number(planTree["Shared Hit Blocks"] ?? 0) + Number(planTree["Shared Read Blocks"] ?? 0);
 }
 
 describe.skipIf(!supported)("chat_actions generic-plan partial index alignment", () => {
@@ -286,32 +216,37 @@ describe.skipIf(!supported)("chat_actions generic-plan partial index alignment",
     await temporary?.cleanup();
   });
 
-  it("uses chat_actions_pending_work_idx under force_generic_plan for all scheduled kinds with exact parity", async () => {
+  it("uses chat_actions_pending_work_idx under force_generic_plan for dueChatAction and nextChatActionAt across all scheduled kinds", async () => {
     const now = Date.now() + 10_000;
     for (const kind of ALL_SCHEDULED_KINDS) {
-      const q = db
-        .select()
-        .from(chatActions)
-        .leftJoin(
-          chatEndpoints,
-          and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)),
-        )
-        .where(dueChatAction(kind, now))
-        .orderBy(asc(chatActions.createdAt))
-        .limit(25);
+      const dueCaptured = await captureClientQueries(db, () =>
+        db
+          .select()
+          .from(chatActions)
+          .leftJoin(
+            chatEndpoints,
+            and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)),
+          )
+          .where(dueChatAction(kind, now))
+          .orderBy(asc(chatActions.createdAt))
+          .limit(25),
+      );
+      expect(dueCaptured.result.map((r) => r.chat_actions.id)).toEqual([liveIdsByKind.get(kind)]);
+      expect(dueCaptured.queries).toHaveLength(1);
+      const dueTree = await explainGenericPlanTree(db, dueCaptured.queries[0]!);
+      const dueNodes = await explainGenericPlan(db, dueCaptured.queries[0]!);
+      expect(dueNodes.some((n) => n.index === "chat_actions_pending_work_idx")).toBe(true);
+      expect(dueNodes.some((n) => n.type === "Seq Scan" && n.relation === "chat_actions")).toBe(false);
+      expect(totalSharedBlocks(dueTree)).toBeLessThan(50);
 
-      const plan = await explainPreparedGeneric(db, q.toSQL());
-      const planText = plan.join("\n");
-      const buffers = extractSharedHits(plan);
-      expect(planText, `expected partial index for ${kind}:\n${planText}`).toContain("chat_actions_pending_work_idx");
-      expect(planText, `unexpected Seq Scan on chat_actions for ${kind}:\n${planText}`).not.toContain("Seq Scan on chat_actions");
-      expect(buffers).toBeLessThan(50);
-
-      const rows = await q;
-      expect(rows.map((r) => r.chat_actions.id)).toEqual([liveIdsByKind.get(kind)]);
-
-      const nextAt = await nextChatActionAt(db, kind);
-      expect(nextAt).not.toBeNull();
+      const nextCaptured = await captureClientQueries(db, () => nextChatActionAt(db, kind));
+      expect(nextCaptured.result).not.toBeNull();
+      expect(nextCaptured.queries).toHaveLength(1);
+      const nextTree = await explainGenericPlanTree(db, nextCaptured.queries[0]!);
+      const nextNodes = await explainGenericPlan(db, nextCaptured.queries[0]!);
+      expect(nextNodes.some((n) => n.index === "chat_actions_pending_work_idx")).toBe(true);
+      expect(nextNodes.some((n) => n.type === "Seq Scan" && n.relation === "chat_actions")).toBe(false);
+      expect(totalSharedBlocks(nextTree)).toBeLessThan(50);
     }
 
     const parameterizedProviderEffect = db
@@ -339,37 +274,39 @@ describe.skipIf(!supported)("chat_actions generic-plan partial index alignment",
     );
   }, 60_000);
 
-  it("uses github publication partial indexes under force_generic_plan with exact parity", async () => {
+  it("uses github publication partial indexes under force_generic_plan on real service SQL with exact parity", async () => {
     const since = new Date(Date.now() - 60_000);
-    const latestCapture = captureSelectSql(db);
-    const latestUrl = await githubLatestTaskResponseUrl(latestCapture.db, {
-      companyId,
-      endpointId,
-      issueId,
-      since,
-      baseThreadId,
-    });
-    expect(latestUrl).toBe("https://github.com/org/repo/issues/1#issuecomment-1");
-    expect(latestCapture.captured).toHaveLength(1);
-    const taskPubPlan = await explainPreparedGeneric(db, latestCapture.captured[0]!);
-    const taskPubPlanText = taskPubPlan.join("\n");
-    expect(taskPubPlanText).toContain("chat_actions_github_task_publications_idx");
-    expect(taskPubPlanText).not.toContain("Seq Scan on chat_actions");
-    expect(extractSharedHits(taskPubPlan)).toBeLessThan(50);
+    const latestCaptured = await captureClientQueries(db, () =>
+      githubLatestTaskResponseUrl(db, {
+        companyId,
+        endpointId,
+        issueId,
+        since,
+        baseThreadId,
+      }),
+    );
+    expect(latestCaptured.result).toBe("https://github.com/org/repo/issues/1#issuecomment-1");
+    expect(latestCaptured.queries).toHaveLength(1);
+    const taskTree = await explainGenericPlanTree(db, latestCaptured.queries[0]!);
+    const taskNodes = await explainGenericPlan(db, latestCaptured.queries[0]!);
+    expect(taskNodes.some((n) => n.index === "chat_actions_github_task_publications_idx")).toBe(true);
+    expect(taskNodes.some((n) => n.type === "Seq Scan" && n.relation === "chat_actions")).toBe(false);
+    expect(totalSharedBlocks(taskTree)).toBeLessThan(50);
 
-    const runReplyCapture = captureSelectSql(db);
-    const replyState = await githubRunReplyState(runReplyCapture.db, {
-      companyId,
-      endpointId,
-      issueId,
-      runId,
-    });
-    expect(replyState).toBe("confirmed");
-    expect(runReplyCapture.captured).toHaveLength(1);
-    const runPubPlan = await explainPreparedGeneric(db, runReplyCapture.captured[0]!);
-    const runPubPlanText = runPubPlan.join("\n");
-    expect(runPubPlanText).toContain("chat_actions_github_run_publications_idx");
-    expect(runPubPlanText).not.toContain("Seq Scan on chat_actions");
-    expect(extractSharedHits(runPubPlan)).toBeLessThan(50);
+    const runReplyCaptured = await captureClientQueries(db, () =>
+      githubRunReplyState(db, {
+        companyId,
+        endpointId,
+        issueId,
+        runId,
+      }),
+    );
+    expect(runReplyCaptured.result).toBe("confirmed");
+    expect(runReplyCaptured.queries).toHaveLength(1);
+    const runTree = await explainGenericPlanTree(db, runReplyCaptured.queries[0]!);
+    const runNodes = await explainGenericPlan(db, runReplyCaptured.queries[0]!);
+    expect(runNodes.some((n) => n.index === "chat_actions_github_run_publications_idx")).toBe(true);
+    expect(runNodes.some((n) => n.type === "Seq Scan" && n.relation === "chat_actions")).toBe(false);
+    expect(totalSharedBlocks(runTree)).toBeLessThan(50);
   }, 60_000);
 });
